@@ -1,0 +1,29 @@
+# Local agent state and private operational material
+/.agents/
+/AGENTS.md
+/.codex/
+/.codex-audit/
+/private/
+/lab/private/
+/reports/
+/backups/
+/.privacy-*
+.env
+.env.*
+!.env.example
+!.env.sample
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+*.bundle
+*.zip
+*.tar.gz
+
+# Generated development files
+__pycache__/
+*.py[cod]
+node_modules/
+/dist/
