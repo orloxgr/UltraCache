@@ -25,7 +25,8 @@ trait Ultra_Cache_Engine_Font_Discovery_Trait
         $self_hosted_css = !empty($settings['self_hosted_font_css_optimization']);
         $delay_icon_fonts = !empty($settings['delay_icon_fonts']);
         $runtime_rewrite = !empty($settings['self_hosted_font_runtime_rewrite']);
-        $local_font_css_rewrite = $font_display || $self_hosted_css || $delay_icon_fonts;
+        $font_display_css = $font_display || $self_hosted_css;
+        $local_font_css_rewrite = $font_display_css || $delay_icon_fonts;
 
         return array(
             'font_display' => $font_display,
@@ -33,15 +34,16 @@ trait Ultra_Cache_Engine_Font_Discovery_Trait
             'self_hosted_css' => $self_hosted_css,
             'delay_icon_fonts' => $delay_icon_fonts,
             'runtime_rewrite' => $runtime_rewrite,
+            'font_display_css' => $font_display_css,
             'local_font_css_rewrite' => $local_font_css_rewrite,
             'font_css_links' => $local_font_css_rewrite || $google_fonts_local,
-            'bundle_font_display' => $local_font_css_rewrite,
+            'bundle_font_display' => $font_display_css,
             'delayed_icon_fonts_output' => $delay_icon_fonts,
         );
     }
 
 
-    private function get_google_fonts_scan_page_urls(array $extra_urls = array())
+    private function get_google_fonts_scan_page_urls(array $extra_urls = array(), $additional_urls_override = null)
     {
         $urls = array();
         $home = $this->normalize_google_fonts_scan_page_url(home_url('/'));
@@ -54,6 +56,8 @@ trait Ultra_Cache_Engine_Font_Discovery_Trait
         if (!empty($settings['google_fonts_additional_scan_urls']) && is_array($settings['google_fonts_additional_scan_urls'])) {
             $configured = $settings['google_fonts_additional_scan_urls'];
         }
+
+        if (is_array($additional_urls_override)) { $configured = $additional_urls_override; }
 
         foreach (array_merge($configured, $extra_urls) as $url) {
             $normalized = $this->normalize_google_fonts_scan_page_url($url);
@@ -117,14 +121,14 @@ trait Ultra_Cache_Engine_Font_Discovery_Trait
     {
         $url = $this->normalize_google_fonts_scan_page_url($url);
         if ('' === $url) {
-            return '';
+            return new WP_Error('google_fonts_page_url_invalid', 'The page URL is not a supported local scan URL.');
         }
 
         $scan_url = add_query_arg('ultracache_google_fonts_scan', '1', $url);
         $response = ultracache_safe_loopback_remote_request(
             $scan_url,
             array(
-                'timeout' => 20,
+                'timeout' => 0,
                 'redirection' => 3,
                 'user-agent' => 'UltraCache-GoogleFontsScanner/' . (defined('ULTRACACHE_VERSION') ? ULTRACACHE_VERSION : '1.0') . '; ' . home_url('/'),
                 'headers' => array(
@@ -135,16 +139,16 @@ trait Ultra_Cache_Engine_Font_Discovery_Trait
         );
 
         if (is_wp_error($response)) {
-            return '';
+            return $response;
         }
 
         $code = (int) wp_remote_retrieve_response_code($response);
-        if ($code < 200 || $code >= 400) {
-            return '';
+        if ($code < 200 || $code >= 300) {
+            return new WP_Error('google_fonts_page_http_failed', 'Page scan returned HTTP ' . (string) $code . '.');
         }
 
         $body = wp_remote_retrieve_body($response);
-        return is_string($body) ? $body : '';
+        return is_string($body) && '' !== trim($body) ? $body : new WP_Error('google_fonts_page_empty', 'Page scan returned no usable HTML.');
     }
 
 
@@ -165,7 +169,7 @@ trait Ultra_Cache_Engine_Font_Discovery_Trait
             if (preg_match_all($pattern, $html, $matches) && !empty($matches[0])) {
                 foreach ($matches[0] as $url) {
                     $url = $this->append_google_fonts_display_swap($this->decode_google_fonts_html_url((string) $url));
-                    if ($this->is_google_fonts_stylesheet_url($url)) {
+                    if ($this->is_google_fonts_stylesheet_url($url) && $this->has_google_fonts_stylesheet_family($url)) {
                         $urls[md5($url)] = esc_url_raw($url);
                     }
                 }
@@ -251,13 +255,13 @@ trait Ultra_Cache_Engine_Font_Discovery_Trait
     {
         $url = $this->normalize_public_resource_url((string) $url);
         if ('' === $url || !$this->is_cacheable_local_url($url)) {
-            return '';
+            return new WP_Error('google_fonts_css_source_invalid', __('The stylesheet URL is not a local scan source.', 'ultracache'));
         }
 
         $response = ultracache_safe_loopback_remote_request(
             $url,
             array(
-                'timeout' => 12,
+                'timeout' => 0,
                 'redirection' => 3,
                 'user-agent' => 'UltraCache-GoogleFontsCssScanner/' . (defined('ULTRACACHE_VERSION') ? ULTRACACHE_VERSION : '1.0') . '; ' . home_url('/'),
                 'headers' => array(
@@ -268,20 +272,19 @@ trait Ultra_Cache_Engine_Font_Discovery_Trait
         );
 
         if (is_wp_error($response)) {
-            return '';
+            return $response;
         }
 
         $code = (int) wp_remote_retrieve_response_code($response);
-        if ($code < 200 || $code >= 400) {
-            return '';
+        if ($code < 200 || $code >= 300) {
+            return new WP_Error('google_fonts_css_http_failed', sprintf(
+                /* translators: %d: HTTP response status. */
+                __('Stylesheet scan returned HTTP %d.', 'ultracache'), $code
+            ));
         }
 
         $body = wp_remote_retrieve_body($response);
-        if (!is_string($body) || '' === $body || false === stripos($body, 'fonts.googleapis.com')) {
-            return '';
-        }
-
-        return $body;
+        return is_string($body) ? $body : '';
     }
 
 
@@ -313,7 +316,7 @@ trait Ultra_Cache_Engine_Font_Discovery_Trait
 
             $absolute = $this->absolutize_public_resource_url($this->decode_google_fonts_html_url($import_url), $css_url);
             $absolute = $this->append_google_fonts_display_swap($absolute);
-            if ($this->is_google_fonts_stylesheet_url($absolute)) {
+            if ($this->is_google_fonts_stylesheet_url($absolute) && $this->has_google_fonts_stylesheet_family($absolute)) {
                 $urls[md5($absolute)] = esc_url_raw($absolute);
             }
         }
@@ -322,6 +325,21 @@ trait Ultra_Cache_Engine_Font_Discovery_Trait
     }
 
 
+    /** A URL stem in inline loader configuration is not a font request. */
+    private function has_google_fonts_stylesheet_family($url)
+    {
+        $query = (string) wp_parse_url($url, PHP_URL_QUERY);
+        // CSS2 permits repeated family parameters. Do not flatten the query or
+        // let an empty family hide another actual requested font.
+        foreach (explode('&', $query) as $part) {
+            $parameter = explode('=', $part, 2);
+            if ('family' === urldecode($parameter[0]) && '' !== trim(urldecode($parameter[1] ?? ''))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private function is_google_fonts_stylesheet_url($url)
     {
         $url = $this->decode_google_fonts_html_url((string) $url);
@@ -329,7 +347,10 @@ trait Ultra_Cache_Engine_Font_Discovery_Trait
             $url = 'https:' . $url;
         }
         $host = strtolower((string) wp_parse_url($url, PHP_URL_HOST));
-        if ('' === $host || false === strpos($host, 'fonts.googleapis.com')) {
+        $scheme = strtolower((string) wp_parse_url($url, PHP_URL_SCHEME));
+        $port = (int) wp_parse_url($url, PHP_URL_PORT);
+        if ('fonts.googleapis.com' !== rtrim($host, '.') || !in_array($scheme, array('http', 'https'), true)
+            || ($port > 0 && $port !== ('https' === $scheme ? 443 : 80))) {
             return false;
         }
 
@@ -338,7 +359,7 @@ trait Ultra_Cache_Engine_Font_Discovery_Trait
             return false;
         }
 
-        return 0 === strpos($path, '/css') || 0 === strpos($path, '/css2') || 0 === strpos($path, '/icon');
+        return in_array(rtrim($path, '/'), array('/css', '/css2', '/icon'), true);
     }
 
 
@@ -374,55 +395,9 @@ private function build_linked_woff2_font_face_registry_from_html($html)
                 continue;
             }
 
-            $path = $this->resolve_local_path_from_public_url($stylesheet_url);
-            if ('' === $path || !is_readable($path)) {
-                continue;
-            }
-
-            $css = ultracache_guarded_asset_file_get_contents($path, 'font-css', 'build_linked_woff2_font_face_registry_from_html', true);
-            if (!is_string($css) || '' === $css || false === stripos($css, '@font-face') || false === stripos($css, '.woff2')) {
-                continue;
-            }
-
-            $font_face_scan = ultracache_css_scan_font_face_blocks($css);
-            if (!empty($font_face_scan['malformed']) || empty($font_face_scan['blocks'])) {
-                continue;
-            }
-
-            foreach ((array) $font_face_scan['blocks'] as $block) {
-                $block = (string) $block;
-                if (false === stripos($block, '.woff2')) {
-                    continue;
-                }
-
-                $family_key = $this->normalize_font_face_family_key($this->extract_font_face_css_declaration($block, 'font-family'));
-                if ('' === $family_key) {
-                    continue;
-                }
-
-                $style_key = $this->normalize_font_face_style_key($this->extract_font_face_css_declaration($block, 'font-style'));
-                $weight_range = $this->normalize_font_face_weight_range($this->extract_font_face_css_declaration($block, 'font-weight'));
-                $woff2_url = $this->extract_first_font_face_woff2_url($block, $stylesheet_url);
-                if ('' === $woff2_url) {
-                    continue;
-                }
-
-                if (!isset($registry[$family_key])) {
-                    $registry[$family_key] = array();
-                }
-                if (!isset($registry[$family_key][$style_key])) {
-                    $registry[$family_key][$style_key] = array();
-                }
-
-                $entry_key = (string) $weight_range['min'] . '-' . (string) $weight_range['max'] . '|' . $woff2_url;
-                $registry[$family_key][$style_key][$entry_key] = array(
-                    'family' => $family_key,
-                    'style'  => $style_key,
-                    'weight' => $weight_range,
-                    'url'    => $woff2_url,
-                );
-            }
+            $this->add_woff2_font_faces_from_css_url_to_registry($registry, $stylesheet_url);
         }
+
 
         if (false !== stripos($html, 'data-ultracache-page-css-bundle=') || false !== stripos($html, 'data-ultracache-frontpage-css=') || false !== stripos($html, 'id="ultracache-page-css-bundle"') || false !== stripos($html, "id='ultracache-page-css-bundle'") || false !== stripos($html, 'id="ultracache-frontpage-css"') || false !== stripos($html, "id='ultracache-frontpage-css'")) {
             $entry = $this->get_frontpage_css_manifest_entry();
@@ -477,13 +452,14 @@ private function build_linked_woff2_font_face_registry_from_html($html)
             return 0;
         }
 
-        $font_face_scan = ultracache_css_scan_font_face_blocks($css);
-        if (!empty($font_face_scan['malformed']) || empty($font_face_scan['blocks'])) {
+        $font_face_scan = ultracache_css_scan_font_face_blocks($css, $stylesheet_url);
+        if (empty($font_face_scan['blocks'])) {
             return 0;
         }
 
+        $scopes = ultracache_css_font_face_scopes($css, $font_face_scan['ranges']);
         $added = 0;
-        foreach ((array) $font_face_scan['blocks'] as $block) {
+        foreach ((array) $font_face_scan['blocks'] as $index => $block) {
             $block = (string) $block;
             if (false === stripos($block, '.woff2')) {
                 continue;
@@ -508,7 +484,9 @@ private function build_linked_woff2_font_face_registry_from_html($html)
                 $registry[$family_key][$style_key] = array();
             }
 
-            $entry_key = (string) $weight_range['min'] . '-' . (string) $weight_range['max'] . '|' . $woff2_url;
+            $unicode_range = $this->extract_font_face_css_declaration($block, 'unicode-range');
+            $stretch = strtolower(trim($this->extract_font_face_css_declaration($block, 'font-stretch'))) ?: 'normal';
+            $entry_key = (string) $weight_range['min'] . '-' . (string) $weight_range['max'] . '|' . $woff2_url . '|' . $unicode_range . '|' . $stretch;
             if (empty($registry[$family_key][$style_key][$entry_key])) {
                 $added++;
             }
@@ -517,6 +495,10 @@ private function build_linked_woff2_font_face_registry_from_html($html)
                 'style'  => $style_key,
                 'weight' => $weight_range,
                 'url'    => $woff2_url,
+                'unicode_range' => $unicode_range,
+                'stretch' => $stretch,
+                'style_value' => strtolower(trim($this->extract_font_face_css_declaration($block, 'font-style'))) ?: 'normal',
+                'unconditional' => empty($scopes[$index]),
             );
         }
 
@@ -612,24 +594,17 @@ private function build_linked_woff2_font_face_registry_from_html($html)
     }
 
 
-    private function find_same_path_preferred_font_url_for_font_face_ttf_block($block)
+    private function find_same_path_preferred_font_url_for_font_face_ttf_block($block, $compress = true)
     {
         $block = (string) $block;
         if ('' === $block || false === stripos($block, '.ttf')) {
             return '';
         }
 
-        if (!preg_match_all('/url\(([^)]+\.ttf(?:[\?#][^)]*)?)\)/i', $block, $matches)) {
-            return '';
-        }
-
-        foreach ((array) $matches[1] as $raw) {
-            $raw = trim((string) $raw, " \t\n\r\0\x0B\"'");
-            if ('' === $raw) {
-                continue;
-            }
-
-            $replacement = $this->find_same_path_preferred_font_url_for_ttf_url($raw);
+        $src = ultracache_font_css_extract_declaration($block, 'src');
+        foreach (ultracache_font_css_split_src_items($src) as $item) {
+            $url = $this->extract_first_ttf_url_from_css_src_item($item);
+            $replacement = '' !== $url ? $this->find_same_path_preferred_font_url_for_ttf_url($url, $compress) : '';
             if ('' !== $replacement) {
                 return $replacement;
             }
@@ -639,7 +614,7 @@ private function build_linked_woff2_font_face_registry_from_html($html)
     }
 
 
-    private function find_same_path_preferred_font_url_for_ttf_url($ttf_url)
+    private function find_same_path_preferred_font_url_for_ttf_url($ttf_url, $compress = true)
     {
         $ttf_url = trim((string) $ttf_url);
         if ('' === $ttf_url || false === stripos($ttf_url, '.ttf')) {
@@ -682,7 +657,7 @@ private function build_linked_woff2_font_face_registry_from_html($html)
             return esc_url_raw($candidate_abs);
         }
 
-        return '';
+        return $compress ? $this->get_compressed_local_font_url($normalized) : '';
     }
 
 
@@ -708,11 +683,11 @@ private function get_font_format_for_font_url($url)
             return '';
         }
 
-        if (!preg_match_all('/url\(([^)]+\.woff2(?:[\?#][^)]*)?)\)/i', $block, $matches)) {
+        if (!preg_match_all('/url\(\s*(["\']?)([^)"\']+\.woff2(?:[?#][^)"\']*)?)\1\s*\)/i', $block, $matches)) {
             return '';
         }
 
-        foreach ((array) $matches[1] as $raw) {
+        foreach ((array) $matches[2] as $raw) {
             $raw = trim((string) $raw, " \t\n\r\0\x0B\"'");
             if ('' === $raw) {
                 continue;
@@ -735,28 +710,19 @@ private function get_font_format_for_font_url($url)
             return '';
         }
 
-        $styles_to_try = array($style_key);
-        if ('normal' !== $style_key) {
-            $styles_to_try[] = 'normal';
-        }
-
         $requested_min = (int) ($weight_range['min'] ?? 400);
         $requested_max = (int) ($weight_range['max'] ?? $requested_min);
-        $requested = $requested_min === $requested_max ? $requested_min : $requested_min;
-
-        foreach ($styles_to_try as $style) {
-            if (empty($registry[$family_key][$style]) || !is_array($registry[$family_key][$style])) {
-                continue;
-            }
-
-            foreach ($registry[$family_key][$style] as $entry) {
-                $entry_min = (int) ($entry['weight']['min'] ?? 400);
-                $entry_max = (int) ($entry['weight']['max'] ?? $entry_min);
-                if ($requested >= $entry_min && $requested <= $entry_max && !empty($entry['url'])) {
-                    return esc_url_raw((string) $entry['url']);
-                }
+        $matches = array();
+        foreach ((array) ($registry[$family_key][$style_key] ?? array()) as $entry) {
+            $entry_min = (int) ($entry['weight']['min'] ?? 400);
+            $entry_max = (int) ($entry['weight']['max'] ?? $entry_min);
+            if ($requested_min >= $entry_min && $requested_max <= $entry_max && !empty($entry['url'])) {
+                $url = esc_url_raw((string) $entry['url']);
+                $matches[$url] = $url;
             }
         }
+        // Never substitute another style, an incomplete weight range or an ambiguous subset.
+        if (1 === count($matches)) { return reset($matches); }
 
         return '';
     }
@@ -977,17 +943,15 @@ private function get_local_font_css_scan_roots()
     }
 
 
-    private function css_has_font_face_requiring_display_normalization($css)
+    private function css_has_font_face_requiring_display_normalization($css, $source_url = '')
     {
         $css = (string) $css;
         if ('' === $css || false === stripos($css, '@font-face')) {
             return false;
         }
 
-        $extracted = ultracache_extract_font_face_blocks_from_css($css);
-        if (!empty($extracted['malformed'])) {
-            return false;
-        }
+        // This asks only about font declarations; no non-font CSS copy is needed.
+        $extracted = ultracache_css_scan_font_face_blocks($css, $source_url);
         $blocks = isset($extracted['blocks']) && is_array($extracted['blocks']) ? $extracted['blocks'] : array();
         foreach ($blocks as $block) {
             if ($this->font_face_block_requires_display_normalization((string) $block)) {
@@ -1011,12 +975,12 @@ private function get_local_font_css_scan_roots()
             return false;
         }
 
-        $display = ultracache_font_css_find_declaration($block, 'font-display');
+        $display = ultracache_font_css_find_declaration($block, 'font-display', $declaration_scan);
         if (empty($display)) {
             return true;
         }
-
-        $value = strtolower(trim(ultracache_font_css_extract_declaration($block, 'font-display')));
-        return in_array($value, array('auto', 'block'), true);
+        $policy = $this->get_font_optimization_policy();
+        $value = strtolower(trim(ultracache_font_css_extract_declaration($block, 'font-display', $declaration_scan)));
+        return !empty($policy['font_display']) && in_array($value, array('auto', 'block'), true);
     }
 }

@@ -11,11 +11,6 @@ trait Ultra_Cache_Media_Replacement_Cleanup_Trait
 {
     // phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- UltraCache uses private custom Media Library replacement registry tables with validated table identifiers.
 
-    private function get_media_replacement_cleanup_preview_statuses()
-    {
-        return array('metadata_updated', 'refs_scanned');
-    }
-
     private function get_media_replacement_cleanup_completed_statuses()
     {
         return array('cleanup_deleted');
@@ -37,6 +32,8 @@ trait Ultra_Cache_Media_Replacement_Cleanup_Trait
 
         $summary = array(
             'totalItems'              => 0,
+            'keptItems'               => 0,
+            'selectedItems'           => 0,
             'candidateItems'          => 0,
             'blockedItems'            => 0,
             'cleanupDeletedItems'     => 0,
@@ -49,24 +46,15 @@ trait Ultra_Cache_Media_Replacement_Cleanup_Trait
             'itemsByStatus'           => array(),
             'databaseRefs'            => 0,
             'databaseVerifiedRefs'    => 0,
+            'databaseNotNeededRefs'   => 0,
             'databasePendingRefs'     => 0,
             'databaseFailedRefs'      => 0,
             'databaseRestoredRefs'    => 0,
             'databaseRollbackFailedRefs' => 0,
-            'databaseIndexCompleted'  => false,
-            'databaseIndexedRefs'     => 0,
-            'databaseIndexedPending'  => 0,
-            'databaseIndexedIgnored'  => 0,
-            'databaseIndexedRelevantUnmatched' => 0,
-            'databaseIndexedFailed'   => 0,
-            'databaseReady'           => false,
             'themeCssRefs'            => 0,
             'themeCssVerifiedRefs'    => 0,
             'themeCssPendingRefs'     => 0,
             'themeCssFailedRefs'      => 0,
-            'themeCssReady'           => true,
-            'metadataReadyByStatus'   => false,
-            'cleanupReady'            => false,
             'cleanupComplete'         => false,
             'originalMainFilesOnly'   => false,
             'includesIntermediateSizes'=> true,
@@ -75,18 +63,11 @@ trait Ultra_Cache_Media_Replacement_Cleanup_Trait
             'orphanDuplicateSamples'  => array(),
         );
 
-        $rows = $wpdb->get_results(
-            $wpdb->prepare(
-                'SELECT status, COUNT(*) AS item_count, SUM(old_size) AS old_total, SUM(new_size) AS new_total FROM %i GROUP BY status',
-                $items_table
-            ),
-            ARRAY_A
-        );
+        $statistics = $this->get_media_replacement_item_statistics();
+        $rows = $statistics['rows'];
 
-        $candidate_statuses = $this->get_media_replacement_cleanup_preview_statuses();
         $completed_statuses = $this->get_media_replacement_cleanup_completed_statuses();
         $failed_statuses    = $this->get_media_replacement_cleanup_failed_statuses();
-        $ready_statuses     = array_merge($candidate_statuses, $completed_statuses);
 
         foreach ((array) $rows as $row) {
             $status = isset($row['status']) ? sanitize_key((string) $row['status']) : '';
@@ -95,34 +76,42 @@ trait Ultra_Cache_Media_Replacement_Cleanup_Trait
 
             $summary['itemsByStatus'][$status] = $count;
             $summary['totalItems'] += $count;
-            if (in_array($status, $candidate_statuses, true)) {
-                $summary['candidateItems'] += $count;
-            } elseif (in_array($status, $completed_statuses, true)) {
+            if ('excluded' === $status) {
+                $summary['keptItems'] += $count;
+                continue;
+            }
+            if (in_array($status, $completed_statuses, true)) {
                 $summary['cleanupDeletedItems'] += $count;
             } elseif (in_array($status, $failed_statuses, true)) {
                 $summary['cleanupFailedItems'] += $count;
                 $summary['blockedItems'] += $count;
-            } elseif (!in_array($status, $ready_statuses, true)) {
-                $summary['blockedItems'] += $count;
+            } else {
+                $summary['candidateItems'] += $count;
             }
 
-            if (in_array($status, $ready_statuses, true)) {
+            if (!in_array($status, $failed_statuses, true)) {
                 $summary['replacementBytes'] += $new_total;
             }
         }
 
-        $summary['metadataReadyByStatus'] = $summary['totalItems'] > 0 && ((int) $summary['candidateItems'] + (int) $summary['cleanupDeletedItems']) === (int) $summary['totalItems'];
+        $summary['selectedItems'] = $summary['totalItems'] - $summary['keptItems'];
 
         $candidate_rows = $wpdb->get_results(
             $wpdb->prepare(
-                'SELECT old_file_path, old_size FROM %i WHERE status IN (%s, %s)',
+                'SELECT old_file_path, old_size FROM %i WHERE status NOT IN (%s, %s, %s)',
                 $items_table,
-                'metadata_updated',
-                'refs_scanned'
+                'excluded',
+                'cleanup_deleted',
+                'cleanup_failed'
             ),
             ARRAY_A
         );
 
+        $files_known = is_array($candidate_rows) && '' === (string) $wpdb->last_error;
+        if (!$files_known) {
+            $message = __('Cleanup file statistics could not be read.', 'ultracache') . ' ' . (string) $wpdb->last_error;
+            $this->record_media_replacement_resource_failure('cleanup-statistics', 'cleanup_file_statistics_read_failed', array(), array('code' => 'cleanup_file_statistics_read_failed', 'message' => $message));
+        }
         $unique_old_paths = array();
         foreach ((array) $candidate_rows as $candidate_row) {
             $old_file = isset($candidate_row['old_file_path']) ? wp_normalize_path((string) $candidate_row['old_file_path']) : '';
@@ -135,46 +124,21 @@ trait Ultra_Cache_Media_Replacement_Cleanup_Trait
         }
 
         $db_summary = $this->get_media_replacement_database_preview_summary();
-        if (!empty($db_summary)) {
-            $summary['databaseRefs']                 = isset($db_summary['totalRefs']) ? max(0, (int) $db_summary['totalRefs']) : 0;
-            $summary['databaseVerifiedRefs']         = isset($db_summary['verifiedRefs']) ? max(0, (int) $db_summary['verifiedRefs']) : 0;
-            $summary['databasePendingRefs']          = isset($db_summary['pendingRefs']) ? max(0, (int) $db_summary['pendingRefs']) : 0;
-            $summary['databaseFailedRefs']           = isset($db_summary['failedRefs']) ? max(0, (int) $db_summary['failedRefs']) : 0;
-            $summary['databaseRestoredRefs']         = isset($db_summary['restoredRefs']) ? max(0, (int) $db_summary['restoredRefs']) : 0;
-            $summary['databaseRollbackFailedRefs']   = isset($db_summary['rollbackFailedRefs']) ? max(0, (int) $db_summary['rollbackFailedRefs']) : 0;
+        $database_known = !isset($db_summary['statisticsAvailable']) || $db_summary['statisticsAvailable'];
+        foreach (array('databaseRefs' => 'totalRefs', 'databaseVerifiedRefs' => 'verifiedRefs', 'databaseNotNeededRefs' => 'notNeededRefs',
+            'databasePendingRefs' => 'pendingRefs', 'databaseFailedRefs' => 'failedRefs',
+            'databaseRestoredRefs' => 'restoredRefs', 'databaseRollbackFailedRefs' => 'rollbackFailedRefs') as $field => $source) {
+            $summary[$field] = $database_known ? max(0, (int) ($db_summary[$source] ?? 0)) : null;
         }
+        $theme = $this->get_media_replacement_theme_css_summary();
+        $theme_known = !isset($theme['statisticsAvailable']) || $theme['statisticsAvailable'];
+        $summary['themeCssRefs'] = $theme_known ? (int) ($theme['total'] ?? 0) : null;
+        $summary['themeCssVerifiedRefs'] = $theme_known ? (int) ($theme['verified'] ?? 0) : null;
+        $summary['themeCssPendingRefs'] = $theme_known ? (int) ($theme['pending'] ?? 0) + (int) ($theme['applied'] ?? 0) : null;
+        $summary['themeCssFailedRefs'] = $theme_known ? (int) ($theme['failed'] ?? 0) + (int) ($theme['verifyFailed'] ?? 0) : null;
 
-        $ref_index_state = $this->get_media_replacement_ref_index_state();
-        $summary['databaseIndexCompleted'] = isset($ref_index_state['status']) && 'completed' === (string) $ref_index_state['status'];
-        $ref_index_summary = $this->get_media_replacement_ref_index_summary();
-        if (!empty($ref_index_summary)) {
-            $summary['databaseIndexedRefs']    = isset($ref_index_summary['indexedTotal']) ? max(0, (int) $ref_index_summary['indexedTotal']) : 0;
-            $summary['databaseIndexedIgnored'] = isset($ref_index_summary['unmatchedIgnored']) ? max(0, (int) $ref_index_summary['unmatchedIgnored']) : 0;
-            $summary['databaseIndexedRelevantUnmatched'] = isset($ref_index_summary['unmatchedRelevant']) ? max(0, (int) $ref_index_summary['unmatchedRelevant']) : 0;
-            $summary['databaseIndexedFailed']  = isset($ref_index_summary['failedIndexed']) ? max(0, (int) $ref_index_summary['failedIndexed']) : 0;
-            $summary['databaseIndexedPending'] = (isset($ref_index_summary['indexedPending']) ? max(0, (int) $ref_index_summary['indexedPending']) : 0)
-                + $summary['databaseIndexedRelevantUnmatched']
-                + $summary['databaseIndexedFailed'];
-        }
-
-        $has_refs = $summary['databaseRefs'] > 0;
-        $summary['databaseReady'] = !empty($summary['databaseIndexCompleted'])
-            && 0 === (int) $summary['databaseIndexedPending']
-            && ($has_refs
-                ? ($summary['databaseVerifiedRefs'] === $summary['databaseRefs'] && 0 === $summary['databasePendingRefs'] && 0 === $summary['databaseFailedRefs'] && 0 === $summary['databaseRestoredRefs'] && 0 === $summary['databaseRollbackFailedRefs'])
-                : true);
-
-        $theme_css_summary = $this->get_media_replacement_theme_css_summary();
-        if (!empty($theme_css_summary)) {
-            $summary['themeCssRefs']         = isset($theme_css_summary['total']) ? max(0, (int) $theme_css_summary['total']) : 0;
-            $summary['themeCssVerifiedRefs'] = isset($theme_css_summary['verified']) ? max(0, (int) $theme_css_summary['verified']) : 0;
-            $summary['themeCssPendingRefs']  = isset($theme_css_summary['pending']) ? max(0, (int) $theme_css_summary['pending']) + (isset($theme_css_summary['applied']) ? max(0, (int) $theme_css_summary['applied']) : 0) : 0;
-            $summary['themeCssFailedRefs']   = (isset($theme_css_summary['failed']) ? max(0, (int) $theme_css_summary['failed']) : 0) + (isset($theme_css_summary['verifyFailed']) ? max(0, (int) $theme_css_summary['verifyFailed']) : 0);
-            $summary['themeCssReady']        = 0 === (int) $summary['themeCssRefs'] || ((int) $summary['themeCssVerifiedRefs'] === (int) $summary['themeCssRefs'] && 0 === (int) $summary['themeCssPendingRefs'] && 0 === (int) $summary['themeCssFailedRefs']);
-        }
-
-        $summary['cleanupReady'] = $summary['metadataReadyByStatus'] && $summary['databaseReady'] && $summary['themeCssReady'] && 0 === (int) $summary['cleanupFailedItems'];
-        $summary['cleanupComplete'] = $summary['cleanupReady'] && $summary['totalItems'] > 0 && 0 === (int) $summary['candidateItems'];
+        $state = $this->get_media_replacement_workflow_state();
+        $summary['cleanupComplete'] = 'delete_complete' === ($state['active_step'] ?? '');
 
         $orphan_summary = $this->get_media_replacement_orphan_duplicate_upload_preview_summary();
         if (!empty($orphan_summary)) {
@@ -183,15 +147,25 @@ trait Ultra_Cache_Media_Replacement_Cleanup_Trait
             $summary['orphanDuplicateSamples'] = isset($orphan_summary['samples']) && is_array($orphan_summary['samples']) ? $orphan_summary['samples'] : array();
         }
 
+        if (!$files_known) { $summary['uniqueOriginalFiles'] = null; $summary['potentialFreeBytes'] = null; }
+        $summary['metadataStatisticsAvailable'] = '' === $statistics['readError'];
+        $summary['databaseStatisticsAvailable'] = $database_known;
+        $summary['themeCssStatisticsAvailable'] = $theme_known;
+        $summary['fileStatisticsAvailable'] = $files_known;
+        $summary['statisticsAvailable'] = $summary['metadataStatisticsAvailable'] && $database_known && $theme_known && $files_known;
+        $summary['readError'] = $statistics['readError'];
+        if ('' !== $summary['readError']) {
+            foreach (array('totalItems', 'keptItems', 'selectedItems', 'candidateItems', 'blockedItems', 'cleanupDeletedItems', 'cleanupFailedItems', 'replacementBytes', 'itemsByStatus') as $key) { $summary[$key] = null; }
+        }
         return $summary;
     }
 
-    private function get_media_replacement_cleanup_preview_rows($limit = 200, $offset = 0, $global_cleanup_ready = false)
+    private function get_media_replacement_cleanup_preview_rows($limit = 200, $offset = 0)
     {
         global $wpdb;
 
         $items_table = $this->get_media_replacement_items_table_name();
-        $limit       = max(1, min(500, absint($limit)));
+        $limit       = max(1, min(501, absint($limit)));
         $offset      = max(0, absint($offset));
 
         if ('' === $items_table || !($wpdb instanceof wpdb)) {
@@ -208,8 +182,8 @@ trait Ultra_Cache_Media_Replacement_Cleanup_Trait
             ARRAY_A
         );
 
+        $rows = $this->require_media_replacement_work_rows($rows, 'cleanup-preview');
         $items = array();
-        $candidate_statuses = $this->get_media_replacement_cleanup_preview_statuses();
         $completed_statuses = $this->get_media_replacement_cleanup_completed_statuses();
         foreach ((array) $rows as $row) {
             $attachment_id = isset($row['attachment_id']) ? absint($row['attachment_id']) : 0;
@@ -228,16 +202,16 @@ trait Ultra_Cache_Media_Replacement_Cleanup_Trait
             $new_exists = !empty($evaluation['replacementReady']);
             $metadata_switched = !empty($evaluation['metadataSwitched']);
 
-            $is_candidate_status = in_array($status, $candidate_statuses, true);
             $is_completed_status = in_array($status, $completed_statuses, true);
-            $cleanup_candidate = $global_cleanup_ready && $is_candidate_status && !empty($evaluation['processable']);
+            $is_candidate_status = !in_array($status, array('excluded', 'cleanup_deleted', 'cleanup_failed'), true);
+            $cleanup_candidate = $is_candidate_status && !empty($evaluation['processable']);
             $reason = '';
             if ($is_completed_status) {
                 $reason = __('Original file cleanup is already complete for this row.', 'ultracache');
+            } elseif ('excluded' === $status) {
+                $reason = __('Kept by the file decision. This original is outside Delete Originals.', 'ultracache');
             } elseif (!$is_candidate_status) {
-                $reason = __('Registry row is not in a cleanup-ready status.', 'ultracache');
-            } elseif (!$global_cleanup_ready) {
-                $reason = __('Workflow-level checks are not complete yet.', 'ultracache');
+                $reason = (string) ($row['error_message'] ?? '') ?: __('Failed resource is rechecked by Retry Original File Deletion.', 'ultracache');
             } elseif (empty($evaluation['processable'])) {
                 $reason = (string) $evaluation['message'];
             } elseif (!empty($evaluation['alreadyMissing'])) {
@@ -269,7 +243,7 @@ trait Ultra_Cache_Media_Replacement_Cleanup_Trait
                 'oldFileExists'        => $old_exists,
                 'newFileExists'        => $new_exists,
                 'metadataSwitched'     => $metadata_switched,
-                'replacementMatchesOutput' => !empty($evaluation['replacementMatchesOutput']),
+                'replacementValid'      => !empty($evaluation['replacementValid']),
                 'originalFingerprintCurrent' => !empty($evaluation['originalFingerprintCurrent']),
                 'cleanupCandidate'     => $cleanup_candidate,
                 'reason'               => $reason,
@@ -320,7 +294,7 @@ trait Ultra_Cache_Media_Replacement_Cleanup_Trait
             return false;
         }
 
-        $current_hash = hash_file('sha256', $old_file);
+        $current_hash = $this->get_media_replacement_file_fingerprint($old_file)['hash'];
         return is_string($current_hash) && hash_equals($expected_hash, strtolower($current_hash));
     }
 
@@ -336,7 +310,7 @@ trait Ultra_Cache_Media_Replacement_Cleanup_Trait
             'alreadyMissing'            => false,
             'pathAllowed'               => false,
             'replacementReady'          => false,
-            'replacementMatchesOutput'  => false,
+            'replacementValid'          => false,
             'metadataSwitched'           => false,
             'originalFingerprintCurrent'=> false,
             'oldFile'                   => $old_file,
@@ -351,19 +325,23 @@ trait Ultra_Cache_Media_Replacement_Cleanup_Trait
         }
         $result['pathAllowed'] = true;
 
-        if ('' === $generated_file || !$this->optimized_storage_path_exists($generated_file, true) || !$this->optimized_storage_path_exists($new_file, true)) {
+        if (!$this->optimized_storage_path_exists($new_file, true)) {
             $result['code'] = 'replacement_missing';
-            $result['message'] = __('Rewrite source or replacement file is missing or invalid; original was not deleted.', 'ultracache');
+            $result['message'] = sprintf(__('Published replacement is missing: %s. Original was not deleted.', 'ultracache'), $new_file);
             return $result;
         }
         $result['replacementReady'] = true;
 
-        if (!$this->media_replacement_files_are_identical($generated_file, $new_file)) {
-            $result['code'] = 'replacement_changed';
-            $result['message'] = __('Replacement file no longer matches the verified UltraCache rewrite output; original was not deleted.', 'ultracache');
+        // The published resource is what the Media Library uses. Its disposable
+        // generated-cache copy is neither approval nor a deletion prerequisite.
+        $format = sanitize_key((string) ($row['target_format'] ?? pathinfo($new_file, PATHINFO_EXTENSION)));
+        if ('' === $format) { $format = strtolower(pathinfo($new_file, PATHINFO_EXTENSION)); }
+        if (!$this->is_valid_generated_media_file($new_file, $format, 'media_replacement_cleanup_published')) {
+            $result['code'] = 'replacement_invalid';
+            $result['message'] = sprintf(__('Published replacement is invalid or unreadable: %s. Original was not deleted.', 'ultracache'), $new_file);
             return $result;
         }
-        $result['replacementMatchesOutput'] = true;
+        $result['replacementValid'] = true;
 
         if (!$this->is_media_replacement_cleanup_row_metadata_switched($row)) {
             $result['code'] = 'metadata_not_switched';
@@ -394,85 +372,55 @@ trait Ultra_Cache_Media_Replacement_Cleanup_Trait
         return $result;
     }
 
-
-    private function get_media_replacement_cleanup_hard_blocked_status_count()
+    /** Record an actual selected-resource failure without making diagnostics a gate. */
+    private function record_media_replacement_resource_failure($action, $event_code, array $row, array $evaluation)
     {
-        global $wpdb;
-
-        $items_table = $this->get_media_replacement_items_table_name();
-        if ('' === $items_table || !($wpdb instanceof wpdb)) {
-            return 0;
+        $path = wp_normalize_path((string) ($row['old_file_path'] ?? ''));
+        $detail = (string) ($evaluation['message'] ?? __('Original file was not deleted.', 'ultracache'));
+        $error = array('itemId' => absint($row['id'] ?? 0), 'attachmentId' => absint($row['attachment_id'] ?? 0),
+            'code' => (string) ($evaluation['code'] ?? 'original_not_deleted'), 'original' => $path,
+            'replacement' => wp_normalize_path((string) ($row['new_file_path'] ?? '')),
+            'message' => ('' !== $path ? $path . ': ' : '') . $detail);
+        foreach (array('table_name', 'column_name', 'primary_key_column', 'primary_key_value', 'row_identity', 'item_id') as $field) {
+            if (isset($row[$field])) {
+                $error[$field] = (string) $row[$field];
+            }
         }
-
-        return max(0, (int) $wpdb->get_var(
-            $wpdb->prepare(
-                'SELECT COUNT(*) FROM %i WHERE status NOT IN (%s, %s, %s, %s, %s)',
-                $items_table,
-                'metadata_updated',
-                'refs_scanned',
-                'cleanup_deleted',
-                'cleanup_failed',
-                'excluded'
-            )
-        ));
+        $recorded = false;
+        try {
+            $recorded = Ultra_Cache_Error_History::record('media_replacement', $event_code, $error['message'],
+                array('action' => $action, 'detail' => wp_json_encode($error, JSON_UNESCAPED_SLASHES)));
+        } catch (Throwable $ignored) {
+            // Retain the file failure and continue other independent selected rows.
+        }
+        if (!$recorded) {
+            try { error_log('UltraCache media replacement ' . $event_code . ': ' . $error['message']); }
+            catch (Throwable $ignored) { /* A reporting failure cannot cancel resource work. */ }
+        }
+        return $error;
     }
 
-    private function recover_media_replacement_cleanup_failed_rows($limit = 200)
+
+    /** Actual failed work records, shared by normal completion and explicit Retry. */
+    private function get_media_replacement_cleanup_failed_rows($limit = 200)
     {
         global $wpdb;
 
         $items_table = $this->get_media_replacement_items_table_name();
-        $limit       = max(1, min(500, absint($limit)));
-        $result      = array(
-            'checked'        => 0,
-            'requeued'       => 0,
-            'markedComplete' => 0,
-        );
-
         if ('' === $items_table || !($wpdb instanceof wpdb)) {
-            return $result;
+            throw new Ultra_Cache_Media_Replacement_Storage_Exception(__('Failed cleanup resources are unavailable.', 'ultracache'));
         }
 
-        $rows = (array) $wpdb->get_results(
-            $wpdb->prepare(
-                'SELECT id, attachment_id, item_scope, size_name, old_relative_path, old_file_path, generated_file_path, new_relative_path, new_file_path, old_mime, new_mime, old_size, old_file_hash, new_size, destination_overwritten, destination_backup_path, destination_backup_size, destination_backup_hash, status FROM %i WHERE status = %s ORDER BY id ASC LIMIT %d',
-                $items_table,
-                'cleanup_failed',
-                $limit
-            ),
-            ARRAY_A
-        );
-
-        foreach ($rows as $row) {
-            $item_id = isset($row['id']) ? absint($row['id']) : 0;
-            if ($item_id <= 0) {
-                continue;
-            }
-
-            $result['checked']++;
-            $evaluation = $this->evaluate_media_replacement_cleanup_row($row);
-            if (empty($evaluation['processable'])) {
-                continue;
-            }
-
-            if (!empty($evaluation['alreadyMissing'])) {
-                $backup_cleanup = $this->finalize_media_replacement_destination_backup_cleanup($row);
-                if (empty($backup_cleanup['cleaned'])) {
-                    $this->update_media_replacement_cleanup_item_status($item_id, 'cleanup_failed', (string) ($backup_cleanup['message'] ?? __('Overwrite backup cleanup failed.', 'ultracache')));
-                    continue;
-                }
-                if ($this->update_media_replacement_cleanup_item_status($item_id, 'cleanup_deleted', __('Original file was already missing; recovered cleanup row marked complete.', 'ultracache'))) {
-                    $result['markedComplete']++;
-                }
-                continue;
-            }
-
-            if ($this->update_media_replacement_cleanup_item_status($item_id, 'metadata_updated', '')) {
-                $result['requeued']++;
-            }
+        $rows = $wpdb->get_results($wpdb->prepare(
+            'SELECT id, attachment_id, item_scope, size_name, target_format, old_relative_path, old_file_path, generated_file_path, new_relative_path, new_file_path, old_mime, new_mime, old_size, old_file_hash, new_size, destination_overwritten, destination_backup_path, destination_backup_size, destination_backup_hash, status, error_message FROM %i WHERE status = %s ORDER BY id ASC LIMIT %d',
+            $items_table, 'cleanup_failed', max(1, min(500, absint($limit)))
+        ), ARRAY_A);
+        if (!is_array($rows) || '' !== (string) $wpdb->last_error) {
+            $message = __('Failed original-file resources could not be read.', 'ultracache') . ' ' . (string) $wpdb->last_error;
+            $this->record_media_replacement_resource_failure('cleanup-retry', 'cleanup_failed_items_read_failed', array(), array('code' => 'cleanup_failed_items_read_failed', 'message' => $message));
+            throw new Ultra_Cache_Media_Replacement_Storage_Exception($message);
         }
-
-        return $result;
+        return $rows;
     }
 
     private function is_media_replacement_upload_file_cleanup_allowed($path)
@@ -494,7 +442,7 @@ trait Ultra_Cache_Media_Replacement_Cleanup_Trait
         $items_table = $this->get_media_replacement_items_table_name();
         $item_id     = absint($item_id);
         $status      = sanitize_key((string) $status);
-        if ('' === $items_table || $item_id <= 0 || !($wpdb instanceof wpdb) || !in_array($status, array('metadata_updated', 'refs_scanned', 'cleanup_deleted', 'cleanup_failed'), true)) {
+        if ('' === $items_table || $item_id <= 0 || !($wpdb instanceof wpdb) || !in_array($status, array('metadata_updated', 'refs_scanned', 'cleanup_deleting', 'cleanup_deleted', 'cleanup_failed'), true)) {
             return false;
         }
 
@@ -513,26 +461,59 @@ trait Ultra_Cache_Media_Replacement_Cleanup_Trait
         );
     }
 
-    private function get_media_replacement_cleanup_candidate_rows($limit = 50)
+    /** Retry an actual row write under the selected three-attempt resource policy. */
+    private function try_update_media_replacement_cleanup_status(array $row, $status, $message, &$remaining_attempts)
+    {
+        global $wpdb;
+        $last_error = null;
+        while ($remaining_attempts > 0) {
+            $remaining_attempts--;
+            try {
+                $written = $this->update_media_replacement_cleanup_item_status((int) $row['id'], $status, $message);
+                $cause = (string) $wpdb->last_error;
+            } catch (Throwable $error) { $written = false; $cause = $error->getMessage(); }
+            if ($written) { return array('written' => true, 'error' => $last_error); }
+            $code = 'cleanup_deleted' === $status ? 'cleanup_completion_write_failed' : 'cleanup_failure_state_write_failed';
+            $last_error = $this->record_media_replacement_resource_failure('delete-originals', $code, $row,
+                array('code' => $code, 'message' => __('Cleanup state could not be stored.', 'ultracache') . ' ' . $cause));
+        }
+        return array('written' => false, 'error' => $last_error);
+    }
+
+    private function get_media_replacement_cleanup_candidate_rows($limit = 50, $after_path = '', $after_id = 0)
     {
         global $wpdb;
 
         $items_table = $this->get_media_replacement_items_table_name();
-        $limit       = max(1, min(100, absint($limit)));
+        $limit       = max(1, min(101, absint($limit))); // One actual lookahead row; processing remains capped at the requested batch size.
         if ('' === $items_table || !($wpdb instanceof wpdb)) {
-            return array();
+            throw new Ultra_Cache_Media_Replacement_Storage_Exception(__('Original-file cleanup resources are unavailable.', 'ultracache'));
         }
 
-        return (array) $wpdb->get_results(
+        // Cursor order is the same as the resource read. A failed status write
+        // cannot leave that resource at the head of every following chunk.
+        // Include failed resources directly: one Retry resets this cursor and
+        // revisits the entire selection without a separate recovery/requeue pass.
+        $after = '';
+        if ('' !== $after_path || $after_id > 0) {
+            $after = $wpdb->prepare(' AND (old_file_path > %s OR (old_file_path = %s AND id > %d))', $after_path, $after_path, $after_id);
+        }
+        $rows = $wpdb->get_results(
             $wpdb->prepare(
-                'SELECT id, attachment_id, item_scope, size_name, old_relative_path, old_file_path, generated_file_path, new_relative_path, new_file_path, old_mime, new_mime, old_size, old_file_hash, new_size, destination_overwritten, destination_backup_path, destination_backup_size, destination_backup_hash, status FROM %i WHERE status IN (%s, %s) ORDER BY old_file_path ASC, id ASC LIMIT %d',
+                'SELECT id, attachment_id, item_scope, size_name, target_format, old_relative_path, old_file_path, generated_file_path, new_relative_path, new_file_path, old_mime, new_mime, old_size, old_file_hash, new_size, destination_overwritten, destination_backup_path, destination_backup_size, destination_backup_hash, status FROM %i WHERE status NOT IN (%s, %s)' . $after . ' ORDER BY old_file_path ASC, id ASC LIMIT %d',
                 $items_table,
-                'metadata_updated',
-                'refs_scanned',
+                'excluded',
+                'cleanup_deleted',
                 $limit
             ),
             ARRAY_A
         );
+        if (!is_array($rows) || '' !== (string) $wpdb->last_error) {
+            $message = __('Original-file cleanup work could not be read.', 'ultracache') . ' ' . (string) $wpdb->last_error;
+            $this->record_media_replacement_resource_failure('delete-originals', 'cleanup_items_read_failed', array(), array('code' => 'cleanup_items_read_failed', 'message' => $message));
+            throw new Ultra_Cache_Media_Replacement_Storage_Exception($message);
+        }
+        return $rows;
     }
 
     private function get_media_replacement_orphan_duplicate_upload_preview_summary($sample_limit = 25)
@@ -642,11 +623,6 @@ trait Ultra_Cache_Media_Replacement_Cleanup_Trait
             );
         }
 
-        if (!$this->media_replacement_has_registry_rows()) {
-            $empty = $this->build_media_replacement_empty_registry_response(__('No Media Library replacement registry rows are available for cleanup preview. Restore the database backup or roll back attachment metadata, then run Restart Replacement Plan again.', 'ultracache'));
-            $empty['hasCleanupPreview'] = false;
-            return $empty;
-        }
 
         $args = is_array($args) ? $args : array();
         $limit  = isset($args['limit']) ? absint($args['limit']) : 200;
@@ -663,13 +639,24 @@ trait Ultra_Cache_Media_Replacement_Cleanup_Trait
             );
         }
 
-        $total = isset($summary['totalItems']) ? max(0, (int) $summary['totalItems']) : 0;
-        $cleanup_ready = !empty($summary['cleanupReady']);
-        $items = $total > 0 ? $this->get_media_replacement_cleanup_preview_rows($limit, $offset, $cleanup_ready) : array();
-        $has_more = ($offset + count($items)) < $total;
+        $guard = $this->get_media_replacement_delete_guard();
+        $cleanup_ready = !empty($guard['allowed']);
+        $summary['cleanupReady'] = $cleanup_ready;
+        $items = $this->get_media_replacement_cleanup_preview_rows($limit + 1, $offset);
+        $has_more = count($items) > $limit;
+        $items = array_slice($items, 0, $limit);
 
-        if (!$cleanup_ready) {
-            $message = __('Media Library replacement cleanup preview found blockers. Do not delete originals yet.', 'ultracache');
+        if ('' !== $summary['readError']) {
+            $message = $summary['readError'] . ' ' . __('Current file rows remain available. No files were deleted by this preview.', 'ultracache');
+            $next_step = __('Review current file decisions and resource checks.', 'ultracache');
+        } elseif (!$summary['statisticsAvailable']) {
+            $message = __('Some cleanup statistics are unavailable. Current file rows and their checks remain available. No files were deleted by this preview.', 'ultracache');
+            $next_step = __('Review current file decisions and resource checks.', 'ultracache');
+        } elseif (0 === (int) $summary['selectedItems'] && (int) $summary['keptItems'] > 0) {
+            $message = __('All files are kept by their file decisions. No originals are selected for deletion.', 'ultracache');
+            $next_step = __('The selected originals remain in the Media Library.', 'ultracache');
+        } elseif (!$cleanup_ready) {
+            $message = (string) $guard['message'];
             $next_step = __('Resolve database verification or attachment metadata blockers before using Delete Originals.', 'ultracache');
         } elseif (!empty($summary['cleanupComplete'])) {
             $message = __('Media Library replacement cleanup is complete. No original JPG/PNG cleanup candidates remain.', 'ultracache');
@@ -680,7 +667,7 @@ trait Ultra_Cache_Media_Replacement_Cleanup_Trait
                 __('Media Library replacement cleanup preview found %1$d main/intermediate original rows across %2$d unique files. Potential free space: %3$s. No files were deleted.', 'ultracache'),
                 isset($summary['candidateItems']) ? (int) $summary['candidateItems'] : 0,
                 isset($summary['uniqueOriginalFiles']) ? (int) $summary['uniqueOriginalFiles'] : 0,
-                size_format(isset($summary['potentialFreeBytes']) ? (int) $summary['potentialFreeBytes'] : 0, 1)
+                size_format($summary['potentialFreeBytes'], 1)
             );
             $next_step = __('Next step: Delete Originals with confirmation removes only verified original JPG/PNG files for this workflow.', 'ultracache');
         }
@@ -699,21 +686,24 @@ trait Ultra_Cache_Media_Replacement_Cleanup_Trait
             'previousOffset'      => max(0, $offset - $limit),
             'cleanupPreviewOnly'  => true,
             'cleanupReady'        => $cleanup_ready,
-            'cleanupCandidates'   => isset($summary['candidateItems']) ? (int) $summary['candidateItems'] : 0,
-            'cleanupBlockedItems' => isset($summary['blockedItems']) ? (int) $summary['blockedItems'] : 0,
-            'cleanupDeleted'      => isset($summary['cleanupDeletedItems']) ? (int) $summary['cleanupDeletedItems'] : 0,
-            'cleanupFailed'       => isset($summary['cleanupFailedItems']) ? (int) $summary['cleanupFailedItems'] : 0,
-            'themeCssRefs'        => isset($summary['themeCssRefs']) ? (int) $summary['themeCssRefs'] : 0,
-            'themeCssVerifiedRefs'=> isset($summary['themeCssVerifiedRefs']) ? (int) $summary['themeCssVerifiedRefs'] : 0,
-            'themeCssPendingRefs' => isset($summary['themeCssPendingRefs']) ? (int) $summary['themeCssPendingRefs'] : 0,
-            'themeCssFailedRefs'  => isset($summary['themeCssFailedRefs']) ? (int) $summary['themeCssFailedRefs'] : 0,
-            'cleanupPotentialFreeBytes' => isset($summary['potentialFreeBytes']) ? (int) $summary['potentialFreeBytes'] : 0,
-            'progressPercent'     => 100,
+            'cleanupCandidates'   => $summary['candidateItems'],
+            'cleanupBlockedItems' => $summary['blockedItems'],
+            'cleanupDeleted'      => $summary['cleanupDeletedItems'],
+            'cleanupFailed'       => $summary['cleanupFailedItems'],
+            'summaryReadError'    => $summary['readError'],
+            'themeCssRefs'        => $summary['themeCssRefs'],
+            'themeCssVerifiedRefs'=> $summary['themeCssVerifiedRefs'],
+            'themeCssPendingRefs' => $summary['themeCssPendingRefs'],
+            'themeCssFailedRefs'  => $summary['themeCssFailedRefs'],
+            'cleanupPotentialFreeBytes' => $summary['potentialFreeBytes'],
+            'statisticsAvailable' => $summary['statisticsAvailable'],
+            'progressPercent'     => $summary['statisticsAvailable'] ? 100 : null,
             'status'              => 'cleanup_preview',
             'nextStep'            => $next_step,
         );
 
-        return $this->add_media_replacement_confirmation_token_to_response($response, 'cleanup_apply', $cleanup_ready && empty($summary['cleanupComplete']) && !empty($summary['candidateItems']));
+        $state = $this->get_media_replacement_workflow_state();
+        return $this->add_media_replacement_confirmation_token_to_response($response, 'cleanup_apply', $cleanup_ready && empty($summary['cleanupComplete']) && 'verify_complete' === ($state['active_step'] ?? ''));
     }
 
 

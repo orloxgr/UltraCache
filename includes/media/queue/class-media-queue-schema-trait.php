@@ -10,6 +10,37 @@ if (!defined('ABSPATH')) {
 trait Ultra_Cache_Media_Queue_Schema_Trait
 {
 	// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- UltraCache uses private custom media conversion queue tables with validated table identifiers.
+	/** Exact last upsert I/O failure; request-local diagnostics, never a work gate. */
+	private $last_media_queue_storage_error = null;
+
+	private function record_media_queue_storage_failure($stage, array $source) {
+		global $wpdb;
+		$message = (string) ($wpdb->last_error ?: __('The media queue storage operation could not complete.', 'ultracache'));
+		$context = array_merge($source, array('stage' => $stage, 'detail' => $message, 'url' => $this->get_current_on_demand_affected_page_url()));
+		$retry = array_merge($source, array('type' => 'media_queue_source', 'stage' => $stage, 'url' => $context['url']));
+		$this->last_media_queue_storage_error = new WP_Error('media_queue_storage_failed', $message, array('status' => 500));
+		Ultra_Cache_Error_History::record('media_queue', 'queue_storage_failed', $message, $context, $retry);
+		return $this->last_media_queue_storage_error;
+	}
+	/** Actual parent/unit read failure; preserve absent-vs-unreadable at callers. */
+	private function media_queue_parent_read_error($stage, $parent_id = 0, $attachment_id = 0, $format = 'best') {
+		return $this->record_media_queue_storage_failure($stage, array('source_kind' => 'attachment', 'parent_queue_id' => absint($parent_id),
+			'attachment_id' => absint($attachment_id), 'format' => $this->normalize_media_queue_format($format),
+			'source_identity' => $attachment_id > 0 ? hash('sha256', 'attachment:' . absint($attachment_id)) : '', 'job_id' => $parent_id > 0 ? 'media-parent:' . absint($parent_id) : ''));
+	}
+
+	/** A real unreadable queue job fails independently; physical units are not falsified as failed. */
+	private function fail_media_queue_read_attempt(WP_Error $error, $attachment_id, $format, $parent_id = 0) {
+		global $wpdb;
+		$now = current_time('mysql');
+		$where = $parent_id > 0 ? $wpdb->prepare('id = %d', $parent_id) : $wpdb->prepare("source_kind = 'attachment' AND attachment_id = %d AND format = %s", $attachment_id, $this->normalize_media_queue_format($format));
+		$updated = $wpdb->query($wpdb->prepare("UPDATE %i SET status = 'failed', last_error = %s, updated_at = %s, completed_at = %s, started_at = NULL WHERE ", $this->get_media_queue_table_name(), $error->get_error_message(), $now, $now) . $where);
+		if (false === $updated) { $this->record_media_queue_storage_failure('read_failure_state', array('source_kind' => 'attachment', 'attachment_id' => $attachment_id, 'format' => $format, 'source_identity' => hash('sha256', 'attachment:' . $attachment_id))); }
+		$this->invalidate_media_work_summary_cache();
+		return array('success' => false, 'complete' => false, 'converted' => false, 'attachment_id' => $attachment_id,
+			'queueStatus' => (int) $updated > 0 ? 'failed' : 'unavailable', 'reason' => 'conversion_failed', 'failureCode' => $error->get_error_code(),
+			'failureStage' => 'queue_read', 'failureDetail' => $error->get_error_message(), 'message' => $error->get_error_message());
+	}
 
 	/** Last queue upsert effect. Preserves bool-return compatibility while exposing actionable-work semantics. */
 	private $last_media_queue_upsert_effect = 'none';
@@ -144,51 +175,82 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 		private function deduplicate_media_queue_source_requests() {
 			global $wpdb;
 			$table = $this->get_media_queue_table_name();
-			$duplicates = $wpdb->get_results(
-				$wpdb->prepare(
-					'SELECT source_kind, source_identity, format, requested_format, COUNT(*) AS duplicate_count FROM %i GROUP BY source_kind, source_identity, format, requested_format HAVING COUNT(*) > 1',
-					$table
-				),
-				ARRAY_A
-			);
-			foreach ((array) $duplicates as $duplicate) {
-				$rows = $wpdb->get_results(
-					$wpdb->prepare(
-						"SELECT id, status, attempts, consecutive_failures, stale_recoveries, updated_at FROM %i WHERE source_kind = %s AND source_identity = %s AND format = %s AND requested_format = %s ORDER BY CASE status WHEN 'processing' THEN 0 WHEN 'pending' THEN 1 WHEN 'error' THEN 2 WHEN 'done' THEN 3 WHEN 'skipped' THEN 4 ELSE 5 END ASC, updated_at DESC, id DESC",
-						$table,
-						(string) ($duplicate['source_kind'] ?? ''),
-						(string) ($duplicate['source_identity'] ?? ''),
-						(string) ($duplicate['format'] ?? ''),
-						(string) ($duplicate['requested_format'] ?? '')
-					),
-					ARRAY_A
-				);
-				if (count((array) $rows) < 2) {
+			$duplicates = $wpdb->get_results($wpdb->prepare(
+				'SELECT source_kind, source_identity, format, requested_format, COUNT(*) AS duplicate_count FROM %i GROUP BY source_kind, source_identity, format, requested_format HAVING COUNT(*) > 1', $table
+			), ARRAY_A);
+			if (!is_array($duplicates)) { return false; }
+			if (empty($duplicates)) { return true; }
+
+			$units_table = $this->get_media_queue_units_table_name();
+			$has_units = $this->media_queue_units_table_exists(true);
+			if ('' !== (string) $wpdb->last_error) { return false; }
+			// Legacy duplicate repair must never orphan children on a partial failure.
+			// Unsupported legacy engines retain their rows rather than losing state.
+			foreach ($has_units ? array($table, $units_table) : array($table) as $name) {
+				$status = $wpdb->get_row($wpdb->prepare('SHOW TABLE STATUS LIKE %s', $wpdb->esc_like($name)), ARRAY_A);
+				$transactional = $wpdb->get_var($wpdb->prepare('SELECT TRANSACTIONS FROM information_schema.ENGINES WHERE ENGINE = %s', (string) ($status['Engine'] ?? '')));
+				if ('YES' !== strtoupper((string) $transactional)) { return false; }
+			}
+			foreach ($duplicates as $duplicate) {
+				if (false === $wpdb->query('START TRANSACTION')) { return false; }
+				$committed = false;
+				try {
+					$rows = $wpdb->get_results($wpdb->prepare(
+						"SELECT id, status, attempts, consecutive_failures, stale_recoveries, updated_at FROM %i WHERE source_kind = %s AND source_identity = %s AND format = %s AND requested_format = %s ORDER BY CASE status WHEN 'processing' THEN 0 WHEN 'pending' THEN 1 WHEN 'error' THEN 2 WHEN 'done' THEN 3 WHEN 'skipped' THEN 4 ELSE 5 END ASC, updated_at DESC, id DESC FOR UPDATE",
+						$table, (string) $duplicate['source_kind'], (string) $duplicate['source_identity'], (string) $duplicate['format'], (string) $duplicate['requested_format']
+					), ARRAY_A);
+					if (!is_array($rows)) { return false; }
+					if (count($rows) < 2) {
+						if (false === $wpdb->query('COMMIT')) { return false; }
+						$committed = true;
 					continue;
 				}
-				$survivor = array_shift($rows);
-				$wpdb->update(
-					$table,
-					array(
-						'attempts' => max(array_map(static function ($row) { return (int) ($row['attempts'] ?? 0); }, array_merge(array($survivor), $rows))),
-						'consecutive_failures' => max(array_map(static function ($row) { return (int) ($row['consecutive_failures'] ?? 0); }, array_merge(array($survivor), $rows))),
-						'stale_recoveries' => max(array_map(static function ($row) { return (int) ($row['stale_recoveries'] ?? 0); }, array_merge(array($survivor), $rows))),
-					),
-					array('id' => (int) ($survivor['id'] ?? 0)),
-					array('%d', '%d', '%d'),
-					array('%d')
-				);
-				foreach ($rows as $row) {
-					$wpdb->delete($table, array('id' => (int) ($row['id'] ?? 0)), array('%d'));
+					foreach ($rows as $row) { if ('processing' === $row['status']) { return false; } }
+					$survivor = $rows[0];
+					if ($has_units) {
+						$ids = implode(',', array_map('absint', array_column($rows, 'id')));
+						// IDs are database-read integers; lock children before moving claims/state.
+						$units = $wpdb->get_results($wpdb->prepare("SELECT * FROM %i WHERE parent_queue_id IN ($ids) ORDER BY (parent_queue_id = %d) DESC, id ASC FOR UPDATE", $units_table, (int) $survivor['id']), ARRAY_A);
+						if (!is_array($units)) { return false; }
+						$kept = array();
+						foreach ($units as $unit) {
+							if ('processing' === $unit['status']) { return false; }
+							$key = $unit['unit_identity'] . '|' . $unit['output_format'];
+							if (!isset($kept[$key])) {
+								if (false === $wpdb->update($units_table, array('parent_queue_id' => (int) $survivor['id']), array('id' => (int) $unit['id']), array('%d'), array('%d'))) { return false; }
+								$unit['parent_queue_id'] = (int) $survivor['id'];
+								$kept[$key] = $unit;
+								continue;
+							}
+							// Same identity: retain the most recently updated state, then newest ID.
+							$previous = $kept[$key];
+							$order = strcmp((string) $unit['updated_at'], (string) $previous['updated_at']);
+							$winner = $order > 0 || (0 === $order && (int) $unit['id'] > (int) $previous['id']) ? $unit : $previous;
+							$data = $winner;
+							unset($data['id'], $data['parent_queue_id'], $data['created_at']);
+							if (false === $wpdb->update($units_table, $data, array('id' => (int) $previous['id']))) { return false; }
+							if (1 !== (int) $wpdb->delete($units_table, array('id' => (int) $unit['id']), array('%d'))) { return false; }
+							$winner['id'] = $previous['id'];
+							$winner['parent_queue_id'] = (int) $survivor['id'];
+							$kept[$key] = $winner;
 				}
 			}
-			$remaining = (int) $wpdb->get_var(
-				$wpdb->prepare(
-					'SELECT COUNT(*) FROM (SELECT 1 FROM %i GROUP BY source_kind, source_identity, format, requested_format HAVING COUNT(*) > 1) duplicate_groups',
-					$table
-				)
-			);
-			return 0 === $remaining;
+					$counters = array();
+					foreach (array('attempts', 'consecutive_failures', 'stale_recoveries') as $key) {
+						$counters[$key] = max(array_map('intval', array_column($rows, $key)));
+					}
+					if (false === $wpdb->update($table, $counters, array('id' => (int) $survivor['id']), array('%d', '%d', '%d'), array('%d'))) { return false; }
+					foreach (array_slice($rows, 1) as $row) {
+						if (1 !== (int) $wpdb->delete($table, array('id' => (int) $row['id']), array('%d'))) { return false; }
+					}
+					if (false === $wpdb->query('COMMIT')) { return false; }
+					$committed = true;
+				} finally {
+					if (!$committed) { $wpdb->query('ROLLBACK'); }
+				}
+			}
+			$this->media_queue_terminal_unit_request_memo = array();
+			return true;
 		}
 
 
@@ -257,7 +319,7 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 				return false;
 			}
 			$this->reset_media_queue_schema_request_memo();
-			$charset_collate = $wpdb->get_charset_collate();
+			$charset_collate = ultracache_sql_charset_collate();
 			$sql = "CREATE TABLE {$table} (
 				id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
 				attachment_id bigint(20) unsigned NOT NULL DEFAULT 0,
@@ -581,11 +643,13 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 		 *
 		 * Any existing row is authoritative for normal frontend discovery: pending
 		 * work is already queued, processing work is worker-owned, and terminal
-		 * done/skipped/failed rows must not be resurrected by page traffic.
+		 * skipped/failed rows retain their explicit state. A completed row can be
+		 * requeued by the caller when its physical output is missing or stale.
 		 * Negative lookups are intentionally not memoized because this request may
 		 * create the row immediately afterwards.
+		 * @return string|WP_Error Queue status, empty when absent, or actual storage failure.
 		 */
-		private function get_existing_on_demand_media_queue_status($source_kind, $source_identity = '', $format = 'best', $requested_format = '', $attachment_id = 0) {
+		private function get_existing_on_demand_media_queue_status($source_kind, $source_identity = '', $format = 'best', $requested_format = '', $attachment_id = 0, $source_url = '') {
 			$source_kind = sanitize_key((string) $source_kind);
 			$source_identity = strtolower(trim((string) $source_identity));
 			$format = $this->normalize_media_queue_format($format);
@@ -607,11 +671,12 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 			}
 
 			$memo_key = $source_kind . '|' . $source_identity . '|' . $format . '|' . $requested_format;
+			$storage_source = array('source_kind' => $source_kind, 'source_identity' => $source_identity, 'format' => $format, 'requested_format' => $requested_format, 'attachment_id' => $attachment_id, 'source_url' => (string) $source_url);
 			if (isset($this->on_demand_queue_existing_status_memo[$memo_key])) {
 				return (string) $this->on_demand_queue_existing_status_memo[$memo_key];
 			}
 			if (!$this->ensure_media_queue_table()) {
-				return '';
+				return $this->record_media_queue_storage_failure('status_schema', $storage_source);
 			}
 
 			global $wpdb;
@@ -638,6 +703,7 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 				);
 			}
 
+			if ($wpdb->last_error !== '') { return $this->record_media_queue_storage_failure('status_lookup', $storage_source); }
 			$status = strtolower(trim((string) $status));
 			if (!in_array($status, array('pending', 'processing', 'done', 'failed', 'skipped'), true)) {
 				return '';
@@ -675,14 +741,40 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 		}
 
 
+		/** A competing first INSERT may already own exactly this source request. */
+		private function is_media_queue_source_insert_race($kind, $identity, $format, $requested_format) {
+			global $wpdb;
+			$table = $this->get_media_queue_table_name();
+			$cause = (string) $wpdb->last_error;
+			// Core field/charset validation failures have not executed this INSERT.
+			if ('' === $cause || 0 !== strpos((string) $wpdb->last_query, $wpdb->prepare('INSERT INTO %i ', $table))) { return false; }
+			$preserved = false;
+			try {
+				$native = $wpdb->get_row('SHOW ERRORS LIMIT 1', ARRAY_A);
+				if ('' !== (string) $wpdb->last_error || 1062 !== (int) ($native['Code'] ?? 0)) { return false; }
+				$id = $wpdb->get_var($wpdb->prepare(
+					'SELECT id FROM %i WHERE source_kind=%s AND source_identity=%s AND format=%s AND requested_format=%s',
+					$table, $kind, $identity, $format, $requested_format
+				));
+				$preserved = '' === (string) $wpdb->last_error && (int) $id > 0;
+				return $preserved;
+			} finally {
+				// Metadata/readback cannot replace a genuine INSERT failure's cause.
+				$wpdb->last_error = $preserved ? '' : $cause;
+			}
+		}
+
 		public function upsert_media_queue_item($attachment_id, $format = 'best', $status = 'pending', $last_error = '', $attempts = 0, $force_pending = false, $preserve_existing_status = false) {
 			$this->set_last_media_queue_upsert_effect('none');
+			$this->last_media_queue_storage_error = null;
 			$attachment_id = absint($attachment_id);
 			if ($attachment_id <= 0 || !wp_attachment_is_image($attachment_id)) {
 				$this->set_last_media_queue_upsert_effect('failed');
 				return false;
 			}
+			$storage_source = array('source_kind' => 'attachment', 'source_identity' => hash('sha256', 'attachment:' . $attachment_id), 'attachment_id' => $attachment_id, 'format' => $this->normalize_media_queue_format($format));
 			if (!$this->ensure_media_queue_table()) {
+				$this->record_media_queue_storage_failure('attachment_schema', $storage_source);
 				$this->set_last_media_queue_upsert_effect('failed');
 				return false;
 			}
@@ -696,6 +788,7 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 			$now = current_time('mysql');
 
 			$existing = $wpdb->get_row($wpdb->prepare("SELECT id, status, source_mtime, source_size, attempts, consecutive_failures, stale_recoveries FROM %i WHERE source_kind = 'attachment' AND attachment_id = %d AND format = %s", $table, $attachment_id, $format), ARRAY_A);
+			if ($wpdb->last_error !== '') { $this->record_media_queue_storage_failure('attachment_lookup', $storage_source); }
 			if (is_array($existing) && !empty($existing['id'])) {
 				if ($preserve_existing_status) {
 					$this->set_last_media_queue_upsert_effect('preserved');
@@ -731,6 +824,7 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 					array('%d')
 				);
 				if (false === $updated) {
+					$this->record_media_queue_storage_failure('attachment_update', $storage_source);
 					$this->set_last_media_queue_upsert_effect('failed');
 					return false;
 				}
@@ -760,7 +854,12 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 				array('%d', '%s', '%s', '%s', '%s', '%d', '%d', '%s', '%d', '%d', '%d', '%s', '%s', '%s')
 			);
 
+			if (false === $created && $this->is_media_queue_source_insert_race('attachment', $source_identity, $format, '')) {
+				$this->set_last_media_queue_upsert_effect('preserved');
+				return false;
+			}
 			if (false === $created) {
+				$this->record_media_queue_storage_failure('attachment_insert', $storage_source);
 				$this->set_last_media_queue_upsert_effect('failed');
 				return false;
 			}
@@ -781,7 +880,7 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 				return array();
 			}
 			$canonical = ultracache_local_public_source_descriptor($url, array('jpg', 'jpeg', 'png', 'webp', 'avif'));
-			if (empty($canonical) || 'uploads' === (string) ($canonical['source_scope'] ?? '')) {
+			if (empty($canonical)) {
 				return array();
 			}
 
@@ -824,8 +923,23 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 
 		public function upsert_local_asset_media_queue_item(array $source, $requested_format, $status = 'pending', $last_error = '', $attempts = 0, $force_pending = false, $preserve_existing_status = false) {
 			$this->set_last_media_queue_upsert_effect('none');
+			$this->last_media_queue_storage_error = null;
 			$source = $this->normalize_local_asset_queue_source($source, $requested_format);
-			if (empty($source) || !$this->ensure_media_queue_table()) {
+			if (empty($source)) {
+				$this->set_last_media_queue_upsert_effect('failed');
+				return false;
+			}
+			return $this->upsert_normalized_local_asset_media_queue_item($source, $status, $last_error, $attempts, $force_pending, $preserve_existing_status);
+		}
+
+
+		/** Persist the concrete source already normalized by this operation. */
+		private function upsert_normalized_local_asset_media_queue_item(array $source, $status = 'pending', $last_error = '', $attempts = 0, $force_pending = false, $preserve_existing_status = false) {
+			$this->set_last_media_queue_upsert_effect('none');
+			$this->last_media_queue_storage_error = null;
+			$storage_source = array('source_kind' => 'local_asset', 'source_identity' => $source['source_identity'], 'source_url' => $source['source_url'], 'format' => 'best', 'requested_format' => $source['requested_format']);
+			if (!$this->ensure_media_queue_table()) {
+				$this->record_media_queue_storage_failure('local_asset_schema', $storage_source);
 				$this->set_last_media_queue_upsert_effect('failed');
 				return false;
 			}
@@ -846,6 +960,7 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 				),
 				ARRAY_A
 			);
+			if ($wpdb->last_error !== '') { $this->record_media_queue_storage_failure('local_asset_lookup', $storage_source); }
 			if (is_array($existing) && !empty($existing['id'])) {
 				if ($preserve_existing_status) {
 					$this->set_last_media_queue_upsert_effect('preserved');
@@ -895,6 +1010,7 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 					array('%d')
 				);
 				if (false === $updated) {
+					$this->record_media_queue_storage_failure('local_asset_update', $storage_source);
 					$this->set_last_media_queue_upsert_effect('failed');
 					return false;
 				}
@@ -927,7 +1043,13 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 				),
 				array('%d','%s','%s','%s','%s','%s','%s','%s','%s','%d','%d','%s','%d','%d','%d','%s','%s','%s')
 			);
+
+			if (false === $created && $this->is_media_queue_source_insert_race('local_asset', $source['source_identity'], $queue_format, $source['requested_format'])) {
+				$this->set_last_media_queue_upsert_effect('preserved');
+				return false;
+			}
 			if (false === $created) {
+				$this->record_media_queue_storage_failure('local_asset_insert', $storage_source);
 				$this->set_last_media_queue_upsert_effect('failed');
 				return false;
 			}
@@ -938,8 +1060,8 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 
 		private function is_background_media_queue_enabled() {
 			return !$this->is_media_background_work_paused()
-				&& $this->is_media_optimization_enabled()
-				&& ($this->is_generate_on_upload_enabled() || $this->is_generate_on_demand_enabled());
+				&& ($this->is_generate_on_upload_enabled()
+					|| ($this->is_media_optimization_enabled() && $this->is_generate_on_demand_enabled()));
 		}
 
 
@@ -988,10 +1110,9 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 				return 0;
 			}
 
-			$lock = ultracache_get_lock(self::MEDIA_QUEUE_PROCESS_LOCK);
+			$lock = ultracache_get_lock(self::MEDIA_QUEUE_PROCESS_LOCK, true);
 			if (
-				empty($lock['token'])
-				|| !empty($lock['expired'])
+				!$this->media_queue_process_lock_active($lock)
 				|| !hash_equals((string) $lock['token'], (string) $lock_token)
 			) {
 				return 0;
@@ -999,8 +1120,7 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 
 			global $wpdb;
 			$table = $this->get_media_queue_table_name();
-			$cutoff_gmt = gmdate('Y-m-d H:i:s', time() - self::MEDIA_QUEUE_PROCESSING_TTL);
-			$cutoff = get_date_from_gmt($cutoff_gmt);
+			$active_claim = $this->media_queue_shutdown_claim;
 			$lock_acquired_gmt = gmdate('Y-m-d H:i:s', max(0, (int) ($lock['acquiredAt'] ?? time())));
 			$lock_acquired = get_date_from_gmt($lock_acquired_gmt);
 			$now = current_time('mysql');
@@ -1009,10 +1129,10 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 			$force_regenerate_error_like = $wpdb->esc_like('__ultracache_force_regenerate__:') . '%';
 			$worker_terminated_error = 'media_worker_terminated';
 			$recovery_limit_error = 'media_worker_stale_recovery_limit';
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Only the current global lease owner may recover claims created before its acquisition. The dedicated stale counter is incremented atomically and never conflated with conversion failures or work-unit attempts.
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Only the actual exclusive processor may recover prior claims; its own exact active claim remains untouched. The dedicated stale counter is incremented atomically and never conflated with conversion failures or work-unit attempts.
 			$result = $wpdb->query(
 				$wpdb->prepare(
-					"UPDATE %i SET status = CASE WHEN stale_recoveries >= %d THEN 'failed' ELSE 'pending' END, last_error = CASE WHEN stale_recoveries >= %d THEN %s WHEN last_error LIKE %s THEN last_error ELSE %s END, updated_at = %s, started_at = NULL, completed_at = CASE WHEN stale_recoveries >= %d THEN %s ELSE NULL END, stale_recoveries = LEAST(65535, stale_recoveries + 1) WHERE status = 'processing' AND updated_at < %s AND updated_at < %s",
+					"UPDATE %i SET status = CASE WHEN stale_recoveries >= %d THEN 'failed' ELSE 'pending' END, last_error = CASE WHEN stale_recoveries >= %d THEN %s WHEN last_error LIKE %s THEN last_error ELSE %s END, updated_at = %s, started_at = NULL, completed_at = CASE WHEN stale_recoveries >= %d THEN %s ELSE NULL END, stale_recoveries = LEAST(65535, stale_recoveries + 1) WHERE status = 'processing' AND COALESCE(started_at, updated_at) <= %s AND NOT (id = %d AND attempts = %d AND started_at = %s)",
 					$table,
 					$terminal_recovery_index,
 					$terminal_recovery_index,
@@ -1022,11 +1142,16 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 					$now,
 					$terminal_recovery_index,
 					$now,
-					$cutoff,
-					$lock_acquired
+					$lock_acquired,
+					max(0, (int) ($active_claim['id'] ?? 0)),
+					max(0, (int) ($active_claim['attempts'] ?? 0)),
+					(string) ($active_claim['startedAt'] ?? '')
 				)
 			);
 			$stale_count = is_numeric($result) ? max(0, (int) $result) : 0;
+			if (false === $result) {
+				Ultra_Cache_Error_History::record('media_worker', 'claim_recovery_failed', $wpdb->last_error, array('stage' => 'attachment_claim_recovery'));
+			}
 			$unit_stale_count = method_exists($this, 'reset_stale_media_queue_unit_items')
 				? max(0, (int) $this->reset_stale_media_queue_unit_items($lock_token))
 				: 0;
@@ -1034,40 +1159,14 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 				return 0;
 			}
 
+			Ultra_Cache_Error_History::record('media_worker', 'interrupted_claims_recovered', 'Media workers ended before recording their results. The affected queue items were recovered; independent media work can continue.', array(
+				'stage' => 'claim_recovery', 'detail' => wp_json_encode(array('attachmentRows' => $stale_count, 'physicalUnits' => $unit_stale_count)),
+			));
 			$this->invalidate_media_work_summary_cache();
 
 			return $stale_count + $unit_stale_count;
 		}
 
-
-
-		/**
-		 * Return all currently claimed rows to pending after an administrator pause.
-		 *
-		 * @return int Number of rows reset.
-		 */
-		public function reset_active_media_queue_items() {
-			if (!$this->media_queue_table_exists()) {
-				return 0;
-			}
-
-			global $wpdb;
-			$table = $this->get_media_queue_table_name();
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- The custom media queue table is authoritative and must be reset immediately when an administrator pauses generation.
-			$result = $wpdb->query(
-				$wpdb->prepare(
-					"UPDATE %i SET status = 'pending', last_error = %s, updated_at = %s, started_at = NULL, completed_at = NULL WHERE status = 'processing'",
-					$table,
-					'Paused by administrator.',
-					current_time('mysql')
-				)
-			);
-			$parent_count = is_numeric($result) ? max(0, (int) $result) : 0;
-			$unit_count = method_exists($this, 'reset_active_media_queue_unit_items')
-				? max(0, (int) $this->reset_active_media_queue_unit_items())
-				: 0;
-			return $parent_count + $unit_count;
-		}
 
 
 		public function get_media_queue_status($format = 'best', $force_storage_refresh = false) {
@@ -1079,6 +1178,12 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 			$table = $this->get_media_queue_table_name();
 			$format = $this->normalize_media_queue_format($format);
 			$rows = $wpdb->get_results($wpdb->prepare("SELECT source_kind, status, COUNT(*) AS count FROM %i WHERE format = %s GROUP BY source_kind, status", $table, $format), ARRAY_A);
+			$status_errors = array();
+			$queue_status_available = '' === $wpdb->last_error;
+			if (!$queue_status_available) {
+				$status_errors[] = $wpdb->last_error;
+				Ultra_Cache_Error_History::record('media_queue', 'status_read_failed', $wpdb->last_error, array('stage' => 'queue_totals'));
+			}
 			$empty_counts = array('pending' => 0, 'processing' => 0, 'done' => 0, 'failed' => 0, 'skipped' => 0);
 			$counts = $empty_counts;
 			$attachment_counts = $empty_counts;
@@ -1111,6 +1216,7 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 			$unit_status = method_exists($this, 'get_media_queue_unit_status_summary')
 				? $this->get_media_queue_unit_status_summary($format)
 				: array();
+			if (!empty($unit_status['unitStatusError'])) { $status_errors[] = $unit_status['unitStatusError']; }
 			$unit_inventory_complete = $build_complete
 				&& !empty($unit_status['unitStatusAvailable'])
 				&& !empty($unit_status['unitCoverageComplete']);
@@ -1118,6 +1224,7 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 			$unit_status['unitIsComplete'] = $unit_inventory_complete
 				&& 0 === (int) ($unit_status['unitOutstanding'] ?? 0);
 			$attachment_is_complete = $build_complete
+				&& $queue_status_available
 				&& 0 === $attachment_remaining
 				&& 0 === (int) $attachment_counts['failed']
 				&& !empty($unit_status['unitIsComplete']);
@@ -1132,6 +1239,8 @@ trait Ultra_Cache_Media_Queue_Schema_Trait
 				: 0;
 			return array_merge(array(
 				'enabled' => true,
+				'queueStatusAvailable' => $queue_status_available,
+				'statusErrors' => $status_errors,
 				'format' => $format,
 				'total' => (int) $total,
 				'pending' => (int) $counts['pending'],

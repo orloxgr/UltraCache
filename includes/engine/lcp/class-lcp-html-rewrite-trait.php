@@ -11,7 +11,9 @@ if (!defined('ABSPATH')) {
 
 trait Ultra_Cache_Engine_LCP_HTML_Rewrite_Trait
 {
-private function apply_lcp_priority_pipeline($html, array $settings, $slider_safe_mode)
+    private $lcp_fallback_preload_media = null;
+
+private function apply_lcp_priority_pipeline($html, array $settings, $slider_safe_mode, $page_url = '')
     {
         if (empty($settings['lcp_image_priority'])) {
             return $html;
@@ -19,31 +21,52 @@ private function apply_lcp_priority_pipeline($html, array $settings, $slider_saf
 
         $require_browser_observed_credentials = !empty($slider_safe_mode)
             && $this->is_lcp_request_credentials_preload_contract_enabled($settings);
-        $html = $this->apply_html_rewrite_safely($html, 'browser-observed-lcp-preloads', function ($html) use ($require_browser_observed_credentials) {
-            return $this->inject_observed_lcp_priority_preloads($html, $require_browser_observed_credentials);
+        // Cron/REST warm workers already supply the rendered page's URL. Their
+        // own request URI must never select another page's LCP observations.
+        $html = $this->apply_html_rewrite_safely($html, 'browser-observed-lcp-preloads', function ($html) use ($require_browser_observed_credentials, $page_url) {
+            return $this->inject_observed_lcp_priority_preloads($html, $require_browser_observed_credentials, $page_url);
         });
 
-        if ($this->has_confirmed_lcp_observation_for_current_request()) {
-            return $this->apply_html_rewrite_safely($html, 'browser-observed-lcp-markup', function ($html) {
-                return $this->apply_observed_lcp_priority_markup($html);
+        $observed_viewports = array();
+        $covered_viewports = array();
+        foreach ($this->get_lcp_observation_records_for_current_request($page_url) as $selector_records) {
+            foreach ((array) $selector_records as $viewport => $record) {
+                if (!is_array($record) || empty($record['observation_count']) || 'unknown' === ($record['resource_type'] ?? 'unknown')) { continue; }
+                $covered_viewports[(string) $viewport] = true;
+                if ('locked' === ($record['learning_state'] ?? '')) { $observed_viewports[(string) $viewport] = true; }
+            }
+        }
+        if (isset($observed_viewports['mobile'], $observed_viewports['tablet'], $observed_viewports['desktop'])) {
+            return $this->apply_html_rewrite_safely($html, 'browser-observed-lcp-markup', function ($html) use ($page_url) {
+                return $this->apply_observed_lcp_priority_markup($html, $page_url);
             });
         }
 
-        if (!empty($slider_safe_mode)) {
-            $html = $this->apply_html_rewrite_safely($html, 'sr7-first-slide-lcp-priority', function ($html) {
-                return $this->apply_sr7_first_slide_lcp_priority_markup($html);
-            });
-            $html = $this->apply_html_rewrite_safely($html, 'safe-lcp-priority-preloads', function ($html) use ($require_browser_observed_credentials) {
-                return $this->inject_safe_lcp_priority_preloads($html, $require_browser_observed_credentials);
-            });
-            return $this->apply_html_rewrite_safely($html, 'lcp-preload-guard-cleanup', function ($html) {
-                return $this->cleanup_ambiguous_sr7_generated_lcp_preloads($html);
-            });
+        $previous_media = $this->lcp_fallback_preload_media;
+        if (!empty($covered_viewports)) {
+            $fallback_media = array();
+            foreach (array('mobile', 'tablet', 'desktop') as $viewport) {
+                if (!isset($covered_viewports[$viewport])) { $fallback_media[] = $this->get_lcp_observation_viewport_media($viewport); }
+            }
+            $this->lcp_fallback_preload_media = implode(', ', $fallback_media);
         }
+        try {
+            if (!empty($slider_safe_mode)) {
+                $html = $this->apply_html_rewrite_safely($html, 'sr7-first-slide-lcp-priority', function ($html) {
+                    return $this->apply_sr7_first_slide_lcp_priority_markup($html);
+                });
+                $html = $this->apply_html_rewrite_safely($html, 'safe-lcp-priority-preloads', function ($html) use ($require_browser_observed_credentials) {
+                    return $this->inject_safe_lcp_priority_preloads($html, $require_browser_observed_credentials);
+                });
+                return $this->apply_html_rewrite_safely($html, 'lcp-preload-guard-cleanup', function ($html) {
+                    return $this->cleanup_ambiguous_sr7_generated_lcp_preloads($html);
+                });
+            }
 
-        return $this->apply_html_rewrite_safely($html, 'lcp-image-markup', function ($html) {
-            return $this->optimize_lcp_image_markup($html);
-        });
+            return $this->apply_html_rewrite_safely($html, 'lcp-image-markup', function ($html) {
+                return $this->optimize_lcp_image_markup($html);
+            });
+        } finally { $this->lcp_fallback_preload_media = $previous_media; }
     }
 
 private function apply_lcp_boundary_defer_to_html($html, array $settings = array())
@@ -60,11 +83,6 @@ private function apply_lcp_boundary_defer_to_html($html, array $settings = array
         $script_tags = $this->get_lcp_boundary_external_script_tags($html);
         if (empty($script_tags)) {
             return $html;
-        }
-
-        $callback_fragments = $this->get_lcp_boundary_callback_dependency_fragments($html);
-        if (!empty($callback_fragments)) {
-            $settings['_lcp_boundary_callback_dependency_fragments'] = $callback_fragments;
         }
 
         $out = '';
@@ -188,37 +206,12 @@ private function get_lcp_boundary_external_script_tags($html)
             return array();
         }
 
-        $script_opening_tags = ultracache_scan_raw_html_tags($html, array('script'));
-        if (empty($script_opening_tags)) {
-            return array();
-        }
-
         $script_tags = array();
-        foreach ($script_opening_tags as $record) {
-            if (!empty($record['closing']) || !empty($record['self_closing'])) {
+        foreach ($this->ultracache_collect_script_tag_spans($html) as $span) {
+            if ('' === $this->extract_attribute_from_html_tag($span['open'], 'src')) {
                 continue;
             }
-
-            $opening_tag = isset($record['raw']) ? (string) $record['raw'] : '';
-            $offset = isset($record['offset']) ? (int) $record['offset'] : -1;
-            $end = isset($record['end']) ? (int) $record['end'] : -1;
-            if ('' === $opening_tag || $offset < 0 || $end <= $offset || '' === $this->extract_attribute_from_html_tag($opening_tag, 'src')) {
-                continue;
-            }
-
-            if (!preg_match('/\G\s*<\/script\s*>/i', $html, $closing_match, PREG_OFFSET_CAPTURE, $end)) {
-                continue;
-            }
-
-            $closing_tag = isset($closing_match[0][0]) ? (string) $closing_match[0][0] : '';
-            if ('' === $closing_tag) {
-                continue;
-            }
-
-            $script_tags[] = array(
-                'tag' => $opening_tag . $closing_tag,
-                'offset' => $offset,
-            );
+            $script_tags[] = array('tag' => $span['tag'], 'offset' => $span['offset']);
         }
 
         return $script_tags;
@@ -231,21 +224,13 @@ private function apply_lazy_load_images_to_html($html, array $settings = array()
         }
 
         $start_offset = 0;
-        $skip_first_eligible = 2;
 
         if (!empty($settings['lcp_image_priority'])) {
             $boundary = $this->find_lcp_boundary_offset($html);
-            if ($boundary <= 0) {
-                return $html;
+            if ($boundary > 0) {
+                // Boundary offsets are exclusive tag/block ends, never URL positions.
+                $start_offset = (int) $boundary;
             }
-
-            $tag_end = strpos($html, '>', $boundary);
-            if (false === $tag_end) {
-                return $html;
-            }
-
-            $start_offset = (int) $tag_end + 1;
-            $skip_first_eligible = 0;
         }
 
         $head = (0 < $start_offset) ? substr($html, 0, $start_offset) : '';
@@ -254,7 +239,7 @@ private function apply_lazy_load_images_to_html($html, array $settings = array()
             return $html;
         }
 
-        $rewritten = $this->lazy_load_images_in_html_fragment($tail, $skip_first_eligible);
+        $rewritten = $this->lazy_load_images_in_html_fragment($tail);
         if (!is_string($rewritten) || $rewritten === $tail) {
             return $html;
         }
@@ -262,7 +247,7 @@ private function apply_lazy_load_images_to_html($html, array $settings = array()
         return $head . $rewritten;
     }
 
-private function lazy_load_images_in_html_fragment($html, $skip_first_eligible = 0)
+private function lazy_load_images_in_html_fragment($html)
     {
         if (!is_string($html) || '' === $html || false === stripos($html, '<img')) {
             return $html;
@@ -275,15 +260,7 @@ private function lazy_load_images_in_html_fragment($html, $skip_first_eligible =
         try {
             $processor = new WP_HTML_Tag_Processor($html);
             $changed = false;
-            $eligible_seen = 0;
-            $processed = 0;
-
             while ($processor->next_tag('IMG')) {
-                $processed++;
-                if ($processed > 180) {
-                    break;
-                }
-
                 $attributes = array(
                     'src' => $processor->get_attribute('src'),
                     'srcset' => $processor->get_attribute('srcset'),
@@ -302,11 +279,6 @@ private function lazy_load_images_in_html_fragment($html, $skip_first_eligible =
                 );
 
                 if ($this->should_skip_lazy_load_image($attributes)) {
-                    continue;
-                }
-
-                $eligible_seen++;
-                if ($eligible_seen <= (int) $skip_first_eligible) {
                     continue;
                 }
 
@@ -333,6 +305,9 @@ private function lazy_load_images_in_html_fragment($html, $skip_first_eligible =
                 return is_string($updated) && '' !== $updated ? $updated : $html;
             }
         } catch (\Throwable $e) {
+            if (class_exists('Ultra_Cache_Error_History')) {
+                Ultra_Cache_Error_History::record('html', 'image_lazy_rewrite_failed', __('Image lazy-loading could not be applied to the generated HTML.', 'ultracache'));
+            }
             return $html;
         }
 
@@ -365,29 +340,9 @@ private function should_skip_lazy_load_image(array $attributes)
             return true;
         }
 
-        $source_haystack = strtolower($src . ' ' . $srcset);
-        if (preg_match('/^(?:data|blob):/i', $src)) {
-            return true;
-        }
-
-        $haystack = strtolower(implode(' ', array_filter(array(
-            isset($attributes['class']) ? $attributes['class'] : '',
-            isset($attributes['id']) ? $attributes['id'] : '',
-            isset($attributes['alt']) ? $attributes['alt'] : '',
-            $source_haystack,
-        ))));
-
-        if (preg_match('/\b(?:custom-logo|site-logo|logo|brand|branding|avatar|icon|sprite|favicon|emoji|smiley|wp-smiley|admin-bar|skip-lazy|no-lazy|nolazy)\b/i', $haystack)) {
-            return true;
-        }
-
-        $width = (int) preg_replace('/[^0-9]/', '', (string) (isset($attributes['width']) ? $attributes['width'] : ''));
-        $height = (int) preg_replace('/[^0-9]/', '', (string) (isset($attributes['height']) ? $attributes['height'] : ''));
-        if ($width > 0 && $height > 0) {
-            if ($width <= 32 || $height <= 32 || ($width * $height) <= 4096) {
-                return true;
-            }
-        }
+        // Honor explicit author opt-outs, never words in alt/URL/ID or guessed size.
+        $classes = preg_split('/\s+/', strtolower(trim((string) ($attributes['class'] ?? ''))));
+        if (array_intersect(array('skip-lazy', 'no-lazy', 'nolazy'), $classes)) { return true; }
 
         return false;
     }
@@ -422,128 +377,23 @@ private function find_lcp_boundary_offset($html)
             return -1;
         }
 
+        if (!empty($candidate['is_sr7'])) {
+            $owner_boundary = $this->find_sr7_visual_boundary_offset($html, $candidate);
+            if ($owner_boundary > 0) { return $owner_boundary; }
+        }
+
         if (!empty($candidate['boundary_offset'])) {
             return max(1, (int) $candidate['boundary_offset']);
         }
 
-        $needles = array();
         foreach (array('raw_url', 'url') as $key) {
             if (!empty($candidate[$key])) {
-                $needles[] = (string) $candidate[$key];
-                $needles[] = esc_url((string) $candidate[$key]);
-                $needles[] = esc_attr((string) $candidate[$key]);
-                $needles[] = str_replace('&', '&amp;', (string) $candidate[$key]);
-            }
-        }
-
-        foreach (array_values(array_unique(array_filter($needles))) as $needle) {
-            $pos = stripos($html, $needle);
-            if (false !== $pos) {
-                return (int) $pos + strlen($needle);
+                $end = $this->find_lcp_resource_tag_boundary($html, (string) $candidate[$key]);
+                if ($end > 0) { return $end; }
             }
         }
 
         return -1;
-    }
-
-private function get_lcp_boundary_callback_dependency_fragments($html)
-    {
-        if (!is_string($html) || '' === $html || false === stripos($html, '<script')) {
-            return array();
-        }
-
-        if (!preg_match_all('/<script\b[^>]*(?:>.*?<\/script>|\/?>)/is', $html, $matches)) {
-            return array();
-        }
-
-        $symbols = array();
-        $script_tags = array();
-        foreach ((array) $matches[0] as $tag) {
-            $tag = (string) $tag;
-            $src = $this->extract_attribute_from_html_tag($tag, 'src');
-            $decoded_src = html_entity_decode((string) $src, ENT_QUOTES | ENT_HTML5, 'UTF-8');
-            $script_tags[] = array('tag' => $tag, 'src' => $decoded_src, 'id' => $this->extract_attribute_from_html_tag($tag, 'id'));
-            if ('' !== $decoded_src && preg_match_all('/(?:[?&]|&amp;)(?:callback|cb|jsonp)=([A-Za-z_$][A-Za-z0-9_$\.]{1,120})(?:[&#]|$)/i', $decoded_src, $cb_matches)) {
-                foreach ((array) $cb_matches[1] as $symbol) {
-                    $symbol = trim((string) $symbol);
-                    if ('' !== $symbol) {
-                        $symbols[$symbol] = true;
-                    }
-                }
-            }
-        }
-
-        if (empty($symbols)) {
-            return array();
-        }
-
-        $fragments = array();
-        foreach (array_keys($symbols) as $symbol) {
-            $fragments[] = $symbol;
-            $fragments[] = 'callback=' . $symbol;
-            foreach (preg_split('/(?=[A-Z])|[_\-\.\s]+/', $symbol) as $token) {
-                $token = strtolower(trim((string) $token));
-                if (strlen($token) >= 3 && !in_array($token, array('init', 'load', 'callback', 'function'), true)) {
-                    $fragments[] = $token;
-                }
-            }
-        }
-
-        foreach ($script_tags as $record) {
-            $haystack = strtolower((string) $record['tag'] . ' ' . (string) $record['src'] . ' ' . (string) $record['id']);
-            foreach (array_keys($symbols) as $symbol) {
-                $symbol_lc = strtolower($symbol);
-                if (false !== strpos($haystack, $symbol_lc)) {
-                    $src = (string) $record['src'];
-                    $id = (string) $record['id'];
-                    if ('' !== $id) {
-                        $fragments[] = $id;
-                    }
-                    if ('' !== $src) {
-                        $path = trim((string) wp_parse_url($src, PHP_URL_PATH), '/');
-                        if ('' !== $path) {
-                            $parts = array_values(array_filter(explode('/', strtolower($path)), 'strlen'));
-                            if (!empty($parts)) {
-                                $fragments[] = end($parts);
-                            }
-                            if (count($parts) >= 2) {
-                                $fragments[] = implode('/', array_slice($parts, -2));
-                            }
-                            if (count($parts) >= 4) {
-                                $fragments[] = implode('/', array_slice($parts, -4));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        $fragments = array_filter(array_map('strval', $fragments), static function ($item) {
-            return '' !== trim($item);
-        });
-
-        return array_values(array_unique($fragments));
-    }
-
-private function lcp_boundary_script_tag_matches_fragments($tag, array $fragments)
-    {
-        $tag_lc = strtolower((string) $tag);
-        if ('' === $tag_lc) {
-            return false;
-        }
-
-        $decoded = strtolower(html_entity_decode($tag_lc, ENT_QUOTES | ENT_HTML5, 'UTF-8'));
-        foreach ($fragments as $fragment) {
-            $fragment = strtolower(trim((string) $fragment));
-            if ('' === $fragment) {
-                continue;
-            }
-            if (false !== strpos($tag_lc, $fragment) || false !== strpos($decoded, $fragment)) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
 private function get_lcp_boundary_visible_js_exclusion_fragments(array $settings = array())
@@ -624,30 +474,6 @@ private function should_delay_lcp_boundary_script($handle, $src, $tag, array $se
         }
 
         if ($this->should_protect_elementor_compatibility_script($handle, $src, $tag, $settings)) {
-            return false;
-        }
-
-        if (!empty($settings['_lcp_boundary_callback_dependency_fragments']) && is_array($settings['_lcp_boundary_callback_dependency_fragments'])) {
-            $exclude_fragments = (array) $settings['_lcp_boundary_callback_dependency_fragments'];
-            if ($this->script_matches_fragment_list($handle, $src, $exclude_fragments) || $this->lcp_boundary_script_tag_matches_fragments($tag, $exclude_fragments)) {
-                return false;
-            }
-        }
-
-        $src_lc = strtolower((string) $src);
-        $handle_lc = strtolower((string) $handle);
-
-        if (0 === strpos($handle_lc, 'wp-') || 0 === strpos($handle_lc, 'wc-')) {
-            return false;
-        }
-
-        $core_js_path = function_exists('ultracache_wordpress_includes_public_path') ? ultracache_wordpress_includes_public_path('js/') : '';
-        if ('' !== $core_js_path && function_exists('ultracache_public_path_contains') && ultracache_public_path_contains($src_lc, $core_js_path)) {
-            return false;
-        }
-
-        $woocommerce_path = function_exists('ultracache_plugins_public_path') ? ultracache_plugins_public_path('woocommerce') : '';
-        if (('' !== $woocommerce_path && function_exists('ultracache_public_path_contains') && ultracache_public_path_contains($src_lc, $woocommerce_path)) || false !== strpos($src_lc, '/woocommerce/assets/')) {
             return false;
         }
 
@@ -744,11 +570,10 @@ private function set_lcp_marker_on_start_tag($tag, $is_sr7 = false)
 
 private function optimize_lcp_image_markup_with_tag_processor($html)
     {
-        $processor = new WP_HTML_Tag_Processor($html);
         $best = $this->find_best_sr7_lcp_candidate($html);
 
-        while ($processor->next_tag()) {
-            $candidate = $this->extract_best_lcp_candidate_from_current_tag($processor);
+        foreach ($this->get_lcp_opening_tag_processors($html) as $opening) {
+            $candidate = $this->extract_best_lcp_candidate_from_current_tag($opening['processor']);
             if (null === $candidate) {
                 continue;
             }
@@ -769,29 +594,12 @@ private function optimize_lcp_image_markup_with_tag_processor($html)
 private function apply_lcp_candidate_optimizations($html, $best)
     {
         if (null === $best || empty($best['url'])) {
-            if (false !== stripos((string) $html, 'sr7-')) {
-                $this->record_analytics_sr7_lcp(array(
-                    'detected' => 0,
-                    'preloadsInjected' => 0,
-                    'skipped' => 0,
-                    'unresolved' => 1,
-                ));
-            }
             return $html;
         }
 
         $updated = $this->boost_lcp_candidate_markup($html, $best);
         $preload = $this->inject_lcp_preload_link($updated, $best['url']);
 
-        if (!empty($best['is_sr7'])) {
-            $preloads_injected = ($preload !== $updated) ? 1 : 0;
-            $this->record_analytics_sr7_lcp(array(
-                'detected' => 1,
-                'preloadsInjected' => $preloads_injected,
-                'skipped' => $preloads_injected ? 0 : 1,
-                'unresolved' => 0,
-            ));
-        }
 
         return $preload;
     }
@@ -809,6 +617,18 @@ private function boost_lcp_candidate_markup($html, array $candidate)
             return $html;
         }
 
+        if (!empty($candidate['is_manual_selector'])) {
+            // The resource URL can occur outside the block the user selected.
+            // Keep its native byte span instead of boosting the first equal URL.
+            $target = $this->find_manual_lcp_selector_target($html);
+            if (isset($target['offset'], $target['boundary_offset'])) {
+                $start = (int) $target['offset'];
+                $length = (int) $target['boundary_offset'] - $start;
+                $block = substr($html, $start, $length);
+                $processed = $this->boost_lcp_candidate_markup_with_processor($block, $candidate, $tag, $attribute, $raw_url);
+                return is_string($processed) ? substr_replace($html, $processed, $start, $length) : $html;
+            }
+        }
         $processed = $this->boost_lcp_candidate_markup_with_processor($html, $candidate, $tag, $attribute, $raw_url);
         return is_string($processed) ? $processed : $html;
     }
@@ -825,9 +645,10 @@ private function boost_lcp_candidate_markup_with_processor($html, array $candida
         $normalized_raw_url = $this->normalize_public_resource_url($raw_url);
 
         try {
-            $processor = new WP_HTML_Tag_Processor($html);
             $changed = false;
-            while ($processor->next_tag($tag_name)) {
+            $updated_html = null;
+            foreach ($this->get_lcp_opening_tag_processors($html, $tag_name) as $opening) {
+                $processor = $opening['processor'];
                 $value = $processor->get_attribute($attribute);
                 if (!$this->lcp_candidate_attribute_value_matches($value, $attribute, $normalized_raw_url, $raw_url)) {
                     continue;
@@ -873,6 +694,7 @@ private function boost_lcp_candidate_markup_with_processor($html, array $candida
                     }
                 }
 
+                $updated_html = substr_replace($html, $processor->get_updated_html(), $opening['tag']['offset'], strlen($opening['tag']['raw']));
                 break;
             }
 
@@ -880,7 +702,6 @@ private function boost_lcp_candidate_markup_with_processor($html, array $candida
                 return null;
             }
 
-            $updated_html = $processor->get_updated_html();
             return is_string($updated_html) && '' !== $updated_html ? $updated_html : null;
         } catch (\Throwable $e) {
             return null;

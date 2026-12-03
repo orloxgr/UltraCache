@@ -21,11 +21,6 @@ trait Ultra_Cache_WP_LiteSpeed_Queue_Trait
         return 'litespeed_invalidate';
     }
 
-    private static function get_litespeed_invalidation_queue_max_attempts()
-    {
-        return 5;
-    }
-
     private static function get_litespeed_invalidation_queue_retry_delay($attempt_number)
     {
         $attempt_number = max(1, (int) $attempt_number);
@@ -172,7 +167,7 @@ trait Ultra_Cache_WP_LiteSpeed_Queue_Trait
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Atomic durable LiteSpeed queue upsert in an UltraCache-owned table.
             $stored = $wpdb->query(
                 $wpdb->prepare(
-                    "INSERT INTO %i (url_hash, url, job_type, source_context, requires_verified_origin, position, status, result_level, claim_token, claimed_at, lease_expires_at, rerun_requested, pending_targets, required_stages, completed_stages, rerun_completed_stages, source_contexts, full_site_outcome, result_message, created_at, updated_at, processed_at, attempt_count, next_attempt_at) VALUES (%s, %s, %s, %s, %d, %d, %s, %s, %s, %d, %d, %d, %s, %s, %s, %s, %s, %s, %s, %d, %d, %d, %d, %d) ON DUPLICATE KEY UPDATE url = VALUES(url), source_context = CASE WHEN status IN ('pending','processing') THEN CASE WHEN (source_context IN ('ls-hard','ls-hard-refill') OR %d = 1) THEN CASE WHEN (source_context IN ('ls-stale-refill','ls-hard-refill') OR %d = 1) THEN 'ls-hard-refill' ELSE 'ls-hard' END ELSE CASE WHEN (source_context IN ('ls-stale-refill','ls-hard-refill') OR %d = 1) THEN 'ls-stale-refill' ELSE 'ls-stale' END END ELSE VALUES(source_context) END, source_contexts = CASE WHEN status IN ('done','skipped','error') THEN VALUES(source_contexts) WHEN VALUES(source_contexts) = '' THEN source_contexts WHEN FIND_IN_SET(VALUES(source_contexts), COALESCE(source_contexts, '')) > 0 THEN source_contexts ELSE TRIM(BOTH ',' FROM CONCAT_WS(',', NULLIF(COALESCE(source_contexts, ''), ''), VALUES(source_contexts))) END, rerun_requested = CASE WHEN status = 'processing' THEN 1 ELSE 0 END, result_level = CASE WHEN status = 'processing' THEN result_level ELSE '' END, result_message = CASE WHEN status = 'processing' THEN result_message ELSE '' END, created_at = CASE WHEN status IN ('done','skipped','error') THEN VALUES(created_at) ELSE created_at END, updated_at = VALUES(updated_at), processed_at = CASE WHEN status = 'processing' THEN processed_at ELSE 0 END, attempt_count = CASE WHEN status = 'processing' THEN attempt_count ELSE 0 END, next_attempt_at = CASE WHEN status = 'processing' THEN next_attempt_at ELSE 0 END, claim_token = CASE WHEN status = 'processing' THEN claim_token ELSE '' END, claimed_at = CASE WHEN status = 'processing' THEN claimed_at ELSE 0 END, lease_expires_at = CASE WHEN status = 'processing' THEN lease_expires_at ELSE 0 END, status = CASE WHEN status = 'processing' THEN status ELSE 'pending' END",
+                    "INSERT INTO %i (url_hash, url, job_type, source_context, requires_verified_origin, position, status, result_level, claim_token, claimed_at, lease_expires_at, rerun_requested, pending_targets, required_stages, completed_stages, rerun_completed_stages, source_contexts, full_site_outcome, result_message, created_at, updated_at, processed_at, attempt_count, next_attempt_at) VALUES (%s, %s, %s, %s, %d, %d, %s, %s, %s, %d, %d, %d, %s, %s, %s, %s, %s, %s, %s, %d, %d, %d, %d, %d) ON DUPLICATE KEY UPDATE url = VALUES(url), source_context = CASE WHEN status IN ('pending','processing') THEN CASE WHEN (source_context IN ('ls-hard','ls-hard-refill') OR %d = 1) THEN CASE WHEN (source_context IN ('ls-stale-refill','ls-hard-refill','ls-refill') OR %d = 1) THEN 'ls-hard-refill' ELSE 'ls-hard' END ELSE CASE WHEN (source_context IN ('ls-stale-refill','ls-hard-refill','ls-refill') OR %d = 1) THEN 'ls-stale-refill' ELSE 'ls-stale' END END ELSE VALUES(source_context) END, source_contexts = CASE WHEN status IN ('done','skipped','error') THEN VALUES(source_contexts) WHEN VALUES(source_contexts) = '' THEN source_contexts WHEN FIND_IN_SET(VALUES(source_contexts), COALESCE(source_contexts, '')) > 0 THEN source_contexts ELSE TRIM(BOTH ',' FROM CONCAT_WS(',', NULLIF(COALESCE(source_contexts, ''), ''), VALUES(source_contexts))) END, rerun_requested = CASE WHEN status = 'processing' THEN 1 ELSE 0 END, result_level = CASE WHEN status = 'processing' THEN result_level ELSE '' END, result_message = CASE WHEN status = 'processing' THEN result_message ELSE '' END, created_at = CASE WHEN status IN ('done','skipped','error') THEN VALUES(created_at) ELSE created_at END, updated_at = VALUES(updated_at), processed_at = CASE WHEN status = 'processing' THEN processed_at ELSE 0 END, attempt_count = CASE WHEN status = 'processing' THEN attempt_count ELSE 0 END, next_attempt_at = CASE WHEN status = 'processing' THEN next_attempt_at ELSE 0 END, claim_token = CASE WHEN status = 'processing' THEN claim_token ELSE '' END, claimed_at = CASE WHEN status = 'processing' THEN claimed_at ELSE 0 END, lease_expires_at = CASE WHEN status = 'processing' THEN lease_expires_at ELSE 0 END, status = CASE WHEN status = 'processing' THEN status ELSE 'pending' END",
                     $table,
                     $url_hash,
                     $url,
@@ -222,8 +217,8 @@ trait Ultra_Cache_WP_LiteSpeed_Queue_Trait
         }
 
         $result['queued'] = $result['queuedUrlCount'] > 0;
-        $result['success'] = $result['failedUrlCount'] < 1;
-        $result['partial'] = $result['queuedUrlCount'] > 0 && $result['failedUrlCount'] > 0;
+        $result['success'] = $result['failedUrlCount'] < 1 && empty($result['skippedLimitUrlCount']);
+        $result['partial'] = $result['queuedUrlCount'] > 0 && ($result['failedUrlCount'] > 0 || !empty($result['skippedLimitUrlCount']));
         $result['message'] = self::maybe_translate_sprintf(
             'Accepted %1$d LiteSpeed invalidation URL(s): %2$d inserted, %3$d coalesced, %4$d upgraded, %5$d failed to persist.',
             (int) $result['queuedUrlCount'],
@@ -232,6 +227,9 @@ trait Ultra_Cache_WP_LiteSpeed_Queue_Trait
             (int) $result['upgradedUrlCount'],
             (int) $result['failedUrlCount']
         );
+        if (!empty($result['skippedLimitUrlCount'])) {
+            $result['message'] .= ' ' . self::maybe_translate_sprintf('%d URL(s) exceeded the operation limit and were not queued.', (int) $result['skippedLimitUrlCount']);
+        }
 
         if ($result['queued']) {
             self::ensure_cron_warm_events_scheduled(1, true);
@@ -265,10 +263,10 @@ trait Ultra_Cache_WP_LiteSpeed_Queue_Trait
             );
         }
 
-        $tags = method_exists(static::class, 'prepare_litespeed_purge_tags')
-            ? self::prepare_litespeed_purge_tags($tags, 100)
-            : array();
-        $result = array(
+        $partition = self::partition_litespeed_purge_tags($tags);
+        $tags = $partition['tags'];
+        unset($partition['tags']);
+        $result = array_merge($partition, array(
             'success' => true,
             'queued' => false,
             'queuedTagCount' => 0,
@@ -279,7 +277,7 @@ trait Ultra_Cache_WP_LiteSpeed_Queue_Trait
             'failedTags' => array(),
             'operation' => $stale ? 'stale-tags' : 'tags',
             'stale' => (bool) $stale,
-        );
+        ));
         if (empty($tags)) {
             $result['message'] = self::maybe_translate('No LiteSpeed semantic tags required queued invalidation.');
             return $result;
@@ -448,34 +446,74 @@ trait Ultra_Cache_WP_LiteSpeed_Queue_Trait
         return $stats;
     }
 
+    /** Operational presence is independent from diagnostic aggregates. @return bool|null */
     private static function has_pending_litespeed_invalidation_rows()
     {
-        $stats = self::get_litespeed_invalidation_queue_stats();
-        return !empty($stats['pending']) || !empty($stats['processing']);
+        global $wpdb;
+        try {
+            if (!($wpdb instanceof wpdb)) { throw new RuntimeException('WordPress database is unavailable.'); }
+            $table = self::get_cron_warm_queue_table_name();
+            if (!self::cron_warm_queue_table_read_ready()) {
+                // Confirm absence without creating/upgrading storage. A failed
+                // readiness read is not evidence that the queue is empty.
+                $found = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
+                if ('' !== (string) $wpdb->last_error) { throw new RuntimeException($wpdb->last_error); }
+                if ((string) $found !== $table) { return false; }
+            }
+            $id = $wpdb->get_var($wpdb->prepare(
+                'SELECT id FROM %i WHERE job_type = %s AND status IN (%s, %s) LIMIT 1',
+                $table, self::get_litespeed_invalidation_queue_job_type(), 'pending', 'processing'
+            ));
+            if ('' !== (string) $wpdb->last_error) { throw new RuntimeException($wpdb->last_error); }
+            return null !== $id;
+        } catch (Throwable $error) {
+            self::litespeed_queue_read_failure('pending_presence', $error);
+            return null;
+        }
     }
 
+    private static function litespeed_queue_read_failure($stage, Throwable $error)
+    {
+        $message = self::maybe_translate_sprintf('LiteSpeed queue could not be read at %1$s: %2$s',
+            $stage, sanitize_textarea_field($error->getMessage()));
+        try {
+            Ultra_Cache_Error_History::record('litespeed_queue', 'read_failed', $message,
+                array('action' => 'read_queue', 'stage' => $stage));
+        } catch (Throwable $recording_error) { /* Queue safety does not depend on diagnostic storage. */ }
+        self::note_cron_warm_queue_read_error();
+        return new WP_Error('ultracache_litespeed_queue_read_failed', $message);
+    }
+
+    /** @return array|WP_Error Ready rows, or an operational read failure. */
     private static function load_ready_litespeed_invalidation_rows($limit = 100)
     {
         global $wpdb;
-        if (!($wpdb instanceof wpdb) || !self::ensure_cron_warm_queue_table()) {
-            return array();
-        }
+        try {
+            if (!($wpdb instanceof wpdb) || !self::ensure_cron_warm_queue_table()) {
+                throw new RuntimeException('Persistent LiteSpeed invalidation storage is unavailable. ' . (string) ($wpdb->last_error ?? ''));
+            }
 
-        $limit = max(1, min(200, absint($limit)));
-        $table = self::get_cron_warm_queue_table_name();
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Bounded durable LiteSpeed queue read.
-        $rows = $wpdb->get_results(
-            $wpdb->prepare(
-                'SELECT id, url, source_context, source_contexts, attempt_count, next_attempt_at FROM %i WHERE job_type = %s AND status = %s AND next_attempt_at <= %d ORDER BY next_attempt_at ASC, id ASC LIMIT %d',
-                $table,
-                self::get_litespeed_invalidation_queue_job_type(),
-                'pending',
-                time(),
-                $limit
-            ),
-            ARRAY_A
-        );
-        return is_array($rows) ? $rows : array();
+            $limit = max(1, min(200, absint($limit)));
+            $table = self::get_cron_warm_queue_table_name();
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Bounded durable LiteSpeed queue read.
+            $rows = $wpdb->get_results(
+                $wpdb->prepare(
+                    'SELECT id, url, source_context, source_contexts, attempt_count, next_attempt_at FROM %i WHERE job_type = %s AND status = %s AND next_attempt_at <= %d ORDER BY next_attempt_at ASC, id ASC LIMIT %d',
+                    $table,
+                    self::get_litespeed_invalidation_queue_job_type(),
+                    'pending',
+                    time(),
+                    $limit
+                ),
+                ARRAY_A
+            );
+            if ('' !== (string) $wpdb->last_error || !is_array($rows)) {
+                throw new RuntimeException((string) $wpdb->last_error ?: 'The LiteSpeed queue read did not return rows.');
+            }
+            return $rows;
+        } catch (Throwable $error) {
+            return self::litespeed_queue_read_failure('ready_rows', $error);
+        }
     }
 
     private static function claim_litespeed_invalidation_row(array $candidate)
@@ -526,7 +564,37 @@ trait Ultra_Cache_WP_LiteSpeed_Queue_Trait
         return is_array($row) ? $row : array();
     }
 
-    private static function commit_litespeed_invalidation_row(array $row, $success, $retryable, $message = '')
+    /** Preserve a newer UPSERT that raced the outcome snapshot. */
+    private static function requeue_raced_litespeed_invalidation_row($row_id, $claim_token, $mode)
+    {
+        global $wpdb;
+        $table = self::get_cron_warm_queue_table_name();
+        $now = time();
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Atomic guarded commit to the UltraCache-owned durable queue.
+        $saved = $wpdb->query(
+            $wpdb->prepare(
+                'UPDATE %i SET status = %s, result_level = %s, result_message = %s, claim_token = %s, claimed_at = %d, lease_expires_at = %d, rerun_requested = %d, attempt_count = %d, next_attempt_at = %d, updated_at = %d, processed_at = %d WHERE id = %d AND status = %s AND claim_token = %s AND rerun_requested = 1',
+                $table,
+                'pending',
+                '',
+                self::maybe_translate('A newer LiteSpeed invalidation was merged while this row was processing; the row was requeued.'),
+                '',
+                0,
+                0,
+                0,
+                0,
+                0,
+                $now,
+                0,
+                $row_id,
+                'processing',
+                $claim_token
+            )
+        );
+        return array('success' => 1 === (int) $saved, 'requeued' => 1 === (int) $saved, 'mode' => $mode);
+    }
+
+    private static function commit_litespeed_invalidation_row(array $row, $success, $retryable, $message = '', $refill_pending = false)
     {
         global $wpdb;
         $row_id = absint($row['id'] ?? 0);
@@ -562,60 +630,41 @@ trait Ultra_Cache_WP_LiteSpeed_Queue_Trait
         $mode = sanitize_key((string) ($current['source_context'] ?? $row['source_context'] ?? 'ls-hard'));
 
         if ($rerun) {
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Atomic guarded commit to the UltraCache-owned durable queue.
-            $saved = $wpdb->query(
-                $wpdb->prepare(
-                    'UPDATE %i SET status = %s, result_level = %s, result_message = %s, claim_token = %s, claimed_at = %d, lease_expires_at = %d, rerun_requested = %d, attempt_count = %d, next_attempt_at = %d, updated_at = %d, processed_at = %d WHERE id = %d AND status = %s AND claim_token = %s',
-                    $table,
-                    'pending',
-                    '',
-                    self::maybe_translate('A newer LiteSpeed invalidation was merged while this row was processing; the row was requeued.'),
-                    '',
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    $now,
-                    0,
-                    $row_id,
-                    'processing',
-                    $claim_token
-                )
-            );
-            return array('success' => 1 === (int) $saved, 'requeued' => true, 'mode' => $mode);
+            return self::requeue_raced_litespeed_invalidation_row($row_id, $claim_token, $mode);
         }
 
         if ($success) {
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Atomic guarded commit to the UltraCache-owned durable queue.
             $saved = $wpdb->query(
                 $wpdb->prepare(
-                    'UPDATE %i SET status = %s, result_level = %s, result_message = %s, claim_token = %s, claimed_at = %d, lease_expires_at = %d, rerun_requested = %d, next_attempt_at = %d, updated_at = %d, processed_at = %d WHERE id = %d AND status = %s AND claim_token = %s',
+                    'UPDATE %i SET status = %s, source_context = %s, result_level = %s, result_message = %s, claim_token = %s, claimed_at = %d, lease_expires_at = %d, rerun_requested = %d, next_attempt_at = %d, updated_at = %d, processed_at = %d WHERE id = %d AND status = %s AND claim_token = %s AND rerun_requested = 0',
                     $table,
-                    'done',
-                    'success',
+                    $refill_pending ? 'pending' : 'done',
+                    $refill_pending ? 'ls-refill' : $mode,
+                    $refill_pending ? 'retrying' : 'success',
                     $message,
                     '',
                     0,
                     0,
                     0,
-                    0,
+                    $refill_pending ? $now + self::get_litespeed_invalidation_queue_retry_delay($attempt_count) : 0,
                     $now,
-                    $now,
+                    $refill_pending ? 0 : $now,
                     $row_id,
                     'processing',
                     $claim_token
                 )
             );
-            return array('success' => 1 === (int) $saved, 'completed' => true, 'mode' => $mode);
+            if (0 === $saved) { return self::requeue_raced_litespeed_invalidation_row($row_id, $claim_token, $mode); }
+            return array('success' => 1 === (int) $saved, 'completed' => 1 === (int) $saved && !$refill_pending, 'refillPending' => 1 === (int) $saved && $refill_pending, 'retrying' => 1 === (int) $saved && $refill_pending, 'mode' => $mode);
         }
 
-        $can_retry = (bool) $retryable && $attempt_count < self::get_litespeed_invalidation_queue_max_attempts();
+        $can_retry = (bool) $retryable;
         $next_attempt_at = $can_retry ? $now + self::get_litespeed_invalidation_queue_retry_delay($attempt_count) : 0;
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Atomic guarded commit to the UltraCache-owned durable queue.
         $saved = $wpdb->query(
             $wpdb->prepare(
-                'UPDATE %i SET status = %s, result_level = %s, result_message = %s, claim_token = %s, claimed_at = %d, lease_expires_at = %d, rerun_requested = %d, next_attempt_at = %d, updated_at = %d, processed_at = %d WHERE id = %d AND status = %s AND claim_token = %s',
+                'UPDATE %i SET status = %s, result_level = %s, result_message = %s, claim_token = %s, claimed_at = %d, lease_expires_at = %d, rerun_requested = %d, next_attempt_at = %d, updated_at = %d, processed_at = %d WHERE id = %d AND status = %s AND claim_token = %s AND rerun_requested = 0',
                 $table,
                 $can_retry ? 'pending' : 'error',
                 $can_retry ? 'retrying' : 'error',
@@ -632,10 +681,11 @@ trait Ultra_Cache_WP_LiteSpeed_Queue_Trait
                 $claim_token
             )
         );
+        if (0 === $saved) { return self::requeue_raced_litespeed_invalidation_row($row_id, $claim_token, $mode); }
         return array(
             'success' => 1 === (int) $saved,
-            'retrying' => $can_retry,
-            'terminal' => !$can_retry,
+            'retrying' => 1 === (int) $saved && $can_retry,
+            'terminal' => 1 === (int) $saved && !$can_retry,
             'mode' => $mode,
             'nextAttemptAt' => $next_attempt_at,
         );
@@ -693,6 +743,10 @@ trait Ultra_Cache_WP_LiteSpeed_Queue_Trait
 
         self::recover_expired_cron_warm_queue_leases();
         $candidates = self::load_ready_litespeed_invalidation_rows($limit);
+        if (is_wp_error($candidates)) {
+            return array('processed' => 0, 'success' => 0, 'failed' => 1, 'storageFailed' => true,
+                'reason' => 'queue-read-failed', 'message' => $candidates->get_error_message());
+        }
         if (empty($candidates)) {
             self::prune_completed_litespeed_invalidation_rows();
             return array('processed' => 0, 'success' => 0, 'failed' => 0, 'queue' => self::get_litespeed_invalidation_queue_stats());
@@ -709,7 +763,10 @@ trait Ultra_Cache_WP_LiteSpeed_Queue_Trait
         $succeeded = 0;
         $failed = 0;
         $retried = 0;
+        $failure_messages = array();
         $refill_urls = array();
+        $refill_rows = array();
+        $refill_queue = array('success' => true, 'queuedUrlCount' => 0);
 
         try {
             foreach ($candidates as $candidate) {
@@ -733,15 +790,21 @@ trait Ultra_Cache_WP_LiteSpeed_Queue_Trait
                 $chunk_limit = method_exists(static::class, 'get_litespeed_control_url_limit')
                     ? self::get_litespeed_control_url_limit()
                     : 20;
-                $target_groups = array('url' => array(), 'tag' => array());
+                $target_groups = array();
                 foreach ($rows as $row) {
                     $target = (string) ($row['url'] ?? '');
-                    $target_groups[self::litespeed_queue_target_is_tag($target) ? 'tag' : 'url'][] = $row;
+                    // One URL chunk must have one independently acknowledged origin.
+                    $group = self::litespeed_queue_target_is_tag($target) ? 'tag' : 'url:' . self::get_litespeed_control_origin_for_url($target);
+                    $target_groups[$group][] = $row;
                 }
 
-                foreach ($target_groups as $target_type => $target_rows) {
+                foreach ($target_groups as $group => $target_rows) {
+                    $target_type = 'tag' === $group ? 'tag' : 'url';
                     foreach (array_chunk($target_rows, max(1, (int) $chunk_limit)) as $chunk) {
-                        if ('tag' === $target_type) {
+                        if ('ls-refill' === $mode) {
+                            // The previous purge completed; only durable warm admission remains.
+                            $purge = array('success' => true, 'message' => self::maybe_translate('Retrying LiteSpeed refill scheduling after completed invalidation.'));
+                        } elseif ('tag' === $target_type) {
                             $targets = array_values(array_filter(array_map(static function ($row) {
                                 return self::get_litespeed_tag_from_queue_target((string) ($row['url'] ?? ''));
                             }, $chunk)));
@@ -770,9 +833,18 @@ trait Ultra_Cache_WP_LiteSpeed_Queue_Trait
                             && method_exists(static::class, 'is_litespeed_purge_failure_retryable')
                             && self::is_litespeed_purge_failure_retryable($purge);
                         $message = (string) ($purge['message'] ?? self::maybe_translate('Queued LiteSpeed invalidation completed.'));
+                        if (!$purge_success) {
+                            $failure_messages[$message] = $message;
+                        }
 
                         foreach ($chunk as $row) {
                             ++$processed;
+                            if ($purge_success && 'url' === $target_type && self::litespeed_invalidation_queue_mode_requires_refill($mode)) {
+                                $url = (string) $row['url'];
+                                $refill_urls[$url] = $url;
+                                $refill_rows[$url] = $row;
+                                continue;
+                            }
                             $commit = self::commit_litespeed_invalidation_row($row, $purge_success, $retryable, $message);
                             if (!empty($commit['requeued'])) {
                                 ++$retried;
@@ -780,12 +852,6 @@ trait Ultra_Cache_WP_LiteSpeed_Queue_Trait
                             }
                             if ($purge_success && !empty($commit['completed'])) {
                                 ++$succeeded;
-                                if ('url' === $target_type && self::litespeed_invalidation_queue_mode_requires_refill($commit['mode'] ?? $mode)) {
-                                    $url = esc_url_raw((string) ($row['url'] ?? ''));
-                                    if ('' !== $url) {
-                                        $refill_urls[$url] = $url;
-                                    }
-                                }
                             } else {
                                 ++$failed;
                                 if (!empty($commit['retrying'])) {
@@ -797,12 +863,29 @@ trait Ultra_Cache_WP_LiteSpeed_Queue_Trait
                 }
             }
 
-            if (!empty($refill_urls) && method_exists(static::class, 'enqueue_targeted_warm_pipeline_urls')) {
-                self::enqueue_targeted_warm_pipeline_urls(
-                    array_values($refill_urls),
-                    false,
-                    'litespeed-queued-invalidation'
-                );
+            if (!empty($refill_urls)) {
+                $refill_queue = method_exists(static::class, 'enqueue_targeted_warm_pipeline_urls')
+                    ? self::enqueue_targeted_warm_pipeline_urls(array_values($refill_urls), false, 'litespeed-queued-invalidation')
+                    : array('success' => false, 'queuedUrlCount' => 0);
+                $accepted = array_fill_keys((array) ($refill_queue['queuedUrls'] ?? array()), true);
+                $ineligible = (array) ($refill_queue['ineligibleUrls'] ?? array());
+                foreach ($refill_rows as $url => $row) {
+                    $excluded = isset($ineligible[$url]);
+                    $pending = !isset($accepted[$url]) && !$excluded;
+                    $message = $excluded
+                        ? self::maybe_translate_sprintf('LiteSpeed purge completed; no HTML refill is required. %s', (string) ($ineligible[$url]['message'] ?? $ineligible[$url]['reason'] ?? ''))
+                        : ($pending ? self::maybe_translate('LiteSpeed purge completed; refill scheduling failed and remains separately retryable.') : self::maybe_translate('LiteSpeed purge completed and refill work was durably accepted.'));
+                    $commit = self::commit_litespeed_invalidation_row($row, true, false,
+                        $message, $pending);
+                    if (!empty($commit['requeued'])) {
+                        ++$retried;
+                    } elseif (!empty($commit['completed']) || !empty($commit['refillPending'])) {
+                        ++$succeeded;
+                        if (!empty($commit['retrying'])) { ++$retried; }
+                    } else {
+                        ++$failed;
+                    }
+                }
             }
         } finally {
             self::release_cron_warm_lock($lock_token);
@@ -818,12 +901,26 @@ trait Ultra_Cache_WP_LiteSpeed_Queue_Trait
             self::ensure_cron_warm_events_scheduled($delay, true);
         }
 
+        $refill_scheduled = !empty($refill_queue['success'])
+            && (empty($refill_urls) || count(array_intersect_key($refill_rows, $accepted + $ineligible)) === count($refill_rows));
+        if (!$refill_scheduled) {
+            $message = (string) ($refill_queue['message'] ?? self::maybe_translate('LiteSpeed refill scheduling failed.'));
+            $failure_messages[$message] = $message;
+        }
         return array(
             'processed' => $processed,
             'success' => $succeeded,
             'failed' => $failed,
+            'message' => implode(' ', $failure_messages),
             'retrying' => $retried,
-            'refillQueuedUrlCount' => count($refill_urls),
+            'invalidationSuccess' => 0 === $failed,
+            'partial' => !$refill_scheduled,
+            'warning' => !$refill_scheduled,
+            'refillSchedulingSuccess' => $refill_scheduled,
+            'refillRequestedUrlCount' => count($refill_urls),
+            'refillQueuedUrlCount' => max(0, (int) ($refill_queue['queuedUrlCount'] ?? 0)),
+            'refillIneligibleUrlCount' => count((array) ($refill_queue['ineligibleUrls'] ?? array())),
+            'refillScheduling' => $refill_queue,
             'queue' => $queue,
         );
     }

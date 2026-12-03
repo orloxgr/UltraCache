@@ -11,6 +11,30 @@ trait Ultra_Cache_Rest_Schemas_Trait
         return in_array($value, array('redis', 'apcu', 'sqlite', 'disk'), true) ? $value : 'redis';
     }
 
+    public function validate_css_bundle_cleanup_integer_param($value, $request, $param)
+    {
+        $patch = array($param => $value);
+        if ('cssBundleCleanupGraceHours' === $param && $request->has_param('cssBundleCleanupGraceMode')) {
+            $patch['cssBundleCleanupGraceMode'] = $request->get_param('cssBundleCleanupGraceMode');
+        }
+        $normalized = Ultra_Cache_WP::normalize_css_bundle_cleanup_patch($patch, Ultra_Cache_WP::get_dashboard_settings());
+        return is_wp_error($normalized) ? $normalized : true;
+    }
+
+    public function sanitize_native_integer_setting_param($value)
+    {
+        // Persistence compares against the stored value before native integer
+        // conversion. Core's earlier cast would wrap an unchanged legacy float.
+        return $value;
+    }
+
+    public function validate_varnish_invalidation_rate_param($value)
+    {
+        $normalized = Ultra_Cache_WP::normalize_varnish_invalidation_rate_patch(
+            array('varnishInvalidationsPerMinute' => $value), Ultra_Cache_WP::get_dashboard_settings());
+        return is_wp_error($normalized) ? $normalized : true;
+    }
+
     public function validate_object_cache_backend_param($value)
     {
         return in_array(strtolower(trim((string) $value)), array('redis', 'apcu', 'sqlite', 'disk'), true);
@@ -39,7 +63,8 @@ trait Ultra_Cache_Rest_Schemas_Trait
 
     public function validate_sqlite_database_size_mb_param($value)
     {
-        return in_array(absint($value), array(32, 64, 128, 256, 512, 1024, 2048), true);
+        return true === rest_validate_value_from_schema($value,
+            array('type' => 'integer', 'enum' => array(32, 64, 128, 256, 512, 1024, 2048)), 'sqliteDatabaseSizeMb');
     }
 
     public function sanitize_varnish_mode_param($value)
@@ -115,7 +140,7 @@ trait Ultra_Cache_Rest_Schemas_Trait
     public function validate_media_output_mode_param($value)
     {
         $value = strtolower(trim((string) $value));
-        return in_array($value, array('auto', 'avif', 'webp'), true);
+        return in_array($value, array('avif', 'webp'), true);
     }
 
     public function sanitize_media_fallback_format_param($value)
@@ -136,12 +161,12 @@ trait Ultra_Cache_Rest_Schemas_Trait
     public function sanitize_media_quality_param($value)
     {
         $value = strtolower(trim((string) $value));
-        return in_array($value, array('original', 'high', 'balanced', 'compact', 'smallest'), true) ? $value : 'balanced';
+        return in_array($value, array('original', 'high', 'balanced', 'compact', 'smallest', 'smaller', 'minimum'), true) ? $value : 'compact';
     }
 
     public function validate_media_quality_param($value)
     {
-        return in_array(strtolower(trim((string) $value)), array('original', 'high', 'balanced', 'compact', 'smallest'), true);
+        return in_array(strtolower(trim((string) $value)), array('original', 'high', 'balanced', 'compact', 'smallest', 'smaller', 'minimum'), true);
     }
 
     public function sanitize_homepage_css_bundle_mode_param($value)
@@ -310,6 +335,32 @@ trait Ultra_Cache_Rest_Schemas_Trait
     {
         return array(
             'pageCacheEnabled'                     => array('type' => 'boolean', 'required' => false),
+            'buildCacheOnVisit'                    => array('type' => 'boolean', 'required' => false),
+            'independentCookieDeliveryEnabled'     => array('type' => 'boolean', 'required' => false),
+            'cookieDeliveryDecisions'              => array('type' => 'object', 'required' => false,
+                'additionalProperties' => array('type' => 'object', 'required' => array('delivery', 'reviewedContext'),
+                    'properties' => array('delivery' => array('type' => 'string', 'enum' => array('native', 'server')),
+                        'reviewedContext' => array('type' => 'string', 'pattern' => '^(?:[a-f0-9]{64})?$')), 'additionalProperties' => false),
+                'validate_callback' => array($this, 'validate_cookie_delivery_decisions_param')),
+            'fragmentCacheEnabled'                 => array('type' => 'boolean', 'required' => false),
+            'fragmentDeliveryDefault'              => array('type' => 'string', 'enum' => array('native', 'esi', 'ajax'), 'required' => false),
+            'fragmentLifetime'                     => array('oneOf' => array(
+                array('type' => 'string', 'enum' => array('html')),
+                array('type' => 'integer', 'minimum' => 0, 'maximum' => 2147483647)), 'required' => false),
+            'fragmentScopes'                       => array('type' => 'object', 'required' => false,
+                'additionalProperties' => array('type' => 'string', 'enum' => array('public', 'private')),
+                'validate_callback' => array($this, 'validate_fragment_policy_param')),
+            'fragmentLifetimes'                    => array('type' => 'object', 'required' => false,
+                'additionalProperties' => array('type' => 'integer', 'minimum' => 0, 'maximum' => 2147483647),
+                'validate_callback' => array($this, 'validate_fragment_policy_param')),
+            'fragmentAjaxTiming'                   => array('type' => 'object', 'required' => false,
+                'additionalProperties' => array('type' => 'object', 'required' => array('trigger', 'delayMs'),
+                    'properties' => array('trigger' => array('type' => 'string', 'enum' => array('immediate', 'load', 'viewport')),
+                        'delayMs' => array('type' => 'integer', 'minimum' => 0, 'maximum' => 2147483647)), 'additionalProperties' => false),
+                'validate_callback' => array($this, 'validate_fragment_ajax_timing_param')),
+            'fragmentDeliveryModes'                => array('type' => 'object', 'required' => false,
+                'additionalProperties' => array('type' => 'string', 'enum' => array('native', 'esi', 'ajax')),
+                'validate_callback' => array($this, 'validate_fragment_delivery_modes_param')),
             'purgeAfterCoreUpdatesEnabled'         => array('type' => 'boolean', 'required' => false),
             'purgeAfterPluginUpdatesEnabled'       => array('type' => 'boolean', 'required' => false),
             'purgeAfterThemeUpdatesEnabled'        => array('type' => 'boolean', 'required' => false),
@@ -330,24 +381,15 @@ trait Ultra_Cache_Rest_Schemas_Trait
             'redisUseTls'                          => array('type' => 'boolean', 'required' => false),
             'redisPersistent'                      => array('type' => 'boolean', 'required' => false),
             'redisConnectTimeoutMs'                => array('type' => 'integer', 'required' => false),
-            'redisReadTimeoutMs'                   => array('type' => 'integer', 'required' => false),
             'brotliEnabled'                        => array('type' => 'boolean', 'required' => false),
             'gzipEnabled'                          => array('type' => 'boolean', 'required' => false),
-            'cacheStatsEnabled'                    => array('type' => 'boolean', 'required' => false),
             'mediaOptimizationEnabled'           => array('type' => 'boolean', 'required' => false),
+            'mediaResponsiveImagesEnabled'       => array('type' => 'boolean', 'required' => false),
             'mediaGenerateOnUploadEnabled'        => array('type' => 'boolean', 'required' => false),
             'mediaGenerateOnDemandEnabled'        => array('type' => 'boolean', 'required' => false),
             'mediaUploadConversionEnabled'        => array('type' => 'boolean', 'required' => false),
             'mediaIgnoreColorProfilePreservation' => array('type' => 'boolean', 'required' => false),
             'imageUploadMaxSide'                  => array(
-                'type'              => 'integer',
-                'required'          => false,
-                'minimum'           => 1,
-                'maximum'           => 8192,
-                'sanitize_callback' => 'rest_sanitize_request_arg',
-                'validate_callback' => 'rest_validate_request_arg',
-            ),
-            'mediaStaleWorkerThreshold'             => array(
                 'type'              => 'integer',
                 'required'          => false,
                 'minimum'           => 1,
@@ -369,7 +411,6 @@ trait Ultra_Cache_Rest_Schemas_Trait
             'delayedJsMinimumReleaseSeconds'      => array('type' => 'integer', 'required' => false, 'minimum' => 0, 'maximum' => 4),
             'delayedJsAutostartAfterLoadEnabled' => array('type' => 'boolean', 'required' => false),
             'delayedJsAutostartMousemoveEnabled' => array('type' => 'boolean', 'required' => false),
-            'delayedJsAutostartScrollEnabled' => array('type' => 'boolean', 'required' => false),
             'delayedJsAutostartClickEnabled' => array('type' => 'boolean', 'required' => false),
             'delayedJsAutostartTouchPointerEnabled' => array('type' => 'boolean', 'required' => false),
             'delayedJsAutostartKeyboardEnabled' => array('type' => 'boolean', 'required' => false),
@@ -390,7 +431,7 @@ trait Ultra_Cache_Rest_Schemas_Trait
             'homepageCssBundleExcludeList'         => array('type' => 'string', 'required' => false),
             'homepageCssBundleMode'                => array('type' => 'string', 'required' => false, 'sanitize_callback' => array($this, 'sanitize_homepage_css_bundle_mode_param'), 'validate_callback' => array($this, 'validate_homepage_css_bundle_mode_param')),
             'delayIconFontsEnabled'                => array('type' => 'boolean', 'required' => false),
-            'delayIconFontsAutoDetectEnabled'      => array('type' => 'boolean', 'required' => false),
+            'delayIconFontsAutoDetectEnabled'      => array('type' => 'boolean', 'enum' => array(false), 'required' => false, 'description' => 'Retired automatic mode; use the visible icon-font list or scanner.'),
             'delayIconFontsList'                   => array('type' => 'string', 'required' => false),
             'delayIconFontsExcludeList'            => array('type' => 'string', 'required' => false),
             'cssBundleScope'                       => array('type' => 'string', 'required' => false, 'sanitize_callback' => array($this, 'sanitize_css_bundle_scope_param'), 'validate_callback' => array($this, 'validate_css_bundle_scope_param')),
@@ -399,8 +440,19 @@ trait Ultra_Cache_Rest_Schemas_Trait
             'sliderSafeModeEnabled'              => array('type' => 'boolean', 'required' => false),
             'clsDimensionsEnabled'                 => array('type' => 'boolean', 'required' => false),
             'asyncCssEnabled'                      => array('type' => 'boolean', 'required' => false),
+            'cssMinificationEnabled'               => array('type' => 'boolean', 'required' => false),
+            'cssMinificationExcludeList'           => array('type' => 'string', 'required' => false),
+            'removeUnusedStaticCssEnabled'         => array('type' => 'boolean', 'required' => false),
+            'removeUnusedStaticCssExcludeList'     => array('type' => 'string', 'required' => false),
+            'criticalCssEnabled'                   => array('type' => 'boolean', 'required' => false),
+            'criticalCssAsyncEnabled'              => array('type' => 'boolean', 'required' => false),
+            'criticalCssDebugEnabled'              => array('type' => 'boolean', 'required' => false),
+            'criticalCssViewportWidth'             => array('type' => 'integer', 'minimum' => 1, 'required' => false),
+            'criticalCssViewportHeight'            => array('type' => 'integer', 'minimum' => 1, 'required' => false),
+            'criticalCssIncludeSelectors'          => array('type' => 'string', 'required' => false),
+            'criticalCssKeepBlockingList'          => array('type' => 'string', 'required' => false),
+            'criticalCssExcludedUrls'              => array('type' => 'string', 'required' => false),
             'asyncExternalCssEnabled'              => array('type' => 'boolean', 'required' => false),
-            'asyncConsentCssEnabled'                => array('type' => 'boolean', 'required' => false),
             'asyncConsentCssAutoEnabled'            => array('type' => 'boolean', 'required' => false),
             'asyncCssExcludeList'                  => array('type' => 'string', 'required' => false),
             'asyncExternalCssExcludeList'          => array('type' => 'string', 'required' => false),
@@ -423,13 +475,15 @@ trait Ultra_Cache_Rest_Schemas_Trait
             ),
             'lazyLoadImagesEnabled'                => array('type' => 'boolean', 'required' => false),
             'lazyLoadThirdPartyIframesEnabled'     => array('type' => 'boolean', 'required' => false),
+            'lazyLoadThirdPartyIframeExcludeList' => array('type' => 'string', 'required' => false),
+            'lazyLoadThirdPartyIframePageExcludeList' => array('type' => 'string', 'required' => false),
             'lcpBoundaryDeferEnabled'              => array('type' => 'boolean', 'required' => false),
             'manualLcpHeroSelector'                => array('type' => 'string', 'required' => false),
             'mainThreadReliefEnabled'              => array('type' => 'boolean', 'required' => false),
             'criticalRequestChainReliefEnabled'     => array('type' => 'boolean', 'required' => false),
             'criticalResourcePreloadList'           => array('type' => 'string', 'required' => false),
-            'criticalRequestChainDelayList'         => array('type' => 'string', 'required' => false),
-            'assetChainCleanupEnabled'              => array('type' => 'boolean', 'required' => false),
+            'delayJsIncludeList'                    => array('type' => 'string', 'required' => false),
+            'asyncCssIncludeList'                   => array('type' => 'string', 'required' => false),
             'assetCleanupWooProductAssetsEnabled'   => array('type' => 'boolean', 'required' => false),
             'assetCleanupProductFilterAssetsEnabled'=> array('type' => 'boolean', 'required' => false),
             'assetCleanupWooBlocksCssEnabled'       => array('type' => 'boolean', 'required' => false),
@@ -448,16 +502,18 @@ trait Ultra_Cache_Rest_Schemas_Trait
             'liteSpeedCacheEnabled'                => array('type' => 'boolean', 'required' => false),
             'varnishCliEnabled'                  => array('type' => 'boolean', 'required' => false),
             'configureVarnishConnection'          => array('type' => 'boolean', 'required' => false),
+            'varnishConnectionConfigured'        => array('type' => 'boolean', 'required' => false),
             'varnishCliMode'                       => array('type' => 'string', 'required' => false, 'sanitize_callback' => array($this, 'sanitize_varnish_mode_param'), 'validate_callback' => array($this, 'validate_varnish_mode_param')),
             'varnishCliServers'                    => array('type' => 'string', 'required' => false),
             'varnishCliKey'                        => array('type' => 'string', 'required' => false, 'sanitize_callback' => array($this, 'sanitize_secret_constant_param')),
             'clearVarnishCliKey'                   => array('type' => 'boolean', 'required' => false),
             'varnishCliTimeoutSeconds'             => array('type' => 'integer', 'required' => false),
-            'varnishInvalidationsPerMinute'         => array('type' => 'integer', 'required' => false, 'minimum' => 1, 'maximum' => 600),
+            'varnishInvalidationsPerMinute'         => array('type' => 'integer', 'required' => false, 'minimum' => 0, 'sanitize_callback' => array($this, 'sanitize_native_integer_setting_param'), 'validate_callback' => array($this, 'validate_varnish_invalidation_rate_param')),
             'varnishCliMethod'                     => array('type' => 'string', 'required' => false, 'sanitize_callback' => array($this, 'sanitize_varnish_method_param'), 'validate_callback' => array($this, 'validate_varnish_method_param')),
             'varnishInvalidationStrategy'              => array('type' => 'string', 'required' => false, 'sanitize_callback' => array($this, 'sanitize_varnish_invalidation_strategy_param'), 'validate_callback' => array($this, 'validate_varnish_invalidation_strategy_param')),
             'varnishFlushScope'                    => array('type' => 'string', 'required' => false, 'sanitize_callback' => array($this, 'sanitize_varnish_flush_scope_param'), 'validate_callback' => array($this, 'validate_varnish_flush_scope_param')),
-            'preRenderOnSave'                      => array('type' => 'boolean', 'required' => false),
+            'purgeAfterSaveEnabled'                => array('type' => 'boolean', 'required' => false),
+            'warmAfterSave'                        => array('type' => 'string', 'enum' => array('off', 'saved', 'related'), 'required' => false),
             'alsoWarmTranslationPagesEnabled'      => array('type' => 'boolean', 'required' => false),
             'multilingualWarmPolicyV1'              => array('type' => 'object', 'required' => false),
             'woocommerceSafeModeEnabled'           => array('type' => 'boolean', 'required' => false),
@@ -466,20 +522,19 @@ trait Ultra_Cache_Rest_Schemas_Trait
             'flushAllIncludeOpcache'             => array('type' => 'boolean', 'required' => false),
             'flushAllIncludeApcu'                => array('type' => 'boolean', 'required' => false),
             'flushAllIncludeLiteSpeed'           => array('type' => 'boolean', 'required' => false),
-            'flushAllIncludeNginx'               => array('type' => 'boolean', 'required' => false),
             'flushAllIncludeVarnish'             => array('type' => 'boolean', 'required' => false),
             'flushAllIncludeElementor'           => array('type' => 'boolean', 'required' => false),
             // Legacy migration-only input; omitted from canonical settings output.
             'cronWarmEnabled'                      => array('type' => 'boolean', 'required' => false),
             'cronWarmStartAfterCleanup'            => array('type' => 'boolean', 'required' => false),
             'cronWarmStartAfterManualPurge'        => array('type' => 'boolean', 'required' => false),
-            'warmUncachedUrlsOnFirstVisit'          => array('type' => 'boolean', 'required' => false),
             'warmCssBundlesEnabled'                    => array('type' => 'boolean', 'required' => false),
             'cacheCleanupIntervalHours'            => array('type' => 'integer', 'required' => false),
-            'cssBundleCleanupGraceHours'       => array('type' => 'integer', 'required' => false),
-            'cssBundleCleanupDeleteLimit'      => array('type' => 'integer', 'required' => false),
-            'cronWarmPagesPerMinute'               => array('type' => 'integer', 'required' => false),
-            'scheduledWarmLimit'                   => array('type' => 'integer', 'required' => false),
+            'cssBundleCleanupGraceMode'        => array('type' => 'string', 'enum' => array('automatic', 'custom'), 'required' => false),
+            'cssBundleCleanupGraceHours'       => array('type' => 'integer', 'minimum' => 0, 'required' => false, 'sanitize_callback' => array($this, 'sanitize_native_integer_setting_param'), 'validate_callback' => array($this, 'validate_css_bundle_cleanup_integer_param')),
+            'cssBundleCleanupDeleteLimit'      => array('type' => 'integer', 'minimum' => 0, 'required' => false, 'sanitize_callback' => array($this, 'sanitize_native_integer_setting_param'), 'validate_callback' => array($this, 'validate_css_bundle_cleanup_integer_param')),
+            'cronWarmPagesPerMinute'               => array('type' => 'integer', 'minimum' => 0, 'required' => false),
+            'scheduledWarmLimit'                   => array('type' => 'integer', 'minimum' => 1, 'required' => false),
             'warmMenuLocation'                    => array('type' => 'string', 'required' => false),
             'warmMenuDepth'                       => array('type' => 'string', 'required' => false),
             'warmFullSiteSources'                 => array('type' => 'string', 'required' => false),
@@ -487,15 +542,14 @@ trait Ultra_Cache_Rest_Schemas_Trait
             'cacheFreshTtlMinutes'                 => array('type' => 'integer', 'required' => false, 'minimum' => 1, 'maximum' => 525600),
             'cacheMaxStaleMinutes'                 => array('type' => 'integer', 'required' => false, 'minimum' => 1, 'maximum' => 525600),
             'debugHeadersEnabled'                  => array('type' => 'boolean', 'required' => false),
+            'dashboardMessagesRetention'           => array('type' => 'string', 'required' => false, 'enum' => array('disabled', '1h', '12h', '24h', '7d', 'never')),
+            'unusedPhpSessionCacheEnabled'          => array('type' => 'boolean', 'required' => false),
             'openBrowserScannerInNewWindowEnabled' => array('type' => 'boolean', 'required' => false),
             'cacheExceptionPaths'                  => array('type' => 'string', 'required' => false),
             'cacheExceptionQueryArgs'              => array('type' => 'string', 'required' => false),
             'cacheQueryStringsEnabled'             => array('type' => 'boolean', 'required' => false),
             'cacheQueryStringAllowlist'            => array('type' => 'string', 'required' => false),
             'cacheQueryCombinationLevel'           => array('type' => 'string', 'required' => false, 'enum' => array('1', '2', '3', '4', 'all')),
-            'cacheSafeTrackingCookiesEnabled'      => array('type' => 'boolean', 'required' => false),
-            'safeTrackingCookieList'               => array('type' => 'string', 'required' => false),
-            'unsafeCacheCookieList'                => array('type' => 'string', 'required' => false),
             'uninstallCleanupPolicy'             => array('type' => 'string', 'required' => false, 'sanitize_callback' => array($this, 'sanitize_uninstall_cleanup_policy_param'), 'validate_callback' => array($this, 'validate_uninstall_cleanup_policy_param')),
         );
     }
@@ -506,7 +560,7 @@ trait Ultra_Cache_Rest_Schemas_Trait
             return '';
         }
 
-        return str_replace("\0", '', (string) $value);
+        return (string) $value;
     }
 
     public function sanitize_javascript_strategy_param($value)
@@ -527,6 +581,44 @@ trait Ultra_Cache_Rest_Schemas_Trait
         return class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'sanitize_uninstall_cleanup_policy')
             ? Ultra_Cache_WP::sanitize_uninstall_cleanup_policy($value)
             : 'delete_everything';
+    }
+
+    public function validate_fragment_ajax_timing_param($value)
+    {
+        $value = is_object($value) ? (array) $value : $value;
+        if (!is_array($value)) { return false; }
+        $normalized = Ultra_Cache_WP::sanitize_fragment_ajax_timing($value);
+        if (count($value) !== count($normalized)) { return false; }
+        foreach ($value as $id => $row) {
+            if ((array) $row != $normalized[$id]) { return false; }
+        }
+        return true;
+    }
+
+    public function validate_cookie_delivery_decisions_param($value)
+    {
+        $value = is_object($value) ? (array) $value : $value;
+        if (!is_array($value)) { return false; }
+        $clean = Ultra_Cache_WP::sanitize_cookie_delivery_decisions($value);
+        if (count($clean) !== count($value)) { return false; }
+        foreach ($value as $name => $row) { if ((array) $row != $clean[$name]) { return false; } }
+        return true;
+    }
+
+    public function validate_fragment_delivery_modes_param($value)
+    {
+        $value = is_object($value) ? (array) $value : $value;
+        if (!is_array($value)) { return false; }
+        $normalized = Ultra_Cache_WP::sanitize_fragment_delivery_modes($value);
+        return count($value) === count($normalized) && !array_diff_assoc($value, $normalized);
+    }
+
+    public function validate_fragment_policy_param($value, $request, $param)
+    {
+        $value = is_object($value) ? (array) $value : $value;
+        if (!is_array($value)) { return false; }
+        $normalized = Ultra_Cache_WP::sanitize_fragment_policy_map($value, $param === 'fragmentScopes' ? 'scope' : 'lifetime');
+        return count($value) === count($normalized) && !array_diff_assoc($value, $normalized);
     }
 
     public function validate_uninstall_cleanup_policy_param($value)

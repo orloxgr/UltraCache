@@ -45,7 +45,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 	 *
 	 * @param string $source_relative_path Uploads-relative source path.
 	 * @param string $output_format        avif or webp.
-	 * @return array{status:string,target_relative_path:string}|array{}
+	 * @return array{status:string,target_relative_path:string,attachment_id:int}|array{}
 	 */
 	private function get_latest_media_queue_unit_state_by_source_path($source_relative_path, $output_format) {
 		$source_relative_path = function_exists('ultracache_normalize_media_source_relative_path')
@@ -69,8 +69,9 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 		$table = $this->get_media_queue_units_table_name();
 		$row = '' !== $table ? $wpdb->get_row(
 			$wpdb->prepare(
-				"SELECT status, target_relative_path FROM %i WHERE source_relative_path = %s AND output_format = %s ORDER BY id DESC LIMIT 1",
+				"SELECT units.status, units.target_relative_path, units.source_mtime, units.source_size, units.attachment_id FROM %i units INNER JOIN %i parents ON parents.id = units.parent_queue_id WHERE units.source_relative_path = %s AND units.output_format = %s AND units.status <> 'superseded' ORDER BY units.updated_at DESC, units.id DESC LIMIT 1",
 				$table,
+				$this->get_media_queue_table_name(),
 				$source_relative_path,
 				$output_format
 			),
@@ -82,9 +83,21 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 			return array();
 		}
 
+		// Policies share one physical output. A successful row for the same source
+		// generation remains usable when another policy's attempt failed/pends.
+		if ('done' !== (string) ($row['status'] ?? '')) {
+			$done = $wpdb->get_row($wpdb->prepare(
+				"SELECT units.status, units.target_relative_path, units.attachment_id FROM %i units INNER JOIN %i parents ON parents.id = units.parent_queue_id WHERE units.source_relative_path = %s AND units.output_format = %s AND units.status = 'done' AND units.source_mtime = %d AND units.source_size = %d AND units.target_relative_path = %s ORDER BY units.updated_at DESC, units.id DESC LIMIT 1",
+				$table, $this->get_media_queue_table_name(), $source_relative_path, $output_format,
+				(int) $row['source_mtime'], (int) $row['source_size'], (string) $row['target_relative_path']
+			), ARRAY_A);
+			if (is_array($done)) { $row = $done; }
+		}
+
 		$result = array(
 			'status'               => sanitize_key((string) ($row['status'] ?? '')),
 			'target_relative_path' => ltrim(str_replace('\\', '/', (string) ($row['target_relative_path'] ?? '')), '/'),
+			'attachment_id'        => absint($row['attachment_id'] ?? 0),
 		);
 		$this->media_queue_terminal_unit_request_memo[$memo_key] = $result;
 		return $result;
@@ -295,7 +308,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 		}
 
 		$this->reset_media_queue_units_schema_request_memo();
-		$charset_collate = $wpdb->get_charset_collate();
+		$charset_collate = ultracache_sql_charset_collate();
 		$sql = "CREATE TABLE {$table} (
 			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
 			parent_queue_id bigint(20) unsigned NOT NULL DEFAULT 0,
@@ -380,7 +393,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 	 * @param int $attachment_id Attachment ID.
 	 * @return array<int,array<string,mixed>>
 	 */
-	private function get_attachment_media_queue_unit_sources($attachment_id) {
+	private function get_attachment_media_queue_unit_sources($attachment_id, $metadata = null) {
 		$attachment_id = absint($attachment_id);
 		if ($attachment_id <= 0) {
 			return array();
@@ -441,7 +454,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 		};
 
 		$append('main', '', $main_file);
-		$metadata = wp_get_attachment_metadata($attachment_id);
+		$metadata = is_array($metadata) ? $metadata : wp_get_attachment_metadata($attachment_id);
 		if (!empty($metadata['sizes']) && is_array($metadata['sizes'])) {
 			$base_dir = dirname($main_file);
 			foreach ($metadata['sizes'] as $raw_size_name => $size_data) {
@@ -467,7 +480,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 	 * @param string $format        Parent output policy.
 	 * @return array<int,array<string,mixed>>
 	 */
-	private function build_attachment_media_queue_unit_inventory($attachment_id, $format) {
+	private function build_attachment_media_queue_unit_inventory($attachment_id, $format, $metadata = null) {
 		$attachment_id = absint($attachment_id);
 		$formats = $this->get_media_queue_unit_output_formats($format);
 		if ($attachment_id <= 0 || empty($formats)) {
@@ -475,7 +488,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 		}
 
 		$inventory = array();
-		foreach ($this->get_attachment_media_queue_unit_sources($attachment_id) as $source) {
+		foreach ($this->get_attachment_media_queue_unit_sources($attachment_id, $metadata) as $source) {
 			foreach ($formats as $output_format) {
 				$target_relative_path = function_exists('ultracache_build_optimized_media_relative_path')
 					? ultracache_build_optimized_media_relative_path((string) $source['source_relative_path'], $output_format)
@@ -522,7 +535,22 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 	 * @param int $parent_queue_id Parent media queue row ID.
 	 * @return array<string,mixed>
 	 */
-	public function sync_media_queue_units_for_parent($parent_queue_id) {
+	public function sync_media_queue_units_for_parent($parent_queue_id, $metadata = null) {
+		$result = $this->perform_media_queue_unit_inventory_sync($parent_queue_id, $metadata);
+		if (empty($result['success']) && absint($parent_queue_id) > 0) {
+			// Partial inventories must be revisited, including failures outside maintenance.
+			$state = get_option(self::MEDIA_QUEUE_UNITS_MIGRATION_STATE_OPTION, array());
+			$state = is_array($state) ? $state : array();
+			$state['cursor'] = min(max(0, (int) ($state['cursor'] ?? 0)), absint($parent_queue_id) - 1);
+			$state['complete'] = false;
+			$state['completedAt'] = 0;
+			update_option(self::MEDIA_QUEUE_UNITS_MIGRATION_STATE_OPTION, $state, false);
+		}
+		$this->media_queue_terminal_unit_request_memo = array();
+		return $result;
+	}
+
+	private function perform_media_queue_unit_inventory_sync($parent_queue_id, $metadata) {
 		$parent_queue_id = absint($parent_queue_id);
 		$result = array(
 			'success'       => false,
@@ -571,7 +599,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 			return $result;
 		}
 
-		$inventory = $this->build_attachment_media_queue_unit_inventory($attachment_id, $format);
+		$inventory = $this->build_attachment_media_queue_unit_inventory($attachment_id, $format, $metadata);
 		$result['unitTotal'] = count($inventory);
 		if (empty($inventory)) {
 			$result['error'] = 'media_queue_unit_inventory_unavailable';
@@ -664,6 +692,11 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 				continue;
 			}
 
+			if ('processing' === (string) ($existing['status'] ?? '')) {
+				$result['error'] = 'media_queue_unit_processing';
+				return $result;
+			}
+
 			$update = array(
 				'attachment_id'        => $attachment_id,
 				'item_scope'           => (string) $unit['item_scope'],
@@ -700,11 +733,11 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 			$updated = $wpdb->update(
 				$units_table,
 				$update,
-				array('id' => (int) $existing['id']),
+				array('id' => (int) $existing['id'], 'status' => (string) $existing['status'], 'attempts' => (int) $existing['attempts']),
 				$formats,
-				array('%d')
+				array('%d', '%s', '%d')
 			);
-			if (false === $updated) {
+			if (1 !== (int) $updated) {
 				$result['error'] = 'media_queue_unit_update_failed';
 				return $result;
 			}
@@ -717,6 +750,11 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 				continue;
 			}
 
+			if ('processing' === (string) ($existing_row['status'] ?? '')) {
+				$result['error'] = 'media_queue_unit_processing';
+				return $result;
+			}
+
 			$updated = $wpdb->update(
 				$units_table,
 				array(
@@ -725,11 +763,11 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 					'started_at'   => null,
 					'completed_at' => $now,
 				),
-				array('id' => (int) ($existing_row['id'] ?? 0)),
+				array('id' => (int) ($existing_row['id'] ?? 0), 'status' => (string) $existing_row['status'], 'attempts' => (int) $existing_row['attempts']),
 				array('%s', '%s', '%s', '%s'),
-				array('%d')
+				array('%d', '%s', '%d')
 			);
-			if (false === $updated) {
+			if (1 !== (int) $updated) {
 				$result['error'] = 'media_queue_unit_supersede_failed';
 				return $result;
 			}
@@ -745,15 +783,16 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 	 * Return one attachment parent queue row.
 	 *
 	 * @param int $parent_queue_id Parent queue row ID.
-	 * @return array<string,mixed>
+	 * @return array<string,mixed>|WP_Error
 	 */
 	private function get_media_queue_unit_parent_row($parent_queue_id) {
 		$parent_queue_id = absint($parent_queue_id);
-		if ($parent_queue_id <= 0 || !$this->media_queue_table_exists()) {
+		if ($parent_queue_id <= 0) {
 			return array();
 		}
 
 		global $wpdb;
+		if (!$this->media_queue_table_exists()) { return '' !== $wpdb->last_error ? $this->media_queue_parent_read_error('parent_id_schema', $parent_queue_id) : array(); }
 		$table = $this->get_media_queue_table_name();
 		$row = $wpdb->get_row(
 			$wpdb->prepare(
@@ -764,6 +803,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 			ARRAY_A
 		);
 
+		if ('' !== $wpdb->last_error) { return $this->media_queue_parent_read_error('parent_id_lookup', $parent_queue_id); }
 		return is_array($row) ? $row : array();
 	}
 
@@ -772,16 +812,17 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 	 *
 	 * @param int    $attachment_id Attachment ID.
 	 * @param string $format        Parent output policy.
-	 * @return array<string,mixed>
+	 * @return array<string,mixed>|WP_Error
 	 */
 	private function get_media_queue_unit_parent_row_for_attachment($attachment_id, $format) {
 		$attachment_id = absint($attachment_id);
 		$format = $this->normalize_media_queue_format($format);
-		if ($attachment_id <= 0 || !$this->media_queue_table_exists()) {
+		if ($attachment_id <= 0) {
 			return array();
 		}
 
 		global $wpdb;
+		if (!$this->media_queue_table_exists()) { return '' !== $wpdb->last_error ? $this->media_queue_parent_read_error('parent_attachment_schema', 0, $attachment_id, $format) : array(); }
 		$table = $this->get_media_queue_table_name();
 		$row = $wpdb->get_row(
 			$wpdb->prepare(
@@ -793,6 +834,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 			ARRAY_A
 		);
 
+		if ('' !== $wpdb->last_error) { return $this->media_queue_parent_read_error('parent_attachment_lookup', 0, $attachment_id, $format); }
 		return is_array($row) ? $row : array();
 	}
 
@@ -1076,6 +1118,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 	private function get_media_queue_unit_status_summary($format) {
 		$summary = array(
 			'unitStatusAvailable'       => false,
+			'unitStatusError'           => '',
 			'unitParentTotal'           => 0,
 			'unitRequiredParentTotal'   => 0,
 			'unitMaterializedParents'   => 0,
@@ -1116,6 +1159,11 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 			),
 			ARRAY_A
 		);
+		if ('' !== $wpdb->last_error) {
+			$summary['unitStatusError'] = $wpdb->last_error;
+			Ultra_Cache_Error_History::record('media_queue', 'status_read_failed', $summary['unitStatusError'], array('stage' => 'unit_totals'));
+			return $summary;
+		}
 		$parent_counts = $wpdb->get_row(
 			$wpdb->prepare(
 				"SELECT COUNT(*) AS parent_total, SUM(CASE WHEN NOT (status = 'skipped' AND last_error = %s) THEN 1 ELSE 0 END) AS required_parent_total FROM %i WHERE source_kind = 'attachment' AND format = %s",
@@ -1125,6 +1173,11 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 			),
 			ARRAY_A
 		);
+		if ('' !== $wpdb->last_error) {
+			$summary['unitStatusError'] = $wpdb->last_error;
+			Ultra_Cache_Error_History::record('media_queue', 'status_read_failed', $summary['unitStatusError'], array('stage' => 'unit_parent_totals'));
+			return $summary;
+		}
 		$parent_counts = is_array($parent_counts) ? $parent_counts : array();
 		$parent_total = max(0, (int) ($parent_counts['parent_total'] ?? 0));
 		$required_parent_total = max(0, (int) ($parent_counts['required_parent_total'] ?? 0));
@@ -1141,6 +1194,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 
 		return array(
 			'unitStatusAvailable'       => true,
+			'unitStatusError'           => '',
 			'unitParentTotal'           => $parent_total,
 			'unitRequiredParentTotal'   => $required_parent_total,
 			'unitMaterializedParents'   => $materialized,
@@ -1186,10 +1240,13 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 		}
 
 		$status = '';
-		if ($counts['failed'] > 0) {
-			$status = 'failed';
-		} elseif (($counts['pending'] + $counts['processing']) > 0) {
+		// The parent remains schedulable while any physical unit has work.
+		// Failed siblings retain their own error and Retry state; they cannot
+		// prevent the remaining sizes/formats from reaching their actual result.
+		if (($counts['pending'] + $counts['processing']) > 0) {
 			$status = 'pending';
+		} elseif ($counts['failed'] > 0) {
+			$status = 'failed';
 		} elseif ($counts['done'] > 0) {
 			$status = 'done';
 		} elseif ($counts['skipped'] > 0) {
@@ -1226,11 +1283,6 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 		}
 		if ('processing' === $current_status) {
 			$result['success'] = true;
-			return $result;
-		}
-		if ('failed' === $current_status && 'pending' === $next_status) {
-			$result['success'] = true;
-			$result['parentStatus'] = 'failed';
 			return $result;
 		}
 		if ($current_status === $next_status) {
@@ -1285,7 +1337,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 	 * @param int $parent_queue_id Parent media queue row ID.
 	 * @return array<string,mixed>
 	 */
-	public function reconcile_media_queue_units_for_parent($parent_queue_id) {
+	public function reconcile_media_queue_units_for_parent($parent_queue_id, $metadata = null) {
 		$parent_queue_id = absint($parent_queue_id);
 		$result = array(
 			'success'       => false,
@@ -1304,7 +1356,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 			return $result;
 		}
 
-		$sync = $this->sync_media_queue_units_for_parent($parent_queue_id);
+		$sync = $this->sync_media_queue_units_for_parent($parent_queue_id, $metadata);
 		if (empty($sync['success'])) {
 			$result['error'] = (string) ($sync['error'] ?? 'media_queue_unit_sync_failed');
 			return $result;
@@ -1316,6 +1368,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 		}
 
 		$parent = $this->get_media_queue_unit_parent_row($parent_queue_id);
+		if (is_wp_error($parent)) { return array_merge($result, array('error' => $parent->get_error_code(), 'message' => $parent->get_error_message(), 'storageError' => $parent)); }
 		if (empty($parent)) {
 			$result['error'] = 'media_queue_parent_missing';
 			return $result;
@@ -1323,9 +1376,14 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 		$result['attachmentId'] = absint($parent['attachment_id'] ?? 0);
 
 		$units = $this->get_media_queue_units_for_parent($parent_queue_id);
+		if (is_wp_error($units)) { return array_merge($result, array('error' => $units->get_error_code(), 'message' => $units->get_error_message(), 'storageError' => $units)); }
 		$active_units = array();
 		foreach ($units as $unit) {
 			if ('superseded' === (string) ($unit['status'] ?? '')) {
+				continue;
+			}
+			if ('pending' === (string) ($unit['status'] ?? '') && null !== $this->parse_media_queue_force_regenerate_marker($parent['last_error'] ?? '')) {
+				$active_units[] = $unit;
 				continue;
 			}
 			$inspection = $this->inspect_media_queue_unit_filesystem_state($unit);
@@ -1372,7 +1430,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 	 * @param bool   $create_parent Create a pending parent when absent.
 	 * @return array<string,mixed>
 	 */
-	public function reconcile_media_queue_units_for_attachment($attachment_id, $format = 'best', $create_parent = false) {
+	public function reconcile_media_queue_units_for_attachment($attachment_id, $format = 'best', $create_parent = false, $metadata = null) {
 		$attachment_id = absint($attachment_id);
 		$format = $this->normalize_media_queue_format($format);
 		if ($attachment_id <= 0 || !$this->ensure_media_queue_table()) {
@@ -1399,6 +1457,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 			}
 		} else {
 			$parent = $this->get_media_queue_unit_parent_row_for_attachment($attachment_id, $format);
+			if (is_wp_error($parent)) { return array('success' => false, 'error' => $parent->get_error_code(), 'message' => $parent->get_error_message(), 'storageError' => $parent); }
 			if (!empty($parent)) {
 				$parents[] = $parent;
 			}
@@ -1409,6 +1468,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 				return array('success' => false, 'error' => 'media_queue_parent_create_failed');
 			}
 			$parent = $this->get_media_queue_unit_parent_row_for_attachment($attachment_id, $format);
+			if (is_wp_error($parent)) { return array('success' => false, 'error' => $parent->get_error_code(), 'message' => $parent->get_error_message(), 'storageError' => $parent); }
 			if (!empty($parent)) {
 				$parents[] = $parent;
 			}
@@ -1430,7 +1490,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 		$unit_changed = 0;
 		$parent_changed = 0;
 		foreach ($parents as $parent) {
-			$reconciled = $this->reconcile_media_queue_units_for_parent((int) ($parent['id'] ?? 0));
+			$reconciled = $this->reconcile_media_queue_units_for_parent((int) ($parent['id'] ?? 0), $metadata);
 			$results[] = $reconciled;
 			if (empty($reconciled['success'])) {
 				return array(
@@ -1439,6 +1499,8 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 					'format'       => $format,
 					'parents'      => $results,
 					'error'        => (string) ($reconciled['error'] ?? 'media_queue_attachment_reconciliation_failed'),
+					'message'      => (string) ($reconciled['message'] ?? ''),
+					'storageError' => $reconciled['storageError'] ?? null,
 				);
 			}
 			$status = (string) ($reconciled['parentStatus'] ?? '');
@@ -1487,7 +1549,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 				$format
 			)
 		);
-		return is_numeric($deleted) ? max(0, (int) $deleted) : 0;
+		return false === $deleted ? false : max(0, (int) $deleted);
 	}
 
 	/**
@@ -1532,6 +1594,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 					$chunk[19]
 				)
 			);
+			if (false === $deleted) { return false; }
 			if (is_numeric($deleted)) {
 				$total += max(0, (int) $deleted);
 			}
@@ -1561,6 +1624,10 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 				$limit
 			)
 		);
+		if ('' !== $wpdb->last_error) {
+			Ultra_Cache_Error_History::record('media_queue', 'unit_cleanup_failed', $wpdb->last_error, array('stage' => 'orphan_select'));
+			return 0;
+		}
 		$ids = array_values(array_filter(array_unique(array_map('absint', (array) $ids))));
 		if (empty($ids)) {
 			return 0;
@@ -1594,9 +1661,11 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 					$chunk[19]
 				)
 			);
-			if (is_numeric($deleted)) {
-				$total += max(0, (int) $deleted);
+			if (false === $deleted) {
+				Ultra_Cache_Error_History::record('media_queue', 'unit_cleanup_failed', $wpdb->last_error, array('stage' => 'orphan_delete'));
+				break;
 			}
+			$total += max(0, (int) $deleted);
 		}
 		return $total;
 	}
@@ -1629,12 +1698,25 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 		}
 
 		$state = get_option(self::MEDIA_QUEUE_UNITS_MIGRATION_STATE_OPTION, array());
+		// One bounded rescan on adoption repairs earlier partially published inventories.
+		if (!is_array($state) || 2 !== (int) ($state['inventoryVersion'] ?? 0)) {
+			$state = array('cursor' => 0, 'complete' => false);
+		}
 		$cursor = max(0, (int) (is_array($state) ? ($state['cursor'] ?? 0) : 0));
 		$deadline = microtime(true) + $time_budget;
 		global $wpdb;
 		$parent_table = $this->get_media_queue_table_name();
 		$units_table = $this->get_media_queue_units_table_name();
 		$no_inventory_message = 'No supported physical image files were found.';
+		// A failed maintenance read is not an empty queue. Keep saved progress for
+		// retry; callers can still select and convert independently available work.
+		$read_failure = static function ($stage) use (&$result, &$cursor, $wpdb) {
+			$result['cursor'] = $cursor;
+			$result['error'] = 'media_queue_units_read_failed';
+			$result['lastError'] = $wpdb->last_error;
+			Ultra_Cache_Error_History::record('media_queue', $result['error'], $result['lastError'], array('stage' => $stage));
+			return $result;
+		};
 		if (!empty($state['complete'])) {
 			$inconsistent_parent_id = (int) $wpdb->get_var(
 				$wpdb->prepare(
@@ -1643,6 +1725,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 					$units_table
 				)
 			);
+			if ('' !== $wpdb->last_error) { return $read_failure('inconsistent_parent'); }
 			if ($inconsistent_parent_id > 0) {
 				$cursor = max(0, $inconsistent_parent_id - 1);
 			}
@@ -1655,6 +1738,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 					$no_inventory_message
 				)
 			);
+			if ('' !== $wpdb->last_error) { return $read_failure('missing_parent'); }
 			if ($inconsistent_parent_id <= 0 && $missing_parent_id > 0) {
 				$cursor = max(0, $missing_parent_id - 1);
 			}
@@ -1669,6 +1753,7 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 			),
 			ARRAY_A
 		);
+		if ('' !== $wpdb->last_error) { return $read_failure('select_parents'); }
 
 		foreach ((array) $rows as $row) {
 			if ($result['processed'] > 0 && microtime(true) >= $deadline) {
@@ -1679,12 +1764,13 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 				continue;
 			}
 			$reconciled = $this->reconcile_media_queue_units_for_parent($parent_id);
-			$cursor = max($cursor, $parent_id);
 			$result['processed']++;
 			if (empty($reconciled['success'])) {
 				$result['failed']++;
 				$result['lastError'] = (string) ($reconciled['error'] ?? 'media_queue_unit_reconciliation_failed');
+				break;
 			}
+			$cursor = max($cursor, $parent_id);
 			if (!empty($reconciled['parentChanged'])) {
 				$result['changedParents']++;
 			}
@@ -1699,21 +1785,29 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 				$cursor
 			)
 		);
+		if ('' !== $wpdb->last_error) { return $read_failure('remaining_parents'); }
 		$result['orphansRemoved'] = $this->cleanup_orphaned_media_queue_units(250);
 		$result['cursor'] = $cursor;
-		$result['complete'] = !$has_more;
+		$result['complete'] = !$has_more && 0 === $result['failed'];
 		$result['success'] = 0 === $result['failed'];
 		$result['error'] = $result['success'] ? '' : 'media_queue_unit_reconciliation_incomplete';
-		update_option(
+		$saved = $this->store_media_queue_rebuild_option(
 			self::MEDIA_QUEUE_UNITS_MIGRATION_STATE_OPTION,
 			array(
 				'cursor'      => $cursor,
-				'complete'    => !$has_more,
+				'complete'    => $result['complete'],
+				'inventoryVersion' => 2,
 				'updatedAt'   => time(),
-				'completedAt' => !$has_more ? time() : 0,
-			),
-			false
+				'completedAt' => $result['complete'] ? time() : 0,
+			)
 		);
+		if (!$saved) {
+			$result['success'] = false;
+			$result['complete'] = false;
+			$result['error'] = 'media_queue_units_progress_write_failed';
+			$result['lastError'] = $this->media_queue_rebuild_error;
+			Ultra_Cache_Error_History::record('media_queue', $result['error'], $result['lastError'], array('stage' => 'unit_maintenance'));
+		}
 		return $result;
 	}
 
@@ -1900,17 +1994,18 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 	 * Return persisted physical units for one parent queue row.
 	 *
 	 * @param int $parent_queue_id Parent media queue row ID.
-	 * @return array<int,array<string,mixed>>
+	 * @return array<int,array<string,mixed>>|WP_Error
 	 */
 	public function get_media_queue_units_for_parent($parent_queue_id) {
 		$parent_queue_id = absint($parent_queue_id);
-		if ($parent_queue_id <= 0 || !$this->ensure_media_queue_units_table()) {
+		if ($parent_queue_id <= 0) {
 			return array();
 		}
 
 		global $wpdb;
+		if (!$this->ensure_media_queue_units_table()) { return $this->media_queue_parent_read_error('physical_units_schema', $parent_queue_id); }
 		$table = $this->get_media_queue_units_table_name();
-		return (array) $wpdb->get_results(
+		$rows = $wpdb->get_results(
 			$wpdb->prepare(
 				'SELECT * FROM %i WHERE parent_queue_id = %d ORDER BY item_scope ASC, size_name ASC, output_format ASC, id ASC',
 				$table,
@@ -1918,6 +2013,8 @@ trait Ultra_Cache_Media_Queue_Units_Trait
 			),
 			ARRAY_A
 		);
+		if ('' !== $wpdb->last_error) { return $this->media_queue_parent_read_error('physical_units_lookup', $parent_queue_id); }
+		return (array) $rows;
 	}
 
 	// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching

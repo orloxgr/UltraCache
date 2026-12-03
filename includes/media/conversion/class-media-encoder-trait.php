@@ -94,11 +94,11 @@ trait Ultra_Cache_Media_Encoder_Trait
 
 		private function sanitize_media_quality_profile($profile) {
 			$profile = strtolower(trim((string) $profile));
-			return in_array($profile, array('original', 'high', 'balanced', 'compact', 'smallest'), true) ? $profile : 'balanced';
+			return in_array($profile, array('original', 'high', 'balanced', 'compact', 'smallest', 'smaller', 'minimum'), true) ? $profile : 'compact';
 		}
 
 		private function get_media_quality_profile() {
-			$profile = 'balanced';
+			$profile = 'compact';
 
 			if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_settings')) {
 				$settings = Ultra_Cache_WP::get_settings();
@@ -122,6 +122,8 @@ trait Ultra_Cache_Media_Encoder_Trait
 				'balanced' => array('webp' => 82, 'avif' => 60),
 				'compact'  => array('webp' => 72, 'avif' => 50),
 				'smallest' => array('webp' => 60, 'avif' => 40),
+				'smaller'  => array('webp' => 50, 'avif' => 30),
+				'minimum'  => array('webp' => 40, 'avif' => 20),
 			);
 		}
 
@@ -130,7 +132,7 @@ trait Ultra_Cache_Media_Encoder_Trait
 			$profiles = $this->get_media_quality_profiles();
 
 			if (!isset($profiles[$profile])) {
-				$profile = 'balanced';
+				$profile = 'compact';
 			}
 
 			return array(
@@ -179,10 +181,10 @@ trait Ultra_Cache_Media_Encoder_Trait
 			}
 
 			$color_profile_requires_imagick = $this->media_source_requires_color_managed_encoder($source_file);
-			$imagick_avif_supported = $this->supports_imagick_avif();
+			$imagick_avif_supported = $this->supports_imagick_avif($source_file);
 
 			if (!$imagick_avif_supported && !$this->supports_gd_avif()) {
-				$this->record_media_conversion_failure('encoder', 'encoder_unavailable', __('No verified AVIF encoder is available.', 'ultracache'), 'preflight');
+				$this->record_media_conversion_failure('encoder', 'encoder_unavailable', __('No AVIF encoder is available.', 'ultracache'), 'preflight');
 				return false;
 			}
 
@@ -204,8 +206,8 @@ trait Ultra_Cache_Media_Encoder_Trait
 			$success = false;
 			$this->reset_media_diagnostic_state();
 
-			// AVIF always prefers Imagick. GD is used only when its real alpha
-			// encode/decode probe confirms that transparency survives intact.
+			// Prefer Imagick, then attempt the real file with GD when available.
+			// Diagnostic image results do not authorize or veto this source.
 			$quality = $this->get_media_encoder_quality('avif');
 			if ($imagick_avif_supported) {
 				$success = $this->convert_with_imagick($source_file, $dest_file, 'avif', $quality);
@@ -227,10 +229,8 @@ trait Ultra_Cache_Media_Encoder_Trait
 
 			if (!$this->optimized_storage_path_exists($dest_file, true) || !$this->is_valid_generated_media_file($dest_file, 'avif', 'media_converter_dest_verify')) {
 				$this->record_media_conversion_failure('validation', 'invalid_generated_file', __('The generated AVIF file failed the final file validation.', 'ultracache'), 'validation');
-				if ($this->optimized_storage_path_exists($dest_file, true)) {
-					ultracache_safe_unlink($dest_file);
-					$this->optimized_storage_forget_path($dest_file);
-				}
+                // A later reader failure cannot prove ownership of the current destination.
+                $this->optimized_storage_forget_path($dest_file);
 				$this->record_media_file_transition($dest_file, 'avif', $storage_before);
 				return false;
 			}
@@ -270,20 +270,8 @@ trait Ultra_Cache_Media_Encoder_Trait
 
 			$source_is_avif = $this->source_file_matches_target_format($source_file, 'avif');
 			$color_profile_requires_imagick = $this->media_source_requires_color_managed_encoder($source_file);
-			$imagick_webp_supported = $source_is_avif ? $this->supports_imagick_avif_to_webp() : $this->supports_imagick_webp();
+			$imagick_webp_supported = $source_is_avif ? $this->supports_imagick_avif_to_webp($source_file) : $this->supports_imagick_webp();
 			$gd_webp_supported = $source_is_avif ? $this->supports_gd_avif_to_webp() : $this->supports_gd_webp();
-
-			if (!$imagick_webp_supported && !$gd_webp_supported) {
-				$this->record_media_conversion_failure(
-					'encoder',
-					'encoder_unavailable',
-					$source_is_avif
-						? __('No verified AVIF decoder and WebP encoder combination is available.', 'ultracache')
-						: __('No WebP encoder is available.', 'ultracache'),
-					'preflight'
-				);
-				return false;
-			}
 
 			$dest_file = $this->get_webp_path_from_source($source_file);
 
@@ -327,10 +315,8 @@ trait Ultra_Cache_Media_Encoder_Trait
 
 			if (!$this->optimized_storage_path_exists($dest_file, true) || !$this->is_valid_generated_media_file($dest_file, 'webp', 'media_converter_dest_verify')) {
 				$this->record_media_conversion_failure('validation', 'invalid_generated_file', __('The generated WebP file failed the final file validation.', 'ultracache'), 'validation');
-				if ($this->optimized_storage_path_exists($dest_file, true)) {
-					ultracache_safe_unlink($dest_file);
-					$this->optimized_storage_forget_path($dest_file);
-				}
+                // A later reader failure cannot prove ownership of the current destination.
+                $this->optimized_storage_forget_path($dest_file);
 				$this->record_media_file_transition($dest_file, 'webp', $storage_before);
 				return false;
 			}
@@ -340,9 +326,14 @@ trait Ultra_Cache_Media_Encoder_Trait
 			return $dest_file;
 		}
 
-		private function generate_local_asset_variant(array $source, $format) {
+		private function generate_local_asset_variant(array $source, $format, $destination = '', $quality_override = null) {
 			$format = strtolower(trim((string) $format));
 			$source_file = isset($source['local_path']) ? wp_normalize_path((string) $source['local_path']) : '';
+			if ('' === $destination && 'uploads' === (string) ($source['source_scope'] ?? '') && in_array($format, array('avif', 'webp'), true)) {
+				// Unregistered uploads use the same destination and encoder pipeline
+				// as registered uploads, so ordinary public URL lookup finds them.
+				return 'avif' === $format ? $this->to_avif($source_file) : $this->to_webp($source_file);
+			}
 			$this->reset_last_media_conversion_failure($source_file, $format);
 			if (!in_array($format, array('avif', 'webp'), true) || '' === $source_file || !$this->optimized_storage_readable_source_exists($source_file)) {
 				$this->record_media_conversion_failure('source', 'source_unreadable', __('The local asset source image is missing or unreadable.', 'ultracache'), 'preflight');
@@ -360,29 +351,35 @@ trait Ultra_Cache_Media_Encoder_Trait
 			if (!$this->ensure_media_source_geometry_admitted($source_file)) {
 				return false;
 			}
-			$relative_path = function_exists('ultracache_build_local_asset_optimized_media_relative_path')
-				? ultracache_build_local_asset_optimized_media_relative_path($source, $format)
-				: false;
-			$base_dir = function_exists('ultracache_local_asset_optimized_images_storage_dir')
-				? ultracache_local_asset_optimized_images_storage_dir($format)
-				: '';
-			if (!is_string($relative_path) || '' === $relative_path || '' === $base_dir) {
-				$this->record_media_conversion_failure('storage', 'destination_unavailable', __('The local asset optimized destination path could not be resolved.', 'ultracache'), 'storage');
+			if ('' === $destination) {
+				$relative_path = function_exists('ultracache_build_local_asset_optimized_media_relative_path')
+					? ultracache_build_local_asset_optimized_media_relative_path($source, $format)
+					: false;
+				$base_dir = function_exists('ultracache_local_asset_optimized_images_storage_dir')
+					? ultracache_local_asset_optimized_images_storage_dir($format)
+					: '';
+				if (!is_string($relative_path) || '' === $relative_path || '' === $base_dir) {
+					$this->record_media_conversion_failure('storage', 'destination_unavailable', __('The local asset optimized destination path could not be resolved.', 'ultracache'), 'storage');
+					return false;
+				}
+				$dest_file = trailingslashit($base_dir) . $relative_path;
+			} else { $dest_file = $destination; }
+			if (!ultracache_is_allowed_writable_path($dest_file, 'collector_image_output')) {
+				$this->record_media_conversion_failure('storage', 'destination_unavailable', __('The image output is outside managed storage.', 'ultracache'), 'storage');
 				return false;
 			}
-			$dest_file = trailingslashit($base_dir) . $relative_path;
 			if (!$this->optimized_storage_ensure_directory(dirname($dest_file))) {
 				$this->record_media_conversion_failure('storage', 'destination_unwritable', __('The local asset optimized media directory could not be created or is not writable.', 'ultracache'), 'storage');
 				return false;
 			}
 			$storage_before = $this->get_media_file_state($dest_file);
-			$quality = $this->get_media_encoder_quality($format);
+			$quality = null === $quality_override ? $this->get_media_encoder_quality($format) : $quality_override;
 			$success = false;
 			$color_profile_requires_imagick = $this->media_source_requires_color_managed_encoder($source_file);
 			if ('avif' === $format) {
-				$imagick_supported = $this->supports_imagick_avif();
+				$imagick_supported = $this->supports_imagick_avif($source_file);
 				if (!$imagick_supported && !$this->supports_gd_avif()) {
-					$this->record_media_conversion_failure('encoder', 'encoder_unavailable', __('No verified AVIF encoder is available.', 'ultracache'), 'preflight');
+					$this->record_media_conversion_failure('encoder', 'encoder_unavailable', __('No AVIF encoder is available.', 'ultracache'), 'preflight');
 					return false;
 				}
 				$this->reset_media_diagnostic_state();
@@ -394,7 +391,7 @@ trait Ultra_Cache_Media_Encoder_Trait
 				}
 			} else {
 				$source_is_avif = $this->source_file_matches_target_format($source_file, 'avif');
-				$imagick_supported = $source_is_avif ? $this->supports_imagick_avif_to_webp() : $this->supports_imagick_webp();
+				$imagick_supported = $source_is_avif ? $this->supports_imagick_avif_to_webp($source_file) : $this->supports_imagick_webp();
 				$gd_supported = $source_is_avif ? $this->supports_gd_avif_to_webp() : $this->supports_gd_webp();
 				if (!$imagick_supported && !$gd_supported) {
 					$this->record_media_conversion_failure('encoder', 'encoder_unavailable', __('No verified WebP conversion engine is available.', 'ultracache'), 'preflight');
@@ -420,10 +417,8 @@ trait Ultra_Cache_Media_Encoder_Trait
 			}
 			if (!$this->optimized_storage_path_exists($dest_file, true) || !$this->is_valid_generated_media_file($dest_file, $format, 'media_local_asset_dest_verify')) {
 				$this->record_media_conversion_failure('validation', 'invalid_generated_file', __('The generated local asset variant failed final validation.', 'ultracache'), 'validation');
-				if ($this->optimized_storage_path_exists($dest_file, true)) {
-					ultracache_safe_unlink($dest_file);
-					$this->optimized_storage_forget_path($dest_file);
-				}
+                // A later reader failure cannot prove ownership of the current destination.
+                $this->optimized_storage_forget_path($dest_file);
 				$this->record_media_file_transition($dest_file, $format, $storage_before);
 				return false;
 			}
@@ -462,9 +457,23 @@ trait Ultra_Cache_Media_Encoder_Trait
 				return array();
 			}
 
-			$files = array($file);
 			$meta  = wp_get_attachment_metadata($attachment_id);
+			$files = array($file);
+			foreach (array_slice($this->get_attachment_metadata_source_paths($file, $meta), 1) as $size_file) {
+				if ($this->optimized_storage_readable_source_exists($size_file)) { $files[] = $size_file; }
+			}
+			return array_values(array_unique($files));
+		}
 
+		/** Metadata candidates only; ownership lookup must not stat unrelated files. */
+		private function get_attachment_source_file_candidates($attachment_id) {
+			$file = get_attached_file($attachment_id);
+			if (!is_string($file) || '' === $file) { return array(); }
+			return $this->get_attachment_metadata_source_paths($file, wp_get_attachment_metadata($attachment_id));
+		}
+
+		private function get_attachment_metadata_source_paths($file, $meta) {
+			$files = array($file);
 			if (!empty($meta['sizes']) && is_array($meta['sizes'])) {
 				$base_dir = dirname($file);
 				foreach ($meta['sizes'] as $size) {
@@ -473,9 +482,7 @@ trait Ultra_Cache_Media_Encoder_Trait
 					}
 
 					$size_file = trailingslashit($base_dir) . ltrim((string) $size['file'], '/');
-					if ($this->optimized_storage_readable_source_exists($size_file)) {
-						$files[] = $size_file;
-					}
+					$files[] = $size_file;
 				}
 			}
 
@@ -569,7 +576,7 @@ trait Ultra_Cache_Media_Encoder_Trait
 		}
 
 		/**
-		 * Check whether the current server can process a conversion unit.
+		 * Check source/format admission; actual encoding reports backend failures.
 		 *
 		 * @param array<string,string> $unit Conversion unit.
 		 * @return bool
@@ -587,18 +594,18 @@ trait Ultra_Cache_Media_Encoder_Trait
 			}
 
 			if ('avif' === $format) {
-				return $this->supports_avif() && $this->is_source_file_supported_for_format($source_file, 'avif');
+				return $this->is_source_file_supported_for_format($source_file, 'avif');
 			}
 
 			if ('webp' === $format) {
-				return $this->supports_webp() && $this->is_source_file_supported_for_format($source_file, 'webp');
+				return $this->is_source_file_supported_for_format($source_file, 'webp');
 			}
 
 			foreach ($this->get_best_media_conversion_formats() as $required_format) {
-				if ('avif' === $required_format && $this->supports_avif() && $this->is_source_file_supported_for_format($source_file, 'avif')) {
+				if ('avif' === $required_format && $this->is_source_file_supported_for_format($source_file, 'avif')) {
 					return true;
 				}
-				if ('webp' === $required_format && $this->supports_webp() && $this->is_source_file_supported_for_format($source_file, 'webp')) {
+				if ('webp' === $required_format && $this->is_source_file_supported_for_format($source_file, 'webp')) {
 					return true;
 				}
 			}
@@ -955,73 +962,52 @@ trait Ultra_Cache_Media_Encoder_Trait
 			}
 		}
 
-		private function is_supported() {
-			return ($this->supports_avif() || $this->supports_webp());
-		}
-
-		private function supports_avif() {
-			return ($this->supports_imagick_avif() || $this->supports_gd_avif());
+		private function supports_avif($source_file = '') {
+			return ($this->supports_imagick_avif($source_file) || $this->supports_gd_avif());
 		}
 
 		private function supports_webp() {
 			return ($this->supports_imagick_webp() || $this->supports_gd_webp());
 		}
 
-		private function supports_imagick_avif() {
-			$report = $this->run_avif_encoder_self_test(false);
-			return !empty($report['engines']['imagick']['passed']);
-		}
-
-		private function supports_imagick_avif_color_profiles() {
-			$report = $this->run_avif_encoder_self_test(false);
-			return !empty($report['engines']['imagick']['passed']) && !empty($report['engines']['imagick']['colorProfilePassed']);
-		}
-
-		private function supports_imagick_avif_decode() {
-			$report = $this->run_avif_encoder_self_test(false);
-			return !empty($report['engines']['imagick']['avifDecodePassed']);
-		}
-
-		private function supports_imagick_avif_to_webp() {
-			$report = $this->run_avif_encoder_self_test(false);
-			return !empty($report['engines']['imagick']['avifToWebpPassed']);
-		}
-
-		private function supports_imagick_webp() {
-			if (!extension_loaded('imagick')) {
-				return false;
-			}
-
-			if (!method_exists('Imagick', 'queryFormats')) {
-				return false;
-			}
-
+		/** Backend availability is not approval by a cached diagnostic image. */
+		private function imagick_format_available($format) {
+			if (!extension_loaded('imagick') || !class_exists('Imagick')) { return false; }
+			if (!method_exists('Imagick', 'queryFormats')) { return true; }
 			try {
-				$formats = \Imagick::queryFormats('WEBP');
-				return is_array($formats) && in_array('WEBP', $formats, true);
-			} catch (Exception $e) {
-				return false;
+				$formats = \Imagick::queryFormats(strtoupper($format));
+				return !is_array($formats) || in_array(strtoupper($format), $formats, true);
+			} catch (\Throwable $error) {
+				// Unavailable metadata is not proof that this installed backend
+				// cannot write the requested real file. The actual attempt reports it.
+				return true;
 			}
 		}
 
-		private function supports_gd_avif() {
-			$report = $this->run_avif_encoder_self_test(false);
-			return !empty($report['engines']['gd']['passed']);
-		}
-
-		private function supports_gd_avif_decode() {
-			$report = $this->run_avif_encoder_self_test(false);
-			return !empty($report['engines']['gd']['avifDecodePassed']);
-		}
-
-		private function supports_gd_avif_to_webp() {
-			$report = $this->run_avif_encoder_self_test(false);
-			return !empty($report['engines']['gd']['avifToWebpPassed']);
-		}
-
-		private function supports_avif_source_to_webp() {
-			return ($this->supports_imagick_avif_to_webp() || $this->supports_gd_avif_to_webp());
-		}
+		private function supports_imagick_avif($source_file = '') {
+            // Actual source operations can use the native writer after raster
+            // decoding; the static AVIF coder is not their approval mechanism.
+            if ($source_file && extension_loaded('imagick') && class_exists('Imagick')) { return true; }
+            return $this->imagick_format_available('AVIF');
+        }
+		// Actual profile capture/restoration and output verification happen for
+		// the selected source, not through a cached diagnostic fixture's approval.
+		private function supports_imagick_avif_color_profiles($source_file = '') { return $this->supports_imagick_avif($source_file); }
+		private function supports_imagick_avif_decode() { return $this->imagick_format_available('AVIF'); }
+		private function supports_imagick_webp() { return $this->imagick_format_available('WEBP'); }
+		private function supports_imagick_avif_to_webp($source_file = '') {
+            if ($source_file) {
+                // The actual primary/temporal decoder can use libavif/FFmpeg.
+                // Imagick's static HEIC coder does not approve these operations.
+                return $this->supports_imagick_webp();
+            }
+            return $this->supports_imagick_avif_decode() && $this->supports_imagick_webp();
+        }
+		private function supports_gd_avif() { return function_exists('imageavif') && function_exists('imagecreatetruecolor'); }
+		private function supports_gd_avif_decode() { return function_exists('imagecreatefromavif'); }
+		private function supports_gd_webp() { return function_exists('imagewebp') && function_exists('imagecreatetruecolor'); }
+		private function supports_gd_avif_to_webp() { return $this->supports_gd_avif_decode() && $this->supports_gd_webp(); }
+		private function supports_avif_source_to_webp() { return $this->supports_imagick_avif_to_webp() || $this->supports_gd_avif_to_webp(); }
 
 		private function get_gd_webp_probe_fingerprint() {
 			$gd = function_exists('gd_info') ? gd_info() : array();
@@ -1031,7 +1017,7 @@ trait Ultra_Cache_Media_Encoder_Trait
 				'gdVersion' => is_array($gd) ? (string) ($gd['GD Version'] ?? '') : '',
 				'imageWebp' => function_exists('imagewebp'),
 				'imageCreateTrueColor' => function_exists('imagecreatetruecolor'),
-				'contractVersion' => 1,
+				'contractVersion' => 2,
 			);
 
 			return substr(hash('sha256', (string) wp_json_encode($payload)), 0, 24);
@@ -1064,6 +1050,9 @@ trait Ultra_Cache_Media_Encoder_Trait
 				return false;
 			}
 
+			if (!$supported && '' !== $error && function_exists('imagewebp') && function_exists('imagecreatetruecolor')) {
+				Ultra_Cache_Error_History::record('media_diagnostics', 'gd_webp_probe_failed', $error, array('stage' => 'gd_webp_probe'));
+			}
 			$result = array(
 				'supported' => (bool) $supported,
 				'error' => sanitize_text_field((string) $error),
@@ -1089,14 +1078,15 @@ trait Ultra_Cache_Media_Encoder_Trait
 			return !empty($mutation['success']);
 		}
 
-		private function supports_gd_webp() {
+		private function run_gd_webp_probe($force = false) {
 			static $gd_webp_supported = null;
+			if ($force) { $gd_webp_supported = null; }
 
 			if (null !== $gd_webp_supported) {
 				return $gd_webp_supported;
 			}
 
-			$stored = $this->read_gd_webp_probe_state();
+			$stored = $force ? array() : $this->read_gd_webp_probe_state();
 			if (is_array($stored) && array_key_exists('supported', $stored)) {
 				$gd_webp_supported = !empty($stored['supported']);
 				return $gd_webp_supported;
@@ -1116,7 +1106,7 @@ trait Ultra_Cache_Media_Encoder_Trait
 			}
 
 			$test_file = $tmp . '.webp';
-			ultracache_safe_unlink($tmp);
+			$this->delete_native_media_temp_file($tmp);
 
 			$image = imagecreatetruecolor(2, 2);
 			if (!$image) {
@@ -1150,11 +1140,12 @@ trait Ultra_Cache_Media_Encoder_Trait
 			$gd_webp_supported = (
 				$result &&
 				file_exists($test_file) &&
-				(int) ultracache_safe_filesize($test_file, 'media_converter_format_support_test') > 0
+				filesize($test_file) > 0 &&
+				'image/webp' === wp_get_image_mime($test_file)
 			);
 
 			if (file_exists($test_file)) {
-				ultracache_safe_unlink($test_file);
+				$this->delete_native_media_temp_file($test_file);
 			}
 
 			$this->persist_gd_webp_probe_state(
@@ -1171,7 +1162,7 @@ trait Ultra_Cache_Media_Encoder_Trait
 			$format = strtolower((string) $format);
 			$context = (string) $context;
 
-			if ('' === $file || !file_exists($file) || !is_file($file)) {
+			if ('' === $file || !$this->optimized_storage_path_exists($file, true)) {
 				return false;
 			}
 
@@ -1179,19 +1170,56 @@ trait Ultra_Cache_Media_Encoder_Trait
 				return false;
 			}
 
-			if ('avif' === $format) {
-				$head = (string) ultracache_safe_file_get_contents($file, $context ?: 'media_converter_avif_header_validate', true);
-				$head = substr($head, 0, 128);
-				return (false !== strpos($head, 'ftyp') && (false !== stripos($head, 'avif') || false !== stripos($head, 'avis')));
-			}
-
-			if ('webp' === $format) {
-				$head = (string) ultracache_safe_file_get_contents($file, $context ?: 'media_converter_webp_header_validate', true);
-				$head = substr($head, 0, 16);
-				return (0 === strpos($head, 'RIFF') && false !== strpos($head, 'WEBP'));
-			}
+            $size = (int) ultracache_safe_filesize($file, $context ?: 'media_output_container_size');
+            if ('webp' === $format) {
+                $read = ultracache_safe_stream_read_chunk($file, 0, 12, $context ?: 'media_converter_webp_header_validate');
+                $head = is_array($read) ? (string) ($read['data'] ?? '') : '';
+                if (12 !== strlen($head) || 'RIFF' !== substr($head, 0, 4) || 'WEBP' !== substr($head, 8, 4)
+                    || unpack('Vvalue', substr($head, 4, 4))['value'] + 8 !== $size) { return false; }
+                $container = $this->inspect_webp_animation_structure($file);
+                $geometry = $this->inspect_media_source_header($file);
+                return !empty($container['determinate']) && !empty($geometry['width']) && !empty($geometry['height']) && 'image/webp' === ($geometry['mime'] ?? '');
+            }
+            if ('avif' === $format) {
+                $ftyp = $this->inspect_avif_animation_structure($file);
+                if (empty($ftyp['determinate'])) { return false; }
+                $offset = 0; $seen = array();
+                while ($offset < $size) {
+                    $read = ultracache_safe_stream_read_chunk($file, $offset, 8, $context ?: 'media_converter_avif_box_validate');
+                    $head = is_array($read) ? (string) ($read['data'] ?? '') : '';
+                    if (8 !== strlen($head)) { return false; }
+                    $length = unpack('Nvalue', substr($head, 0, 4))['value'];
+                    $type = substr($head, 4, 4); $header_size = 8;
+                    if (1 === $length) {
+                        $read = ultracache_safe_stream_read_chunk($file, $offset + 8, 8, $context ?: 'media_converter_avif_large_box_validate');
+                        $bytes = is_array($read) ? (string) ($read['data'] ?? '') : '';
+                        if (8 !== strlen($bytes)) { return false; }
+                        $parts = unpack('Nhigh/Nlow', $bytes);
+                        if ($parts['high'] > intdiv(PHP_INT_MAX - $parts['low'], 4294967296)) { return false; }
+                        $length = $parts['high'] * 4294967296 + $parts['low']; $header_size = 16;
+                    } elseif (0 === $length) { $length = $size - $offset; }
+                    if ($length < $header_size || $length > $size - $offset) { return false; }
+                    if ($length > $header_size) { $seen[$type] = true; }
+                    $offset += $length;
+                }
+                // Validate nested box extents over the full container; no ICC is also valid.
+                return $offset === $size && isset($seen['meta'], $seen['mdat']) && null !== $this->media_avif_has_icc_profile($file);
+            }
 
 			return true;
+		}
+
+		/** Delete an encoder-owned native temporary without changing the WP provider. */
+		private function delete_native_media_temp_file($file) {
+			if (!ultracache_is_allowed_writable_path($file, 'media_native_temp_cleanup')) {
+				return ultracache_filesystem_failure('native media temporary cleanup blocked', array('path' => $file, 'reason' => 'outside-owned-storage'));
+			}
+			$native_error = '';
+			set_error_handler(static function ($severity, $message) use (&$native_error) { $native_error = (string) $message; return true; });
+			try {
+				if (!file_exists($file) || unlink($file)) { return true; }
+				return ultracache_filesystem_failure('native media temporary cleanup failed', array('path' => $file, 'native_error' => $native_error));
+			} finally { restore_error_handler(); }
 		}
 
 		private function create_temp_file($prefix) {
@@ -1220,11 +1248,25 @@ trait Ultra_Cache_Media_Encoder_Trait
 
 			$dir = trailingslashit(ULTRACACHE_CACHE_DIR) . 'tmp/media/';
 
-			if (!is_dir($dir) && !ultracache_safe_mkdir($dir, 0755, true, 'media_converter_managed_temp_dir')) {
-				return '';
+			// GD, Imagick and wp_tempnam use native PHP paths. Creating their
+			// working directory through FTP/SSH can give it a different owner
+			// and leave those native writers unable to use it.
+			if (!is_dir($dir)) {
+				if (!ultracache_is_allowed_writable_path($dir, 'media_converter_managed_temp_dir')) {
+					return '';
+				}
+				error_clear_last();
+				if (!@wp_mkdir_p($dir)) {
+					$error = error_get_last();
+					ultracache_filesystem_failure('native media working directory creation failed', array(
+						'dir' => $dir, 'context' => 'media_converter_managed_temp_dir',
+						'native_error' => (string) ($error['message'] ?? ''),
+					));
+					return '';
+				}
 			}
 
-			if (!is_dir($dir) || is_link($dir) || !ultracache_path_is_writable($dir)) {
+			if (!is_dir($dir) || is_link($dir)) {
 				return '';
 			}
 
@@ -1233,12 +1275,16 @@ trait Ultra_Cache_Media_Encoder_Trait
 
 		private function cleanup_stale_managed_media_temp_files($dir) {
 			$dir = trailingslashit((string) $dir);
-			if ('' === $dir || !is_dir($dir) || is_link($dir)) {
+			if ('' === $dir || !is_dir($dir) || is_link($dir) || !ultracache_is_allowed_writable_path($dir, 'media_native_temp_cleanup')) {
 				return;
 			}
 
-			$items = ultracache_safe_scandir($dir, 'media_converter_managed_temp_cleanup scandir');
+			$native_error = '';
+			set_error_handler(static function ($severity, $message) use (&$native_error) { $native_error = (string) $message; return true; });
+			try {
+			$items = scandir($dir);
 			if (!is_array($items)) {
+				ultracache_filesystem_failure('native media temporary listing failed', array('path' => $dir, 'native_error' => $native_error));
 				return;
 			}
 
@@ -1259,12 +1305,17 @@ trait Ultra_Cache_Media_Encoder_Trait
 					continue;
 				}
 
-				$mtime = ultracache_safe_filemtime($path, 'media_converter_managed_temp_cleanup filemtime');
+				$native_error = '';
+				$mtime = filemtime($path);
+				if (false === $mtime) {
+					ultracache_filesystem_failure('native media temporary age read failed', array('path' => $path, 'native_error' => $native_error));
+					continue;
+				}
 				if (false !== $mtime && $mtime >= $cutoff) {
 					continue;
 				}
 
-				if (ultracache_safe_unlink($path, 'media_converter_managed_temp_cleanup unlink')) {
+				if ($this->delete_native_media_temp_file($path)) {
 					$removed++;
 				}
 
@@ -1272,6 +1323,7 @@ trait Ultra_Cache_Media_Encoder_Trait
 					break;
 				}
 			}
+			} finally { restore_error_handler(); }
 		}
 
 		private function get_source_image_mime($source_file) {
@@ -1280,7 +1332,12 @@ trait Ultra_Cache_Media_Encoder_Trait
 				return '';
 			}
 
-			return strtolower(trim((string) wp_get_image_mime($source_file)));
+			$filesystem = $this->optimized_storage_filesystem();
+			if ($filesystem && get_class($filesystem) === 'WP_Filesystem_Direct') {
+				return strtolower(trim((string) wp_get_image_mime($source_file)));
+			}
+			$header = $this->inspect_media_source_header($source_file);
+			return strtolower(trim((string) ($header['mime'] ?? '')));
 		}
 
 		private function get_media_source_format($source_file) {
@@ -1349,13 +1406,18 @@ trait Ultra_Cache_Media_Encoder_Trait
 
 			$mime = $this->get_source_image_mime($source_file);
 			if ('image/avif' === $mime) {
-				return $this->supports_avif_source_to_webp();
+				return true;
 			}
 
 			return in_array($mime, array('image/jpeg', 'image/png'), true);
 		}
 
 		private function convert_webp_with_wp_image_editor($source_file, $dest_file, $quality) {
+            $source_generation = $this->get_optimized_source_fingerprint($source_file, true);
+			// The single-image editor path reads/resizes the default frame. Keep
+			// the actual sequence for the Imagick path instead of flattening it.
+			$animation = $this->inspect_media_source_animation($source_file);
+			if (!empty($animation['animated'])) { return false; }
 			if (!$this->ensure_media_source_decode_admitted($source_file, 'wordpress-image-editor')) {
 				return false;
 			}
@@ -1384,7 +1446,7 @@ trait Ultra_Cache_Media_Encoder_Trait
 				return false;
 			}
 
-			$editor = wp_get_image_editor($source_file);
+			$editor = $this->with_native_media_source_file($source_file, static fn($path) => wp_get_image_editor($path));
 			if (is_wp_error($editor)) {
 				$this->record_media_conversion_failure('wordpress-image-editor', (string) $editor->get_error_code(), $editor->get_error_message(), 'decode');
 				$this->cleanup_media_output_temp_file($temp_file);
@@ -1400,6 +1462,14 @@ trait Ultra_Cache_Media_Encoder_Trait
 				$editor->set_quality((int) $quality);
 			}
 
+            // Saving to a different MIME makes WordPress call set_quality()
+            // again without our explicit value. Keep the selected WebP quality
+            // through that reset, only for this conversion operation.
+            $webp_quality = static function ($default_quality, $mime_type) use ($quality) {
+                return 'image/webp' === $mime_type ? (int) $quality : $default_quality;
+            };
+            add_filter('wp_editor_set_quality', $webp_quality, PHP_INT_MAX, 2);
+
 			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_set_error_handler -- Scoped handler captures image-editor warnings and is restored immediately.
 			set_error_handler(static function() {
 				return true;
@@ -1411,6 +1481,7 @@ trait Ultra_Cache_Media_Encoder_Trait
 				$this->cleanup_media_output_temp_file($temp_file);
 				return false;
 			} finally {
+                remove_filter('wp_editor_set_quality', $webp_quality, PHP_INT_MAX);
 				restore_error_handler();
 			}
 
@@ -1427,11 +1498,11 @@ trait Ultra_Cache_Media_Encoder_Trait
 				return false;
 			}
 
-			return $this->commit_media_output_temp_file($temp_file, $dest_file, 'webp', 'wordpress-image-editor', $source_file);
+			return $this->commit_media_output_temp_file($temp_file, $dest_file, 'webp', 'wordpress-image-editor', $source_file, $source_generation);
 		}
 
 		private function resize_media_imagick_image_to_max_side($image, $max_side) {
-			$max_side = max(0, min(8192, absint($max_side)));
+			$max_side = absint($max_side);
 			if (0 === $max_side) {
 				return true;
 			}
@@ -1456,6 +1527,8 @@ trait Ultra_Cache_Media_Encoder_Trait
 		}
 
 		private function convert_with_imagick($source_file, $dest_file, $format, $quality, $max_side = 0) {
+            $source_generation = $this->get_optimized_source_fingerprint($source_file, true);
+			$animation = $this->inspect_media_source_animation($source_file);
 			$admission = $this->ensure_media_source_decode_admitted($source_file, 'imagick');
 			if (false === $admission) {
 				return false;
@@ -1474,9 +1547,38 @@ trait Ultra_Cache_Media_Encoder_Trait
 				}
 
 				$stage = 'decode';
-				if (!$image->readImage($source_file)) {
+				$apng = !empty($animation['animated']) && 'image/png' === ($animation['mime'] ?? '');
+				$timeline = null;
+				if (!$this->with_native_media_source_file($source_file, function ($path) use ($image, $apng, $animation, $format, &$timeline) {
+					if (!empty($animation['animated']) && 'image/avif' === ($animation['mime'] ?? '')) {
+						$timeline = $this->read_native_avif_sequence($image, $path, $format);
+						return true;
+					}
+                    if ('image/avif' === ($animation['mime'] ?? '')) {
+                        $timeline = $this->read_native_avif_primary($image, $path);
+                        return true;
+                    }
+                    if ($apng) {
+                        // Automatic probing can choose static PNG when a large
+                        // ICC chunk precedes acTL. The actual source is APNG.
+                        $timeline = $this->read_native_media_animation_timeline($path, 'image/png', !$this->should_ignore_media_color_profile_preservation());
+                        return $this->read_native_media_sequence_pixels($image, array('ffmpeg', '-hide_banner', '-loglevel', 'error',
+                            '-protocol_whitelist', 'file,pipe', '-f', 'apng', '-ignore_loop', '1', '-i', $path,
+                            '-fps_mode', 'passthrough', '-pix_fmt', 'rgba', '-f', 'image2pipe', '-c:v', 'pam', 'pipe:1'));
+                    }
+                    $loaded = $image->readImage($path);
+					if ($loaded && (!empty($animation['animated']) || $image->getNumberImages() > 1)
+						&& in_array($animation['mime'] ?? '', array('image/png', 'image/webp'), true)) {
+						$timeline = $this->read_native_media_animation_timeline($path, $animation['mime'], !$this->should_ignore_media_color_profile_preservation());
+					}
+					return $loaded;
+				})) {
 					$this->record_media_conversion_failure('imagick', 'source_decode_failed', __('Imagick could not read the source image.', 'ultracache'), 'decode');
 					return false;
+				}
+				if (!empty($animation['animated']) || $image->getNumberImages() > 1 || ('image/avif' === ($timeline['mime'] ?? ''))
+                    || ('avif' === $format && !$this->imagick_format_available('AVIF'))) {
+					return $this->convert_media_imagick_sequence($image, $source_file, $dest_file, $format, $quality, $max_side, $source_generation, $admission, $timeline);
 				}
 
 				$stage = 'normalize';
@@ -1495,15 +1597,17 @@ trait Ultra_Cache_Media_Encoder_Trait
 				$color_profiles = $ignore_color_profile_preservation ? array() : $this->capture_media_imagick_color_profiles($image);
 				if (false === $color_profiles) {
 					if (empty($profile_inspection['determinate']) || !empty($profile_inspection['hasProfile'])) {
-						$this->record_media_conversion_skip('color_profile_unreadable', __('Imagick could not read the source image color profile safely.', 'ultracache'));
+						$this->record_media_conversion_failure('imagick', 'color_profile_unreadable', __('Imagick could not read the source image color profile safely.', 'ultracache'), 'normalize');
 						return false;
 					}
 					$color_profiles = array();
 				}
 				if (!$ignore_color_profile_preservation && !empty($profile_inspection['hasProfile']) && empty($color_profiles)) {
-					$this->record_media_conversion_skip('color_profile_unreadable', __('The source container declares an embedded color profile, but Imagick did not expose it.', 'ultracache'));
+					$this->record_media_conversion_failure('imagick', 'color_profile_unreadable', __('The source container declares an embedded color profile, but Imagick did not expose it.', 'ultracache'), 'normalize');
 					return false;
 				}
+
+                $color_profiles = $this->prepare_media_imagick_rgb_profiles($image, $color_profiles, $ignore_color_profile_preservation);
 
 				/*
 				 * Preserve the source's native channel layout. Imagick already keeps a
@@ -1513,9 +1617,11 @@ trait Ultra_Cache_Media_Encoder_Trait
 				$stage = 'encode';
 				$image->setImageFormat($format);
 				$image->setImageCompressionQuality((int) $quality);
+                // The HEIC/AVIF writer reads ImageInfo quality, independently of image quality.
+                if ('avif' === $format) { $image->setCompressionQuality((int) $quality); }
 
 				if (!$this->strip_and_restore_media_imagick_color_profiles($image, $color_profiles)) {
-					$this->record_media_conversion_skip('color_profile_restore_failed', __('Imagick could not restore the source color profile after metadata cleanup.', 'ultracache'));
+					$this->record_media_conversion_failure('imagick', 'color_profile_restore_failed', __('Imagick could not restore the source color profile after metadata cleanup.', 'ultracache'));
 					return false;
 				}
 
@@ -1526,6 +1632,7 @@ trait Ultra_Cache_Media_Encoder_Trait
 				}
 
 				$result = $image->writeImage($temp_file);
+                if ($result && 'webp' === $format && $color_profiles) { $this->write_native_webp_color_profile($temp_file, $color_profiles); }
 				if (!$result) {
 					$this->record_media_conversion_failure('imagick', 'write_failed', __('Imagick could not write the generated image.', 'ultracache'), 'encode');
 					$this->cleanup_media_output_temp_file($temp_file);
@@ -1538,7 +1645,7 @@ trait Ultra_Cache_Media_Encoder_Trait
 					$this->cleanup_media_output_temp_file($temp_file);
 					$temp_file = '';
 					if (!$this->convert_media_imagick_image_to_srgb($image, $color_profiles)) {
-						$this->record_media_conversion_skip('color_profile_not_preserved', __('The active Imagick delegate discarded the source color profile and could not convert the pixels safely to sRGB.', 'ultracache'));
+						$this->record_media_conversion_failure('imagick', 'color_profile_not_preserved', __('The active Imagick delegate discarded the source color profile and could not convert the pixels safely to sRGB.', 'ultracache'), 'normalize');
 						return false;
 					}
 					$temp_file = $this->create_media_output_temp_path($dest_file, $format);
@@ -1548,13 +1655,13 @@ trait Ultra_Cache_Media_Encoder_Trait
 					}
 					$result = $image->writeImage($temp_file);
 					if (!$result) {
-						$this->record_media_conversion_skip('color_profile_srgb_encode_failed', __('Imagick could not encode the color-managed sRGB fallback.', 'ultracache'));
+						$this->record_media_conversion_failure('imagick', 'color_profile_srgb_encode_failed', __('Imagick could not encode the color-managed sRGB fallback.', 'ultracache'));
 						$this->cleanup_media_output_temp_file($temp_file);
 						return false;
 					}
-					$result = $this->commit_media_output_temp_file($temp_file, $dest_file, $format, 'imagick-srgb', $source_file);
+					$result = $this->commit_media_output_temp_file($temp_file, $dest_file, $format, 'imagick-srgb', $source_file, $source_generation);
 				} else {
-					$result = $this->commit_media_output_temp_file($temp_file, $dest_file, $format, 'imagick', $source_file);
+					$result = $this->commit_media_output_temp_file($temp_file, $dest_file, $format, 'imagick', $source_file, $source_generation);
 				}
 
 				if ('avif' === $format && $result) {
@@ -1599,12 +1706,20 @@ trait Ultra_Cache_Media_Encoder_Trait
 		}
 
 		private function convert_with_gd($source_file, $dest_file, $format, $quality) {
+            $source_generation = $this->get_optimized_source_fingerprint($source_file, true);
+			$animation = $this->inspect_media_source_animation($source_file);
+			if (!empty($animation['animated'])) {
+				if (empty($this->last_media_conversion_failure['failureCode'])) {
+					$this->record_media_conversion_failure('gd', 'animation_not_supported', __('GD encodes a single static image and cannot preserve this source animation.', 'ultracache'), 'encode');
+				}
+				return false;
+			}
 			if (!$this->ensure_media_source_decode_admitted($source_file, 'gd')) {
 				return false;
 			}
 
 			if ($this->media_source_requires_color_managed_encoder($source_file)) {
-				$this->record_media_conversion_skip('color_profile_requires_imagick', $this->get_color_profile_encoder_skip_message());
+				$this->record_media_conversion_failure('gd', 'color_profile_encoder_unavailable', $this->get_color_profile_encoder_skip_message(), 'encode');
 				return false;
 			}
 
@@ -1622,27 +1737,29 @@ trait Ultra_Cache_Media_Encoder_Trait
 				return false;
 			}
 
-			$image = null;
+			$image = $this->with_native_media_source_file($source_file, function ($native_source) use ($source_mime, $format) {
+				$image = null;
+				switch ($source_mime) {
+					case 'image/jpeg':
+						$image = function_exists('imagecreatefromjpeg') ? @imagecreatefromjpeg($native_source) : null;
+						break;
 
-			switch ($source_mime) {
-				case 'image/jpeg':
-					$image = function_exists('imagecreatefromjpeg') ? @imagecreatefromjpeg($source_file) : null;
-					break;
+					case 'image/png':
+						$image = function_exists('imagecreatefrompng') ? @imagecreatefrompng($native_source) : null;
+						break;
 
-				case 'image/png':
-					$image = function_exists('imagecreatefrompng') ? @imagecreatefrompng($source_file) : null;
-					break;
+					case 'image/webp':
+						$image = function_exists('imagecreatefromwebp') ? @imagecreatefromwebp($native_source) : null;
+						break;
 
-				case 'image/webp':
-					$image = function_exists('imagecreatefromwebp') ? @imagecreatefromwebp($source_file) : null;
-					break;
-
-				case 'image/avif':
-					if ('webp' === $format && $this->supports_gd_avif_to_webp() && function_exists('imagecreatefromavif')) {
-						$image = @imagecreatefromavif($source_file);
-					}
-					break;
-			}
+					case 'image/avif':
+						if ('webp' === $format && $this->supports_gd_avif_to_webp() && function_exists('imagecreatefromavif')) {
+							$image = @imagecreatefromavif($native_source);
+						}
+						break;
+				}
+				return $image;
+			});
 
 			if (!$image) {
 				$this->record_media_conversion_failure('gd', 'source_decode_failed', __('GD could not decode the source image.', 'ultracache'), 'decode');
@@ -1704,7 +1821,7 @@ trait Ultra_Cache_Media_Encoder_Trait
 
 			imagedestroy($image);
 
-			$ok = $result && $this->commit_media_output_temp_file($temp_file, $dest_file, $format, 'gd', $source_file);
+			$ok = $result && $this->commit_media_output_temp_file($temp_file, $dest_file, $format, 'gd', $source_file, $source_generation);
 
 			if (!$ok) {
 				$this->cleanup_media_output_temp_file($temp_file);

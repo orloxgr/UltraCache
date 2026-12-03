@@ -216,162 +216,7 @@ private static function get_embedded_runtime_config_diagnostic()
             );
         }
 
-private static function get_analytics_diagnostic()
-        {
-            $diag = array(
-                'storage' => 'db',
-                'table' => '',
-                'exists' => false,
-                'valid' => false,
-                'rows' => 0,
-                'keys' => array(),
-                'message' => self::maybe_translate('Aggregate analytics are stored in the UltraCache analytics DB table.'),
-            );
 
-            if (class_exists('Ultra_Cache_Engine') && method_exists('Ultra_Cache_Engine', 'ensure_analytics_table')) {
-                Ultra_Cache_Engine::ensure_analytics_table();
-            }
-
-            global $wpdb;
-            if (!($wpdb instanceof wpdb)) {
-                $diag['message'] = self::maybe_translate('Database connection is unavailable.');
-                return $diag;
-            }
-
-            $table = method_exists('Ultra_Cache_Engine', 'get_analytics_table_name') ? Ultra_Cache_Engine::get_analytics_table_name() : $wpdb->prefix . 'ultracache_analytics';
-            $diag['table'] = $table;
-
-            $previous_suppress = $wpdb->suppress_errors(true);
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Optional read-only diagnostics must return unavailable instead of showing database errors.
-            $existing_table = $wpdb->get_var(
-                $wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table))
-            );
-            $exists = ((string) $existing_table === (string) $table);
-            $diag['exists'] = (bool) $exists;
-            if (!$exists) {
-                $wpdb->suppress_errors($previous_suppress);
-                $diag['message'] = self::maybe_translate('Analytics DB table is missing.');
-                return $diag;
-            }
-
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Optional read-only analytics diagnostics.
-            $row_count = $wpdb->get_var(
-                $wpdb->prepare('SELECT COUNT(*) FROM %i', $table)
-            );
-            $diag['rows'] = null === $row_count || false === $row_count || '' === $row_count ? 0 : (int) $row_count;
-
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Optional read-only analytics diagnostics.
-            $keys = $wpdb->get_col(
-                $wpdb->prepare('SELECT metric_key FROM %i ORDER BY metric_type ASC, metric_key ASC LIMIT 12', $table)
-            );
-            $wpdb->suppress_errors($previous_suppress);
-            $diag['keys'] = is_array($keys) ? array_values(array_map('strval', $keys)) : array();
-            $diag['valid'] = true;
-            $diag['message'] = self::maybe_translate('Analytics DB table is ready.');
-
-            return $diag;
-        }
-
-private static function get_analytics_hit_backend_diagnostic(array $settings = array())
-        {
-            if (empty($settings)) {
-                $settings = self::get_dashboard_settings();
-            }
-
-            $apcu_available = function_exists('apcu_fetch')
-                && function_exists('apcu_inc')
-                && function_exists('apcu_dec')
-                && function_exists('apcu_delete')
-                && (!function_exists('apcu_enabled') || apcu_enabled());
-
-            if ($apcu_available) {
-                $probe_key = 'ultracache_analytics_probe_' . md5(uniqid('ultracache', true));
-                $probe_value = 'ultracache:' . md5($probe_key . '|' . microtime(true));
-                $probe_ok = false;
-                $probe_message = self::maybe_translate('APCu read/write probe failed.');
-
-                try {
-                    $stored = @apcu_store($probe_key, $probe_value, 30);
-                    $fetch_success = false;
-                    $fetched = @apcu_fetch($probe_key, $fetch_success);
-                    @apcu_delete($probe_key);
-                    $probe_ok = (bool) $stored && (bool) $fetch_success && ((string) $fetched === (string) $probe_value);
-                    if ($probe_ok) {
-                        $probe_message = self::maybe_translate('APCu read/write probe passed.');
-                    }
-                } catch (Throwable $e) {
-                    $probe_message = $e->getMessage();
-                }
-
-                return array(
-                    'enabled' => true,
-                    'activeBackend' => 'apcu',
-                    'apcuAvailable' => true,
-                    'redisAvailable' => class_exists('Redis') || extension_loaded('redis'),
-                    'readWrite' => $probe_ok,
-                    'probeStatus' => $probe_ok ? 'passed' : 'failed',
-                    'message' => $probe_ok ? self::maybe_translate('Realtime cache-hit analytics are stored in APCu. Read/write probe passed.') : $probe_message,
-                );
-            }
-
-            $redis_selected = !empty($settings['objectCacheEnabled']) && 'redis' === self::sanitize_object_cache_backend($settings['objectCacheBackend']);
-            $redis_support = self::get_redis_support_status();
-            $redis_available = !empty($redis_support['available']);
-            $redis_connected = false;
-            $redis_message = !empty($redis_support['message']) ? (string) $redis_support['message'] : '';
-
-            $redis_read_write = false;
-            if ($redis_selected && $redis_available && class_exists('Ultra_Cache_Object_Cache_Manager')) {
-                if (method_exists('Ultra_Cache_Object_Cache_Manager', 'test_redis_read_write')) {
-                    $redis_test = Ultra_Cache_Object_Cache_Manager::test_redis_read_write();
-                    $redis_connected = !empty($redis_test['connected']);
-                    $redis_read_write = !empty($redis_test['readWrite']);
-                    if (empty($redis_test['success']) && !empty($redis_test['message'])) {
-                        $redis_message = (string) $redis_test['message'];
-                    }
-                } elseif (method_exists('Ultra_Cache_Object_Cache_Manager', 'test_redis_connection')) {
-                    $redis_test = Ultra_Cache_Object_Cache_Manager::test_redis_connection();
-                    $redis_connected = !empty($redis_test['success']);
-                    $redis_read_write = $redis_connected;
-                    if (!$redis_connected && !empty($redis_test['message'])) {
-                        $redis_message = (string) $redis_test['message'];
-                    }
-                }
-            }
-
-            if ($redis_selected && $redis_available && $redis_connected && $redis_read_write) {
-                return array(
-                    'enabled' => true,
-                    'activeBackend' => 'redis',
-                    'apcuAvailable' => false,
-                    'redisAvailable' => true,
-                    'redisSelected' => true,
-                    'redisConnected' => true,
-                    'readWrite' => true,
-                    'probeStatus' => 'passed',
-                    'message' => self::maybe_translate('Realtime cache-hit analytics are stored in Redis because APCu is unavailable. Read/write probe passed.'),
-                );
-            }
-
-            $message = self::maybe_translate('Realtime cache-hit analytics are disabled because APCu is unavailable and Redis is not connected as the active backend.');
-            if ($redis_selected && $redis_available && '' !== $redis_message) {
-                $message = self::maybe_translate('Realtime cache-hit analytics are disabled because APCu is unavailable and Redis is not connected.') . ' ' . $redis_message;
-            } elseif (!$redis_selected && $redis_available) {
-                $message = self::maybe_translate('Realtime cache-hit analytics are disabled because APCu is unavailable and Redis is not selected as the object cache backend.');
-            }
-
-            return array(
-                'enabled' => false,
-                'activeBackend' => 'disabled',
-                'apcuAvailable' => false,
-                'redisAvailable' => $redis_available,
-                'redisSelected' => $redis_selected,
-                'redisConnected' => $redis_connected,
-                'readWrite' => $redis_read_write,
-                'probeStatus' => $redis_read_write ? 'passed' : 'failed',
-                'message' => $message,
-            );
-        }
 
 private static function get_page_cache_activity_state_name()
         {
@@ -472,11 +317,7 @@ private static function get_page_cache_activity_snapshot($force_refresh = false)
                             continue;
                         }
 
-                        if (in_array($name, array('index.php', 'analytics.json'), true)) {
-                            continue;
-                        }
-
-                        if (!preg_match('/\.html(?:\.(?:gz|br))?$/', $name)) {
+                        if (!preg_match('/\.html(?:\.[a-f0-9]{64})?(?:\.(?:gz|br))?$/', $name)) {
                             continue;
                         }
 
@@ -707,18 +548,7 @@ private static function normalize_last_cache_event($last)
                 }
 
                 foreach ($paths as $path) {
-                    if (false !== strpos($path, 'index-avif-')) {
-                        $bucket = 'avif';
-                        break;
-                    }
-                    if (false !== strpos($path, 'index-webp-')) {
-                        $bucket = 'webp';
-                        break;
-                    }
-                    if (false !== strpos($path, 'index-orig-')) {
-                        $bucket = 'orig';
-                        break;
-                    }
+                    if (preg_match('/\Aindex-[a-f0-9]{32}[.]html\z/D', basename($path))) { $bucket = 'html'; break; }
                 }
             }
 

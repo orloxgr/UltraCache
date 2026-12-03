@@ -24,8 +24,8 @@ trait Ultra_Cache_WP_Varnish_Stale_Refresh_Trait
         }
 
         $automation = self::get_varnish_automation_policy($settings);
-        $seconds = max(0, min(86400, absint($automation['staleWhileRevalidateSeconds'] ?? 0)));
-        $varnish_enabled = self::is_varnish_runtime_enabled($settings);
+        $seconds = max(0, absint($automation['staleWhileRevalidateSeconds'] ?? 0));
+        $varnish_enabled = self::is_varnish_enabled($settings);
         $cli_settings = self::get_varnish_cli_settings();
         $soft_purge_capability = self::get_varnish_soft_purge_capability($cli_settings);
 

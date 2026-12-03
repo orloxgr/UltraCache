@@ -26,8 +26,6 @@ require_once ultracache_plugin_dir('includes/integrations/varnish/class-varnish-
 require_once ultracache_plugin_dir('includes/integrations/varnish/class-varnish-soft-purge-trait.php');
 require_once ultracache_plugin_dir('includes/integrations/varnish/class-varnish-runtime-planner-trait.php');
 require_once ultracache_plugin_dir('includes/integrations/varnish/class-varnish-stale-refresh-trait.php');
-require_once ultracache_plugin_dir('includes/integrations/varnish/class-varnish-refresh-candidates-trait.php');
-require_once ultracache_plugin_dir('includes/integrations/varnish/class-varnish-refresh-ahead-trait.php');
 require_once ultracache_plugin_dir('includes/integrations/varnish/class-varnish-origin-refill-trait.php');
 require_once ultracache_plugin_dir('includes/integrations/varnish/class-varnish-origin-revalidation-trait.php');
 require_once ultracache_plugin_dir('includes/integrations/varnish/class-varnish-refill-trait.php');
@@ -36,6 +34,7 @@ require_once ultracache_plugin_dir('includes/integrations/varnish/class-varnish-
 require_once ultracache_plugin_dir('includes/integrations/varnish/class-varnish-diagnostics-trait.php');
 require_once ultracache_plugin_dir('includes/integrations/varnish/class-varnish-behavior-test-trait.php');
 require_once ultracache_plugin_dir('includes/integrations/varnish/class-varnish-test-action-trait.php');
+require_once ultracache_plugin_dir('includes/integrations/varnish/class-varnish-resumable-test-trait.php');
 require_once ultracache_plugin_dir('includes/integrations/varnish/class-varnish-discovery-action-trait.php');
 
 trait Ultra_Cache_WP_Varnish_Trait
@@ -57,8 +56,6 @@ trait Ultra_Cache_WP_Varnish_Trait
     use Ultra_Cache_WP_Varnish_Soft_Purge_Trait;
     use Ultra_Cache_WP_Varnish_Runtime_Planner_Trait;
     use Ultra_Cache_WP_Varnish_Stale_Refresh_Trait;
-    use Ultra_Cache_WP_Varnish_Refresh_Candidates_Trait;
-    use Ultra_Cache_WP_Varnish_Refresh_Ahead_Trait;
     use Ultra_Cache_WP_Varnish_Origin_Refill_Trait;
     use Ultra_Cache_WP_Varnish_Origin_Revalidation_Trait;
     use Ultra_Cache_WP_Varnish_Refill_Trait;
@@ -67,5 +64,6 @@ trait Ultra_Cache_WP_Varnish_Trait
     use Ultra_Cache_WP_Varnish_Diagnostics_Trait;
     use Ultra_Cache_WP_Varnish_Behavior_Test_Trait;
     use Ultra_Cache_WP_Varnish_Test_Action_Trait;
+    use Ultra_Cache_WP_Varnish_Resumable_Test_Trait;
     use Ultra_Cache_WP_Varnish_Discovery_Action_Trait;
 }

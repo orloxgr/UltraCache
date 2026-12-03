@@ -2,7 +2,7 @@
     'use strict';
 
     var current = document.currentScript;
-    if (!current) {
+    if (!current || current.getAttribute('data-ultracache-inline-registry-dispatched') === '1') {
         return;
     }
 
@@ -18,8 +18,9 @@
         }
     }
 
-    function readRegistry() {
-        if (window.__ultracacheInlineRegistryV1 && window.__ultracacheInlineRegistryV1.entries) {
+    function readRegistry(key) {
+        if (window.__ultracacheInlineRegistryV1 && window.__ultracacheInlineRegistryV1.entries
+            && window.__ultracacheInlineRegistryV1.entries[key]) {
             return window.__ultracacheInlineRegistryV1;
         }
 
@@ -41,10 +42,19 @@
     }
 
     var key = String(current.getAttribute('data-ultracache-inline-registry-key') || '');
-    var registry = readRegistry();
+    var retried = false;
+    function dispatch() {
+    if (current.getAttribute('data-ultracache-inline-registry-dispatched') === '1') { return; }
+    var registry = readRegistry(key);
     var entry = registry && registry.entries ? registry.entries[key] : null;
     if (!key || !entry || typeof entry.code !== 'string') {
         try { current.setAttribute('data-ultracache-inline-registry-missing', '1'); } catch (e) {}
+        // A parser-early dispatcher can precede the body manifest. Retry once
+        // after parsing; never poll forever or execute guessed source.
+        if (key && !retried && document.readyState === 'loading' && document.addEventListener) {
+            retried = true;
+            document.addEventListener('DOMContentLoaded', dispatch, {once: true});
+        }
         return;
     }
 
@@ -77,5 +87,14 @@
         return;
     }
 
-    current.parentNode.replaceChild(script, current);
+    current.setAttribute('data-ultracache-inline-registry-dispatched', '1');
+    try {
+        current.parentNode.replaceChild(script, current);
+        current.removeAttribute('data-ultracache-inline-registry-missing');
+    } catch (error) {
+        current.removeAttribute('data-ultracache-inline-registry-dispatched');
+        throw error;
+    }
+    }
+    dispatch();
 }(window, document));

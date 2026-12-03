@@ -48,6 +48,7 @@ trait Ultra_Cache_WP_Varnish_Runtime_Planner_Trait
     {
         $limit = $limit > 0 ? min(self::get_varnish_known_url_fallback_limit(), absint($limit)) : self::get_varnish_known_url_fallback_limit();
         $urls = array();
+        $candidates = array();
         $source = 'unavailable';
         $error = '';
 
@@ -56,19 +57,8 @@ trait Ultra_Cache_WP_Varnish_Runtime_Planner_Trait
                 $engine = Ultra_Cache_Engine::get_instance();
                 if ($engine && method_exists($engine, 'get_crawl_urls')) {
                     $source = 'full-crawl-plan';
-                    $candidates = $engine->get_crawl_urls('full');
-                    if (is_array($candidates)) {
-                        foreach ($candidates as $candidate) {
-                            $url = esc_url_raw((string) $candidate);
-                            if ('' === $url) {
-                                continue;
-                            }
-                            $urls[$url] = $url;
-                            if (count($urls) >= $limit) {
-                                break;
-                            }
-                        }
-                    }
+                    $crawl = $engine->get_crawl_urls('full');
+                    $candidates = is_array($crawl) ? $crawl : array();
                 }
             } catch (Throwable $error_object) {
                 $error = self::sanitize_varnish_string($error_object->getMessage());
@@ -76,21 +66,27 @@ trait Ultra_Cache_WP_Varnish_Runtime_Planner_Trait
         }
 
         $home = esc_url_raw(home_url('/'));
-        if ('' !== $home && count($urls) < $limit) {
-            $urls[$home] = $home;
+        if ('' !== $home) {
+            array_unshift($candidates, $home);
             if ('unavailable' === $source) {
                 $source = 'home-only';
             }
         }
 
-        $prepared = self::prepare_varnish_invalidation_urls(array_values($urls));
-        $canonical_urls = array();
-        foreach ((array) ($prepared['urls'] ?? array()) as $item) {
-            $url = esc_url_raw((string) ($item['url'] ?? ''));
-            if ('' !== $url) {
-                $canonical_urls[] = $url;
+        $received = 0;
+        $rejected = 0;
+        $scan_limit = max(100, $limit * 4);
+        foreach ($candidates as $candidate) {
+            if (count($urls) >= $limit || $received >= $scan_limit) { break; }
+            $prepared = self::prepare_varnish_invalidation_urls(array($candidate));
+            $received++;
+            $rejected += absint($prepared['rejectedCount'] ?? 0);
+            foreach ((array) ($prepared['urls'] ?? array()) as $item) {
+                $url = (string) ($item['url'] ?? '');
+                if ('' !== $url) { $urls[$url] = $url; }
             }
         }
+        $canonical_urls = array_values($urls);
 
         return array(
             'urls' => array_slice(array_values(array_unique($canonical_urls)), 0, $limit),
@@ -99,8 +95,8 @@ trait Ultra_Cache_WP_Varnish_Runtime_Planner_Trait
             'bounded' => count($canonical_urls) >= $limit,
             'source' => sanitize_key($source),
             'error' => $error,
-            'receivedCount' => absint($prepared['receivedCount'] ?? count($urls)),
-            'rejectedCount' => absint($prepared['rejectedCount'] ?? 0),
+            'receivedCount' => $received,
+            'rejectedCount' => $rejected,
         );
     }
 
@@ -113,9 +109,10 @@ trait Ultra_Cache_WP_Varnish_Runtime_Planner_Trait
      */
     private static function get_varnish_ttl_runtime_fallback(array $dashboard_settings)
     {
-        $shared_delivery = self::is_varnish_runtime_enabled($dashboard_settings);
+        $shared_delivery = self::is_varnish_enabled($dashboard_settings);
         $automation = self::get_varnish_automation_policy($dashboard_settings);
-        $ttl_minutes = max(1, min(1440, absint($automation['ttlOnlyMinutes'] ?? 10)));
+        $ttl_minutes = max(1, absint($automation['freshTtlMinutes'] ?? 1440))
+            + (int) ceil(max(0, (int) ($automation['staleWhileRevalidateSeconds'] ?? 0)) / MINUTE_IN_SECONDS);
 
         return array(
             'available' => $shared_delivery,
@@ -126,98 +123,62 @@ trait Ultra_Cache_WP_Varnish_Runtime_Planner_Trait
     }
 
     /**
-     * Select the verified automatic site-flush scope from the observed cache
-     * topology rather than from web-server product assumptions.
+     * Select automatic site scope from the static-object route. Missing scan
+     * results select the entire host instead of cancelling the requested flush.
      *
      * @param string $static_route  Observed public static-object route.
-     * @param bool   $html_verified Whether HTML-only flush is verified.
-     * @param bool   $host_verified Whether entire-host flush is verified.
      * @return array<string,string>
      */
-    private static function get_varnish_auto_site_flush_choice($static_route, $html_verified, $host_verified)
+    private static function get_varnish_auto_site_flush_choice($static_route)
     {
-        $static_route = sanitize_key((string) $static_route);
-        $html_verified = (bool) $html_verified;
-        $host_verified = (bool) $host_verified;
-
-        if ('through-varnish' === $static_route) {
-            if ($host_verified) {
-                return array(
-                    'strategy' => 'host-flush',
-                    'scope' => 'host',
-                    'outcome' => 'complete',
-                    'reason' => self::maybe_translate('Automatic site invalidation selected the verified entire-host scope because public static objects are cached through Varnish.'),
-                );
-            }
-            if ($html_verified) {
-                return array(
-                    'strategy' => 'html-flush',
-                    'scope' => 'html',
-                    'outcome' => 'degraded',
-                    'reason' => self::maybe_translate('Automatic site invalidation selected the verified HTML-only scope, but public static objects also pass through Varnish and no entire-host capability is verified.'),
-                );
-            }
-        }
-
-        if ('varnish-bypass' === $static_route) {
-            if ($html_verified) {
-                return array(
-                    'strategy' => 'html-flush',
-                    'scope' => 'html',
-                    'outcome' => 'complete',
-                    'reason' => self::maybe_translate('Automatic site invalidation selected the verified HTML-only scope because public static objects bypass Varnish.'),
-                );
-            }
-            if ($host_verified) {
-                return array(
-                    'strategy' => 'host-flush',
-                    'scope' => 'host',
-                    'outcome' => 'complete',
-                    'reason' => self::maybe_translate('Automatic site invalidation selected the verified entire-host scope; public static objects bypass Varnish, so the operation covers every Varnish-owned object.'),
-                );
-            }
-        }
-
-        if ($host_verified) {
-            return array(
-                'strategy' => 'host-flush',
-                'scope' => 'host',
-                'outcome' => 'complete',
-                'reason' => self::maybe_translate('Automatic site invalidation selected the verified entire-host scope because the public static-object route is not conclusively classified.'),
-            );
-        }
-        if ($html_verified) {
-            return array(
-                'strategy' => 'html-flush',
-                'scope' => 'html',
-                'outcome' => 'degraded',
-                'reason' => self::maybe_translate('Automatic site invalidation selected the verified HTML-only scope, but the public static-object route is not conclusively classified.'),
-            );
-        }
-
-        return array();
+        $html_only = 'varnish-bypass' === sanitize_key((string) $static_route);
+        return array(
+            'strategy' => $html_only ? 'html-flush' : 'host-flush',
+            'scope' => $html_only ? 'html' : 'host',
+            'outcome' => 'complete',
+            'reason' => $html_only
+                ? self::maybe_translate('Automatic site flush selects HTML pages because public static objects bypass Varnish.')
+                : self::maybe_translate('Automatic site flush selects the entire site host so Varnish-owned static objects are included.'),
+        );
     }
 
     /**
-     * Build a capability-driven runtime plan.
+     * Read the current inputs shared by the displayed runtime plans.
      *
-     * @param string $operation Runtime operation: targeted or site-flush.
-     * @param array  $context   Optional planning context.
+     * @param string $strategy_override Optional requested strategy.
      * @return array<string,mixed>
      */
-    private static function plan_varnish_runtime_operation($operation, array $context = array())
+    private static function get_varnish_runtime_plan_inputs($strategy_override = '')
     {
-        $operation = sanitize_key((string) $operation);
         $settings = self::get_varnish_cli_settings();
         $dashboard_settings = self::get_dashboard_settings();
         $registry = self::get_varnish_endpoint_capability_registry_status($settings);
-        $effective = is_array($registry['effective'] ?? null) ? $registry['effective'] : array();
-        $exact_capability = self::get_varnish_exact_invalidation_capability($settings);
-        $strategy_status = self::get_varnish_invalidation_strategy_status(
-            $settings,
-            sanitize_key((string) ($context['strategyOverride'] ?? ''))
+        $configured_strategy = self::get_varnish_invalidation_strategy_status($settings, '', $registry);
+        return array(
+            'settings' => $settings,
+            'dashboardSettings' => $dashboard_settings,
+            'registry' => $registry,
+            'exactCapability' => self::get_varnish_exact_invalidation_capability($settings, $registry, $configured_strategy),
+            'strategyStatus' => '' === $strategy_override ? $configured_strategy
+                : self::get_varnish_invalidation_strategy_status($settings, $strategy_override, $registry),
+            'ttlFallback' => self::get_varnish_ttl_runtime_fallback($dashboard_settings),
         );
-        $ttl_fallback = self::get_varnish_ttl_runtime_fallback($dashboard_settings);
+    }
+
+    /** Build one plan from fresh inputs, or the same inputs already read for this status. */
+    private static function plan_varnish_runtime_operation($operation, array $context = array(), array $inputs = array())
+    {
+        $operation = sanitize_key((string) $operation);
+        if (!$inputs) {
+            $inputs = self::get_varnish_runtime_plan_inputs(sanitize_key((string) ($context['strategyOverride'] ?? '')));
+        }
+        $settings = $inputs['settings'];
+        $dashboard_settings = $inputs['dashboardSettings'];
+        $registry = $inputs['registry'];
+        $effective = is_array($registry['effective'] ?? null) ? $registry['effective'] : array();
+        $exact_capability = $inputs['exactCapability'];
+        $strategy_status = $inputs['strategyStatus'];
+        $ttl_fallback = $inputs['ttlFallback'];
         $transport_available = !empty($settings['support']['available'])
             && !empty($settings['enabled'])
             && !empty($settings['servers'])
@@ -297,13 +258,16 @@ trait Ultra_Cache_WP_Varnish_Runtime_Planner_Trait
                 return $base;
             }
 
-            if ($exact_verified) {
+            if ($transport_available) {
                 $base['canExecute'] = true;
                 $base['selectedStrategy'] = $targeted_strategy;
                 $base['plannedOutcome'] = !empty($strategy_status['usingFallback']) ? 'degraded' : 'complete';
                 $base['usingFallback'] = !empty($strategy_status['usingFallback']);
                 $base['fallbackStrategy'] = !empty($strategy_status['usingFallback']) ? $hard_strategy : 'none';
                 $base['reason'] = self::sanitize_varnish_string((string) ($strategy_status['message'] ?? ''));
+                if (!$exact_verified) {
+                    $base['reason'] .= ' ' . self::maybe_translate('Exact scope has not been behavior-verified. The configured invalidation request will still be attempted.');
+                }
                 return $base;
             }
 
@@ -350,82 +314,20 @@ trait Ultra_Cache_WP_Varnish_Runtime_Planner_Trait
             }
         }
 
-        if ('html' === $requested_scope && !empty($effective['htmlFlush'])) {
+        $scope = self::resolve_varnish_flush_scope($requested_scope);
+        $base['requestedScope'] = $scope['requested'];
+        if ($transport_available && in_array($scope['effective'], array('html', 'host'), true)) {
             $base['canExecute'] = true;
-            $base['selectedStrategy'] = 'html-flush';
+            $base['selectedStrategy'] = 'html' === $scope['effective'] ? 'html-flush' : 'host-flush';
             $base['fallbackStrategy'] = 'none';
             $base['plannedOutcome'] = 'complete';
-            $base['effectiveScope'] = 'html';
-            $base['directScope'] = 'html';
-            $base['reason'] = self::maybe_translate('Every configured endpoint has current HTML-only invalidation proof.');
-            return $base;
+            $base['usingFallback'] = false;
+            $base['effectiveScope'] = $scope['effective'];
+            $base['directScope'] = $scope['effective'];
+            $base['reason'] = self::maybe_translate('The configured site-flush request will be attempted. Stored diagnostic proof is not required.');
+        } else {
+            $base['reason'] = (string) $scope['fallbackReason'];
         }
-
-        if ('host' === $requested_scope && !empty($effective['hostFlush'])) {
-            $base['canExecute'] = true;
-            $base['selectedStrategy'] = 'host-flush';
-            $base['fallbackStrategy'] = 'none';
-            $base['plannedOutcome'] = 'complete';
-            $base['effectiveScope'] = 'host';
-            $base['directScope'] = 'host';
-            $base['reason'] = self::maybe_translate('Every configured endpoint has current entire-host invalidation proof.');
-            return $base;
-        }
-
-        if ('auto' === $requested_scope) {
-            $automatic_choice = self::get_varnish_auto_site_flush_choice(
-                (string) ($base['staticRoute'] ?? 'unverified'),
-                !empty($effective['htmlFlush']),
-                !empty($effective['hostFlush'])
-            );
-            if (!empty($automatic_choice)) {
-                $base['canExecute'] = true;
-                $base['selectedStrategy'] = sanitize_key((string) $automatic_choice['strategy']);
-                $base['fallbackStrategy'] = 'none';
-                $base['plannedOutcome'] = sanitize_key((string) $automatic_choice['outcome']);
-                $base['usingFallback'] = false;
-                $base['effectiveScope'] = sanitize_key((string) $automatic_choice['scope']);
-                $base['directScope'] = sanitize_key((string) $automatic_choice['scope']);
-                $base['reason'] = self::sanitize_varnish_string((string) $automatic_choice['reason']);
-                return $base;
-            }
-        }
-
-        if ($exact_verified && self::can_build_varnish_known_url_fallback()) {
-            $base['canExecute'] = true;
-            $base['selectedStrategy'] = 'known-url-' . $targeted_strategy;
-            $base['fallbackStrategy'] = 'known-url-exact';
-            $base['plannedOutcome'] = 'degraded';
-            $base['usingFallback'] = true;
-            $base['effectiveScope'] = 'known-urls';
-            $base['reason'] = self::maybe_translate('No requested site-wide scope is verified. UltraCache will invalidate the bounded set of local URLs known to its full-site crawl planner. Unknown or non-WordPress objects may remain cached.');
-
-            if (!empty($context['includeKnownUrls'])) {
-                $known = self::get_varnish_known_url_fallback_set(absint($context['knownUrlLimit'] ?? 0));
-                $base['knownUrls'] = (array) ($known['urls'] ?? array());
-                $base['knownUrlCount'] = absint($known['count'] ?? 0);
-                $base['knownUrlLimit'] = absint($known['limit'] ?? self::get_varnish_known_url_fallback_limit());
-                $base['knownUrlSource'] = sanitize_key((string) ($known['source'] ?? ''));
-                $base['knownUrlSetBounded'] = !empty($known['bounded']);
-                $base['knownUrlDiscoveryError'] = self::sanitize_varnish_string((string) ($known['error'] ?? ''));
-                if (empty($base['knownUrls'])) {
-                    $base['canExecute'] = false;
-                    $base['selectedStrategy'] = (string) $ttl_fallback['strategy'];
-                    $base['fallbackStrategy'] = (string) $ttl_fallback['strategy'];
-                    $base['plannedOutcome'] = (string) $ttl_fallback['outcome'];
-                    $base['effectiveScope'] = 'unsupported';
-                    $base['reason'] = self::maybe_translate('No verified site-wide scope exists and the bounded known-URL fallback produced no eligible local URLs. Shared objects will expire by TTL.');
-                }
-            }
-            return $base;
-        }
-
-        $base['usingFallback'] = !empty($ttl_fallback['available']);
-        $base['selectedStrategy'] = (string) $ttl_fallback['strategy'];
-        $base['fallbackStrategy'] = (string) $ttl_fallback['strategy'];
-        $base['reason'] = $exact_verified
-            ? self::maybe_translate('No requested site-wide scope is verified and a bounded known-URL set cannot be built. Shared objects will expire by TTL.')
-            : self::maybe_translate('No requested site-wide scope or exact URL invalidation capability is verified. Shared objects will expire by TTL.');
         return $base;
     }
 
@@ -451,6 +353,7 @@ trait Ultra_Cache_WP_Varnish_Runtime_Planner_Trait
      */
     private static function finalize_varnish_runtime_result(array $result, array $plan, $execution_attempted = true)
     {
+        if (empty($result['operationId'])) { $result['operationId'] = wp_generate_uuid4(); }
         if (!empty($result['partial'])) {
             $outcome = 'partial';
         } elseif (!empty($result['success'])) {
@@ -482,9 +385,10 @@ trait Ultra_Cache_WP_Varnish_Runtime_Planner_Trait
         if (
             $execution_attempted
             && in_array($outcome, array('partial', 'failed'), true)
-            && method_exists(static::class, 'downgrade_varnish_runtime_capabilities_after_failure')
+            && empty($result['invalidationSuccess'])
+            && method_exists(static::class, 'record_varnish_runtime_failure')
         ) {
-            self::downgrade_varnish_runtime_capabilities_after_failure($result, $plan);
+            self::record_varnish_runtime_failure($result, $plan);
         }
 
         return $result;
@@ -505,7 +409,7 @@ trait Ultra_Cache_WP_Varnish_Runtime_Planner_Trait
         $message = self::sanitize_varnish_string((string) ($plan['reason'] ?? ''));
         if ('degraded' === (string) ($plan['plannedOutcome'] ?? '') && $ttl_minutes > 0) {
             $message .= ' ' . self::maybe_translate_sprintf(
-                'No immediate Varnish invalidation was attempted; eligible shared-cache objects will expire within the configured %d-minute TTL-only window.',
+                'No immediate Varnish invalidation was attempted. The configured maximum shared-cache lifetime, including stale serving, is %d minutes; this does not confirm that existing objects were invalidated.',
                 $ttl_minutes
             );
         }
@@ -551,48 +455,6 @@ trait Ultra_Cache_WP_Varnish_Runtime_Planner_Trait
             return $result;
         }
 
-        if (0 === strpos($strategy, 'known-url-') && !empty($plan['knownUrls'])) {
-            $known_urls = array_values((array) $plan['knownUrls']);
-            $queue_decision = self::maybe_queue_varnish_invalidation($known_urls, 'site-known-url-fallback');
-            $queue_mode = sanitize_key((string) ($queue_decision['mode'] ?? 'failed'));
-            $sync_urls = 'direct' === $queue_mode
-                ? (array) ($queue_decision['directUrls'] ?? array())
-                : (array) ($queue_decision['fallbackDirectUrls'] ?? array());
-            $deferred_to_ttl_count = max(0, (int) ($queue_decision['deferredToTtlUrlCount'] ?? 0));
-
-            if ('queued' === $queue_mode) {
-                $result = (array) ($queue_decision['result'] ?? array());
-            } elseif (!empty($sync_urls)) {
-                $result = self::varnish_flush_url_batch($sync_urls, 'site-known-url-fallback');
-                $result = self::apply_varnish_queue_decision_to_direct_result($result, $queue_decision);
-            } else {
-                $result = (array) ($queue_decision['result'] ?? array());
-            }
-
-            $result['operationType'] = 'site-flush-fallback';
-            $result['configuredScope'] = self::sanitize_varnish_flush_scope(self::get_varnish_cli_settings()['flushScope'] ?? 'auto');
-            $result['requestedScope'] = sanitize_key((string) ($plan['requestedScope'] ?? $requested_scope));
-            $result['effectiveScope'] = 'known-urls';
-            $result['knownUrlFallback'] = true;
-            $result['knownUrlCount'] = absint($plan['knownUrlCount'] ?? count($known_urls));
-            $result['knownUrlLimit'] = absint($plan['knownUrlLimit'] ?? self::get_varnish_known_url_fallback_limit());
-            $result['knownUrlSource'] = sanitize_key((string) ($plan['knownUrlSource'] ?? ''));
-            $result['knownUrlSetBounded'] = !empty($plan['knownUrlSetBounded']);
-            $result['knownUrlProcessedCount'] = 'queued' === $queue_mode
-                ? absint($result['acceptedUrlCount'] ?? $result['queuedUrlCount'] ?? 0)
-                : count($sync_urls);
-            $result['knownUrlSyncLimit'] = max(0, (int) ($queue_decision['fallbackDirectUrlLimit'] ?? 0));
-            $result['knownUrlDeferredToTtlCount'] = $deferred_to_ttl_count;
-            $result['message'] = self::maybe_translate('No verified site-wide Varnish scope was available. ') . (string) ($result['message'] ?? '');
-            $result = self::finalize_varnish_runtime_result(
-                $result,
-                $plan,
-                !empty($result['requestCount']) || !empty($result['queued'])
-            );
-            self::set_varnish_last_result($result, false);
-            return $result;
-        }
-
         $result = self::build_varnish_runtime_fallback_result(
             $plan,
             'site-flush',
@@ -614,18 +476,21 @@ trait Ultra_Cache_WP_Varnish_Runtime_Planner_Trait
      *
      * @return array<string,mixed>
      */
-    public static function get_varnish_runtime_planner_status()
+    public static function get_varnish_runtime_planner_status(array $inputs = array())
     {
+        // These are three views of the same current inputs, not three reads of
+        // the same registry. Standalone operations still collect fresh inputs.
+        if (!$inputs) { $inputs = self::get_varnish_runtime_plan_inputs(); }
         return array(
             'plannerVersion' => 1,
             'targeted' => self::sanitize_varnish_runtime_plan(
-                self::plan_varnish_runtime_operation('targeted')
+                self::plan_varnish_runtime_operation('targeted', array(), $inputs)
             ),
             'site' => self::sanitize_varnish_runtime_plan(
-                self::plan_varnish_runtime_operation('site-flush', array('requestedScope' => 'configured'))
+                self::plan_varnish_runtime_operation('site-flush', array('requestedScope' => 'configured'), $inputs)
             ),
             'entireHost' => self::sanitize_varnish_runtime_plan(
-                self::plan_varnish_runtime_operation('site-flush', array('requestedScope' => 'host'))
+                self::plan_varnish_runtime_operation('site-flush', array('requestedScope' => 'host'), $inputs)
             ),
         );
     }

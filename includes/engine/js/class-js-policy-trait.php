@@ -11,6 +11,16 @@ if (!defined('ABSPATH')) {
 
 trait Ultra_Cache_Engine_JS_Policy_Trait
 {
+    /** One control inventory shared by registered routing and final HTML. */
+    private function ultracache_all_js_optimization_disabled(array $settings)
+    {
+        foreach (array('defer_js', 'defer_all_js', 'delay_all_js', 'delay_safe_third_party_js',
+            'delay_functional_third_party_js', 'delay_all_third_party_js', 'delay_non_critical_js',
+            'async_external_scripts', 'lcp_boundary_defer', 'delay_js_include_list') as $control) {
+            if (!empty($settings[$control])) { return false; }
+        }
+        return true;
+    }
     /**
      * Build the canonical declarative JavaScript lane policy for this request.
      *
@@ -27,22 +37,29 @@ trait Ultra_Cache_Engine_JS_Policy_Trait
     {
         $defer_stage = $this->get_defer_stage_level($settings);
         $defer_all_js = !empty($settings['defer_all_js']);
+        $all_optimization_disabled = $this->ultracache_all_js_optimization_disabled($settings);
 
         return array(
             'version' => '3.13.10',
             'flags' => array(
+                'allOptimizationDisabled' => $all_optimization_disabled,
                 'delayClassificationEnabled' => 2 <= $defer_stage,
                 'delaySafe' => !empty($settings['delay_safe_third_party_js']),
                 'delayFunctional' => !empty($settings['delay_functional_third_party_js']),
                 'delayAllThirdParty' => !empty($settings['delay_all_third_party_js']),
                 'delayAllJs' => !empty($settings['delay_all_js']),
                 'delayNonCritical' => !empty($settings['delay_non_critical_js']),
+                'manualDelay' => !empty($settings['delay_js_include_list']),
                 'delayNonCriticalAggressive' => !empty($settings['delay_non_critical_js_aggressive']),
                 'javascriptOptimizationDisabled' => 0 === $defer_stage || (empty($settings['defer_js']) && !$defer_all_js),
                 'realCookieBannerCompatibility' => !empty($settings['real_cookie_banner_compatibility']),
                 'complianzCompatibility' => !empty($settings['complianz_compatibility']),
             ),
             'patterns' => array(
+                'sliderProtected' => !empty($settings['slider_safe_mode'])
+                    ? $this->get_slider_hero_protected_fragments() : array(),
+                'elementorProtectedPaths' => !empty($settings['protect_elementor_compatibility'])
+                    ? (array) ($settings['_elementor_compatibility_protected_src_paths'] ?? array()) : array(),
                 'native' => isset($settings['defer_js_exclude_list']) && is_array($settings['defer_js_exclude_list'])
                     ? array_values($settings['defer_js_exclude_list'])
                     : array(),
@@ -52,17 +69,29 @@ trait Ultra_Cache_Engine_JS_Policy_Trait
                 'safe' => $this->get_safe_third_party_delay_patterns($settings),
                 'functional' => $this->get_functional_third_party_delay_patterns($settings),
                 'nonCritical' => $this->get_non_critical_delay_patterns(),
+                'criticalChain' => (array) ($settings['delay_js_include_list'] ?? array()),
                 'realCookieBannerInfrastructure' => $this->ultracache_real_cookie_banner_runtime_infrastructure_patterns(),
                 'complianzInfrastructure' => $this->ultracache_complianz_runtime_infrastructure_patterns(),
             ),
             'rules' => array(
+                array(
+                    'id' => 'all-optimization-disabled',
+                    'kind' => 'flag-route',
+                    'flag' => 'allOptimizationDisabled',
+                    'route' => array(
+                        'lane' => 'native',
+                        'reason' => 'javascript-optimization-disabled',
+                        'action' => 'unchanged',
+                        'interactionEligible' => true,
+                    ),
+                ),
                 array(
                     'id' => 'visible-native',
                     'kind' => 'pattern-fact',
                     'fact' => 'visibleNativePattern',
                     'lane' => 'native',
                     'reason' => 'visible-do-not-defer-or-delay',
-                    'action' => 'native-strip-loading',
+                    'action' => 'unchanged',
                     'interactionEligible' => true,
                 ),
                 array(
@@ -88,6 +117,16 @@ trait Ultra_Cache_Engine_JS_Policy_Trait
                     'reason' => 'delay-all-js',
                     'action' => 'delay-html-pass',
                     'interactionEligible' => 'same-origin-only',
+                ),
+                array(
+                    'id' => 'manual-delay-selection',
+                    'kind' => 'flag-pattern-fact',
+                    'flag' => 'manualDelay',
+                    'fact' => 'manualDelayPattern',
+                    'lane' => 'delay',
+                    'reason' => 'manual-delay-list',
+                    'action' => 'delay-tag',
+                    'interactionEligible' => true,
                 ),
                 array(
                     'id' => 'safe-third-party',
@@ -121,7 +160,7 @@ trait Ultra_Cache_Engine_JS_Policy_Trait
                     'reason' => 'all-third-party',
                     'action' => 'delay-tag',
                     'matchedPattern' => 'third-party-origin',
-                    'interactionEligible' => false,
+                    'interactionEligible' => true,
                 ),
                 array(
                     'id' => 'non-critical-first-party-pattern',
@@ -211,7 +250,7 @@ trait Ultra_Cache_Engine_JS_Policy_Trait
         foreach (array('queue', 'to_do', 'done') as $property) {
             if (!empty($wp_scripts->{$property}) && is_array($wp_scripts->{$property})) {
                 foreach ($wp_scripts->{$property} as $handle) {
-                    $handle = sanitize_key((string) $handle);
+                    $handle = (string) $handle;
                     if ('' !== $handle) {
                         $candidates[$handle] = true;
                     }

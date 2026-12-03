@@ -11,6 +11,53 @@ if (!defined('ABSPATH')) {
 
 trait Ultra_Cache_WP_Complianz_Compatibility_Trait
 {
+    /** Keep the registered TikTok consumer under the provider's existing consent rule. */
+    public static function ultracache_complete_complianz_tiktok_consumers($tags)
+    {
+        if (!is_array($tags) || !self::ultracache_complianz_compatibility_enabled() || !function_exists('wp_scripts')) {
+            return $tags;
+        }
+        $scripts = wp_scripts();
+        $consumer = $scripts->registered['tt4b_ajax_script'] ?? null;
+        if (!$consumer || !is_string($consumer->src) || '' === $consumer->src) {
+            return $tags;
+        }
+        // The CMP remains the consent authority. Do not invent a service,
+        // category, bootstrap or execution lane when its native rule is absent.
+        foreach ($tags as &$tag) {
+            if (!is_array($tag) || 'tiktok' !== ($tag['name'] ?? '') || empty($tag['category']) || !is_array($tag['urls'] ?? null)) {
+                continue;
+            }
+            if (!in_array($consumer->src, $tag['urls'], true)) {
+                $tag['urls'][] = $consumer->src;
+            }
+        }
+        unset($tag);
+        return $tags;
+    }
+
+    /**
+     * Keep the actual TCF bootstrap before the API which replaces it.
+     *
+     * Complianz declares banner -> TCF, but not TCF -> stub. With a visible
+     * Native banner and ordinary Delay elsewhere, that missing edge lets the
+     * stub execute after the initialized API and replace it with its queue.
+     * Complete the provider graph before routing; do not choose a lane here.
+     * This ordering also matters when the compatibility switch is OFF.
+     */
+    public static function ultracache_complete_complianz_tcf_dependencies()
+    {
+        if (!function_exists('wp_scripts')) { return; }
+        $scripts = wp_scripts();
+        if (empty($scripts->registered['cmplz-tcf']) || empty($scripts->registered['cmplz-tcf-stub'])) { return; }
+        $controller = $scripts->registered['cmplz-tcf'];
+        $dependencies = is_array($controller->deps) ? $controller->deps : array();
+        if (!in_array('cmplz-tcf-stub', $dependencies, true)) {
+            array_unshift($dependencies, 'cmplz-tcf-stub');
+            $controller->deps = $dependencies;
+        }
+    }
+
     /** Serve a same-origin, script-free document for credentialless scanner storage reset. */
     public static function ultracache_render_complianz_scanner_reset_frame()
     {
@@ -41,14 +88,12 @@ trait Ultra_Cache_WP_Complianz_Compatibility_Trait
         if ($purged || !self::ultracache_complianz_compatibility_enabled()) {
             return;
         }
-        $purged = true;
-
         if (!class_exists('Ultra_Cache_Engine') || !method_exists('Ultra_Cache_Engine', 'get_instance')) {
             return;
         }
         $engine = Ultra_Cache_Engine::get_instance();
         if ($engine && method_exists($engine, 'purge_all')) {
-            $engine->purge_all(array(
+            $purged = (bool) $engine->purge_all(array(
                 'reason' => 'complianz-change',
                 'source' => 'complianz',
             ));

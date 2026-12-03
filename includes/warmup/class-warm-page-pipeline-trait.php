@@ -12,8 +12,9 @@ if (!defined('ABSPATH')) {
 trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
 {
     /**
-     * Run the complete page pipeline under a URL-scoped lock shared by manual,
-     * cron, warm-after-flush, and targeted-purge sources.
+     * Run selected page stages through their actual resource writers.
+     * Queue ownership remains with the caller; SQL reservation metadata does
+     * not approve or cancel an independent warm request.
      *
      * @param string $url  Local public URL.
      * @param array  $args Pipeline arguments.
@@ -21,6 +22,17 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
      */
     public function warm_page_pipeline($url, array $args = array())
     {
+        $source_cutoff = $args['_warm_step_state']['cutoff'] ?? microtime(true);
+        $source_generation = $args['_warm_step_state']['generation'] ?? Ultra_Cache_WP::get_warmup_generation();
+        $connection = Ultra_Cache_WP::get_varnish_cli_settings();
+        if (!empty($connection['enabled']) && 'http' === ($connection['mode'] ?? null)) {
+            $index = Ultra_Cache_Varnish_Private_Intents::prepare_work_index();
+            if (is_wp_error($index) || empty($index['known'])) {
+                return array('success' => false, 'cached' => false, 'retryable' => true,
+                    'stage' => 'storage', 'failureClass' => 'private-execution-index-unavailable',
+                    'message' => __('Private execution work index could not be prepared.', 'ultracache'));
+            }
+        }
         $context = sanitize_key((string) ($args['warm_context'] ?? 'warm'));
         $execution_profile = $this->get_warm_pipeline_execution_profile($context);
         $args['execution_profile'] = (string) $execution_profile['key'];
@@ -33,8 +45,8 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
         unset($args['_queue_lease_heartbeat']);
 
         // A global UI/WP-CLI/cron owner must still hold its exact committed
-        // token/generation before it may acquire a per-URL lock. Frontend visits
-        // do not provide this callback and continue to use URL-only coordination.
+        // token/generation before it claims its queued work. Independent calls
+        // do not provide this callback; their writers coordinate actual mutations.
         if (is_callable($queue_heartbeat)) {
             try {
                 if (false === call_user_func($queue_heartbeat, 'url-claim-before')) {
@@ -46,53 +58,167 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
             }
         }
 
-        $lock = $this->acquire_warm_pipeline_url_lock($url, $context);
-        if (empty($lock['acquired'])) {
-            return $this->get_coalesced_warm_pipeline_result($url, 'pipeline');
+        $checkpoints = array();
+        $previous_checkpoint = $source_cutoff;
+        $heartbeat = static function ($stage) use ($queue_heartbeat, &$checkpoints, &$previous_checkpoint, $source_cutoff) {
+            $now = microtime(true);
+            $checkpoints[] = array('stage' => sanitize_key((string) $stage),
+                'elapsedMs' => (int) round(($now - $previous_checkpoint) * 1000),
+                'totalMs' => (int) round(($now - $source_cutoff) * 1000));
+            $previous_checkpoint = $now;
+            return !is_callable($queue_heartbeat) || false !== call_user_func($queue_heartbeat, $stage);
+        };
+        if (!$this->invoke_warm_pipeline_heartbeat($heartbeat, 'pipeline-start')) {
+            return $this->get_warm_pipeline_ownership_lost_result($url, 'pipeline');
         }
 
-        $heartbeat = function ($heartbeat_stage = '') use (&$lock, $queue_heartbeat) {
-            if (is_callable($queue_heartbeat) && false === call_user_func($queue_heartbeat, $heartbeat_stage)) {
-                return false;
-            }
-            return $this->renew_warm_pipeline_url_lock($lock, $heartbeat_stage);
-        };
+        $public_contexts = $args['_warm_step_state']['contexts'] ?? $this->select_warm_public_contexts($url, $args);
+        if (is_wp_error($public_contexts)) {
+            return array('success' => false, 'cached' => false, 'retryable' => true,
+                'failureClass' => $public_contexts->get_error_code(), 'message' => $public_contexts->get_error_message());
+        }
+        $args['_warm_public_contexts'] = $public_contexts;
 
-        try {
-            if (!$this->invoke_warm_pipeline_heartbeat($heartbeat, 'pipeline-start')) {
+        // Purge and publication coordinate at their actual cache mutation
+        // resources. A separate URL reservation cannot cancel this request.
+        if (!empty($args['purge_target_first'])) {
+            unset($args['purge_target_first']);
+            if (!method_exists($this, 'purge_url') || !$this->purge_url($url)) {
+                return array(
+                    'success' => false,
+                    'skipped' => false,
+                    'retryable' => false,
+                    'terminal' => true,
+                    'failureClass' => 'target-purge-failed',
+                    'url' => esc_url_raw((string) $url),
+                    'stage' => 'purge',
+                    'stageStatus' => 'failed',
+                    'message' => __('Selected URL could not be invalidated before warm-up.', 'ultracache'),
+                );
+            }
+            if (!$this->invoke_warm_pipeline_heartbeat($heartbeat, 'target-purged')) {
                 return $this->get_warm_pipeline_ownership_lost_result($url, 'pipeline');
             }
-
-            // Targeted invalidation belongs inside the same URL-scoped ownership
-            // boundary as the warm itself. Never purge a URL while another warm
-            // source owns that URL and is actively rebuilding it.
-            if (!empty($args['purge_target_first'])) {
-                unset($args['purge_target_first']);
-                if (!method_exists($this, 'purge_url') || !$this->purge_url($url)) {
-                    return array(
-                        'success' => false,
-                        'skipped' => false,
-                        'retryable' => false,
-                        'terminal' => true,
-                        'failureClass' => 'target-purge-failed',
-                        'url' => esc_url_raw((string) $url),
-                        'stage' => 'purge',
-                        'stageStatus' => 'failed',
-                        'message' => __('Selected URL could not be invalidated before warm-up.', 'ultracache'),
-                    );
-                }
-                if (!$this->invoke_warm_pipeline_heartbeat($heartbeat, 'target-purged')) {
-                    return $this->get_warm_pipeline_ownership_lost_result($url, 'pipeline');
-                }
-            } else {
-                unset($args['purge_target_first']);
-            }
-
-            $args['_warm_pipeline_heartbeat'] = $heartbeat;
-            return $this->run_warm_page_pipeline($url, $args);
-        } finally {
-            $this->release_warm_pipeline_url_lock($lock);
+        } else {
+            unset($args['purge_target_first']);
         }
+
+        $args['_warm_pipeline_heartbeat'] = $heartbeat;
+        $result = in_array($context, array('warm', 'manual', 'ui', 'dashboard', 'cli'), true)
+            && !array_key_exists('public_cookies', $args)
+            ? $this->run_warm_pipeline_with_pending_page_work($url, $args)
+            : $this->run_warm_page_pipeline($url, $args);
+        // Selected style optimization is already part of successful HTML
+        // publication, including bundles built without a separate CSS request.
+        $covers_active_delivery = (!Ultra_Cache_WP::should_include_varnish_in_site_warmup() || !empty($args['include_varnish']))
+            && (!Ultra_Cache_WP::should_include_litespeed_in_site_warmup() || !empty($args['include_litespeed']));
+        // Reconcile only this completed URL. No global import/content batch is
+        // executed here. A subset of cookie contexts cannot cover the family.
+        if (!empty($result['success']) && $covers_active_delivery && !array_key_exists('public_cookies', $args)
+            && in_array($context, array('warm', 'manual', 'ui', 'dashboard', 'cli'), true)) {
+            $covered = $this->record_completed_warm_source($url, $result, $source_cutoff, $source_generation);
+            if (is_wp_error($covered)) {
+                $result['success'] = false;
+                $result['retryable'] = true;
+                $result['failedStage'] = 'completion';
+                $result['failureClass'] = $covered->get_error_code();
+                $result['message'] = $covered->get_error_message();
+                $result['pipeline']['status'] = 'partial';
+                $result['pipeline']['success'] = false;
+                $result['pipeline']['retryable'] = true;
+                $result['pipeline']['message'] = $result['message'];
+            }
+        }
+        $result['durationMs'] = (int) round((microtime(true) - $source_cutoff) * 1000);
+        $result['checkpoints'] = $checkpoints;
+        return $result;
+    }
+
+    /** Fulfill existing selected work without draining or reserving other URLs. */
+    private function run_warm_pipeline_with_pending_page_work($url, array $args)
+    {
+        $row = Ultra_Cache_WP::claim_pending_page_work_for_foreground_warm($url);
+        if (is_wp_error($row)) {
+            return array('success' => false, 'retryable' => true,
+                'failureClass' => $row->get_error_code(), 'message' => $row->get_error_message());
+        }
+        if (!$row) { return $this->run_warm_page_pipeline($url, $args); }
+        $queue_owner = $row;
+        $original_heartbeat = $args['_warm_pipeline_heartbeat'] ?? null;
+        $renewed_at = microtime(true);
+        $args['_warm_pipeline_heartbeat'] = static function ($stage) use ($original_heartbeat, &$renewed_at, $row) {
+            if (microtime(true) - $renewed_at >= 15) {
+                // Queue bookkeeping does not approve or cancel this independent
+                // Warm. A lost token is reported by the guarded final commit.
+                Ultra_Cache_WP::renew_foreground_warm_page_work($row);
+                $renewed_at = microtime(true);
+            }
+            return !is_callable($original_heartbeat) || false !== call_user_func($original_heartbeat, $stage);
+        };
+        try {
+            $result = $this->run_warm_page_pipeline($url, $args);
+            $commit = Ultra_Cache_WP::finish_foreground_warm_page_work($row, $result);
+            if (is_wp_error($commit)) {
+                $result['success'] = false;
+                $result['retryable'] = true;
+                $result['failureClass'] = $commit->get_error_code();
+                $result['message'] = $commit->get_error_message();
+                $result['pipeline']['status'] = 'partial';
+                $result['pipeline']['success'] = false;
+                $result['pipeline']['retryable'] = true;
+                $result['pipeline']['message'] = $result['message'];
+            } else {
+                $row = array();
+                $result['selectedQueueOutcome'] = $commit;
+            }
+            return $result;
+        } finally {
+            try {
+                if ($row) { Ultra_Cache_WP::finish_foreground_warm_page_work($row); }
+            } finally {
+                Ultra_Cache_WP::release_foreground_warm_page_work_owner($queue_owner);
+            }
+        }
+    }
+
+    private function completed_warm_source_state_name($url)
+    {
+        return 'ultracache_state:completed_page_warm:' . hash('sha256', $this->normalize_url($url));
+    }
+
+    /** Same native URL publication owner and SQL coordination entity as other warm state. */
+    private function record_completed_warm_source($url, array $result, $cutoff, $generation)
+    {
+        $file = $this->get_cache_path($url, array());
+        $lock = $this->acquire_page_cache_variant_family_lock($file);
+        if (empty($lock['acquired'])) { return new WP_Error('warm_completion_busy', 'The selected URL is changing before Warm completion.'); }
+        try {
+            if ($generation !== Ultra_Cache_WP::get_warmup_generation()) {
+                return new WP_Error('warm_completion_retired', 'Flush All retired this Warm before completion.');
+            }
+            if (empty($result['files'])) { return new WP_Error('warm_completion_publication_missing', 'Warm returned no selected HTML publications.'); }
+            foreach ($result['files'] as $published) {
+                if (!ultracache_page_cache_open_snapshot($published)) {
+                    return new WP_Error('warm_completion_publication_changed', 'A selected publication disappeared before Warm completion.');
+                }
+            }
+            $write = ultracache_mutate_state_record($this->completed_warm_source_state_name($url),
+                static fn($current) => array('generation' => $generation,
+                    'coversChangesThrough' => max($cutoff, ($current['generation'] ?? null) === $generation
+                        ? (float) ($current['coversChangesThrough'] ?? 0) : 0)), 5, array());
+            return !empty($write['success']) ? true : new WP_Error('warm_completion_write_failed', 'The selected URL completion could not be recorded.');
+        } finally { $this->release_page_cache_variant_family_lock($lock); }
+    }
+
+    /** Caller owns the selected URL's native publication mutex. */
+    private function completed_warm_covers_change($url, $changed_at)
+    {
+        if ($changed_at <= 0) { return false; }
+        $read = ultracache_get_state_record_checked($this->completed_warm_source_state_name($url), false);
+        if (empty($read['success'])) { throw new RuntimeException('The selected URL Warm completion could not be read.'); }
+        $receipt = $read['state']['payload'] ?? array();
+        return $changed_at > 0 && ($receipt['generation'] ?? null) === Ultra_Cache_WP::get_warmup_generation()
+            && (float) ($receipt['coversChangesThrough'] ?? 0) >= $changed_at;
     }
 
     /**
@@ -157,6 +283,13 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
         if (!$this->invoke_warm_pipeline_heartbeat($heartbeat, 'preflight-after')) {
             return $this->get_warm_pipeline_ownership_lost_result($url, 'pipeline', $stages, $preflight);
         }
+        if ('css-bundle' === $warm_context && $css_stage_pending && array('css_bundle') === $required_stages
+            && !$include_varnish && !$include_litespeed) {
+            $stages['html'] = $this->get_warm_pipeline_stage('disabled', false);
+            if (!empty($preflight['eligible'])) {
+                return $this->run_warm_css_resource_pipeline($url, $stages, $preflight, $heartbeat);
+            }
+        }
         if (empty($preflight['eligible'])) {
             $message = (string) ($preflight['message'] ?? __('URL is not eligible for HTML warm-up.', 'ultracache'));
             foreach ($stages as $stage_key => $stage) {
@@ -180,20 +313,35 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
                 'files' => array(),
                 'pipeline' => $this->build_warm_pipeline_summary($url, $stages, 'skipped', $message, $preflight),
             );
-            if (method_exists($this, 'record_analytics_warm')) {
-                $this->record_analytics_warm($url, $result);
+            // First-visit CSS jobs prepare resources, not a cacheable HTML
+            // document. Query admission must not cancel that independent work.
+            // Other exclusions (private/action/admin URLs) still stop the job.
+            if ('css-bundle' === $warm_context && $css_stage_pending
+                && in_array($preflight['reason'] ?? '', array('query-arg-not-allowlisted', 'query-strings-disabled', 'query-allowlist-empty'), true)) {
+                return $this->run_warm_css_resource_pipeline($url, $stages, $preflight, $heartbeat, $message);
             }
             return $result;
         }
 
+        if (!$html_precompleted && class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'prepare_varnish_esi_for_warm')) {
+            $capability = Ultra_Cache_WP::prepare_varnish_esi_for_warm($heartbeat);
+            if (!empty($capability['ownershipLost']) || !$this->invoke_warm_pipeline_heartbeat($heartbeat, 'varnish-esi-ready')) {
+                return $this->get_warm_pipeline_ownership_lost_result($url, 'pipeline', $stages, $preflight);
+            }
+        }
+
         $warm_args = $args;
+        // Execute the stages selected by this pipeline. An absent CSS request
+        // is HTML-only here, rather than an invitation to the engine's auto mode.
+        $warm_args['build_css_bundle'] = $build_css_bundle;
         unset($warm_args['include_varnish'], $warm_args['include_litespeed'], $warm_args['warm_context'], $warm_args['requires_verified_origin'], $warm_args['required_stages'], $warm_args['completed_stages']);
         $warm_args['_warm_pipeline_heartbeat'] = $heartbeat;
 
         $reuse_frontend_html = false;
         $frontend_cache = array();
-        if ($html_precompleted && !$css_stage_pending && !$lcp_refresh_pending && method_exists($this, 'get_frontend_visit_cache_satisfaction')) {
-            $frontend_cache = $this->get_frontend_visit_cache_satisfaction($url);
+        if ($html_precompleted && count($args['_warm_public_contexts'] ?? array()) <= 1
+            && !$css_stage_pending && !$lcp_refresh_pending && method_exists($this, 'get_warmed_html_state')) {
+            $frontend_cache = $this->get_warmed_html_state($url);
             $reuse_frontend_html = !empty($frontend_cache['htmlComplete']);
         }
 
@@ -221,7 +369,7 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
             }
         }
 
-        $html_status = !empty($result['success']) ? 'completed' : (!empty($result['skipped']) ? 'skipped' : 'failed');
+        $html_status = !empty($result['success']) ? (!empty($result['dependencyWarnings']) ? 'warning' : 'completed') : (!empty($result['skipped']) ? 'skipped' : 'failed');
         $html_retryable = 'failed' === $html_status && !empty($result['retryable']);
         $stages['html'] = $this->get_warm_pipeline_stage(
             $html_status,
@@ -234,6 +382,7 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
                 'cachedBuckets' => array_values(array_map('strval', (array) ($result['cachedBuckets'] ?? array()))),
                 'failedBuckets' => array_values(array_map('strval', (array) ($result['failedBuckets'] ?? array()))),
                 'bucketErrors' => is_array($result['bucketErrors'] ?? null) ? $result['bucketErrors'] : array(),
+                'dependencyWarnings' => array_values((array) ($result['dependencyWarnings'] ?? array())),
                 'responseCookieNames' => array_values(array_map('strval', (array) ($result['responseCookieNames'] ?? array()))),
                 'responseCookiePolicies' => array_values(array_map('strval', (array) ($result['responseCookiePolicies'] ?? array()))),
                 'retryable' => $html_retryable,
@@ -241,10 +390,13 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
             )
         );
 
+        // Report actual selected bundle work even for an HTML Warm that did not
+        // explicitly request an additional CSS stage.
+        $build_css_bundle = $build_css_bundle || !empty($result['cssBundle']);
         $css_retryable = false;
         if ($build_css_bundle && !$css_precompleted) {
             $css_result = isset($result['cssBundle']) && is_array($result['cssBundle']) ? $result['cssBundle'] : array();
-            $css_status = !empty($css_result['success']) ? 'completed' : (!empty($css_result['skipped']) ? 'skipped' : 'failed');
+            $css_status = !empty($css_result['success']) ? 'completed' : (!empty($css_result['skipped']) && empty($css_result['retryable']) ? 'skipped' : 'failed');
             $css_retryable = 'failed' === $css_status && !empty($css_result['retryable']);
             $stages['css'] = $this->get_warm_pipeline_stage(
                 $css_status,
@@ -259,7 +411,7 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
             );
         }
 
-        $html_completed = 'completed' === $html_status;
+        $html_completed = in_array($html_status, array('completed', 'warning'), true);
         $css_completed = !$build_css_bundle || in_array((string) $stages['css']['status'], array('completed', 'skipped'), true);
         $lcp_required = $lcp_precompleted || $lcp_refresh_pending;
         $lcp_completed = !$lcp_required || $lcp_precompleted;
@@ -313,13 +465,25 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
                 if (!$this->invoke_warm_pipeline_heartbeat($heartbeat, 'varnish-before')) {
                     return $this->get_warm_pipeline_ownership_lost_result($url, 'varnish', $stages, $preflight);
                 }
-                $varnish_result = Ultra_Cache_WP::refill_varnish_after_site_warm(
-                    $url,
-                    $result,
-                    $warm_context,
-                    $requires_verified_origin,
-                    $heartbeat
-                );
+                // The queued background worker orders durable invalidation first.
+                // Foreground owners use the existing direct purge/refill path;
+                // their ownership deliberately pauses the auxiliary queue.
+                $varnish_result = 'cron' === $execution_profile
+                    ? $this->get_warm_refill_dependency_result('varnish', $url, $result) : null;
+                if (null === $varnish_result) {
+                    if (is_callable($args['_warm_step_checkpoint'] ?? null)) {
+                        $result['_warm_step'] = array('state' => $args['_warm_step_state']['varnish'] ?? array(),
+                            'checkpoint' => $args['_warm_step_checkpoint']);
+                    }
+                    $varnish_result = Ultra_Cache_WP::refill_varnish_after_site_warm(
+                        $url,
+                        $result,
+                        $warm_context,
+                        $requires_verified_origin,
+                        $heartbeat
+                    );
+                    unset($result['_warm_step']);
+                }
                 $result['varnishRefill'] = is_array($varnish_result) ? $varnish_result : array();
                 unset($result['forceRefreshDetails']);
                 if (!empty($varnish_result['ownershipLost']) || !$this->invoke_warm_pipeline_heartbeat($heartbeat, 'varnish-after')) {
@@ -332,10 +496,12 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
                 $varnish_status = $varnish_skipped
                     ? 'disabled'
                     : (!empty($varnish_result['success'])
-                        ? 'completed'
+                        ? (!empty($varnish_result['warning']) ? 'warning' : 'completed')
                         : ($external_refills_best_effort ? 'warning' : 'failed'));
-                $varnish_retryable = 'failed' === $varnish_status && $varnish_stage_retryable;
-                $varnish_completed = !$varnish_required || in_array($varnish_status, array('completed', 'warning'), true);
+                if (!empty($varnish_result['deferred'])) { $varnish_status = 'deferred'; }
+                $varnish_retryable = in_array($varnish_status, array('failed', 'deferred'), true) && $varnish_stage_retryable;
+                $varnish_completed = !$varnish_required || 'completed' === $varnish_status
+                    || ($external_refills_best_effort && 'warning' === $varnish_status);
                 $stages['varnish'] = $this->get_warm_pipeline_stage(
                     $varnish_status,
                     $varnish_required,
@@ -343,6 +509,11 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
                     array(
                         'variantCount' => absint($varnish_result['variantCount'] ?? 0),
                         'refilledCount' => absint($varnish_result['refilledCount'] ?? 0),
+                        'requestCompletedCount' => absint($varnish_result['requestCompletedCount'] ?? 0),
+                        'cacheObservedCount' => absint($varnish_result['cacheObservedCount'] ?? 0),
+                        'privateFragmentDeliveryVerifiedVariantCount' => absint($varnish_result['privateFragmentDeliveryVerifiedVariantCount'] ?? 0),
+                        'publicParentObjectVerifiedCount' => absint($varnish_result['publicParentObjectVerifiedCount'] ?? 0),
+                        'guestPopulationObservedCount' => absint($varnish_result['guestPopulationObservedCount'] ?? 0),
                         'invalidationCompleted' => !empty($varnish_result['invalidationCompleted']),
                         'originRevalidationRequired' => !empty($varnish_result['originRevalidationRequired']),
                         'fallbackBlocked' => !empty($varnish_result['fallbackBlocked']),
@@ -352,6 +523,7 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
                         'esiMinTtl' => absint($varnish_result['esiMinTtl'] ?? 0),
                         'esiMaxTtl' => absint($varnish_result['esiMaxTtl'] ?? 0),
                         'retryable' => $varnish_stage_retryable,
+                        'nextAttemptAt' => (int) ($varnish_result['nextAttemptAt'] ?? 0),
                         'failureClass' => sanitize_key((string) ($varnish_result['failureClass'] ?? '')),
                         'refillDetails' => is_array($varnish_result['details'] ?? null)
                             ? array_slice($varnish_result['details'], 0, 3)
@@ -387,13 +559,20 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
                 if (!$this->invoke_warm_pipeline_heartbeat($heartbeat, 'litespeed-before')) {
                     return $this->get_warm_pipeline_ownership_lost_result($url, 'litespeed', $stages, $preflight);
                 }
-                $litespeed_result = Ultra_Cache_WP::refill_litespeed_after_site_warm(
-                    $url,
-                    $result,
-                    $warm_context,
-                    false,
-                    $heartbeat
-                );
+                // The queued background worker orders durable invalidation first.
+                // Foreground owners use the existing direct purge/refill path;
+                // their ownership deliberately pauses the auxiliary queue.
+                $litespeed_result = 'cron' === $execution_profile
+                    ? $this->get_warm_refill_dependency_result('litespeed', $url, $result) : null;
+                if (null === $litespeed_result) {
+                    $litespeed_result = Ultra_Cache_WP::refill_litespeed_after_site_warm(
+                        $url,
+                        $result,
+                        $warm_context,
+                        false,
+                        $heartbeat
+                    );
+                }
                 $result['liteSpeedRefill'] = is_array($litespeed_result) ? $litespeed_result : array();
                 unset($result['forceRefreshDetails']);
                 if (!empty($litespeed_result['ownershipLost']) || !$this->invoke_warm_pipeline_heartbeat($heartbeat, 'litespeed-after')) {
@@ -408,7 +587,8 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
                     : (!empty($litespeed_result['success'])
                         ? (!empty($litespeed_result['warning']) ? 'warning' : 'completed')
                         : ($external_refills_best_effort ? 'warning' : 'failed'));
-                $litespeed_retryable = 'failed' === $litespeed_status && $litespeed_stage_retryable;
+                if (!empty($litespeed_result['deferred'])) { $litespeed_status = 'deferred'; }
+                $litespeed_retryable = in_array($litespeed_status, array('failed', 'deferred'), true) && $litespeed_stage_retryable;
                 $litespeed_completed = !$litespeed_required || in_array($litespeed_status, array('completed', 'warning'), true);
                 $stages['litespeed'] = $this->get_warm_pipeline_stage(
                     $litespeed_status,
@@ -421,6 +601,7 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
                         'verified' => !empty($litespeed_result['verified']),
                         'invalidationCompleted' => !empty($litespeed_result['invalidationCompleted']),
                         'retryable' => $litespeed_stage_retryable,
+                        'nextAttemptAt' => (int) ($litespeed_result['nextAttemptAt'] ?? 0),
                         'failureClass' => sanitize_key((string) ($litespeed_result['failureClass'] ?? '')),
                         'refillDetails' => is_array($litespeed_result['details'] ?? null)
                             ? array_slice($litespeed_result['details'], 0, 3)
@@ -430,11 +611,28 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
             }
         }
 
-        $pipeline_success = $html_completed && $css_completed && $lcp_completed && $varnish_completed && $litespeed_completed;
-        $pipeline_retryable = !$pipeline_success && ($html_retryable || $css_retryable || $varnish_retryable || $litespeed_retryable);
+        $fragments_completed = true;
+        $fragments_retryable = false;
+        if ($html_completed && $css_completed && $varnish_completed && $litespeed_completed
+            && !empty($stages['html']['required'])) {
+            $fragments = $this->warm_page_fragments($url, $result, $heartbeat);
+            if (!empty($fragments['ownershipLost'])) {
+                return $this->get_warm_pipeline_ownership_lost_result($url, 'fragments', $stages, $preflight);
+            }
+            $result['fragmentWarm'] = $fragments;
+            $fragments_completed = !empty($fragments['success']);
+            $fragments_retryable = !$fragments_completed && !empty($fragments['retryable']);
+            $stages['fragments'] = $this->get_warm_pipeline_stage(empty($fragments['required']) ? 'disabled'
+                : ($fragments_completed ? 'completed' : 'failed'), !empty($fragments['required']),
+                (string) $fragments['message'], $fragments);
+        }
+        $pipeline_success = $html_completed && $css_completed && $lcp_completed && $varnish_completed && $litespeed_completed && $fragments_completed;
+        $pipeline_retryable = !$pipeline_success && ($html_retryable || $css_retryable || $varnish_retryable || $litespeed_retryable || $fragments_retryable);
         $pipeline_has_completed_stage = false;
         $pipeline_has_failed_stage = false;
         $pipeline_has_warning_stage = false;
+        $pipeline_has_deferred_stage = false;
+        $next_dependency_at = 0;
         foreach ($stages as $stage_result) {
             if (empty($stage_result['required'])) {
                 continue;
@@ -445,6 +643,10 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
             } elseif ('warning' === $stage_status) {
                 $pipeline_has_completed_stage = true;
                 $pipeline_has_warning_stage = true;
+            } elseif ('deferred' === $stage_status) {
+                $pipeline_has_deferred_stage = true;
+                $next = (int) ($stage_result['details']['nextAttemptAt'] ?? (time() + 1));
+                $next_dependency_at = $next_dependency_at ? min($next_dependency_at, $next) : $next;
             } elseif ('failed' === $stage_status) {
                 $pipeline_has_failed_stage = true;
             }
@@ -454,11 +656,17 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
             ? ($pipeline_has_warning_stage ? 'completed_with_warnings' : 'completed')
             : (!empty($result['skipped']) ? 'skipped' : ($pipeline_partial ? 'partial' : 'failed'));
         $pipeline_message = $pipeline_success
-            ? (($external_refills_best_effort && $pipeline_has_warning_stage)
-                ? __('The page cache warmed successfully; one or more auxiliary refills reported a non-blocking warning.', 'ultracache')
+            ? ($pipeline_has_warning_stage
+                ? __('The page cache warmed successfully; see the reported non-blocking warnings.', 'ultracache')
                 : __('All selected warm-up stages completed for this page.', 'ultracache'))
             : (string) ($result['message'] ?? __('One or more selected warm-up stages did not complete.', 'ultracache'));
 
+        $result['deferred'] = !$pipeline_success && $pipeline_has_deferred_stage && !$pipeline_has_failed_stage;
+        if ($result['deferred']) {
+            $result['nextAttemptAt'] = max(time() + 1, $next_dependency_at);
+            $pipeline_status = 'deferred';
+            $pipeline_message = __('Local page stages completed; the selected external refill is waiting for its matching queued invalidation.', 'ultracache');
+        }
         $result['success'] = $pipeline_success;
         $result['retryable'] = $pipeline_retryable;
         $result['terminal'] = !$pipeline_success && !$pipeline_retryable;
@@ -477,7 +685,7 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
                 'retryable' => !empty($stage_details['retryable']),
             );
         }
-        if (!$pipeline_success && 'completed' === $html_status) {
+        if (!$pipeline_success && $html_completed) {
             if ($varnish_required && !$varnish_completed && $litespeed_required && !$litespeed_completed) {
                 $result['message'] = __('The page cache warmed, but the selected Varnish and LiteSpeed refills did not complete.', 'ultracache');
             } elseif ($varnish_required && !$varnish_completed) {
@@ -505,91 +713,94 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
             unset($result['failedStage'], $result['failureMessage'], $result['failureDetails']);
         }
 
+        if (!empty($result['deferred'])) {
+            $waiting = array();
+            foreach ($stages as $stage_result) {
+                if ('deferred' === $stage_result['status']) { $waiting[] = $stage_result['message']; }
+            }
+            $pipeline_message = implode(' | ', $waiting);
+            $result['message'] = $pipeline_message;
+        }
+        if (!$pipeline_success && !$result['deferred']) {
+            $failures = array();
+            foreach ($stages as $stage_name => $stage_result) {
+                if (!empty($stage_result['required']) && 'failed' === ($stage_result['status'] ?? '')
+                    && '' !== trim((string) ($stage_result['message'] ?? ''))) {
+                    $failures[] = strtoupper($stage_name) . ': ' . trim($stage_result['message']);
+                }
+            }
+            if ($failures) {
+                $result['message'] = implode(' | ', $failures);
+                $pipeline_message = $result['message'];
+            }
+        }
         $result['pipeline'] = $this->build_warm_pipeline_summary($url, $stages, $pipeline_status, $pipeline_message, $preflight);
 
         return $result;
     }
 
-    /**
-     * Acquire the shared per-URL warm lock.
-     *
-     * @param string $url     Local page URL.
-     * @param string $context Warm source.
-     * @return array
-     */
-    private function acquire_warm_pipeline_url_lock($url, $context)
-    {
-        $url = esc_url_raw((string) $url);
-        $context = sanitize_key((string) $context);
-        $token = wp_generate_password(20, false, false);
-        $lock_name = 'ultracache_warm_page_' . sha1($url);
-        if ('' === $url || !function_exists('ultracache_acquire_lock')) {
-            return array('acquired' => true, 'name' => '', 'token' => '');
-        }
 
-        $payload = array(
-            'urlHash' => sha1($url),
-            'context' => $context,
-            'startedAt' => time(),
-        );
-        $ttl = $this->get_warm_pipeline_lock_ttl();
-        $acquired = ultracache_acquire_lock($lock_name, $token, $ttl, $payload);
-        return array(
-            'acquired' => (bool) $acquired,
-            'name' => $lock_name,
-            'token' => $token,
-            'ttl' => $ttl,
-            'payload' => $payload,
-        );
+    /** Prepare requested CSS without running unrelated HTML subsystems. */
+    private function run_warm_css_resource_pipeline($url, array $stages, array $preflight, $heartbeat, $html_message = '')
+    {
+        $css = $this->build_frontpage_css_bundle($url, array(
+            'skip_final_warm' => true,
+            '_warm_pipeline_heartbeat' => $heartbeat,
+        ));
+        if (!empty($css['ownershipLost']) || !$this->invoke_warm_pipeline_heartbeat($heartbeat, 'css-after')) {
+            return $this->get_warm_pipeline_ownership_lost_result($url, 'css', $stages, $preflight);
+        }
+        $css_status = !empty($css['success']) ? 'completed' : (!empty($css['skipped']) ? 'skipped' : 'failed');
+        $stages['css'] = $this->get_warm_pipeline_stage($css_status, true, (string) ($css['message'] ?? ''), array(
+            'bundleCount' => absint($css['bundleCount'] ?? 0),
+            'retryable' => !empty($css['retryable']),
+            'failureClass' => (string) ($css['failureClass'] ?? ''),
+        ));
+        $success = !empty($css['success']);
+        $retryable = !$success && !empty($css['retryable']);
+        $message = (string) ($css['message'] ?? '') . ('' !== $html_message ? ' HTML cache skipped: ' . $html_message : '');
+        $result = array('success' => $success, 'cached' => false, 'skipped' => !empty($css['skipped']),
+            'retryable' => $retryable, 'terminal' => !$success && !$retryable,
+            'failureClass' => (string) ($css['failureClass'] ?? ''), 'url' => $url, 'files' => array(),
+            'cssBundle' => $css, 'message' => $message,
+            'pipeline' => $this->build_warm_pipeline_summary($url, $stages, $css_status, $message, $preflight));
+
+        return $result;
     }
 
-    /**
-     * Return the bounded lifetime for one URL-scoped warm lock.
-     *
-     * @return int
-     */
-    private function get_warm_pipeline_lock_ttl()
+    /** Local HTML/CSS stays usable while a matching external invalidation waits. */
+    private function get_warm_refill_dependency_result($backend, $url, array $warm_result)
     {
-        $ttl = max(60, (int) apply_filters('ultracache_warm_pipeline_url_lock_ttl', 180));
-        $max_execution = function_exists('ultracache_get_php_max_execution_time_seconds')
-            ? ultracache_get_php_max_execution_time_seconds()
-            : max(0, (int) ini_get('max_execution_time'));
-        return $max_execution > 0 ? max($ttl, $max_execution) : $ttl;
+        $dependency = Ultra_Cache_WP::get_warm_refill_invalidation_dependency($backend, $url, 'litespeed' === $backend ? null : array());
+        if (is_wp_error($dependency) && 'warm_dependency_tags' === $dependency->get_error_code()) {
+            $tags = array(); $read = false;
+            foreach ((array) ($warm_result['files'] ?? array()) as $file) {
+                $file = ultracache_normalize_filesystem_path_for_guard((string) $file);
+                if (!ultracache_path_is_within_root($file, ULTRACACHE_CACHE_DIR)
+                    || 1 !== preg_match('/^index-[a-f0-9]{32}\.html$/', basename($file))) { continue; }
+                $publication = ultracache_page_cache_read_metadata($file);
+                $payload = is_array($publication) ? array('tags' => $publication['tags']) : null;
+                if (!is_array($payload) || !isset($payload['tags']) || !is_array($payload['tags'])) { $read = false; break; }
+                $tags = array_merge($tags, $payload['tags']); $read = true;
+            }
+            if ($read) { $dependency = Ultra_Cache_WP::get_warm_refill_invalidation_dependency($backend, $url, $tags); }
+        }
+        if (is_wp_error($dependency)) {
+            if (class_exists('Ultra_Cache_Error_History')) {
+                try { Ultra_Cache_Error_History::record('warm_queue', 'refill_dependency_unavailable',
+                    'A selected refill dependency could not be resolved; completed local cache work remains available.',
+                    array('url' => (string) $url, 'stage' => $backend . '-dependency', 'detail' => $dependency->get_error_message()));
+                } catch (Throwable $ignored) {}
+            }
+            return array('success' => false, 'retryable' => true, 'failureClass' => $dependency->get_error_code(), 'message' => $dependency->get_error_message());
+        }
+        if (empty($dependency['pending'])) { return null; }
+        return array('success' => false, 'deferred' => true, 'skipped' => false, 'retryable' => true,
+            'terminal' => false, 'failureClass' => 'invalidation-pending', 'nextAttemptAt' => $dependency['nextAttemptAt'],
+            'message' => sprintf(__('Local cache is available; %1$s refill is waiting for queued invalidation #%2$d (%3$s).', 'ultracache'), $backend, $dependency['id'], $dependency['url']));
     }
 
-    /**
-     * Renew one URL-scoped warm lock while this token still owns it.
-     *
-     * @param array  $lock  Lock descriptor.
-     * @param string $stage Current pipeline stage.
-     * @return bool
-     */
-    private function renew_warm_pipeline_url_lock(array &$lock, $stage = '')
-    {
-        if (empty($lock['name']) || empty($lock['token'])) {
-            return true;
-        }
-        if (!function_exists('ultracache_renew_lock')) {
-            return false;
-        }
 
-        $payload = isset($lock['payload']) && is_array($lock['payload']) ? $lock['payload'] : array();
-        $now = time();
-        $ttl = isset($lock['ttl']) ? max(60, (int) $lock['ttl']) : $this->get_warm_pipeline_lock_ttl();
-        $renew_interval = max(15, min(60, (int) floor($ttl / 3)));
-        $last_renewed_at = max(0, (int) ($payload['renewedAt'] ?? ($payload['startedAt'] ?? 0)));
-        if ($last_renewed_at > 0 && ($now - $last_renewed_at) < $renew_interval) {
-            return true;
-        }
-
-        $payload['stage'] = sanitize_key((string) $stage);
-        $payload['renewedAt'] = $now;
-        $renewed = ultracache_renew_lock((string) $lock['name'], (string) $lock['token'], $ttl, $payload);
-        if ($renewed) {
-            $lock['payload'] = $payload;
-        }
-        return (bool) $renewed;
-    }
 
     /**
      * Run one internal ownership heartbeat without exposing callback failures.
@@ -613,7 +824,7 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
     }
 
     /**
-     * Return a retryable result when URL-lock or queue-lease ownership was lost.
+     * Return a retryable result when the calling queue lost its ownership.
      *
      * @param string $url       Local page URL.
      * @param string $stage     Current stage.
@@ -671,48 +882,7 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
         );
     }
 
-    /**
-     * Release one per-URL warm lock.
-     *
-     * @param array $lock Lock descriptor.
-     * @return void
-     */
-    private function release_warm_pipeline_url_lock(array $lock)
-    {
-        if (
-            !empty($lock['name'])
-            && !empty($lock['token'])
-            && function_exists('ultracache_release_lock')
-        ) {
-            ultracache_release_lock((string) $lock['name'], (string) $lock['token']);
-        }
-    }
 
-    /**
-     * Return a retryable coalesced result when another source already owns the URL.
-     *
-     * @param string $url   Local page URL.
-     * @param string $stage Requested stage.
-     * @return array
-     */
-    private function get_coalesced_warm_pipeline_result($url, $stage)
-    {
-        $url = esc_url_raw((string) $url);
-        $stage = sanitize_key((string) $stage);
-        return array(
-            'success' => false,
-            'skipped' => false,
-            'retryable' => true,
-            'terminal' => false,
-            'deferred' => true,
-            'coalesced' => true,
-            'failureClass' => 'url-lock-busy',
-            'url' => $url,
-            'stage' => $stage,
-            'stageStatus' => 'coalesced',
-            'message' => __('Another warm-up source is already processing this URL; the requested pipeline stages remain pending.', 'ultracache'),
-        );
-    }
 
     /**
      * Resolve the execution profile without changing the common page pipeline.
@@ -807,15 +977,13 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
             }
         }
 
-        // Reuse the authoritative anonymous page-cache decision instead of
-        // maintaining a second warm-only list of WooCommerce/private/excluded
-        // paths. This keeps refresh-ahead, targeted warm, and direct cache
-        // storage aligned through one WordPress-aware cacheability contract.
-        if (method_exists($this, 'inspect_url')) {
-            $inspection = $this->inspect_url($url);
-            if (is_array($inspection) && !empty($inspection['success']) && empty($inspection['cacheable'])) {
-                $decision_reason = sanitize_key((string) ($inspection['reason'] ?? 'not-cacheable'));
-                $reason_label = trim((string) ($inspection['reasonLabel'] ?? ''));
+        // Use the actual preload URL policy, not a frontend inspection whose
+        // master delivery switch may be off while explicit work is requested.
+        if (method_exists($this, 'get_preload_cache_eligibility_decision')) {
+            $decision = $this->get_preload_cache_eligibility_decision($url, array('ignore_runtime_bypass' => true));
+            if (empty($decision['cacheable'])) {
+                $decision_reason = sanitize_key((string) ($decision['reason'] ?? 'not-cacheable'));
+                $reason_label = trim((string) ($decision['reasonLabel'] ?? ''));
                 return array(
                     'eligible' => false,
                     'reason' => '' !== $decision_reason ? $decision_reason : 'not-cacheable',
@@ -845,7 +1013,7 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
     private function get_warm_pipeline_stage($status, $required, $message = '', array $details = array())
     {
         $status = sanitize_key((string) $status);
-        if (!in_array($status, array('planned', 'completed', 'warning', 'skipped', 'failed', 'disabled'), true)) {
+        if (!in_array($status, array('planned', 'completed', 'warning', 'skipped', 'failed', 'disabled', 'deferred'), true)) {
             $status = 'failed';
         }
 
@@ -895,6 +1063,7 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
             'failed' => 0,
             'disabled' => 0,
             'planned' => 0,
+            'deferred' => 0,
         );
         foreach ($stages as $stage) {
             $stage_status = sanitize_key((string) ($stage['status'] ?? 'failed'));
@@ -909,7 +1078,7 @@ trait Ultra_Cache_Engine_Warm_Page_Pipeline_Trait
             'status' => sanitize_key((string) $status),
             'success' => in_array(sanitize_key((string) $status), array('completed', 'completed_with_warnings'), true),
             'hasWarnings' => $counts['warning'] > 0,
-            'retryable' => $counts['failed'] > 0 && $this->warm_pipeline_stages_have_retryable_failure($stages),
+            'retryable' => $counts['deferred'] > 0 || ($counts['failed'] > 0 && $this->warm_pipeline_stages_have_retryable_failure($stages)),
             'message' => sanitize_text_field((string) $message),
             'executionProfile' => sanitize_key((string) ($preflight['executionProfile'] ?? '')),
             'preflight' => array(

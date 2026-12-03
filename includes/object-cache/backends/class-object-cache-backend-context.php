@@ -47,6 +47,10 @@ final class Ultra_Cache_Object_Cache_Backend_Context {
 		return $this->invoke('runtime_get', array($key, $group), false);
 	}
 
+	public function persistent_read_failed() {
+		return (bool) $this->invoke('persistent_read_failed', array(), true);
+	}
+
 	public function runtime_set($key, $group, $value) {
 		return (bool) $this->invoke('runtime_set', array($key, $group, $value), true);
 	}
@@ -55,8 +59,8 @@ final class Ultra_Cache_Object_Cache_Backend_Context {
 		return (bool) $this->invoke('runtime_delete', array($key, $group), true);
 	}
 
-	public function runtime_clear() {
-		return (bool) $this->invoke('runtime_clear', array(), true);
+	public function runtime_clear($persistent_only = false) {
+		return (bool) $this->invoke('runtime_clear', array($persistent_only), true);
 	}
 
 	public function runtime_reset() {
@@ -102,6 +106,10 @@ final class Ultra_Cache_Object_Cache_Backend_Context {
 
 	public function read_redis_payload($key, $group) {
 		return $this->invoke('read_redis_payload', array($key, $group), false);
+	}
+
+	public function read_redis_payloads($keys, $group) {
+		return $this->invoke('read_redis_payloads', array($keys, $group), false);
 	}
 
 	public function write_redis_payload($key, $group, $payload, $expire) {

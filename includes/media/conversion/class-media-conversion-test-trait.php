@@ -23,45 +23,64 @@ trait Ultra_Cache_Media_Conversion_Test_Trait
 			return (int) ultracache_safe_filesize($file, 'media_library_conversion_test_size');
 		}
 
-		private function get_media_library_conversion_test_attachment_ids_by_mime(array $mime_types, $limit, array $exclude_ids = array()) {
+		private function get_media_library_conversion_test_attachment_ids_by_mime(array $mime_types, $limit, array $exclude_ids, &$has_attachments) {
+			global $wpdb;
 			$limit = max(0, absint($limit));
 			if ($limit <= 0 || empty($mime_types)) {
 				return array();
 			}
 
 			$exclude_ids = array_values(array_unique(array_filter(array_map('absint', $exclude_ids))));
-			$ids = get_posts(array(
-				'post_type'              => 'attachment',
-				'post_status'            => 'inherit',
-				'post_mime_type'         => array_values($mime_types),
-				'posts_per_page'         => max(50, $limit * 10),
-				'orderby'                => 'ID',
-				'order'                  => 'ASC',
-				'fields'                 => 'ids',
-				'no_found_rows'          => true,
-				'update_post_meta_cache' => false,
-				'update_post_term_cache' => false,
-				// phpcs:ignore WordPressVIPMinimum.Performance.WPQueryParams.PostNotIn_post__not_in -- Bounded admin-only test-image selection query.
-				'post__not_in'           => $exclude_ids,
-			));
-
+			$batch_size = max(50, $limit * 10);
+			$page = 1;
 			$results = array();
-			foreach ((array) $ids as $attachment_id) {
-				$attachment_id = absint($attachment_id);
-				if ($attachment_id <= 0 || in_array($attachment_id, $exclude_ids, true) || in_array($attachment_id, $results, true)) {
-					continue;
+			do {
+				$wpdb->last_error = '';
+				$ids = get_posts(array(
+					'post_type'              => 'attachment',
+					'post_status'            => 'inherit',
+					'post_mime_type'         => array_values($mime_types),
+					'posts_per_page'         => $batch_size,
+					'paged'                  => $page,
+					'orderby'                => 'ID',
+					'order'                  => 'ASC',
+					'fields'                 => 'ids',
+					'no_found_rows'          => true,
+					'update_post_meta_cache' => false,
+					'update_post_term_cache' => false,
+					// phpcs:ignore WordPressVIPMinimum.Performance.WPQueryParams.PostNotIn_post__not_in -- Paged admin-only test-image selection query.
+					'post__not_in'           => $exclude_ids,
+				));
+				// A failed query is not an empty Media Library. Capture its cause
+				// before file lookups or the next MIME query can replace it.
+				if ('' !== (string) $wpdb->last_error) {
+					return new WP_Error('sample_discovery_failed', (string) $wpdb->last_error, array(
+						'mimeTypes' => array_values($mime_types), 'page' => $page,
+					));
 				}
 
-				$file = get_attached_file($attachment_id);
-				if (!is_string($file) || '' === $file || !$this->optimized_storage_readable_source_exists($file)) {
-					continue;
-				}
+				$has_attachments = $has_attachments || !empty($ids);
+				foreach ((array) $ids as $attachment_id) {
+					$attachment_id = absint($attachment_id);
+					if ($attachment_id <= 0 || in_array($attachment_id, $exclude_ids, true) || in_array($attachment_id, $results, true)) {
+						continue;
+					}
 
-				$results[] = $attachment_id;
-				if (count($results) >= $limit) {
+					$file = get_attached_file($attachment_id);
+					if (!is_string($file) || '' === $file || !$this->optimized_storage_readable_source_exists($file)) {
+						continue;
+					}
+
+					$results[] = $attachment_id;
+					if (count($results) >= $limit) {
+						break;
+					}
+				}
+				if (count($results) >= $limit || count((array) $ids) < $batch_size) {
 					break;
 				}
-			}
+				++$page;
+			} while (true);
 
 			return $results;
 		}
@@ -119,8 +138,23 @@ trait Ultra_Cache_Media_Conversion_Test_Trait
 			delete_option(self::MEDIA_LIBRARY_CONVERSION_TEST_OPTION);
 		}
 
-		private function store_media_library_conversion_test_report(array $report) {
-			return update_option(self::MEDIA_LIBRARY_CONVERSION_TEST_OPTION, $report, false);
+		private function store_media_library_conversion_test_report(array $report, &$error = '') {
+			global $wpdb;
+			$error = '';
+			if (update_option(self::MEDIA_LIBRARY_CONVERSION_TEST_OPTION, $report, false)) {
+				return true;
+			}
+			// Keep the failed write cause before the read-back changes last_error.
+			$write_error = (string) $wpdb->last_error;
+			// update_option() also returns false for an unchanged value.
+			wp_cache_delete(self::MEDIA_LIBRARY_CONVERSION_TEST_OPTION, 'options');
+			wp_cache_delete('alloptions', 'options');
+			wp_cache_delete('notoptions', 'options');
+			if (get_option(self::MEDIA_LIBRARY_CONVERSION_TEST_OPTION, null) === $report) {
+				return true;
+			}
+			$error = $write_error ?: ((string) $wpdb->last_error ?: __('The stored image conversion test report does not match the requested report.', 'ultracache'));
+			return false;
 		}
 
 		private function get_media_library_conversion_test_sample_ids_from_report() {
@@ -141,23 +175,24 @@ trait Ultra_Cache_Media_Conversion_Test_Trait
 			return $this->normalize_media_library_conversion_test_sample_ids($ids);
 		}
 
-		private function build_media_library_conversion_test_attachment_ids() {
-			$avif_ids = $this->get_media_library_conversion_test_attachment_ids_by_mime(array('image/avif'), 1, array());
-			$png_ids = $this->get_media_library_conversion_test_attachment_ids_by_mime(array('image/png'), 3, $avif_ids);
+		private function build_media_library_conversion_test_attachment_ids(&$has_attachments) {
+			$avif_ids = $this->get_media_library_conversion_test_attachment_ids_by_mime(array('image/avif'), 1, array(), $has_attachments);
+			if (is_wp_error($avif_ids)) { return $avif_ids; }
+			$png_ids = $this->get_media_library_conversion_test_attachment_ids_by_mime(array('image/png'), 3, $avif_ids, $has_attachments);
+			if (is_wp_error($png_ids)) { return $png_ids; }
 			$ids = array_merge($avif_ids, $png_ids);
 
 			$jpeg_limit = max(0, 10 - count($ids));
 			if ($jpeg_limit > 0) {
-				$ids = array_merge(
-					$ids,
-					$this->get_media_library_conversion_test_attachment_ids_by_mime(array('image/jpeg'), $jpeg_limit, $ids)
-				);
+				$jpeg_ids = $this->get_media_library_conversion_test_attachment_ids_by_mime(array('image/jpeg'), $jpeg_limit, $ids, $has_attachments);
+				if (is_wp_error($jpeg_ids)) { return $jpeg_ids; }
+				$ids = array_merge($ids, $jpeg_ids);
 			}
 
 			return array_slice(array_values(array_unique(array_filter(array_map('absint', $ids)))), 0, 10);
 		}
 
-		private function get_media_library_conversion_test_attachment_ids() {
+		private function get_media_library_conversion_test_attachment_ids(&$has_attachments) {
 			$stored_ids = get_option(self::MEDIA_LIBRARY_CONVERSION_TEST_SAMPLE_OPTION, array());
 			if (is_array($stored_ids)) {
 				$stored_ids = $this->normalize_media_library_conversion_test_sample_ids($stored_ids);
@@ -172,7 +207,8 @@ trait Ultra_Cache_Media_Conversion_Test_Trait
 				return $report_ids;
 			}
 
-			$ids = $this->build_media_library_conversion_test_attachment_ids();
+			$ids = $this->build_media_library_conversion_test_attachment_ids($has_attachments);
+			if (is_wp_error($ids)) { return $ids; }
 			if (!empty($ids)) {
 				update_option(self::MEDIA_LIBRARY_CONVERSION_TEST_SAMPLE_OPTION, $ids, false);
 			}
@@ -180,24 +216,24 @@ trait Ultra_Cache_Media_Conversion_Test_Trait
 			return $ids;
 		}
 
-		private function get_media_conversion_test_directory() {
+		private function get_media_conversion_test_directory($run_key = '') {
 			$base_dir = defined('ULTRACACHE_OPTIMIZED_IMAGES_DIR') ? (string) ULTRACACHE_OPTIMIZED_IMAGES_DIR : (function_exists('ultracache_optimized_images_storage_dir') ? ultracache_optimized_images_storage_dir() : '');
 			$base_dir = is_string($base_dir) ? wp_normalize_path($base_dir) : '';
 			if ('' === $base_dir) {
 				return '';
 			}
 
-			return trailingslashit($base_dir) . 'test/';
+			return trailingslashit($base_dir) . 'test/' . ('' !== $run_key ? sanitize_key($run_key) . '/' : '');
 		}
 
-		private function get_media_conversion_test_base_url() {
+		private function get_media_conversion_test_base_url($run_key = '') {
 			$base_url = defined('ULTRACACHE_OPTIMIZED_IMAGES_URL') ? (string) ULTRACACHE_OPTIMIZED_IMAGES_URL : (function_exists('ultracache_optimized_images_storage_url') ? ultracache_optimized_images_storage_url() : '');
 			$base_url = is_string($base_url) ? esc_url_raw($base_url) : '';
 			if ('' === $base_url) {
 				return '';
 			}
 
-			return trailingslashit($base_url) . 'test/';
+			return trailingslashit($base_url) . 'test/' . ('' !== $run_key ? sanitize_key($run_key) . '/' : '');
 		}
 
 		private function get_media_conversion_test_random_letters() {
@@ -211,30 +247,22 @@ trait Ultra_Cache_Media_Conversion_Test_Trait
 		}
 
 		private function get_media_conversion_test_run_key() {
-			return sanitize_key($this->get_media_conversion_test_random_letters() . '-' . current_time('Ymd-His'));
+			return wp_generate_uuid4();
 		}
 
-		private function clear_media_conversion_test_directory() {
-			$dir = $this->get_media_conversion_test_directory();
-			if ('' === $dir) {
+		private function clear_media_conversion_test_directory($run_key) {
+			// Never clear the shared root or another run's files.
+			if (!is_string($run_key) || '' === $run_key || sanitize_key($run_key) !== $run_key) {
 				return false;
 			}
-
-			$normalized = wp_normalize_path($dir);
-			if (false === strpos($normalized, '/ultracache/images/test/')) {
-				return false;
-			}
-
-			if (function_exists('ultracache_safe_rmdir') && !ultracache_safe_rmdir($dir, 'media_library_conversion_test_clear')) {
-				return false;
-			}
-
-			return $this->optimized_storage_ensure_directory($dir);
+			$dir = $this->get_media_conversion_test_directory($run_key);
+			return '' !== $dir && function_exists('ultracache_safe_rmdir')
+				&& ultracache_safe_rmdir($dir, 'media_library_conversion_test_clear');
 		}
 
 		private function get_media_conversion_test_file_url($filename, $run_key) {
 			$filename = sanitize_file_name((string) $filename);
-			$base_url = $this->get_media_conversion_test_base_url();
+			$base_url = $this->get_media_conversion_test_base_url($run_key);
 			if ('' === $filename || '' === $base_url) {
 				return '';
 			}
@@ -256,7 +284,7 @@ trait Ultra_Cache_Media_Conversion_Test_Trait
 			$attachment_id = absint($attachment_id);
 			$run_key = sanitize_key($run_key);
 			$extension = $this->get_media_conversion_test_copy_extension($source_file);
-			$dir = $this->get_media_conversion_test_directory();
+			$dir = $this->get_media_conversion_test_directory($run_key);
 
 			if ('' === $source_file || $attachment_id <= 0 || '' === $run_key || '' === $extension || '' === $dir) {
 				return array();
@@ -268,8 +296,26 @@ trait Ultra_Cache_Media_Conversion_Test_Trait
 			$filename = sanitize_file_name($run_key . '-' . $attachment_id . '-original.' . $extension);
 			$destination = trailingslashit($dir) . $filename;
 			$filesystem = $this->optimized_storage_filesystem();
-			if (!$filesystem || !method_exists($filesystem, 'copy') || !$filesystem->copy($source_file, $destination, true, defined('FS_CHMOD_FILE') ? FS_CHMOD_FILE : 0644)) {
-				return array();
+			$copy_error = '';
+			set_error_handler(static function ($severity, $message) use (&$copy_error) { $copy_error .= ('' === $copy_error ? '' : ' | ') . (string) $message; return true; });
+			try {
+				$copied = $filesystem && method_exists($filesystem, 'copy') && $filesystem->copy(
+					ultracache_filesystem_provider_path($filesystem, $source_file),
+					ultracache_filesystem_provider_path($filesystem, $destination),
+					true, defined('FS_CHMOD_FILE') ? FS_CHMOD_FILE : 0644
+				);
+			} catch (Throwable $error) {
+				$copied = false;
+				$copy_error .= ('' === $copy_error ? '' : ' | ') . $error->getMessage();
+			} finally { restore_error_handler(); }
+			if (!$copied) {
+				return new WP_Error('source_copy_failed', sprintf(
+					/* translators: 1: source filename, 2: attachment ID, 3: filesystem failure. */
+					__('Could not copy Media Library image "%1$s" (attachment %2$d) for the conversion test. %3$s', 'ultracache'),
+					wp_basename($source_file), $attachment_id,
+					$copy_error ?: __('The selected filesystem provider refused the copy operation.', 'ultracache')
+				), array('attachment_id' => $attachment_id, 'source' => $source_file, 'destination' => $destination,
+					'provider' => is_object($filesystem) ? get_class($filesystem) : 'unavailable'));
 			}
 
 			$this->optimized_storage_harden_upload_permissions($destination, 'file');
@@ -292,7 +338,7 @@ trait Ultra_Cache_Media_Conversion_Test_Trait
 			$attachment_id = absint($attachment_id);
 			$run_key = sanitize_key($run_key);
 			$format = strtolower((string) $format);
-			$dir = $this->get_media_conversion_test_directory();
+			$dir = $this->get_media_conversion_test_directory($run_key);
 			if ($attachment_id <= 0 || '' === $run_key || '' === $dir || !in_array($format, array('avif', 'webp'), true)) {
 				return array();
 			}
@@ -480,13 +526,55 @@ trait Ultra_Cache_Media_Conversion_Test_Trait
 		}
 
 		public function run_media_library_conversion_test() {
+			$run_key = $this->get_media_conversion_test_run_key();
+			$published = false;
+			try {
+				$previous = $this->get_media_library_conversion_test_stored_report();
+				$report = $this->perform_media_library_conversion_test($run_key);
+				$published = !empty($report['success']);
+				if ($published && !empty($previous['runKey']) && $previous['runKey'] !== $run_key) {
+					$this->clear_media_conversion_test_directory($previous['runKey']);
+				}
+				return $report;
+			} finally {
+				if (!$published) {
+					$this->clear_media_conversion_test_directory($run_key);
+				}
+			}
+		}
+
+		private function perform_media_library_conversion_test($run_key) {
 			$quality_profile = $this->get_media_quality_profile();
 			$quality_values = $this->get_media_encoder_quality_values($quality_profile);
 			$quality_source = 'database';
 
-			$attachment_ids = $this->get_media_library_conversion_test_attachment_ids();
-			$this->delete_media_library_conversion_test_report();
-			if (!$this->clear_media_conversion_test_directory()) {
+			$has_attachments = false;
+			$attachment_ids = $this->get_media_library_conversion_test_attachment_ids($has_attachments);
+			if (is_wp_error($attachment_ids)) {
+				$error = $attachment_ids->get_error_message();
+				$context = array('stage' => 'sample_discovery', 'detail' => wp_json_encode($attachment_ids->get_error_data()));
+				try {
+					if (!Ultra_Cache_Error_History::record('media_conversion_test', 'sample_discovery_failed', $error, $context)) {
+						error_log('UltraCache conversion sample: ' . $error . ' History: ' . Ultra_Cache_Error_History::get_record_error());
+					}
+				} catch (Throwable $history_error) {
+					try { error_log('UltraCache conversion sample: ' . $error . ' History: ' . $history_error->getMessage()); }
+					catch (Throwable $ignored) { /* Preserve the actual discovery failure. */ }
+				}
+				return array('success' => false, 'stage' => 'sample_discovery', 'error' => $error,
+					'message' => __('The Media Library conversion test sample could not be read.', 'ultracache') . ' ' . $error,
+					'items' => array());
+			}
+			if (empty($attachment_ids) && !$has_attachments) {
+				return array(
+					'success'    => false,
+					'applicable' => false,
+					'skipped'    => true,
+					'message'    => __('Image conversion test skipped: no AVIF, JPG, or PNG attachments are available. Existing image-format settings were preserved.', 'ultracache'),
+					'items'      => array(),
+				);
+			}
+			if (!$this->optimized_storage_ensure_directory($this->get_media_conversion_test_directory($run_key))) {
 				return array(
 					'success' => false,
 					'message' => __('The Media Library conversion test directory could not be prepared.', 'ultracache'),
@@ -502,7 +590,6 @@ trait Ultra_Cache_Media_Conversion_Test_Trait
 				);
 			}
 
-			$run_key = $this->get_media_conversion_test_run_key();
 			$webp_supported = $this->supports_webp();
 			$avif_supported = $this->supports_avif();
 			$items = array();
@@ -515,6 +602,19 @@ trait Ultra_Cache_Media_Conversion_Test_Trait
 				}
 
 				$original = $this->copy_media_conversion_test_source($source_file, $attachment_id, $run_key);
+				if (is_wp_error($original)) {
+					$error = $original->get_error_message();
+					try {
+						if (!Ultra_Cache_Error_History::record('media_conversion_test', 'source_copy_failed', $error,
+							array('stage' => 'source_copy', 'file' => $source_file, 'detail' => wp_json_encode($original->get_error_data())))) {
+							error_log('UltraCache conversion source copy: ' . $error . ' History: ' . Ultra_Cache_Error_History::get_record_error());
+						}
+					} catch (Throwable $history_error) {
+						try { error_log('UltraCache conversion source copy: ' . $error . ' History: ' . $history_error->getMessage()); }
+						catch (Throwable $ignored) { /* Preserve the actual copy failure. */ }
+					}
+					return array('success' => false, 'stage' => 'source_copy', 'error' => $error, 'message' => $error, 'items' => array());
+				}
 				if (empty($original['path']) || empty($original['url'])) {
 					continue;
 				}
@@ -573,7 +673,7 @@ trait Ultra_Cache_Media_Conversion_Test_Trait
 				'hasReport'      => true,
 				'createdAt'      => current_time('mysql'),
 				'runKey'         => $run_key,
-				'testDirectory'  => $this->get_media_conversion_test_base_url(),
+				'testDirectory'  => $this->get_media_conversion_test_base_url($run_key),
 				'total'          => count($items),
 				'qualityProfile' => $quality_profile,
 				'qualitySource'  => $quality_source,
@@ -585,7 +685,19 @@ trait Ultra_Cache_Media_Conversion_Test_Trait
 				'items'          => $items,
 			);
 
-			$this->store_media_library_conversion_test_report($report);
+			$storage_error = '';
+			if (!$this->store_media_library_conversion_test_report($report, $storage_error)) {
+				try {
+					if (!Ultra_Cache_Error_History::record('media_conversion_test', 'report_store_failed', $storage_error, array('stage' => 'report_store', 'detail' => $run_key))) {
+						error_log('UltraCache conversion test report: ' . $storage_error . ' History: ' . Ultra_Cache_Error_History::get_record_error());
+					}
+				} catch (Throwable $history_error) {
+					try { error_log('UltraCache conversion test report: ' . $storage_error . ' History: ' . $history_error->getMessage()); }
+					catch (Throwable $ignored) { /* Preserve the actual report-write outcome. */ }
+				}
+				return array('success' => false, 'message' => __('The image conversion test report could not be saved. The previous report has been retained.', 'ultracache') . ' ' . $storage_error,
+					'error' => $storage_error, 'stage' => 'report_store', 'items' => array());
+			}
 			return $report;
 		}
 }

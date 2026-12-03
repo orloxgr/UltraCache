@@ -23,10 +23,11 @@ trait Ultra_Cache_Rest_LCP_Diagnostics_Trait
             return new WP_Error('ultracache_lcp_diagnostics_unavailable', __('LCP observation diagnostics are unavailable.', 'ultracache'), array('status' => 500));
         }
 
-        return rest_ensure_response(array(
-            'success'         => true,
-            'lcpObservations' => Ultra_Cache_WP::get_lcp_observation_diagnostics_list($this->get_lcp_observation_query_args($request)),
-        ));
+        $observations = Ultra_Cache_WP::get_lcp_observation_diagnostics_list($this->get_lcp_observation_query_args($request));
+        if (!empty($observations['error'])) {
+            return new WP_Error('ultracache_lcp_diagnostics_failed', $observations['message'], array('status' => 500));
+        }
+        return rest_ensure_response(array('success' => true, 'lcpObservations' => $observations));
     }
 
     /**
@@ -47,6 +48,9 @@ trait Ultra_Cache_Rest_LCP_Diagnostics_Trait
         }
 
         $detail = Ultra_Cache_WP::get_lcp_observation_diagnostics_detail($page_hash);
+        if (!empty($detail['error'])) {
+            return new WP_Error('ultracache_lcp_diagnostics_failed', $detail['message'], array('status' => 500));
+        }
         if (empty($detail['available'])) {
             return new WP_Error('ultracache_lcp_page_missing', __('The selected LCP URL no longer exists.', 'ultracache'), array('status' => 404));
         }

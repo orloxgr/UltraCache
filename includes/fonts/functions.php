@@ -14,36 +14,114 @@ function ultracache_css_minify_preserve_strings($css)
         return '';
     }
 
-    $css = str_replace(array("\r\n", "\r"), "\n", $css);
-    $css = preg_replace('#/\*(?!\!)[\s\S]*?\*/#', '', $css);
-    if (!is_string($css)) {
-        return '';
-    }
-
+    // Protect lexical boundaries before reducing whitespace. Selector colons,
+    // calc operators, escapes and custom-property values are not punctuation
+    // that can be compacted independently of their grammar.
     $tokens = array();
-    $css = preg_replace_callback(
-        '/("(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\')/s',
-        static function ($matches) use (&$tokens) {
-            $key = '___ULTRACACHE_CSS_STRING_' . count($tokens) . '___';
-            $tokens[$key] = $matches[0];
-            return $key;
-        },
-        $css
-    );
-    if (!is_string($css)) {
-        return '';
+    $prefix = '___ULTRACACHE_CSS_STRING_';
+    while (false !== strpos($css, $prefix)) { $prefix .= '_'; }
+    $prepared = '';
+    $length = strlen($css); $cursor = 0; $statement_start = true;
+    while ($cursor < $length) {
+        $ch = $css[$cursor];
+        if ('/' === $ch && $cursor + 1 < $length && '*' === $css[$cursor + 1]) {
+            $end = strpos($css, '*/', $cursor + 2);
+            // Replacing a comment with a space can introduce a descendant
+            // combinator; removing it can join otherwise distinct tokens.
+            $end = false === $end ? $length : $end + 2;
+        } elseif ('"' === $ch || "'" === $ch) {
+            $end = ultracache_css_quoted_string_end($css, $cursor, $length);
+            $end = false === $end ? $length : $end;
+            $statement_start = false;
+        } elseif ('\\' === $ch) {
+            $end = ultracache_css_escape_end($css, $cursor);
+            $statement_start = false;
+        } elseif ($statement_start && '--' === substr($css, $cursor, 2)) {
+            $end = ultracache_css_value_end($css, $cursor);
+            $statement_start = false;
+        } elseif (('u' === $ch || 'U' === $ch) && 0 === strncasecmp(substr($css, $cursor, 4), 'url(', 4)
+            && (0 === $cursor || !preg_match('/[a-zA-Z0-9_\\x80-\\xff-]/', $css[$cursor - 1]))) {
+            $end = ultracache_css_value_end($css, $cursor, true);
+            $statement_start = false;
+        } else {
+            $prepared .= $ch;
+            if ('{' === $ch || ';' === $ch || '}' === $ch) { $statement_start = true; }
+            elseif (!str_contains(" \t\r\n\f", $ch)) { $statement_start = false; }
+            $cursor++;
+            continue;
+        }
+        $key = $prefix . count($tokens) . '___';
+        $tokens[$key] = substr($css, $cursor, $end - $cursor);
+        $prepared .= $key;
+        $cursor = $end;
     }
 
-    $css = preg_replace('/\s+/', ' ', $css);
-    $css = preg_replace('/\s*([{}:;,>~+])\s*/', '$1', (string) $css);
+    $css = preg_replace('/[ \t\r\n\f]+/', ' ', $prepared);
+    $css = preg_replace('/[ \t\r\n\f]*([{};])[ \t\r\n\f]*/', '$1', (string) $css);
     $css = preg_replace('/;}/', '}', (string) $css);
-    $css = trim((string) $css);
+    $css = trim((string) $css, " \t\r\n\f");
 
-    foreach ($tokens as $key => $value) {
-        $css = str_replace($key, $value, $css);
+    return strtr($css, $tokens);
+}
+
+/** Include a hex escape's terminator, separately from any following combinator. */
+function ultracache_css_escape_end($css, $start)
+{
+    $length = strlen($css); $end = $start + 1;
+    if ($end >= $length) { return $length; }
+    if (str_contains('0123456789abcdefABCDEF', $css[$end])) {
+        $digits = 0;
+        while ($end < $length && $digits < 6 && str_contains('0123456789abcdefABCDEF', $css[$end])) { $end++; $digits++; }
+        if ($end < $length && str_contains(" \t\r\n\f", $css[$end])) {
+            if ("\r" === $css[$end] && "\n" === ($css[$end + 1] ?? '')) { $end++; }
+            $end++;
+        }
+        return $end;
     }
+    return min($length, $end + (("\r" === $css[$end] && "\n" === ($css[$end + 1] ?? '')) ? 2 : 1));
+}
 
-    return $css;
+/** Preserve an opaque declaration value or url() token, including nested syntax. */
+function ultracache_css_value_end($css, $start, $url = false)
+{
+    $length = strlen($css); $stack = array();
+    for ($cursor = $start; $cursor < $length; $cursor++) {
+        $ch = $css[$cursor];
+        if ('\\' === $ch) { $cursor = ultracache_css_escape_end($css, $cursor) - 1; continue; }
+        if ('"' === $ch || "'" === $ch) {
+            $end = ultracache_css_quoted_string_end($css, $cursor, $length);
+            if (false === $end) { return $length; }
+            $cursor = $end - 1; continue;
+        }
+        if ('/' === $ch && '*' === ($css[$cursor + 1] ?? '')) {
+            $end = strpos($css, '*/', $cursor + 2);
+            if (false === $end) { return $length; }
+            $cursor = $end + 1; continue;
+        }
+        if (!$stack && (';' === $ch || '}' === $ch)) { return $cursor; }
+        if ('(' === $ch || '[' === $ch || '{' === $ch) { $stack[] = array('('=>')', '['=>']', '{'=>'}')[$ch]; }
+        elseif (')' === $ch || ']' === $ch || '}' === $ch) {
+            if (!$stack || array_pop($stack) !== $ch) { return $length; }
+            if ($url && !$stack) { return $cursor + 1; }
+        }
+    }
+    return $length;
+}
+
+/** Return the byte after a closing quote, honoring escapes and the caller's syntax boundary. */
+function ultracache_css_quoted_string_end($text, $start, $limit = null)
+{
+    $limit = null === $limit ? strlen($text) : $limit;
+    $quote = $text[$start];
+    $cursor = $start + 1;
+    while ($cursor < $limit) {
+        // Literal runs (notably embedded WOFF data) contain no syntax to parse.
+        $cursor += strcspn($text, $quote . '\\', $cursor, $limit - $cursor);
+        if ($cursor >= $limit) { return false; }
+        if ($text[$cursor] === $quote) { return $cursor + 1; }
+        $cursor += $cursor + 1 < $limit ? 2 : 1;
+    }
+    return false;
 }
 
 /**
@@ -53,7 +131,35 @@ function ultracache_css_minify_preserve_strings($css)
  *
  * @return array{blocks:array<int,string>,ranges:array<int,array<string,int>>,malformed:bool,errorOffset:int}
  */
-function ultracache_css_scan_font_face_blocks($css)
+function ultracache_css_scan_font_face_blocks($css, $source_url = '')
+{
+    $scan = ultracache_css_scan_font_face_syntax($css);
+    if (empty($scan['malformed'])) { return $scan; }
+
+    static $reported = array();
+    $css = (string) $css;
+    $offset = (int) $scan['errorOffset'];
+    $identity = '' !== (string) $source_url ? (string) $source_url : hash('sha256', $css);
+    $key = 'font-css-incomplete|' . $identity . '|' . hash('sha256', substr($css, max(0, $offset)));
+    if (isset($reported[$key])) { return $scan; }
+    $message = sprintf('Incomplete CSS syntax at byte %d. %d complete @font-face rule(s) remain available; the incomplete portion is kept unchanged.', $offset, count($scan['ranges']));
+    try {
+        if (class_exists('Ultra_Cache_Error_History')) {
+            $saved = Ultra_Cache_Error_History::record('font_css', 'incomplete_syntax', $message,
+                array('url' => (string) $source_url, 'stage' => 'font-face-scan', 'source_identity' => hash('sha256', $css),
+                    'detail' => json_encode(array('errorOffset' => $offset, 'completeFontFaces' => count($scan['ranges']))), 'severity' => 'warning'), array(), $key);
+            if ($saved) { $reported[$key] = true; return $scan; }
+            $scan['diagnosticError'] = Ultra_Cache_Error_History::get_record_error();
+        } else { $scan['diagnosticError'] = 'Dashboard message storage is unavailable.'; }
+    } catch (\Throwable $error) { $scan['diagnosticError'] = $error->getMessage(); }
+    // A failed diagnostic write cannot cancel independent CSS transformations.
+    // Do not remember failed delivery: a later scan can retry the real writer.
+    try { error_log('UltraCache font CSS: ' . $message . ' Dashboard message delivery failed: ' . $scan['diagnosticError']); }
+    catch (\Throwable $error) { /* The actual scan still exposes diagnosticError. */ }
+    return $scan;
+}
+
+function ultracache_css_scan_font_face_syntax($css)
 {
     $css = (string) $css;
     $result = array(
@@ -73,6 +179,8 @@ function ultracache_css_scan_font_face_blocks($css)
     $i = 0;
 
     while ($i < $len) {
+        $i += strcspn($css, '/"\'\\@', $i, $len - $i);
+        if ($i >= $len) { break; }
         $ch = $css[$i];
 
         if ('/' === $ch && $i + 1 < $len && '*' === $css[$i + 1]) {
@@ -87,27 +195,14 @@ function ultracache_css_scan_font_face_blocks($css)
         }
 
         if ('"' === $ch || "'" === $ch) {
-            $quote = $ch;
             $quote_start = $i;
-            $i++;
-            $closed = false;
-            while ($i < $len) {
-                if ('\\' === $css[$i] && $i + 1 < $len) {
-                    $i += 2;
-                    continue;
-                }
-                if ($quote === $css[$i]) {
-                    $i++;
-                    $closed = true;
-                    break;
-                }
-                $i++;
-            }
-            if (!$closed) {
+            $end = ultracache_css_quoted_string_end($css, $i, $len);
+            if (false === $end) {
                 $result['malformed'] = true;
                 $result['errorOffset'] = $quote_start;
                 return $result;
             }
+            $i = $end;
             continue;
         }
 
@@ -160,6 +255,8 @@ function ultracache_css_scan_font_face_blocks($css)
         $j = $open_brace;
         $end = null;
         while ($j < $len) {
+            $j += strcspn($css, '/"\'\\{}', $j, $len - $j);
+            if ($j >= $len) { break; }
             $block_ch = $css[$j];
 
             if ('/' === $block_ch && $j + 1 < $len && '*' === $css[$j + 1]) {
@@ -174,27 +271,14 @@ function ultracache_css_scan_font_face_blocks($css)
             }
 
             if ('"' === $block_ch || "'" === $block_ch) {
-                $quote = $block_ch;
                 $quote_start = $j;
-                $j++;
-                $closed = false;
-                while ($j < $len) {
-                    if ('\\' === $css[$j] && $j + 1 < $len) {
-                        $j += 2;
-                        continue;
-                    }
-                    if ($quote === $css[$j]) {
-                        $j++;
-                        $closed = true;
-                        break;
-                    }
-                    $j++;
-                }
-                if (!$closed) {
+                $end_quote = ultracache_css_quoted_string_end($css, $j, $len);
+                if (false === $end_quote) {
                     $result['malformed'] = true;
                     $result['errorOffset'] = $quote_start;
                     return $result;
                 }
+                $j = $end_quote;
                 continue;
             }
 
@@ -249,15 +333,17 @@ function ultracache_css_scan_font_face_blocks($css)
 
 /**
  * Rewrite complete @font-face blocks without reconstructing untouched CSS.
- * Malformed CSS is returned byte-for-byte unchanged.
+ * Complete rules remain independent of a later incomplete CSS tail.
+ * Unparsed bytes are copied unchanged rather than reconstructed or repaired.
  */
-function ultracache_css_rewrite_font_face_blocks($css, callable $callback)
+function ultracache_css_rewrite_font_face_blocks($css, callable $callback, $source_url = '', $include_scopes = false)
 {
     $css = (string) $css;
-    $scan = ultracache_css_scan_font_face_blocks($css);
-    if (!empty($scan['malformed']) || empty($scan['ranges'])) {
+    $scan = ultracache_css_scan_font_face_blocks($css, $source_url);
+    if (empty($scan['ranges'])) {
         return $css;
     }
+    $scopes = $include_scopes ? ultracache_css_font_face_scopes($css, $scan['ranges']) : array();
 
     $output = '';
     $cursor = 0;
@@ -266,6 +352,7 @@ function ultracache_css_rewrite_font_face_blocks($css, callable $callback)
         $start = (int) $range['start'];
         $length = (int) $range['length'];
         $block = substr($css, $start, $length);
+        if ($include_scopes) { $range['scopes'] = $scopes[$index] ?? array(); }
         $replacement = $callback($block, (int) $index, $range);
         if (!is_string($replacement)) {
             $replacement = $block;
@@ -281,6 +368,87 @@ function ultracache_css_rewrite_font_face_blocks($css, callable $callback)
     return $changed ? $output : $css;
 }
 
+/** Retain the actual enclosing rule headers for font ranges in one source pass. */
+function ultracache_css_font_face_scopes($css, array $ranges)
+{
+    $length = strlen($css); $at = 0; $boundary = 0; $next = 0;
+    $parentheses = 0; $brackets = 0; $stack = array(); $result = array();
+    while ($at < $length && isset($ranges[$next])) {
+        $at += strcspn($css, '/"\'\\{};()[]', $at, $length - $at);
+        if ($at >= (int) $ranges[$next]['start']) {
+            $result[$next] = $stack;
+            $at = (int) $ranges[$next]['start'] + (int) $ranges[$next]['length'];
+            $boundary = $at; $next++; continue;
+        }
+        if ($at >= $length) { break; }
+        $char = $css[$at];
+        if ('/' === $char && '*' === ($css[$at + 1] ?? '')) {
+            $end = strpos($css, '*/', $at + 2);
+            if (false === $end) { break; }
+            $at = $end + 2; continue;
+        }
+        if ('"' === $char || "'" === $char) {
+            $end = ultracache_css_quoted_string_end($css, $at, $length);
+            if (false === $end) { break; }
+            $at = $end; continue;
+        }
+        if ('\\' === $char) { $at += 2; continue; }
+        if ('(' === $char) { $parentheses++; }
+        elseif (')' === $char) { $parentheses = max(0, $parentheses - 1); }
+        elseif (0 === $parentheses) {
+            if ('[' === $char) { $brackets++; }
+            elseif (']' === $char) { $brackets = max(0, $brackets - 1); }
+            elseif (0 === $brackets) {
+                if ('{' === $char) {
+                    $stack[] = array('header' => substr($css, $boundary, $at - $boundary), 'start' => $at);
+                    $boundary = $at + 1;
+                } elseif ('}' === $char) {
+                    array_pop($stack); $boundary = $at + 1;
+                } elseif (';' === $char) { $boundary = $at + 1; }
+            }
+        }
+        $at++;
+    }
+    return $result;
+}
+
+/** The producer's inactive group is an activation instruction, not an origin approval. */
+function ultracache_css_is_font_delay_scope($header)
+{
+    return 1 === preg_match('/^@media\s+ultracache-delayed-fonts\s*,\s*\(\s*scripting\s*:\s*none\s*\)\s*$/i',
+        trim(ultracache_css_strip_comments_preserve_strings((string) $header)));
+}
+
+/** Retain complete ordinary CSS if its readable font-delay source really fails. */
+function ultracache_css_activate_prepared_font_groups($css)
+{
+    $scan = ultracache_css_scan_font_face_blocks($css);
+    $edits = array();
+    foreach (ultracache_css_font_face_scopes($css, $scan['ranges']) as $scopes) {
+        foreach ($scopes as $scope) {
+            if (!ultracache_css_is_font_delay_scope($scope['header'])) { continue; }
+            $edits[$scope['start']] = array('at' => $scope['start'] - strlen($scope['header']), 'length' => strlen($scope['header']));
+        }
+    }
+    krsort($edits, SORT_NUMERIC);
+    foreach ($edits as $edit) { $css = substr_replace($css, "\n@media all ", $edit['at'], $edit['length']); }
+    return $css;
+}
+
+/** Keep shared ancestors shared, including anonymous layers, in an extracted stream. */
+function ultracache_css_join_scoped_blocks(array $blocks)
+{
+    $output = ''; $open = array();
+    foreach ($blocks as $block) {
+        $scopes = $block['scopes']; $common = 0;
+        while (isset($open[$common], $scopes[$common]) && $open[$common]['start'] === $scopes[$common]['start']) { $common++; }
+        $output .= str_repeat("}\n", count($open) - $common);
+        foreach (array_slice($scopes, $common) as $scope) { $output .= $scope['header'] . "{\n"; }
+        $output .= $block['css'] . "\n"; $open = $scopes;
+    }
+    return $output . str_repeat("}\n", count($open));
+}
+
 /**
  * Remove CSS comments while preserving quoted strings and escapes.
  */
@@ -291,6 +459,12 @@ function ultracache_css_strip_comments_preserve_strings($css)
     $out = '';
     $i = 0;
     while ($i < $len) {
+        $end = $i + strcspn($css, '/"\'', $i, $len - $i);
+        if ($end > $i) {
+            $out .= substr($css, $i, $end - $i);
+            $i = $end;
+            if ($i >= $len) { break; }
+        }
         $ch = $css[$i];
         if ('/' === $ch && $i + 1 < $len && '*' === $css[$i + 1]) {
             $end = strpos($css, '*/', $i + 2);
@@ -301,23 +475,10 @@ function ultracache_css_strip_comments_preserve_strings($css)
             continue;
         }
         if ('"' === $ch || "'" === $ch) {
-            $quote = $ch;
-            $out .= $ch;
-            $i++;
-            while ($i < $len) {
-                $out .= $css[$i];
-                if ('\\' === $css[$i] && $i + 1 < $len) {
-                    $i++;
-                    $out .= $css[$i];
-                    $i++;
-                    continue;
-                }
-                if ($quote === $css[$i]) {
-                    $i++;
-                    break;
-                }
-                $i++;
-            }
+            $end = ultracache_css_quoted_string_end($css, $i, $len);
+            if (false === $end) { return $out . substr($css, $i); }
+            $out .= substr($css, $i, $end - $i);
+            $i = $end;
             continue;
         }
         $out .= $ch;
@@ -386,6 +547,8 @@ function ultracache_font_css_scan_declarations($block)
     };
 
     while ($i < $close) {
+        $i += strcspn($block, '/"\'\\()[]:;{}', $i, $close - $i);
+        if ($i >= $close) { break; }
         $ch = $block[$i];
         if ('/' === $ch && $i + 1 < $close && '*' === $block[$i + 1]) {
             $end = strpos($block, '*/', $i + 2);
@@ -396,24 +559,11 @@ function ultracache_font_css_scan_declarations($block)
             continue;
         }
         if ('"' === $ch || "'" === $ch) {
-            $quote = $ch;
-            $i++;
-            $closed = false;
-            while ($i < $close) {
-                if ('\\' === $block[$i] && $i + 1 < $close) {
-                    $i += 2;
-                    continue;
-                }
-                if ($quote === $block[$i]) {
-                    $i++;
-                    $closed = true;
-                    break;
-                }
-                $i++;
-            }
-            if (!$closed) {
+            $end = ultracache_css_quoted_string_end($block, $i, $close);
+            if (false === $end) {
                 return array('declarations' => array(), 'malformed' => true, 'closeBrace' => $close);
             }
+            $i = $end;
             continue;
         }
         if ('\\' === $ch && $i + 1 < $close) {
@@ -476,10 +626,10 @@ function ultracache_font_css_scan_declarations($block)
     return array('declarations' => $declarations, 'malformed' => false, 'closeBrace' => $close);
 }
 
-function ultracache_font_css_find_declaration($block, $property)
+function ultracache_font_css_find_declaration($block, $property, $scan = null)
 {
     $property = strtolower(trim((string) $property));
-    $scan = ultracache_font_css_scan_declarations($block);
+    $scan = null === $scan ? ultracache_font_css_scan_declarations($block) : $scan;
     if (!empty($scan['malformed'])) {
         return array();
     }
@@ -491,9 +641,9 @@ function ultracache_font_css_find_declaration($block, $property)
     return array();
 }
 
-function ultracache_font_css_extract_declaration($block, $property)
+function ultracache_font_css_extract_declaration($block, $property, $scan = null)
 {
-    $declaration = ultracache_font_css_find_declaration((string) $block, (string) $property);
+    $declaration = ultracache_font_css_find_declaration((string) $block, (string) $property, $scan);
     if (empty($declaration)) {
         return '';
     }
@@ -501,10 +651,10 @@ function ultracache_font_css_extract_declaration($block, $property)
     return trim(ultracache_css_strip_comments_preserve_strings($value));
 }
 
-function ultracache_font_css_replace_declaration_value($block, $property, $value)
+function ultracache_font_css_replace_declaration_value($block, $property, $value, $scan = null)
 {
     $block = (string) $block;
-    $declaration = ultracache_font_css_find_declaration($block, $property);
+    $declaration = ultracache_font_css_find_declaration($block, $property, $scan);
     if (empty($declaration)) {
         return $block;
     }
@@ -513,10 +663,10 @@ function ultracache_font_css_replace_declaration_value($block, $property, $value
     return substr_replace($block, (string) $value, $start, $length);
 }
 
-function ultracache_font_css_append_declaration($block, $declaration)
+function ultracache_font_css_append_declaration($block, $declaration, $scan = null)
 {
     $block = (string) $block;
-    $scan = ultracache_font_css_scan_declarations($block);
+    $scan = null === $scan ? ultracache_font_css_scan_declarations($block) : $scan;
     if (!empty($scan['malformed']) || (int) $scan['closeBrace'] < 0) {
         return $block;
     }
@@ -605,9 +755,7 @@ function ultracache_optimize_font_face_block($block, array &$stats)
     }
 
     $display = ultracache_font_css_find_declaration($block, 'font-display');
-    if (!empty($display)) {
-        $block = ultracache_font_css_replace_declaration_value($block, 'font-display', 'swap');
-    } else {
+    if (empty($display)) {
         $updated = ultracache_font_css_append_declaration($block, 'font-display:swap;');
         if ($updated !== $block) {
             $block = $updated;
@@ -627,7 +775,9 @@ function ultracache_optimize_font_face_block($block, array &$stats)
                     continue;
                 }
 
-                $item_key = strtolower((string) preg_replace('/\s+/', '', $item));
+                // Font names, URL paths and data bytes inside strings can differ
+                // by case or whitespace. Deduplicate identical source entries.
+                $item_key = $item;
                 if (isset($seen[$item_key])) {
                     $stats['duplicateSrcRemoved']++;
                     continue;
@@ -657,22 +807,12 @@ function ultracache_optimize_font_face_block($block, array &$stats)
 
 /**
  * Extract top-level @font-face blocks and report whether meaningful non-font CSS remains.
- * Generated /font-css/ assets must remain font-only; mixed layout CSS is skipped by caller.
+ * The caller preserves mixed layout CSS in /optimized-css/; /font-css/ is font-only.
  */
-function ultracache_extract_font_face_blocks_from_css($css)
+function ultracache_extract_font_face_blocks_from_css($css, $source_url = '')
 {
     $css = (string) $css;
-    $scan = ultracache_css_scan_font_face_blocks($css);
-    if (!empty($scan['malformed'])) {
-        $trimmed = trim($css);
-        return array(
-            'blocks' => array(),
-            'remaining' => $css,
-            'nonFontBytes' => strlen($trimmed),
-            'hasNonFontCss' => '' !== $trimmed,
-            'malformed' => true,
-        );
-    }
+    $scan = ultracache_css_scan_font_face_blocks($css, $source_url);
 
     $blocks = isset($scan['blocks']) && is_array($scan['blocks']) ? $scan['blocks'] : array();
     $remaining = $css;
@@ -698,16 +838,15 @@ function ultracache_extract_font_face_blocks_from_css($css)
         'remaining' => $remaining,
         'nonFontBytes' => strlen($non_font_trimmed),
         'hasNonFontCss' => '' !== $non_font_trimmed,
-        'malformed' => false,
+        'malformed' => !empty($scan['malformed']),
     );
 }
 
 /**
  * Optimize generated local font CSS copies.
  *
- * Generated /font-css/ assets should contain font CSS only. If the source stylesheet
- * is mixed layout/theme CSS, the caller should keep the original stylesheet instead
- * of copying that whole stylesheet into /font-css/.
+ * Rewrite font blocks in place so layout rules, conditional scopes, imports and
+ * source order remain intact. The caller chooses the generated asset bucket.
  *
  * @return array{css:string,stats:array}
  */
@@ -726,7 +865,7 @@ function ultracache_optimize_generated_font_css($css, $source_url = '')
         'ttfSourcesRemoved' => 0,
         'fontDisplayAdded' => 0,
         'minifyBytesSaved' => 0,
-        'fontFaceOnlyExtraction' => true,
+        'fontFaceOnlyExtraction' => false,
         'nonFontCssDetected' => false,
         'nonFontCssBytes' => 0,
         'skippedNonFontSource' => false,
@@ -737,45 +876,121 @@ function ultracache_optimize_generated_font_css($css, $source_url = '')
         return array('css' => '', 'stats' => $stats);
     }
 
-    $extracted = ultracache_extract_font_face_blocks_from_css($css);
+    $extracted = ultracache_extract_font_face_blocks_from_css($css, $source_url);
     $blocks = isset($extracted['blocks']) && is_array($extracted['blocks']) ? $extracted['blocks'] : array();
     $stats['fontFaceBlocksBefore'] = count($blocks);
     $stats['nonFontCssBytes'] = max(0, (int) ($extracted['nonFontBytes'] ?? 0));
     $stats['nonFontCssDetected'] = !empty($extracted['hasNonFontCss']);
 
     if (empty($blocks)) {
-        $stats['afterBytes'] = 0;
-        if (!empty($stats['nonFontCssDetected'])) {
-            $stats['skippedNonFontSource'] = true;
-        }
-        return array('css' => '', 'stats' => $stats);
+        return array('css' => $css, 'stats' => $stats);
     }
 
-    $seen_blocks = array();
-    $optimized_blocks = array();
-    foreach ($blocks as $block) {
-        $block = ultracache_optimize_font_face_block((string) $block, $stats);
-        $key = strtolower(preg_replace('/\s+/', '', $block));
-        if (isset($seen_blocks[$key])) {
-            $stats['fontFaceBlocksRemoved']++;
-            continue;
-        }
-        $seen_blocks[$key] = true;
-        $optimized_blocks[] = $block;
-    }
-
-    $optimized = implode("\n", $optimized_blocks);
-    $optimized = ultracache_css_minify_preserve_strings($optimized);
-    if ('' === $optimized && !empty($optimized_blocks)) {
-        $optimized = trim(implode("\n", $optimized_blocks));
-    }
-
-    $stats['fontFaceBlocksAfter'] = count($optimized_blocks);
+    $optimized = ultracache_css_rewrite_font_face_blocks($css, static function ($block) use (&$stats) {
+        return ultracache_optimize_font_face_block($block, $stats);
+    }, $source_url);
+    // Identical faces in different scopes/positions still participate in the
+    // cascade. Do not flatten or globally deduplicate them.
+    $stats['fontFaceBlocksAfter'] = count($blocks);
     $stats['afterBytes'] = strlen((string) $optimized);
     $stats['minifyBytesSaved'] = max(0, (int) $stats['beforeBytes'] - (int) $stats['afterBytes']);
 
-    return array('css' => (string) $optimized . ('' !== $optimized ? "\n" : ''), 'stats' => $stats);
+    return array('css' => (string) $optimized, 'stats' => $stats);
 }
 
+function ultracache_css_import_trivia_end($css, $cursor, $length)
+{
+    while ($cursor < $length) {
+        $cursor += strspn($css, " \t\r\n\f", $cursor, $length - $cursor);
+        if (substr($css, $cursor, 2) !== '/*') { break; }
+        $end = strpos($css, '*/', $cursor + 2);
+        if (false === $end) { return $length; }
+        $cursor = $end + 2;
+    }
+    return $cursor;
+}
 
+function ultracache_css_import_decode_url($raw)
+{
+    if (false === strpos($raw, '\\')) { return $raw; }
+    return preg_replace_callback('~\\\\(?:([a-f0-9]{1,6})(?:\r\n|[ \t\r\n\f])?|(\r\n|[\r\n\f])|(.))~is', static function ($escape) {
+        if (isset($escape[1]) && '' !== $escape[1]) {
+            $point = hexdec($escape[1]);
+            if (!$point || $point > 0x10ffff || ($point >= 0xd800 && $point <= 0xdfff)) { $point = 0xfffd; }
+            return html_entity_decode('&#' . $point . ';', ENT_QUOTES, 'UTF-8');
+        }
+        return $escape[3] ?? '';
+    }, $raw);
+}
 
+/** Locate only import URL tokens; long strings/comments use native byte searches. */
+function ultracache_css_imports($css)
+{
+    if (false === stripos($css, '@import')) { return array(); }
+    $imports = array(); $length = strlen($css); $cursor = 0;
+    while ($cursor < $length) {
+        $cursor += strcspn($css, '/"\'\\@', $cursor, $length - $cursor);
+        if ($cursor >= $length) { break; }
+        $ch = $css[$cursor];
+        if (substr($css, $cursor, 2) === '/*') {
+            $end = strpos($css, '*/', $cursor + 2);
+            if (false === $end) { break; }
+            $cursor = $end + 2; continue;
+        }
+        if ('"' === $ch || "'" === $ch) {
+            $end = ultracache_css_quoted_string_end($css, $cursor, $length);
+            if (false === $end) { break; }
+            $cursor = $end; continue;
+        }
+        if ('\\' === $ch) { $cursor += 2; continue; }
+        if ('@' !== $ch || strcasecmp(substr($css, $cursor, 7), '@import') !== 0) { $cursor++; continue; }
+        $after = $cursor + 7; $cursor = $after;
+        $start = ultracache_css_import_trivia_end($css, $after, $length);
+        if ($start >= $length || ($start === $after && '"' !== $css[$start] && "'" !== $css[$start])) { continue; }
+        $function = strcasecmp(substr($css, $start, 4), 'url(') === 0;
+        if ($function) { $start = ultracache_css_import_trivia_end($css, $start + 4, $length); }
+        if ($start >= $length) { break; }
+        $quote = $css[$start]; $quoted = '"' === $quote || "'" === $quote;
+        if ($quoted) {
+            $end = ultracache_css_quoted_string_end($css, $start, $length);
+            if (false === $end) { break; }
+            $raw = substr($css, $start + 1, $end - $start - 2);
+            $valid = true; $scan = 0; $raw_length = strlen($raw);
+            while ($scan < $raw_length) {
+                $scan += strcspn($raw, "\\\r\n\f", $scan, $raw_length - $scan);
+                if ($scan >= $raw_length) { break; }
+                if ('\\' !== $raw[$scan]) { $valid = false; break; }
+                $scan += substr($raw, $scan + 1, 2) === "\r\n" ? 3 : 2;
+            }
+            if (!$valid) { $cursor = $end; continue; }
+        } elseif ($function) {
+            $end = $start; $valid = true;
+            while ($end < $length) {
+                $byte = $css[$end];
+                if (')' === $byte || false !== strpos(" \t\r\n\f", $byte)) { break; }
+                if ('"' === $byte || "'" === $byte || '(' === $byte) { $valid = false; break; }
+                if ('\\' === $byte) {
+                    $end++;
+                    if ($end >= $length || false !== strpos("\r\n\f", $css[$end])) { $valid = false; break; }
+                    $hex = 0;
+                    while ($end < $length && $hex < 6 && ctype_xdigit($css[$end])) { $end++; $hex++; }
+                    if ($hex && $end < $length && false !== strpos(" \t\r\n\f", $css[$end])) {
+                        if (substr($css, $end, 2) === "\r\n") { $end++; }
+                        $end++;
+                    } elseif (!$hex) { $end++; }
+                } else { $end++; }
+            }
+            if (!$valid) { $cursor = $end + 1; continue; }
+            $raw = substr($css, $start, $end - $start);
+        } else { continue; }
+        if ($function) {
+            $close = ultracache_css_import_trivia_end($css, $end, $length);
+            if ($close >= $length || ')' !== $css[$close]) { $cursor = $end; continue; }
+            $cursor = $close + 1;
+        } else { $cursor = $end; }
+        $decoded = ultracache_css_import_decode_url($raw);
+        $url = $decoded;
+        $imports[] = array('start' => $start, 'length' => $end - $start, 'url' => $url);
+    }
+    return $imports;
+}

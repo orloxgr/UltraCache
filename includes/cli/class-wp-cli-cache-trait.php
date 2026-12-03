@@ -68,8 +68,7 @@ trait ULTRACACHE_CLI_Cache_Trait
             $url = $this->require_local_site_url($target_url, $engine, 'Please provide a valid local site URL for --cache-url.');
             $purged = (bool) $engine->purge_url($url);
             if (!$purged) {
-                WP_CLI::warning('No cache files matched that URL.');
-                return;
+                WP_CLI::error('URL cache purge did not complete. See Error History for the failed operation: ' . $url);
             }
 
             WP_CLI::success('Purged cache for ' . $url);
@@ -81,9 +80,19 @@ trait ULTRACACHE_CLI_Cache_Trait
         }
 
         $purge_started_at = time();
-        $purged = (bool) $engine->purge_all();
+        $purged = (bool) $engine->purge_all(array('reason' => 'manual_purge', 'source' => 'wp-cli'));
         if (!$purged) {
-            WP_CLI::error('Full cache purge is already running or the purge lock could not be acquired.');
+            $result = method_exists($engine, 'get_last_purge_all_result') ? $engine->get_last_purge_all_result() : array();
+            $message = 'Full cache purge did not complete.';
+            if (!empty($result['partial'])) {
+                $message .= ' Some purge stages completed.';
+            }
+            foreach ((array) ($result['stages'] ?? array()) as $stage => $outcome) {
+                if (empty($outcome['success'])) {
+                    $message .= ' ' . $stage . ': ' . (string) ($outcome['message'] ?? 'Cache operation failed.');
+                }
+            }
+            WP_CLI::error($message);
         }
 
         if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_dashboard_settings')) {
@@ -147,22 +156,7 @@ trait ULTRACACHE_CLI_Cache_Trait
         );
     }
 
-    private function get_warm_buckets_from_assoc_args($assoc_args)
-    {
-        if (empty($assoc_args['buckets'])) {
-            return null;
-        }
 
-        $buckets = array_values(array_unique(array_intersect(
-            array('orig', 'webp', 'avif'),
-            array_map('trim', explode(',', (string) $assoc_args['buckets']))
-        )));
-        if (empty($buckets)) {
-            WP_CLI::error('Invalid bucket list. Use orig,webp,avif.');
-        }
-
-        return $buckets;
-    }
 
     private function run_cli_warm_pipeline_with_lock_retry($engine, $url, array $warm_args)
     {
@@ -173,6 +167,8 @@ trait ULTRACACHE_CLI_Cache_Trait
             $result = method_exists($engine, 'warm_page_pipeline')
                 ? $engine->warm_page_pipeline($url, $warm_args)
                 : $engine->warm_url($url, $warm_args);
+            WP_CLI::debug(wp_json_encode(array('url' => $url, 'durationMs' => $result['durationMs'] ?? null,
+                'checkpoints' => $result['checkpoints'] ?? array(), 'pipeline' => $result['pipeline'] ?? array())), 'ultracache');
             if (empty($result['coalesced']) || $attempt >= $max_retries) {
                 return is_array($result) ? $result : array(
                     'success' => false,
@@ -209,24 +205,10 @@ trait ULTRACACHE_CLI_Cache_Trait
 
         try {
             $css_bundle_dir = ultracache_generated_asset_dir('css-bundles');
-            $manifest_file = '' !== (string) $css_bundle_dir ? trailingslashit($css_bundle_dir) . 'manifest.json' : '';
-            if ('' !== $manifest_file && is_readable($manifest_file) && function_exists('ultracache_safe_file_get_contents')) {
-                $raw = ultracache_safe_file_get_contents($manifest_file);
-                $manifest = is_string($raw) && '' !== $raw ? json_decode($raw, true) : array();
-                if (is_array($manifest) && !empty($manifest['entries']) && is_array($manifest['entries'])) {
-                    $inventory['manifestEntries'] = count($manifest['entries']);
-                    foreach ($manifest['entries'] as $entry) {
-                        if (!is_array($entry) || empty($entry['bundleFile'])) {
-                            continue;
-                        }
-                        $bundle_file = wp_normalize_path((string) $entry['bundleFile']);
-                        $bundle_size = is_readable($bundle_file) ? @filesize($bundle_file) : false;
-                        if (false !== $bundle_size && $bundle_size > 0) {
-                            ++$inventory['manifestValidEntries'];
-                        }
-                    }
-                }
-            }
+            $counts = Ultra_Cache_CSS_Build_Store::selection_counts();
+            if (is_wp_error($counts)) { throw new RuntimeException($counts->get_error_message()); }
+            $inventory['manifestEntries'] = $counts['entries'];
+            $inventory['manifestValidEntries'] = $counts['validEntries'];
 
             $bucket_extensions = array(
                 'css-bundles' => array('css'),
@@ -429,10 +411,29 @@ trait ULTRACACHE_CLI_Cache_Trait
         ));
     }
 
-    private function warm_url_list($engine, array $urls, $buckets = null, $purge_first = false, $build_css_bundle = false)
+    private function cli_language_selects_css_warm($url)
+    {
+        try {
+            return !function_exists('ultracache_multilingual_public_url_allows_warm_operation')
+                || ultracache_multilingual_public_url_allows_warm_operation($url, 'css_bundle');
+        } catch (Throwable $error) {
+            try {
+                Ultra_Cache_Error_History::record('warm_cli', 'css_language_selection_failed',
+                    'Language CSS warm selection could not be read; requested preparation continues.',
+                    array('url' => (string) $url, 'stage' => 'language-css-selection', 'detail' => $error->getMessage()));
+            } catch (Throwable $ignored) { /* Recording cannot cancel the requested work. */ }
+            try {
+                WP_CLI::warning('Language CSS selection could not be read for ' . $url . ': ' . $error->getMessage() . '. Requested preparation continues.');
+            } catch (Throwable $ignored) { /* Console reporting is also independent. */ }
+            return true;
+        }
+    }
+
+    private function warm_url_list($engine, array $urls, $purge_first = false, $build_css_bundle = false, $discovery_errors = 0)
     {
         $urls = array_values(array_filter($urls));
         if (empty($urls)) {
+            if ($discovery_errors > 0) { WP_CLI::error('No URLs were discovered; URL discovery failed. Review Error history to retry the affected sources.'); }
             WP_CLI::warning('No URLs to warm.');
             return array();
         }
@@ -441,6 +442,7 @@ trait ULTRACACHE_CLI_Cache_Trait
 
         $summary = array(
             'requested' => count($urls),
+            'discoveryErrors' => max(0, (int) $discovery_errors),
             'processed' => 0,
             'completed' => 0,
             'skipped' => 0,
@@ -473,17 +475,11 @@ trait ULTRACACHE_CLI_Cache_Trait
         $homepage_url = untrailingslashit((string) home_url('/'));
 
         foreach ($urls as $url) {
-            if ($purge_first && method_exists($engine, 'purge_url')) {
-                $engine->purge_url($url);
-            }
-
+            $build_url_css = $build_css_bundle && $this->cli_language_selects_css_warm($url);
             $warm_args = array_merge(
-                array('build_css_bundle' => (bool) $build_css_bundle),
+                array('build_css_bundle' => $build_url_css, 'purge_target_first' => (bool) $purge_first),
                 $this->get_cli_warm_pipeline_args()
             );
-            if (is_array($buckets)) {
-                $warm_args['buckets'] = $buckets;
-            }
             $result = $this->run_cli_warm_pipeline_with_lock_retry($engine, $url, $warm_args);
             ++$summary['processed'];
 
@@ -500,7 +496,10 @@ trait ULTRACACHE_CLI_Cache_Trait
             if ($build_css_bundle) {
                 $css_result = isset($result['cssBundle']) && is_array($result['cssBundle']) ? $result['cssBundle'] : array();
                 $css_outcome = sanitize_key((string) ($css_result['outcome'] ?? ''));
-                if ('built' === $css_outcome || (!empty($css_result['success']) && empty($css_result['skipped']))) {
+                if (!$build_url_css) {
+                    ++$summary['css']['skipped'];
+                    WP_CLI::log($url . ' -> CSS warm-up is disabled for this language.');
+                } elseif ('built' === $css_outcome || (!empty($css_result['success']) && empty($css_result['skipped']))) {
                     ++$summary['css']['built'];
                     $summary['css']['sourceStylesheets'] += max(0, (int) ($css_result['stats']['bundled'] ?? 0));
                     $summary['css']['bundleBytes'] += max(0, (int) ($css_result['bundleBytes'] ?? 0));
@@ -563,19 +562,25 @@ trait ULTRACACHE_CLI_Cache_Trait
         }
 
         $progress->finish();
-        WP_CLI::success(sprintf(
+        $message = sprintf(
             'Warm finished. Completed: %d, skipped: %d, failed: %d, processed: %d of %d.',
             (int) $summary['completed'],
             (int) $summary['skipped'],
             (int) $summary['failed'],
             (int) $summary['processed'],
             (int) $summary['requested']
-        ));
+        );
 
         if ($build_css_bundle) {
             $inventory_after = $this->get_cli_css_asset_inventory();
             $this->print_cli_css_warm_summary($summary, $inventory_after);
         }
+
+        if ($discovery_errors > 0) { $message .= sprintf(' URL discovery reported %d failure(s); some sources were not included. Review Error history to retry them.', $discovery_errors); }
+        if ($discovery_errors > 0 || $summary['failed'] > 0 || $summary['preempted'] || $summary['processed'] < $summary['requested']) {
+            WP_CLI::error($message);
+        }
+        WP_CLI::success($message);
 
         return $summary;
     }
@@ -593,9 +598,6 @@ trait ULTRACACHE_CLI_Cache_Trait
      * [--limit=<number>]
      * : Limit how many crawl URLs will be warmed.
      *
-     * [--buckets=<list>]
-     * : Comma-separated buckets: orig,webp,avif.
-     *
      * [--purge-first]
      * : Purge each URL before warming it.
      */
@@ -607,8 +609,8 @@ trait ULTRACACHE_CLI_Cache_Trait
             WP_CLI::error('Cache warming is not available.');
         }
 
-        $buckets = $this->get_warm_buckets_from_assoc_args($assoc_args);
 
+        $discovery_errors = 0;
         $target_url = !empty($assoc_args['cache-url']) ? $assoc_args['cache-url'] : '';
         if (!empty($target_url) && !empty($assoc_args['all'])) {
             WP_CLI::error('Use either --all or --cache-url, not both.');
@@ -620,7 +622,8 @@ trait ULTRACACHE_CLI_Cache_Trait
             if (!method_exists($engine, 'get_crawl_urls')) {
                 WP_CLI::error('URL discovery is not available.');
             }
-            $urls = (array) $engine->get_crawl_urls();
+            $urls = (array) $engine->get_crawl_urls('full', 'full_site');
+            $discovery_errors = $engine->get_warm_discovery_error_count();
         }
 
         $limit = isset($assoc_args['limit']) ? max(0, absint($assoc_args['limit'])) : 0;
@@ -628,7 +631,7 @@ trait ULTRACACHE_CLI_Cache_Trait
             $urls = array_slice($urls, 0, $limit);
         }
 
-        $this->warm_url_list($engine, $urls, $buckets, isset($assoc_args['purge-first']));
+        $this->warm_url_list($engine, $urls, isset($assoc_args['purge-first']), false, $discovery_errors);
     }
 
     /**
@@ -638,9 +641,6 @@ trait ULTRACACHE_CLI_Cache_Trait
      *
      * [--limit=<number>]
      * : Limit how many crawl URLs will be warmed.
-     *
-     * [--buckets=<list>]
-     * : Comma-separated buckets: orig,webp,avif.
      *
      * [--purge-first]
      * : Purge each URL before warming it.
@@ -653,22 +653,19 @@ trait ULTRACACHE_CLI_Cache_Trait
             WP_CLI::error('Cache warming is not available.');
         }
 
-        $urls = (array) $engine->get_crawl_urls();
+        $urls = (array) $engine->get_crawl_urls('full', 'full_site');
         $limit = isset($assoc_args['limit']) ? max(0, absint($assoc_args['limit'])) : 0;
         if ($limit > 0) {
             $urls = array_slice($urls, 0, $limit);
         }
 
-        $this->warm_url_list($engine, $urls, $this->get_warm_buckets_from_assoc_args($assoc_args), isset($assoc_args['purge-first']));
+        $this->warm_url_list($engine, $urls, isset($assoc_args['purge-first']), false, $engine->get_warm_discovery_error_count());
     }
 
     /**
      * Warm up HTML cache for the front page only.
      *
      * ## OPTIONS
-     *
-     * [--buckets=<list>]
-     * : Comma-separated buckets: orig,webp,avif.
      *
      * [--purge-first]
      * : Purge the front page before warming it.
@@ -682,15 +679,7 @@ trait ULTRACACHE_CLI_Cache_Trait
         }
 
         $frontpage_url = home_url('/');
-        if (isset($assoc_args['purge-first']) && method_exists($engine, 'purge_url')) {
-            $engine->purge_url($frontpage_url);
-        }
-
-        $warm_args = array();
-        $buckets = $this->get_warm_buckets_from_assoc_args($assoc_args);
-        if (is_array($buckets)) {
-            $warm_args['buckets'] = $buckets;
-        }
+        $warm_args = array('purge_target_first' => isset($assoc_args['purge-first']));
 
         if (method_exists($engine, 'warm_page_pipeline')) {
             $result = $this->run_cli_warm_pipeline_with_lock_retry(
@@ -730,30 +719,31 @@ trait ULTRACACHE_CLI_Cache_Trait
         }
 
         $frontpage_url = home_url('/');
-        if (isset($assoc_args['purge-first']) && method_exists($engine, 'purge_url')) {
-            $engine->purge_url($frontpage_url);
-        }
-
-        $settings = (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_dashboard_settings')) ? Ultra_Cache_WP::get_dashboard_settings() : array();
-        if (empty($settings['homepageCssBundleEnabled'])) {
+        $language_css_selected = $this->cli_language_selects_css_warm($frontpage_url);
+        if (!$language_css_selected) {
             if (!method_exists($engine, 'warm_frontpage_html')) {
-                WP_CLI::error('Front page HTML warming is not available while CSS Bundling is disabled.');
+                WP_CLI::error('Front page HTML warming is not available.');
             }
 
             $fallback_args = array_merge(
-                array('force_refresh' => true, 'skip_css_bundle' => true),
+                array('force_refresh' => true, 'skip_css_bundle' => true, 'purge_target_first' => isset($assoc_args['purge-first'])),
                 $this->get_cli_warm_pipeline_args()
             );
             $result = method_exists($engine, 'warm_page_pipeline')
                 ? $this->run_cli_warm_pipeline_with_lock_retry($engine, $frontpage_url, $fallback_args)
                 : $engine->warm_frontpage_html(array('force_refresh' => true));
-            if (!empty($result['success']) || !empty($result['skipped'])) {
+            if (!empty($result['success'])) {
                 $message = !empty($result['message']) ? (string) $result['message'] : 'Front page HTML cache warmed.';
-                WP_CLI::success('CSS Bundling is disabled; warmed front page HTML cache only. ' . $message);
+                $reason = 'CSS warm-up is disabled for this language';
+                WP_CLI::success($reason . '; warmed front page HTML cache only. ' . $message);
                 return;
             }
 
-            WP_CLI::error(!empty($result['message']) ? $result['message'] : 'Front page HTML warm failed while CSS Bundling is disabled.');
+            if (!empty($result['skipped'])) {
+                WP_CLI::warning('Front page HTML warm skipped. ' . (string) ($result['message'] ?? ''));
+                return;
+            }
+            WP_CLI::error(!empty($result['message']) ? $result['message'] : 'Front page HTML warm failed.');
         }
 
         $result = method_exists($engine, 'warm_page_pipeline')
@@ -761,13 +751,17 @@ trait ULTRACACHE_CLI_Cache_Trait
                 $engine,
                 $frontpage_url,
                 array_merge(
-                    array('build_css_bundle' => true),
+                    array('build_css_bundle' => true, 'purge_target_first' => isset($assoc_args['purge-first'])),
                     $this->get_cli_warm_pipeline_args()
                 )
             )
             : $engine->warm_frontpage_html_with_css();
-        if (!empty($result['success']) || !empty($result['skipped'])) {
+        if (!empty($result['success'])) {
             WP_CLI::success(!empty($result['message']) ? $result['message'] : 'Front page HTML + CSS warm completed.');
+            return;
+        }
+        if (!empty($result['skipped'])) {
+            WP_CLI::warning('Front page HTML + CSS warm skipped. ' . (string) ($result['message'] ?? ''));
             return;
         }
 
@@ -782,9 +776,6 @@ trait ULTRACACHE_CLI_Cache_Trait
      * [--limit=<number>]
      * : Limit how many crawl URLs will be warmed.
      *
-     * [--buckets=<list>]
-     * : Comma-separated buckets: orig,webp,avif.
-     *
      * [--purge-first]
      * : Purge each URL before warming it.
      */
@@ -796,7 +787,7 @@ trait ULTRACACHE_CLI_Cache_Trait
             WP_CLI::error('Site-wide HTML + CSS warming is not available.');
         }
 
-        $urls = (array) $engine->get_crawl_urls();
+        $urls = (array) $engine->get_crawl_urls('full', 'full_site');
         $limit = isset($assoc_args['limit']) ? max(0, absint($assoc_args['limit'])) : 0;
         if ($limit > 0) {
             $urls = array_slice($urls, 0, $limit);
@@ -805,9 +796,9 @@ trait ULTRACACHE_CLI_Cache_Trait
         $this->warm_url_list(
             $engine,
             $urls,
-            $this->get_warm_buckets_from_assoc_args($assoc_args),
             isset($assoc_args['purge-first']),
-            true
+            true,
+            $engine->get_warm_discovery_error_count()
         );
     }
 
@@ -833,22 +824,55 @@ trait ULTRACACHE_CLI_Cache_Trait
     {
         $format = !empty($assoc_args['format']) ? (string) $assoc_args['format'] : 'table';
         $section = !empty($assoc_args['section']) ? strtolower((string) $assoc_args['section']) : 'summary';
-        if (!in_array($section, array('summary', 'settings', 'diagnostics', 'storage', 'stats', 'analytics', 'all'), true)) {
-            WP_CLI::error('Invalid section. Use summary, settings, diagnostics, storage, stats, analytics, or all.');
+        if (!in_array($section, array('summary', 'settings', 'diagnostics', 'storage', 'stats', 'all'), true)) {
+            WP_CLI::error('Invalid section. Use summary, settings, diagnostics, storage, stats, or all.');
         }
 
-        $settings = $this->get_dashboard_settings();
-        $stats = $this->get_dashboard_stats();
-        $diagnostics = $this->get_dashboard_diagnostics();
-        unset($stats['diagnostics']);
+        $aggregate = in_array($section, array('summary', 'all'), true);
+        $errors = array();
+        $read_section = function ($name, $read) use ($aggregate, &$errors) {
+            if (!$aggregate) {
+                return $read();
+            }
+            try {
+                return $read();
+            } catch (Throwable $error) {
+                $errors[$name] = $error->getMessage();
+                if (class_exists('Ultra_Cache_Error_History')) {
+                    try {
+                        $stored = Ultra_Cache_Error_History::record('cli', 'status_section_failed', $error->getMessage(), array('stage' => $name, 'detail' => 'WP-CLI aggregate status: ' . $name));
+                        if (!$stored) {
+                            WP_CLI::warning('Error History write failed: ' . Ultra_Cache_Error_History::get_record_error());
+                        }
+                    } catch (Throwable $history_error) {
+                        WP_CLI::warning('Error History write failed: ' . $history_error->getMessage());
+                    }
+                }
+                return null;
+            }
+        };
+        $settings = in_array($section, array('summary', 'settings', 'all'), true)
+            ? $read_section('settings', function () { return $this->get_dashboard_settings(); }) : array();
+        $stats = in_array($section, array('summary', 'stats', 'all'), true)
+            ? $read_section('stats', function () { return $this->get_dashboard_stats(); }) : array();
+        $diagnostics = in_array($section, array('summary', 'diagnostics', 'storage', 'all'), true)
+            ? $read_section('diagnostics', function () { return $this->get_dashboard_diagnostics(); }) : array();
+        if (is_array($stats)) {
+            unset($stats['diagnostics']);
+        }
 
         $media_file_counts = array('total' => 0, 'avif' => 0, 'webp' => 0);
-        $media = $this->get_media();
-        if ($media && method_exists($media, 'get_media_file_counts')) {
-            $current_counts = $media->get_media_file_counts();
-            if (is_array($current_counts)) {
-                $media_file_counts = array_merge($media_file_counts, $current_counts);
-            }
+        if (in_array($section, array('summary', 'all'), true)) {
+            $media_file_counts = $read_section('mediaFileCounts', function () use ($media_file_counts) {
+                $media = $this->get_media();
+                if ($media && method_exists($media, 'get_media_file_counts')) {
+                    $current_counts = $media->get_media_file_counts();
+                    if (is_array($current_counts)) {
+                        return array_merge($media_file_counts, $current_counts);
+                    }
+                }
+                return $media_file_counts;
+            });
         }
 
         $payload = array();
@@ -863,12 +887,11 @@ trait ULTRACACHE_CLI_Cache_Trait
                 $payload = !empty($diagnostics['cacheStorage']) && is_array($diagnostics['cacheStorage']) ? $diagnostics['cacheStorage'] : array();
                 break;
             case 'stats':
-            case 'analytics':
                 $payload = $stats;
                 break;
             case 'all':
                 $payload = array(
-                    'settings' => $this->redact_dashboard_settings_for_output($settings),
+                    'settings' => is_array($settings) ? $this->redact_dashboard_settings_for_output($settings) : null,
                     'diagnostics' => $diagnostics,
                     'stats' => $stats,
                     'mediaFileCounts' => $media_file_counts,
@@ -888,16 +911,7 @@ trait ULTRACACHE_CLI_Cache_Trait
                     'mediaOptimizationEnabled' => !empty($settings['mediaOptimizationEnabled']),
                     'cacheSizeHuman' => (string) ($stats['cacheSizeHuman'] ?? ''),
                     'pagesCached' => (int) ($stats['pagesCached'] ?? ($stats['pageCacheFiles'] ?? 0)),
-                    'pageCacheHits' => (int) ($stats['pageCacheHits'] ?? 0),
-                    'pageCacheMisses' => (int) ($stats['pageCacheMisses'] ?? 0),
-                    'pageCacheBypasses' => (int) ($stats['pageCacheBypasses'] ?? 0),
-                    'pageCacheHitRatio' => (float) ($stats['pageCacheHitRatio'] ?? 0),
-                    'pageCacheStaleHits' => (int) ($stats['pageCacheStaleHits'] ?? 0),
-                    'pageCacheBackgroundRevalidations' => (int) ($stats['pageCacheBackgroundRevalidations'] ?? 0),
                     'objectCacheEntries' => (int) ($stats['objectCacheEntries'] ?? 0),
-                    'objectCacheHits' => (int) ($stats['objectCacheHits'] ?? 0),
-                    'objectCacheMisses' => (int) ($stats['objectCacheMisses'] ?? 0),
-                    'objectCacheHitRatio' => (float) ($stats['objectCacheHitRatio'] ?? 0),
                     'optimizedImages' => (int) ($media_file_counts['total'] ?? 0),
                     'avifImages' => (int) ($media_file_counts['avif'] ?? 0),
                     'webpImages' => (int) ($media_file_counts['webp'] ?? 0),
@@ -905,13 +919,33 @@ trait ULTRACACHE_CLI_Cache_Trait
                     'lastEventReason' => (string) ($last['reason'] ?? ''),
                     'lastEventBucket' => (string) ($last['bucket'] ?? ''),
                     'lastEventTime' => (string) ($last['time_mysql'] ?? ($last['time'] ?? '')),
-                    'lastPurgeTime' => (string) (($stats['lastPurge']['time_mysql'] ?? ($stats['lastPurge']['time'] ?? ''))),
-                    'lastWarmTime' => (string) (($stats['lastWarm']['time_mysql'] ?? ($stats['lastWarm']['time'] ?? ''))),
                 );
                 break;
         }
 
+        if ('summary' === $section) {
+            $failed_fields = array(
+                'settings' => array('pageCacheEnabled', 'objectCacheEnabled', 'gzipEnabled', 'brotliEnabled', 'mediaOptimizationEnabled'),
+                'diagnostics' => array('pageCacheActive', 'objectCacheActive', 'objectCacheAvailable', 'lastEventStatus', 'lastEventReason', 'lastEventBucket', 'lastEventTime'),
+                'stats' => array('cacheSizeHuman', 'pagesCached', 'objectCacheEntries'),
+                'mediaFileCounts' => array('optimizedImages', 'avifImages', 'webpImages'),
+            );
+            foreach ($errors as $source => $message) {
+                foreach ($failed_fields[$source] as $field) {
+                    $payload[$field] = null;
+                }
+            }
+        }
+        if (!empty($errors)) {
+            $payload['errors'] = $errors;
+        }
         $this->output_assoc($payload, $format);
+        if (!empty($errors)) {
+            foreach ($errors as $source => $message) {
+                WP_CLI::warning($source . ': ' . $message);
+            }
+            WP_CLI::halt(1);
+        }
     }
 
     /**
@@ -965,8 +999,12 @@ trait ULTRACACHE_CLI_Cache_Trait
             WP_CLI::error(!empty($result['message']) ? $result['message'] : 'Cleanup failed.');
         }
 
+        if (isset($result['databaseRetentionSuccess']) && !$result['databaseRetentionSuccess']) {
+            WP_CLI::warning($result['message']);
+        }
+
         WP_CLI::success(sprintf(
-            'Scheduled cleanup finished. CSS bundles deleted: %d. Recognized CSS bundle files before/after: %d/%d. Old orphan-like eligible before: %d. Recent orphan-like protected by grace before: %d. Protected by cached HTML before: %d. Cached HTML CSS refs before: %d. Cleanup limit: %d/run. Grace: %d seconds. Runtime artifacts deleted: %d. Warmed %d URL(s).',
+            'Cache purge completed. CSS bundles deleted: %d. Recognized CSS bundle files before/after: %d/%d. Old orphan-like eligible before: %d. Recent orphan-like protected by grace before: %d. Protected by cached HTML before: %d. Cached HTML CSS refs before: %d. Cleanup limit: %d/run. Grace: %d seconds. Runtime artifacts deleted: %d. Warmed %d URL(s).',
             (int) ($result['cssBundleFilesDeleted'] ?? 0),
             (int) ($result['cssBundleFilesBefore'] ?? 0),
             (int) ($result['cssBundleFilesAfter'] ?? 0),

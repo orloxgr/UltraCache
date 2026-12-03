@@ -21,7 +21,7 @@ trait Ultra_Cache_Engine_Async_CSS_Trait
             $stats = isset($safe_async_css_result['stats']) && is_array($safe_async_css_result['stats']) ? $safe_async_css_result['stats'] : $this->get_default_safe_async_css_stats();
 
             if (!empty($safe_async_css_result['safe'])) {
-                $this->record_analytics_safe_async_css($stats);
+
                 $this->record_store_profile_async_css_diagnostics($stats);
                 $rewritten_html = isset($safe_async_css_result['html']) && is_string($safe_async_css_result['html']) ? $safe_async_css_result['html'] : $html;
                 return $this->inject_async_consent_css_auto_runtime_if_needed($rewritten_html);
@@ -34,26 +34,9 @@ trait Ultra_Cache_Engine_Async_CSS_Trait
 
 
         /**
-         * Whether finalized HTML contains a stylesheet rewritten specifically by
-         * the auto-detect static Consent CSS policy.
-         *
-         * @param string $html Finalized HTML after Async CSS rewriting.
-         * @return bool
-         */
-        private function html_has_async_consent_css_auto_rewrite($html)
-        {
-            if (!is_string($html) || '' === $html) {
-                return false;
-            }
-
-            return false !== stripos($html, 'data-ultracache-css-async-reason="async_consent_css_auto_')
-                || false !== stripos($html, "data-ultracache-css-async-reason='async_consent_css_auto_");
-        }
-
-        /**
          * Print the existing generic Async CSS runtime only after Auto mode has
-         * actually rewritten a recognized static CMP stylesheet. Manual mode and
-         * other Async CSS features keep their existing normal enqueue path.
+         * actually rewritten a recognized static CMP stylesheet. Other Async CSS
+         * features keep their existing normal enqueue path.
          *
          * @param string $html Finalized HTML after Async CSS rewriting.
          * @return string
@@ -67,11 +50,25 @@ trait Ultra_Cache_Engine_Async_CSS_Trait
             $settings = $this->get_settings();
             if (
                 empty($settings['async_consent_css_auto'])
-                || !empty($settings['async_consent_css'])
-                || !$this->html_has_async_consent_css_auto_rewrite($html)
-                || false !== stripos($html, 'data-ultracache-runtime-activation="async-css-runtime"')
-                || false !== stripos($html, "data-ultracache-runtime-activation='async-css-runtime'")
             ) {
+                return $html;
+            }
+
+            $auto_rewritten = false;
+            $processor = new WP_HTML_Tag_Processor($html);
+            while ($processor->next_tag()) {
+                if ('SCRIPT' === $processor->get_tag()
+                    && 'async-css-runtime' === $processor->get_attribute('data-ultracache-runtime-activation')) {
+                    return $html;
+                }
+                if ('LINK' === $processor->get_tag()) {
+                    $reason = $processor->get_attribute('data-ultracache-css-async-reason');
+                    if (is_string($reason) && 0 === strpos(str_replace('_', '-', strtolower($reason)), 'async-consent-css-auto-')) {
+                        $auto_rewritten = true;
+                    }
+                }
+            }
+            if (!$auto_rewritten) {
                 return $html;
             }
 
@@ -89,15 +86,13 @@ trait Ultra_Cache_Engine_Async_CSS_Trait
             if (!is_string($markup) || '' === trim($markup)) {
                 return $html;
             }
+            $markup = $this->ultracache_render_frontend_runtime_module_activation('ultracache-stylesheet-load-state') . $markup;
+            try { $markup = $this->ultracache_render_late_frontend_error_reporter() . $markup; }
+            catch (Throwable $error) { $this->ultracache_record_css_reporter_preparation_failure('render', $error); }
 
-            $body_close = stripos($html, '</body');
-            if (false !== $body_close) {
-                return substr($html, 0, $body_close) . $markup . "\n" . substr($html, $body_close);
-            }
-
-            $html_close = stripos($html, '</html');
-            if (false !== $html_close) {
-                return substr($html, 0, $html_close) . $markup . "\n" . substr($html, $html_close);
+            $updated_html = $this->insert_html_before_closing_tag($html, $markup, array('body', 'html'));
+            if ($updated_html !== $html) {
+                return $updated_html;
             }
 
             return $html . "\n" . $markup;
@@ -126,9 +121,6 @@ trait Ultra_Cache_Engine_Async_CSS_Trait
             if (!isset($stats['items']) || !is_array($stats['items'])) {
                 $stats['items'] = array();
             }
-            if (count($stats['items']) >= 80) {
-                return;
-            }
 
             $url = is_scalar($url) ? (string) $url : '';
             $stats['items'][] = array(
@@ -139,7 +131,7 @@ trait Ultra_Cache_Engine_Async_CSS_Trait
                 'detail' => is_scalar($detail) ? (string) $detail : '',
             );
         }
-        private function rewrite_safe_async_css_links($html)
+        private function rewrite_safe_async_css_links($html, $manual_only = false)
         {
             $result = array(
                 'html' => $html,
@@ -150,7 +142,7 @@ trait Ultra_Cache_Engine_Async_CSS_Trait
                 return $result;
             }
 
-            $processed = $this->rewrite_safe_async_css_links_with_processor($html);
+            $processed = $this->rewrite_safe_async_css_links_with_processor($html, $manual_only);
             if (is_array($processed)) {
                 return $processed;
             }
@@ -158,7 +150,7 @@ trait Ultra_Cache_Engine_Async_CSS_Trait
             return $result;
         }
 
-        private function rewrite_safe_async_css_links_with_processor($html)
+        private function rewrite_safe_async_css_links_with_processor($html, $manual_only = false)
         {
             if (!$this->html_tag_processor_available() || !is_string($html) || '' === $html || false === stripos($html, '<link')) {
                 return null;
@@ -204,9 +196,10 @@ trait Ultra_Cache_Engine_Async_CSS_Trait
                         continue;
                     }
 
-                    $media = strtolower(trim((string) $processor->get_attribute('media')));
+                    $original_media = trim((string) $processor->get_attribute('media'));
+                    $media = strtolower($original_media);
 
-                    if (null !== $processor->get_attribute('disabled') || null !== $processor->get_attribute('onload')) {
+                    if (null !== $processor->get_attribute('disabled')) {
                         $stats['skipped']++;
                         $this->add_safe_async_css_diagnostic_item($stats, $href_for_diag, 'skipped', 'already_has_loading_attribute');
                         continue;
@@ -227,13 +220,13 @@ trait Ultra_Cache_Engine_Async_CSS_Trait
                     }
 
                     $tag_context = $this->build_async_css_processor_tag_context($processor);
-                    $decision = $this->get_async_css_stylesheet_decision($absolute_url, $tag_context);
-
-                    if ('' !== $media && 'all' !== $media && (empty($decision['eligible']) || !$is_external_css)) {
-                        $stats['skipped']++;
-                        $this->add_safe_async_css_diagnostic_item($stats, $href_for_diag, 'skipped', 'non_all_media', $media);
+                    $handle = preg_replace('/-css$/', '', (string) $processor->get_attribute('id'));
+                    if ($manual_only && !$this->asset_matches_fragment_list($handle, $absolute_url,
+                        (array) ($this->get_settings()['async_css_include_list'] ?? array()))) {
                         continue;
                     }
+                    $decision = $this->get_async_css_stylesheet_decision($absolute_url, $tag_context, $handle);
+
                     $role = isset($decision['role']) ? (string) $decision['role'] : $this->get_ultracache_generated_stylesheet_role($absolute_url, $tag_context);
                     if ('' !== $role) {
                         $processor->set_attribute('data-ultracache-css-role', $role);
@@ -249,9 +242,10 @@ trait Ultra_Cache_Engine_Async_CSS_Trait
                         continue;
                     }
 
-                    $fallbacks[] = $this->build_async_css_noscript_fallback_link($href, $processor->get_attribute('media'));
+                    $fallbacks[] = $this->build_async_css_noscript_fallback_link($href, $processor->get_attribute('media'), $processor);
 
-                    $target_media = ('' !== $media && 'all' !== $media) ? preg_replace('/[^a-z0-9,\-\s\(\):\.]+/i', '', $media) : 'all';
+                    // DOM attribute serialization is safe; keep the browser's media grammar intact.
+                    $target_media = ('' !== $media && 'all' !== $media) ? $original_media : 'all';
                     if (!is_string($target_media) || '' === trim($target_media)) {
                         $target_media = 'all';
                     }
@@ -299,7 +293,6 @@ trait Ultra_Cache_Engine_Async_CSS_Trait
                 'enabled' => !empty($settings['async_css']),
                 'aggressive_enabled' => !empty($settings['aggressive_async_css']),
                 'external_enabled' => !empty($settings['async_external_css']),
-                'consent_enabled' => !empty($settings['async_consent_css']),
                 'consent_auto_enabled' => !empty($settings['async_consent_css_auto']),
                 'font_mix_bundle_async_enabled' => !empty($settings['font_mix_css_bundle_async']),
                 'safe' => true,
@@ -336,16 +329,36 @@ trait Ultra_Cache_Engine_Async_CSS_Trait
             return in_array('stylesheet', $parts, true) && !in_array('preload', $parts, true) && !in_array('alternate', $parts, true);
         }
 
-        private function build_async_css_noscript_fallback_link($href, $media = null)
+        private function build_async_css_noscript_fallback_link($href, $media = null, $source_processor = null)
         {
             $href = trim((string) $href);
             if ('' === $href) {
                 return '';
             }
 
+            if ($source_processor instanceof WP_HTML_Tag_Processor) {
+                $fallback = new WP_HTML_Tag_Processor('<link />');
+                $fallback->next_tag('LINK');
+                foreach ((array) $source_processor->get_attribute_names_with_prefix('') as $name) {
+                    // Both nodes remain in the document when scripting is off;
+                    // the fallback must not duplicate the original node's ID.
+                    if ('id' !== $name) {
+                        $fallback->set_attribute($name, $source_processor->get_attribute($name));
+                    }
+                }
+                $fallback->set_attribute('href', $href);
+                // A managed source may currently use print as its temporary
+                // media; the fallback needs the author's actual target media.
+                if (is_string($media)) {
+                    $fallback->set_attribute('media', $media);
+                }
+                $fallback->set_attribute('data-ultracache-async-css-fallback', '1');
+                return '<noscript>' . $fallback->get_updated_html() . '</noscript>';
+            }
+
             $attrs = 'rel="stylesheet" href="' . esc_url($href) . '"';
             $media = is_scalar($media) ? trim((string) $media) : '';
-            if ('' !== $media && 'all' !== strtolower($media) && 'print' !== strtolower($media)) {
+            if ('' !== $media && 'all' !== strtolower($media)) {
                 $attrs .= ' media="' . esc_attr($media) . '"';
             }
 
@@ -425,6 +438,9 @@ trait Ultra_Cache_Engine_Async_CSS_Trait
             foreach (array(
                 'id',
                 'href',
+                'data-ultracache-handle',
+                'data-ultracache-css-source',
+                'data-ultracache-css-delivery-source',
                 'data-ultracache-frontpage-css',
                 'data-ultracache-page-css-bundle',
                 'data-ultracache-leftover-css-bundle',
@@ -440,12 +456,35 @@ trait Ultra_Cache_Engine_Async_CSS_Trait
             return implode(' ', $parts);
         }
 
-        private function should_exclude_stylesheet_url_by_fragments($url, array $fragments)
+        private function should_exclude_stylesheet_url_by_fragments($url, array $fragments, $tag = '')
         {
             $haystacks = array(
                 strtolower((string) $url),
                 strtolower((string) wp_parse_url((string) $url, PHP_URL_PATH)),
             );
+
+            // Async exclusions promise WordPress handles as well as URL fragments.
+            // Keep URL-only callers unchanged; final-link callers carry actual
+            // printed identity and can resolve id-less links by registered URL.
+            if (!empty($fragments) && '' !== trim((string) $tag)) {
+                $markup = '<' === substr(ltrim((string) $tag), 0, 1) ? (string) $tag : '<link ' . $tag . '>';
+                $processor = new WP_HTML_Tag_Processor($markup);
+                if ($processor->next_tag('LINK')) {
+                    foreach (array('id', 'data-ultracache-handle', 'data-ultracache-css-source') as $attribute) {
+                        $value = $processor->get_attribute($attribute);
+                        if (is_string($value)) { $haystacks[] = strtolower($value); }
+                    }
+                }
+                global $wp_styles;
+                $identity_url = remove_query_arg('ver', (string) $url);
+                foreach ((array) ($wp_styles->registered ?? array()) as $handle => $style) {
+                    if (empty($style->src) || !is_string($style->src)) { continue; }
+                    $registered_url = $this->absolutize_public_resource_url($style->src, home_url('/'));
+                    if ('' !== $registered_url && remove_query_arg('ver', $registered_url) === $identity_url) {
+                        $haystacks[] = strtolower((string) $handle);
+                    }
+                }
+            }
 
             foreach ($fragments as $fragment) {
                 $fragment = strtolower(trim((string) $fragment));
@@ -642,8 +681,10 @@ trait Ultra_Cache_Engine_Async_CSS_Trait
                 return false;
             }
 
-            $extension = strtolower((string) pathinfo($path, PATHINFO_EXTENSION));
-            return 'css' === $extension;
+            // The authored stylesheet relation supplies its resource role.
+            // Dynamic CSS endpoints need not have a .css filename; the browser
+            // still enforces the response's native stylesheet/MIME semantics.
+            return true;
         }
 
         private function is_ultracache_generated_stylesheet_url($url)
@@ -724,41 +765,21 @@ trait Ultra_Cache_Engine_Async_CSS_Trait
         private function get_ultracache_generated_stylesheet_async_decision($url, $tag = '')
         {
             $role = $this->get_ultracache_generated_stylesheet_role($url, $tag);
-            switch ($role) {
-                case 'leftover-bundle':
-                    return array('eligible' => true, 'reason' => 'leftover-noncritical', 'role' => $role);
-
-                case 'delayed-fonts-css':
-                    return array('eligible' => true, 'reason' => 'delayed-fonts', 'role' => $role);
-
-                case 'font-mix-bundle':
-                    $settings = $this->get_settings();
-                    if (!empty($settings['font_mix_css_bundle']) && !empty($settings['font_mix_css_bundle_async'])) {
-                        return array('eligible' => true, 'reason' => 'font-mix-bundle-async-enabled', 'role' => $role);
-                    }
-                    return array('eligible' => false, 'reason' => 'font-mix-bundle-layout-risk', 'role' => $role);
-
-                case 'safe-bundle':
-                case 'aggressive-bundle':
-                case 'full-bundle':
-                    return array('eligible' => false, 'reason' => 'main-layout-risk', 'role' => $role);
-
-                case 'optimized-css':
-                    return array('eligible' => false, 'reason' => 'optimized-css-layout-risk', 'role' => $role);
-
-                case 'font-css':
-                    return array('eligible' => false, 'reason' => 'font-css-text-metric-risk', 'role' => $role);
-
-                case 'generated-css':
-                    return array('eligible' => false, 'reason' => 'generated-css-unclassified', 'role' => $role);
+            $settings = $this->get_settings();
+            // The selected delivery mode applies to generated stylesheets too.
+            // Their producer/role is diagnostic metadata, not another exclusion list.
+            if (!empty($settings['aggressive_async_css']) || !empty($settings['async_css'])) {
+                return array('eligible' => true, 'reason' => !empty($settings['aggressive_async_css']) ? 'aggressive-generated-css-enabled' : 'async-generated-css-enabled', 'role' => $role);
             }
-
-            return array('eligible' => false, 'reason' => 'not_generated_css');
+            if ('font-mix-bundle' === $role && !empty($settings['font_mix_css_bundle']) && !empty($settings['font_mix_css_bundle_async'])) {
+                return array('eligible' => true, 'reason' => 'font-mix-bundle-async-enabled', 'role' => $role);
+            }
+            return array('eligible' => false, 'reason' => 'async-css-disabled', 'role' => $role);
         }
 
 
 
-private function get_async_css_stylesheet_decision($url, $tag = '')
+private function get_async_css_stylesheet_decision($url, $tag = '', $handle = '')
         {
             $settings = $this->get_settings();
             $path = strtolower((string) wp_parse_url($url, PHP_URL_PATH));
@@ -766,16 +787,39 @@ private function get_async_css_stylesheet_decision($url, $tag = '')
                 return array('eligible' => false, 'reason' => 'missing_path');
             }
 
-            $consent_manual_enabled = !empty($settings['async_consent_css']);
+            $manual = (array) ($settings['async_css_include_list'] ?? array());
+            if ($manual && $this->asset_matches_fragment_list($handle, $url, $manual)) {
+                $exclusions = $this->is_external_public_stylesheet_url($url)
+                    ? $this->get_async_external_css_exclude_fragments()
+                    : $this->get_async_css_exclude_fragments();
+                return $this->should_exclude_stylesheet_url_by_fragments($url, $exclusions, $tag)
+                    ? array('eligible' => false, 'reason' => 'manual_async_css_excluded')
+                    : array('eligible' => true, 'reason' => 'manual_async_css_selection');
+            }
+
+            // Minification changes bytes, not delivery policy. Reuse this same
+            // decision owner with the proven original source, rather than treating
+            // every new mirror as a generated stylesheet eligible for async.
+            if (false !== strpos($tag, 'data-ultracache-css-delivery-source')) {
+                $source_tag = new WP_HTML_Tag_Processor(strpos(ltrim($tag), '<') === 0 ? $tag : '<link ' . $tag . '>');
+                if ($source_tag->next_tag('LINK')) {
+                    $source = $source_tag->get_attribute('data-ultracache-css-delivery-source');
+                    if (is_string($source) && '' !== $source && $source !== $url) {
+                        $source_tag->remove_attribute('data-ultracache-css-delivery-source');
+                        return $this->get_async_css_stylesheet_decision($this->absolutize_public_resource_url($source, home_url('/')), $source_tag->get_updated_html(), $handle);
+                    }
+                }
+            }
+
             $consent_auto_enabled = !empty($settings['async_consent_css_auto']);
-            $consent_css_vendor = ($consent_manual_enabled || $consent_auto_enabled)
+            $consent_css_vendor = $consent_auto_enabled
                 ? $this->get_async_consent_css_vendor($url, $tag)
                 : '';
             if ('' !== $consent_css_vendor) {
                 $consent_exclude_fragments = $this->is_external_public_stylesheet_url($url)
                     ? $this->get_async_external_css_exclude_fragments()
                     : $this->get_async_css_exclude_fragments();
-                if ($this->should_exclude_stylesheet_url_by_fragments($url, $consent_exclude_fragments)) {
+                if ($this->should_exclude_stylesheet_url_by_fragments($url, $consent_exclude_fragments, $tag)) {
                     return array(
                         'eligible' => false,
                         'reason' => 'async_consent_css_excluded',
@@ -785,7 +829,7 @@ private function get_async_css_stylesheet_decision($url, $tag = '')
 
                 return array(
                     'eligible' => true,
-                    'reason' => ($consent_manual_enabled ? 'async_consent_css_' : 'async_consent_css_auto_') . $consent_css_vendor,
+                    'reason' => 'async_consent_css_auto_' . $consent_css_vendor,
                     'role' => 'consent-css-' . $consent_css_vendor,
                 );
             }
@@ -796,7 +840,7 @@ private function get_async_css_stylesheet_decision($url, $tag = '')
                 }
 
                 $external_exclude_fragments = $this->get_async_external_css_exclude_fragments();
-                if ($this->should_exclude_stylesheet_url_by_fragments($url, $external_exclude_fragments)) {
+                if ($this->should_exclude_stylesheet_url_by_fragments($url, $external_exclude_fragments, $tag)) {
                     return array('eligible' => false, 'reason' => 'async_external_css_excluded');
                 }
 
@@ -809,7 +853,7 @@ private function get_async_css_stylesheet_decision($url, $tag = '')
             }
 
             $async_exclude_fragments = $this->get_async_css_exclude_fragments();
-            if ($this->should_exclude_stylesheet_url_by_fragments($url, $async_exclude_fragments)) {
+            if ($this->should_exclude_stylesheet_url_by_fragments($url, $async_exclude_fragments, $tag)) {
                 return array('eligible' => false, 'reason' => 'async_exclude_list');
             }
 
@@ -827,12 +871,16 @@ private function get_async_css_stylesheet_decision($url, $tag = '')
             $aggressive_enabled = !empty($settings['aggressive_async_css']);
             if ($aggressive_enabled) {
                 $aggressive_exclude_fragments = $this->get_aggressive_async_css_exclude_fragments();
-                if ($this->should_exclude_stylesheet_url_by_fragments($url, $aggressive_exclude_fragments)) {
+                if ($this->should_exclude_stylesheet_url_by_fragments($url, $aggressive_exclude_fragments, $tag)) {
                     return array('eligible' => false, 'reason' => 'aggressive_async_exclude_list');
                 }
 
                 // Aggressive Async CSS uses only the visible Async CSS safeguard list.
                 return array('eligible' => true, 'reason' => 'aggressive_async_css_enabled');
+            }
+
+            if (empty($settings['async_css'])) {
+                return array('eligible' => false, 'reason' => 'async_css_disabled');
             }
 
             $critical_patterns = array(

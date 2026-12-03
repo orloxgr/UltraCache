@@ -159,6 +159,7 @@
 			pushToast,
 			getMediaConversionTestCacheBust,
 		} = source;
+		const reportedStatusErrorsRef = useRef([]);
 
 		async function refreshMediaLibraryReplacementWorkflowStatus() {
 			if (mediaLibraryReplacementStatusRefreshInFlightRef.current) {
@@ -171,6 +172,29 @@
 					cacheBust: getMediaConversionTestCacheBust(),
 				});
 				setMediaLibraryReplacementStatus(response || null);
+				const diagnosticErrors = [
+					['media-replacement.rollback-status', String(response && response.rollback && response.rollback.originalsReadError || '')],
+					['media-replacement.item-statistics', String(response && (response.summaryReadError || response.delete && response.delete.summaryReadError) || '')],
+					['media-replacement.rollback-destination-statistics', String(response && response.rollback && response.rollback.destinationStatisticsReadError || '')],
+					['media-replacement.rollback-destination-failure-state', String(response && response.rollback && response.rollback.destinationFailureStateWriteError || '')],
+					['media-replacement.rollback-database-statistics', String(response && response.rollback && response.rollback.databaseStatisticsReadError || '')],
+					['media-replacement.rollback-theme-statistics', String(response && response.rollback && response.rollback.themeStatisticsReadError || '')],
+					['media-replacement.rollback-metadata-statistics', String(response && response.rollback && response.rollback.metadataStatisticsReadError || '')],
+					['media-replacement.rollback-progress-state', String(response && response.rollback && response.rollback.progressStateWriteError || '')],
+				].filter((entry) => entry[1]);
+				for (const [context, message] of diagnosticErrors) {
+					if (!reportedStatusErrorsRef.current.includes(message)) {
+						try {
+							reportNonFatalAdminError(context, new Error(message), {
+								severity: 'warning', userVisible: true, pushToast, toastText: message,
+							});
+						} catch (ignored) {
+							// The returned diagnostic remains visible in workflow status;
+							// its reporting cannot stop the selected independent action.
+						}
+					}
+				}
+				reportedStatusErrorsRef.current = diagnosticErrors.map((entry) => entry[1]);
 				if (response && response.replacementSession && response.replacementSession.active === false) {
 					mediaLibraryReplacementSessionTokenRef.current = persistMediaLibraryReplacementSessionToken('');
 				}
@@ -178,6 +202,29 @@
 			} finally {
 				mediaLibraryReplacementStatusRefreshInFlightRef.current = false;
 			}
+		}
+
+		function rememberMediaLibraryReplacementResult(section, result) {
+			setMediaLibraryReplacementStatus((current) => {
+				const next = Object.assign({}, current || {}, { [section]: result });
+				if (typeof result.workflowStage === 'string') { next.workflowStage = result.workflowStage; }
+				if (typeof result.workflowVerifyCompleted === 'boolean') { next.workflowVerifyCompleted = result.workflowVerifyCompleted; }
+				if (section === 'do' && result.verify && typeof result.verify === 'object') { next.verify = result.verify; }
+				if (section === 'verify' && result.delete && typeof result.delete === 'object') { next.delete = result.delete; }
+				if (section === 'prepare' && result.do && typeof result.do === 'object') { next.do = result.do; }
+				return next;
+			});
+		}
+
+		function refreshMediaLibraryReplacementStatusAfterWork(section, result) {
+			// The action response is the actual result. Display refresh is independent.
+			rememberMediaLibraryReplacementResult(section, result);
+			refreshMediaLibraryReplacementWorkflowStatus().catch((error) => {
+				reportNonFatalAdminError('media-replacement.' + section + '-status-refresh', error, {
+					severity: 'error', userVisible: true, pushToast,
+					toastText: __('The replacement action returned its result, but dashboard status could not be refreshed: ', 'ultracache') + (error.message || String(error)),
+				});
+			});
 		}
 
 		function mediaLibraryReplacementStatusNeedsPolling(status) {
@@ -200,7 +247,7 @@
 				try {
 					await refreshMediaLibraryReplacementWorkflowStatus();
 				} catch (error) {
-					reportNonFatalAdminError('media-replacement.status-refresh', error, { severity: 'debug', dedupeKey: 'media-replacement.status-refresh', dedupeWindowMs: 30000 });
+					reportNonFatalAdminError('media-replacement.status-refresh', error, { severity: 'warning', dedupeKey: 'media-replacement.status-refresh', dedupeWindowMs: 30000 });
 				}
 			};
 
@@ -241,7 +288,7 @@
 				try {
 					await refreshMediaLibraryReplacementWorkflowStatus();
 				} catch (error) {
-					reportNonFatalAdminError('media-replacement.status-refresh', error, { severity: 'debug', dedupeKey: 'media-replacement.status-refresh', dedupeWindowMs: 30000 });
+					reportNonFatalAdminError('media-replacement.status-refresh', error, { severity: 'warning', dedupeKey: 'media-replacement.status-refresh', dedupeWindowMs: 30000 });
 				} finally {
 					if (!disposed) {
 						scheduleRefresh();
@@ -377,7 +424,7 @@
 			if (Number(dbSummary.verifyFailedRefs || 0) > 0) {
 				return 'db_verify';
 			}
-			if (Number(dbSummary.totalRefs || 0) > 0 && Number(dbSummary.verifiedRefs || 0) >= Number(dbSummary.totalRefs || 0)) {
+			if (Number(dbSummary.totalRefs || 0) > 0 && Number(dbSummary.verifiedRefs || 0) + Number(dbSummary.notNeededRefs || 0) >= Number(dbSummary.totalRefs || 0)) {
 				if (typeof statusData.themeCssRefs === 'undefined') {
 					return 'theme_css_scan';
 				}
@@ -584,9 +631,6 @@
 				},
 				shouldReleaseExclusiveSessionOnExit: () => true,
 				fetchBatch: async (type, cursor) => {
-					const readiness = await apiRequest('media_library_replacement_readiness_status', { cacheBust: getMediaConversionTestCacheBust() });
-					latestReadiness = readiness || {};
-					await refreshMediaLibraryReplacementWorkflowStatus();
 					const complete = !resetPending && !!latestReadiness.inventoryComplete && !latestReadiness.hasMore;
 					return {
 						items: complete ? [] : [{ reset: resetPending }],
@@ -611,7 +655,7 @@
 					});
 					resetPending = false;
 					latestReadiness = response || {};
-					await refreshMediaLibraryReplacementWorkflowStatus();
+					rememberMediaLibraryReplacementResult('readiness', latestReadiness);
 					return {
 						line: response.message || __('Replacement readiness chunk complete.', 'ultracache'),
 						progressIncrement: Math.max(0, Number(response.batchScanned || 0)),
@@ -643,20 +687,22 @@
 
 					return { type: 'warning', text: guidance ? message + ' ' + guidance : message };
 				},
-				onCompleted: async () => { await refreshMediaLibraryReplacementWorkflowStatus(); },
+				onCompleted: () => { refreshMediaLibraryReplacementStatusAfterWork('readiness', latestReadiness); },
 				markProcessComplete: () => {
 					setProcess((current) => Object.assign({}, current, { active: false, complete: true, cancellable: false, cancelRequested: false, showWhenInactive: true }));
 				},
 				getFailureText: () => __('Replacement readiness failed.', 'ultracache'),
 				onReleaseFailure: () => pushToast({ type: 'warning', text: __('Replacement readiness finished, but its dashboard lease could not be released immediately.', 'ultracache') }),
-				onPaused: async () => {
-					await refreshMediaLibraryReplacementWorkflowStatus();
+				onPaused: () => {
+					refreshMediaLibraryReplacementStatusAfterWork('readiness', latestReadiness);
 					setProcess((current) => Object.assign({}, current, { active: false, complete: false, cancellable: false, showWhenInactive: true }));
 					pushToast({ type: 'success', text: __('Replacement readiness paused. Resume continues from the saved server cursor.', 'ultracache') });
 				},
 			});
-			await runner(job, false, mediaLibraryReplacementSessionTokenRef.current || '');
-			return latestReadiness;
+			const outcome = await runner(job, false, mediaLibraryReplacementSessionTokenRef.current || '');
+			// The shared runner clears its transient Cancel flag on exit. Carry
+			// the actual user outcome to the caller before starting another phase.
+			return Object.assign({}, latestReadiness, { userCancelled: !!(outcome && outcome.paused) });
 		}
 
 		function isMediaLibraryReplacementPrepareRunnerReady() {
@@ -677,18 +723,15 @@
 			const readiness = readinessOverride && typeof readinessOverride === 'object'
 				? readinessOverride
 				: getMediaLibraryReplacementReadinessStatus();
-			if (!readiness.inventoryComplete) {
-				pushToast({ type: 'error', text: readiness.message || __('Prepare is blocked until the readiness inventory is complete.', 'ultracache') });
-				return;
-			}
 
 			let latestPrepare = prepareOverride && typeof prepareOverride === 'object'
 				? prepareOverride
 				: getMediaLibraryReplacementPrepareStatus();
-			let resetPending = !!forceRestart || latestPrepare.prepareFailed || (!latestPrepare.activeStep && !latestPrepare.prepareComplete && Math.max(0, Number(latestPrepare.processed || 0)) === 0);
+			let resetPending = !!forceRestart || (latestPrepare.prepareFailed && !latestPrepare.canRetryPrepare) || (!latestPrepare.activeStep && !latestPrepare.prepareComplete && Math.max(0, Number(latestPrepare.processed || 0)) === 0);
 			const job = {
 				type: 'media_replacement_prepare',
 				label: __('Preparing Media Library Replacement', 'ultracache'),
+				statisticsAvailable: resetPending || latestPrepare.statisticsAvailable !== false,
 				processed: resetPending ? 0 : Math.max(0, Number(latestPrepare.processed || 0)),
 				total: resetPending ? 0 : Math.max(0, Number(latestPrepare.total || 0)),
 				hasMore: true,
@@ -696,7 +739,7 @@
 				batchSize: 1,
 				logs: readinessJustCompleted
 					? [
-						__('File readiness complete. All required replacement files are valid and current.', 'ultracache'),
+						readiness.readyForReplacement ? __('File readiness completed. Available replacement files were checked.', 'ultracache') : __('Readiness reported file issues. Prepare will record decisions for the actual files.', 'ultracache'),
 						resetPending ? __('Continuing automatically with a fresh server-backed Prepare plan.', 'ultracache') : __('Continuing automatically from the saved Prepare phase and cursor.', 'ultracache'),
 					]
 					: [resetPending ? __('Starting a fresh server-backed Prepare plan.', 'ultracache') : __('Resuming Prepare from its saved server phase and cursor.', 'ultracache')],
@@ -752,6 +795,7 @@
 					const stopped = complete || decisionsRequired;
 					return {
 						items: stopped ? [] : [{ reset: resetPending }],
+						statisticsAvailable: latestPrepare.statisticsAvailable !== false,
 						total: Math.max(0, Number(latestPrepare.total || 0)),
 						processed: Math.max(0, Number(latestPrepare.processed || 0)),
 						hasMore: !stopped,
@@ -759,6 +803,7 @@
 					};
 				},
 				getBatchStatePatch: (state, batch) => ({
+					statisticsAvailable: batch.statisticsAvailable !== false,
 					total: Math.max(0, Number(batch.total || 0)),
 					processed: Math.max(0, Number(batch.processed || state.processed || 0)),
 				}),
@@ -767,19 +812,23 @@
 					if (!renewal.success) {
 						throw new Error(renewal.message || __('The Media Library replacement Prepare lease was lost.', 'ultracache'));
 					}
-					const response = await apiRequest('media_library_replacement_prepare', {
-						reset: !!(item && item.reset),
-							sessionToken: String(token || ''),
-						collisionPolicy: 'block',
-						limit: 50,
-					});
+                    let response;
+                    try {
+                        response = await apiRequest('media_library_replacement_prepare', {
+                            reset: !!(item && item.reset),
+                            sessionToken: String(token || ''),
+                            collisionPolicy: 'block',
+                            limit: 50,
+                        });
+                    } catch (error) {
+                        response = error && error.data;
+                        if (!response || !response.partial || !response.hasMore || response.retryRequired || response.prepareFailed) { throw error; }
+                        pushToast({ type: 'error', text: error.message || response.message });
+                    }
 					resetPending = false;
 					latestPrepare = response && typeof response === 'object' ? response : {};
-					if (latestPrepare.decisionsRequired) {
-						setMediaLibraryReplacementStatus((current) => Object.assign({}, current || {}, {
-							prepare: latestPrepare,
-						}));
-					}
+					rememberMediaLibraryReplacementResult('prepare', latestPrepare);
+					if (response.statisticsError) { pushToast({ type: 'error', text: __('Prepare work was saved, but statistics could not be read: ', 'ultracache') + response.statisticsError }); }
 					return {
 						line: response.message || __('Prepare chunk complete.', 'ultracache'),
 						progressIncrement: Math.max(0, Number(response.batchProcessed || 0)),
@@ -789,27 +838,18 @@
 					};
 				},
 				buildCompletionNotice: () => latestPrepare.prepareComplete
-					? { type: 'success', text: __('Prepare complete. The hard pre-Do guard passed and all files/plans are ready.', 'ultracache') }
+					? { type: 'success', text: __('Prepare complete. Do processes each selected resource.', 'ultracache') }
 					: (latestPrepare.decisionsRequired
 						? { type: 'warning', text: latestPrepare.message || __('Prepare found blocker decisions that must be resolved.', 'ultracache') }
 						: { type: 'warning', text: latestPrepare.message || __('Prepare stopped before completion.', 'ultracache') }),
-				onCompleted: async () => {
-					setMediaLibraryReplacementStatus((current) => Object.assign({}, current || {}, {
-						prepare: latestPrepare,
-					}));
-					try {
-						await refreshMediaLibraryReplacementWorkflowStatus();
-					} catch (error) {
-						reportNonFatalAdminError('media-replacement.prepare-status-refresh', error, { severity: 'debug', dedupeKey: 'media-replacement.prepare-status-refresh', dedupeWindowMs: 30000 });
-					}
-				},
+				onCompleted: () => { refreshMediaLibraryReplacementStatusAfterWork('prepare', latestPrepare); },
 				markProcessComplete: () => {
 					setProcess((current) => Object.assign({}, current, { active: false, complete: true, cancellable: false, cancelRequested: false, showWhenInactive: !latestPrepare.decisionsRequired }));
 				},
 				getFailureText: () => __('Media Library replacement Prepare failed.', 'ultracache'),
 				onReleaseFailure: () => pushToast({ type: 'warning', text: __('Prepare finished, but its dashboard lease could not be released immediately.', 'ultracache') }),
-				onPaused: async () => {
-					await refreshMediaLibraryReplacementWorkflowStatus();
+				onPaused: () => {
+					refreshMediaLibraryReplacementStatusAfterWork('prepare', latestPrepare);
 					setProcess((current) => Object.assign({}, current, { active: false, complete: false, cancellable: false, showWhenInactive: true }));
 					pushToast({ type: 'success', text: __('Prepare paused. Resume continues from the saved server phase and cursor.', 'ultracache') });
 				},
@@ -827,6 +867,9 @@
 			}
 
 			const prepare = getMediaLibraryReplacementPrepareStatus();
+			if (prepare.canRetryPrepare) {
+				return __('Retry Prepare', 'ultracache');
+			}
 			if (prepare.decisionsRequired) {
 				return __('Preparation Decisions Required', 'ultracache');
 			}
@@ -879,7 +922,7 @@
 				return;
 			}
 			if (!latestDo.doReady) {
-				pushToast({ type: 'error', text: latestDo.message || __('Do is blocked until Prepare and the hard pre-Do guard are complete.', 'ultracache') });
+				pushToast({ type: 'error', text: latestDo.message || __('Complete Prepare before running Do.', 'ultracache') });
 				return;
 			}
 
@@ -887,6 +930,7 @@
 				type: 'media_replacement_do',
 				label: __('Applying Media Library Replacement', 'ultracache'),
 				processed: Math.max(0, Number(latestDo.processed || 0)),
+				statisticsAvailable: latestDo.metadataStatisticsAvailable !== false && latestDo.databaseStatisticsAvailable !== false && latestDo.themeCssStatisticsAvailable !== false,
 				total: Math.max(0, Number(latestDo.total || 0)),
 				hasMore: true,
 				cursor: String(latestDo.activeStep || ''),
@@ -942,14 +986,13 @@
 				},
 				shouldReleaseExclusiveSessionOnExit: () => true,
 				fetchBatch: async (type, cursor) => {
-					const workflow = await refreshMediaLibraryReplacementWorkflowStatus();
-					latestDo = workflow && workflow.do && typeof workflow.do === 'object' ? workflow.do : {};
 					if (latestDo.doFailed) {
 						throw new Error(latestDo.message || __('Media Library replacement Do failed.', 'ultracache'));
 					}
 					const complete = !!latestDo.doComplete && !latestDo.hasMore;
 					return {
 						items: complete ? [] : [{}],
+						statisticsAvailable: latestDo.metadataStatisticsAvailable !== false && latestDo.databaseStatisticsAvailable !== false && latestDo.themeCssStatisticsAvailable !== false,
 						total: Math.max(0, Number(latestDo.total || 0)),
 						processed: Math.max(0, Number(latestDo.processed || 0)),
 						hasMore: !complete,
@@ -957,6 +1000,7 @@
 					};
 				},
 				getBatchStatePatch: (state, batch) => ({
+					statisticsAvailable: batch.statisticsAvailable !== false,
 					total: Math.max(0, Number(batch.total || 0)),
 					processed: Math.max(0, Number(batch.processed || state.processed || 0)),
 				}),
@@ -965,11 +1009,16 @@
 					if (!renewal.success) {
 						throw new Error(renewal.message || __('The Media Library replacement Do lease was lost.', 'ultracache'));
 					}
-					const response = await apiRequest('media_library_replacement_do', {
-						sessionToken: String(token || ''),
-						limit: 50,
-					});
+					let response;
+					try {
+						response = await apiRequest('media_library_replacement_do', { sessionToken: String(token || ''), limit: 50 });
+					} catch (error) {
+						response = error && error.data;
+						if (!response || !response.partial || !response.doReady || !response.hasMore || response.doFailed) { throw error; }
+						pushToast({ type: 'error', text: error.message || response.message });
+					}
 					latestDo = response && typeof response === 'object' ? response : {};
+					rememberMediaLibraryReplacementResult('do', latestDo);
 					return {
 						line: response.message || __('Do chunk complete.', 'ultracache'),
 						progressIncrement: Math.max(0, Number(response.batchProcessed || 0)),
@@ -981,14 +1030,14 @@
 				buildCompletionNotice: () => latestDo.doComplete
 					? { type: 'success', text: latestDo.message || __('Media Library replacement and Flush All completed. Run Verify before deleting original JPG/PNG files.', 'ultracache') }
 					: { type: 'warning', text: latestDo.message || __('Do stopped before completion.', 'ultracache') },
-				onCompleted: async () => { await refreshMediaLibraryReplacementWorkflowStatus(); },
+				onCompleted: () => { refreshMediaLibraryReplacementStatusAfterWork('do', latestDo); },
 				markProcessComplete: () => {
 					setProcess((current) => Object.assign({}, current, { active: false, complete: true, cancellable: false, cancelRequested: false, showWhenInactive: true }));
 				},
 				getFailureText: () => __('Media Library replacement Do failed.', 'ultracache'),
 				onReleaseFailure: () => pushToast({ type: 'warning', text: __('Do finished, but its dashboard lease could not be released immediately.', 'ultracache') }),
-				onPaused: async () => {
-					await refreshMediaLibraryReplacementWorkflowStatus();
+				onPaused: () => {
+					refreshMediaLibraryReplacementStatusAfterWork('do', latestDo);
 					setProcess((current) => Object.assign({}, current, { active: false, complete: false, cancellable: false, showWhenInactive: true }));
 					pushToast({ type: 'success', text: __('Do paused. Resume continues from the saved metadata, database, or Theme CSS phase.', 'ultracache') });
 				},
@@ -1030,20 +1079,19 @@
 			}
 
 			let latestVerify = getMediaLibraryReplacementVerifyStatus();
-			if (latestVerify.verifyComplete) {
-				pushToast({ type: 'success', text: __('Verify is already complete.', 'ultracache') });
-				return;
-			}
-			if (!latestVerify.verifyReady) {
+			if (!latestVerify.verifyReady && !latestVerify.verifyComplete) {
 				pushToast({ type: 'error', text: latestVerify.message || __('Verify is blocked until Do is complete.', 'ultracache') });
 				return;
 			}
 
-			const retrying = !!latestVerify.verifyFailed;
+			const retrying = !!latestVerify.verifyFailed || !!latestVerify.verifyComplete;
+			// A new click requests real work, even when the previous pass completed.
+			let firstChunkPending = true;
 			const job = {
 				type: 'media_replacement_verify',
 				label: __('Verifying Media Library Replacement', 'ultracache'),
 				processed: retrying ? 0 : Math.max(0, Number(latestVerify.processed || 0)),
+				statisticsAvailable: latestVerify.statisticsAvailable !== false,
 				total: Math.max(0, Number(latestVerify.total || 0)),
 				hasMore: true,
 				cursor: String(latestVerify.activeStep || ''),
@@ -1101,11 +1149,10 @@
 				},
 				shouldReleaseExclusiveSessionOnExit: () => true,
 				fetchBatch: async (type, cursor) => {
-					const workflow = await refreshMediaLibraryReplacementWorkflowStatus();
-					latestVerify = workflow && workflow.verify && typeof workflow.verify === 'object' ? workflow.verify : {};
-					const complete = !!latestVerify.verifyComplete && !latestVerify.hasMore;
+					const complete = !firstChunkPending && !!latestVerify.verifyComplete && !latestVerify.hasMore;
 					return {
 						items: complete ? [] : [{}],
+						statisticsAvailable: latestVerify.statisticsAvailable !== false,
 						total: Math.max(0, Number(latestVerify.total || 0)),
 						processed: Math.max(0, Number(latestVerify.processed || 0)),
 						hasMore: !complete,
@@ -1113,6 +1160,7 @@
 					};
 				},
 				getBatchStatePatch: (state, batch) => ({
+					statisticsAvailable: batch.statisticsAvailable !== false,
 					total: Math.max(0, Number(batch.total || 0)),
 					processed: Math.max(0, Number(batch.processed || state.processed || 0)),
 				}),
@@ -1129,20 +1177,26 @@
 						});
 					} catch (error) {
 						const errorData = error && error.data && typeof error.data === 'object' ? error.data : {};
-						const blockers = Array.isArray(errorData.blockers)
-							? errorData.blockers
-							: (Array.isArray(errorData.cleanupBlockers) ? errorData.cleanupBlockers : []);
-						if (blockers.length > 0) {
-							const blockerText = blockers.map((blocker) => {
-								const message = blocker && blocker.message ? String(blocker.message) : __('Verify cleanup blocker.', 'ultracache');
-								const count = Math.max(0, Number(blocker && blocker.count ? blocker.count : 0));
-								return count > 0 ? (message + ' (' + count + ')') : message;
-							}).join(' · ');
-							error.message = String(error.message || __('Media Library replacement Verify failed.', 'ultracache')) + ' ' + blockerText;
+						if (errorData.partial && errorData.verifyReady && errorData.hasMore && !errorData.verifyFailed) {
+							response = errorData;
+						} else {
+							const blockers = Array.isArray(errorData.blockers)
+								? errorData.blockers
+								: (Array.isArray(errorData.cleanupBlockers) ? errorData.cleanupBlockers : []);
+							if (blockers.length > 0) {
+								const blockerText = blockers.map((blocker) => {
+									const message = blocker && blocker.message ? String(blocker.message) : __('Verify cleanup blocker.', 'ultracache');
+									const count = Math.max(0, Number(blocker && blocker.count ? blocker.count : 0));
+									return count > 0 ? (message + ' (' + count + ')') : message;
+								}).join(' · ');
+								error.message = String(error.message || __('Media Library replacement Verify failed.', 'ultracache')) + ' ' + blockerText;
 						}
-						throw error;
+							throw error;
+						}
 					}
 					latestVerify = response && typeof response === 'object' ? response : {};
+					rememberMediaLibraryReplacementResult('verify', latestVerify);
+					firstChunkPending = false;
 					if (response && response.cleanupPreview) {
 						setMediaLibraryReplacementCleanupPreview(response.cleanupPreview);
 					}
@@ -1155,16 +1209,16 @@
 					};
 				},
 				buildCompletionNotice: () => latestVerify.verifyComplete
-					? { type: 'success', text: __('Verify complete. Delete Originals is unlocked only for the verified cleanup candidates.', 'ultracache') }
+					? { type: 'success', text: __('Verify complete. Review Cleanup Preview before deleting originals.', 'ultracache') }
 					: { type: 'warning', text: latestVerify.message || __('Verify stopped before completion.', 'ultracache') },
-				onCompleted: async () => { await refreshMediaLibraryReplacementWorkflowStatus(); },
+				onCompleted: () => { refreshMediaLibraryReplacementStatusAfterWork('verify', latestVerify); },
 				markProcessComplete: () => {
 					setProcess((current) => Object.assign({}, current, { active: false, complete: true, cancellable: false, cancelRequested: false, showWhenInactive: true }));
 				},
 				getFailureText: () => __('Media Library replacement Verify failed.', 'ultracache'),
 				onReleaseFailure: () => pushToast({ type: 'warning', text: __('Verify finished, but its dashboard lease could not be released immediately.', 'ultracache') }),
-				onPaused: async () => {
-					await refreshMediaLibraryReplacementWorkflowStatus();
+				onPaused: () => {
+					refreshMediaLibraryReplacementStatusAfterWork('verify', latestVerify);
 					setProcess((current) => Object.assign({}, current, { active: false, complete: false, cancellable: false, showWhenInactive: true }));
 					pushToast({ type: 'success', text: __('Verify paused. Resume continues from the saved file, metadata, database, Theme CSS, or cleanup phase.', 'ultracache') });
 				},
@@ -1178,7 +1232,7 @@
 			}
 			const verifyStatus = getMediaLibraryReplacementVerifyStatus();
 			if (verifyStatus.verifyComplete) {
-				return __('Verification Complete', 'ultracache');
+				return __('Verify Again', 'ultracache');
 			}
 			if (verifyStatus.verifyFailed) {
 				return __('Retry Verification', 'ultracache');
@@ -1200,14 +1254,6 @@
 				: {};
 		}
 
-		function getMediaLibraryReplacementRollbackPendingCount(status) {
-			const rollback = status && typeof status === 'object' ? status : {};
-			return Math.max(0, Number(rollback.pendingDatabaseRefs || 0))
-				+ Math.max(0, Number(rollback.pendingThemeCssFiles || 0))
-				+ Math.max(0, Number(rollback.pendingMetadata || 0))
-				+ Math.max(0, Number(rollback.pendingDestinationBackups || 0));
-		}
-
 		async function runMediaLibraryReplacementRollback() {
 			if (!isMediaLibraryReplacementRollbackRunnerReady() || busy || mediaConversionTestBusy || mediaLibraryReplacementBusy) {
 				return;
@@ -1222,12 +1268,9 @@
 				pushToast({ type: 'error', text: latestRollback.message || __('There are no applied replacement changes available to roll back.', 'ultracache') });
 				return;
 			}
-			if (Number(latestRollback.deletedOriginals || 0) > 0) {
-				pushToast({ type: 'error', text: latestRollback.message || __('Rollback Replacement is unavailable after Delete Originals has removed original files.', 'ultracache') });
-				return;
-			}
-
-			const initialPending = getMediaLibraryReplacementRollbackPendingCount(latestRollback);
+			// A Retry revisits actual references and metadata, including earlier
+			// completed records. Pending summaries are not this attempt's total.
+			const initialPending = 0;
 			const job = {
 				type: 'media_replacement_rollback',
 				label: __('Rolling Back Media Library Replacement', 'ultracache'),
@@ -1236,7 +1279,7 @@
 				hasMore: true,
 				cursor: String(latestRollback.activeStep || ''),
 				batchSize: 1,
-				logs: [latestRollback.activeStep && latestRollback.activeStep !== 'rollback_complete'
+				logs: [latestRollback.rollbackActive
 					? __('Resuming Rollback Replacement from its saved server phase.', 'ultracache')
 					: __('Starting the server-backed Rollback Replacement.', 'ultracache')],
 				showWhenInactive: true,
@@ -1287,54 +1330,56 @@
 				},
 				shouldReleaseExclusiveSessionOnExit: () => true,
 				fetchBatch: async (type, cursor) => {
-					const workflow = await refreshMediaLibraryReplacementWorkflowStatus();
-					latestRollback = workflow && workflow.rollback && typeof workflow.rollback === 'object' ? workflow.rollback : {};
-					if (latestRollback.rollbackFailed) {
-						throw new Error(latestRollback.message || __('Rollback Replacement stopped on a conflict or failed restore.', 'ultracache'));
-					}
 					const complete = !!latestRollback.rollbackComplete && !latestRollback.hasMore;
-					const pending = getMediaLibraryReplacementRollbackPendingCount(latestRollback);
 					return {
 						items: complete ? [] : [{}],
 						total: initialPending,
-						processed: Math.max(0, initialPending - pending),
+						processed: 0,
 						hasMore: !complete,
 						nextCursor: String(latestRollback.activeStep || cursor || ''),
 					};
 				},
 				getBatchStatePatch: (state, batch) => ({
 					total: Math.max(0, Number(batch.total || initialPending || 0)),
-					processed: Math.max(0, Number(batch.processed || state.processed || 0)),
+					processed: Math.max(0, Number(batch.processed || 0), Number(state.processed || 0)),
 				}),
 				processItem: async (type, item, isCancelled, token) => {
 					const renewal = await manageMediaLibraryReplacementSession('renew', token, 'rollback');
 					if (!renewal.success) {
 						throw new Error(renewal.message || __('The Rollback Replacement lease was lost.', 'ultracache'));
 					}
-					const response = await apiRequest('media_library_replacement_rollback', {
-						sessionToken: String(token || ''),
-						limit: 50,
-					});
+					let response;
+					try {
+						response = await apiRequest('media_library_replacement_rollback', {
+							sessionToken: String(token || ''), limit: 50,
+						});
+					} catch (error) {
+						response = error && error.data;
+						if (!response || !response.rollbackActive || !response.hasMore) { throw error; }
+						if (Array.isArray(response.errors) && response.errors.length) { pushToast({ type: 'error', text: error.message || response.message }); }
+					}
 					latestRollback = response && typeof response === 'object' ? response : {};
+					rememberMediaLibraryReplacementResult('rollback', latestRollback);
+					if (Array.isArray(response.warnings)) { response.warnings.forEach((warning) => { if (warning.message) { pushToast({ type: 'error', text: warning.message }); } }); }
 					return {
 						line: response.message || __('Rollback Replacement chunk complete.', 'ultracache'),
 						progressIncrement: Math.max(0, Number(response.batchProcessed || 0)),
-						successIncrement: Math.max(0, Number(response.batchProcessed || 0)),
+						successIncrement: Math.max(0, Number(response.batchRestored || 0)),
 						skippedIncrement: 0,
-						failedIncrement: 0,
+						failedIncrement: Math.max(0, Number(response.batchFailed || 0)),
 					};
 				},
 				buildCompletionNotice: () => latestRollback.rollbackComplete
 					? { type: 'success', text: __('Rollback Replacement complete. Restart Replacement Plan before preparing another replacement.', 'ultracache') }
 					: { type: 'warning', text: latestRollback.message || __('Rollback Replacement stopped before completion.', 'ultracache') },
-				onCompleted: async () => { await refreshMediaLibraryReplacementWorkflowStatus(); },
+				onCompleted: () => { refreshMediaLibraryReplacementStatusAfterWork('rollback', latestRollback); },
 				markProcessComplete: () => {
 					setProcess((current) => Object.assign({}, current, { active: false, complete: true, cancellable: false, cancelRequested: false, showWhenInactive: true }));
 				},
 				getFailureText: () => __('Rollback Replacement failed.', 'ultracache'),
 				onReleaseFailure: () => pushToast({ type: 'warning', text: __('Rollback Replacement finished, but its dashboard lease could not be released immediately.', 'ultracache') }),
-				onPaused: async () => {
-					await refreshMediaLibraryReplacementWorkflowStatus();
+				onPaused: () => {
+					refreshMediaLibraryReplacementStatusAfterWork('rollback', latestRollback);
 					setProcess((current) => Object.assign({}, current, { active: false, complete: false, cancellable: false, showWhenInactive: true }));
 					pushToast({ type: 'success', text: __('Rollback Replacement paused. Resume continues from the saved restore phase.', 'ultracache') });
 				},
@@ -1350,7 +1395,8 @@
 			if (rollback.rollbackComplete) {
 				return __('Replacement Rolled Back', 'ultracache');
 			}
-			if (rollback.runStatus === 'paused' || ['rollback_database', 'rollback_theme_css', 'rollback_metadata', 'rollback_files'].includes(String(rollback.activeStep || ''))) {
+			if (rollback.rollbackFailed && !rollback.rollbackActive) { return __('Retry Rollback Replacement', 'ultracache'); }
+			if (['rollback_database', 'rollback_theme_css', 'rollback_metadata', 'rollback_files', 'rollback_flush'].includes(String(rollback.activeStep || ''))) {
 				return __('Resume Rollback Replacement', 'ultracache');
 			}
 			return __('Rollback Replacement', 'ultracache');
@@ -1405,6 +1451,7 @@
 				type: 'media_replacement_delete',
 				label: __('Deleting Verified Original Images', 'ultracache'),
 				processed: Math.max(0, Number(latestDelete.processed || 0)),
+				statisticsAvailable: latestDelete.statisticsAvailable !== false,
 				total: Math.max(0, Number(latestDelete.total || 0)),
 				hasMore: true,
 				cursor: String(latestDelete.activeStep || ''),
@@ -1462,14 +1509,13 @@
 				},
 				shouldReleaseExclusiveSessionOnExit: () => true,
 				fetchBatch: async (type, cursor) => {
-					const workflow = await refreshMediaLibraryReplacementWorkflowStatus();
-					latestDelete = workflow && workflow.delete && typeof workflow.delete === 'object' ? workflow.delete : {};
 					if (latestDelete.deleteFailed && !latestDelete.deleteReady) {
 						throw new Error(latestDelete.message || __('Delete Originals failed.', 'ultracache'));
 					}
 					const complete = !!latestDelete.deleteComplete && !latestDelete.hasMore;
 					return {
 						items: complete ? [] : [{}],
+						statisticsAvailable: latestDelete.statisticsAvailable !== false,
 						total: Math.max(0, Number(latestDelete.total || 0)),
 						processed: Math.max(0, Number(latestDelete.processed || 0)),
 						hasMore: !complete,
@@ -1477,6 +1523,7 @@
 					};
 				},
 				getBatchStatePatch: (state, batch) => ({
+					statisticsAvailable: batch.statisticsAvailable !== false,
 					total: Math.max(0, Number(batch.total || 0)),
 					processed: Math.max(0, Number(batch.processed || state.processed || 0)),
 				}),
@@ -1485,30 +1532,42 @@
 					if (!renewal.success) {
 						throw new Error(renewal.message || __('The Delete Originals lease was lost.', 'ultracache'));
 					}
-					const response = await apiRequest('media_library_replacement_delete', {
-						sessionToken: String(token || ''),
-						limit: 50,
-					});
+					let response;
+					try {
+						response = await apiRequest('media_library_replacement_delete', {
+							sessionToken: String(token || ''),
+							limit: 50,
+						});
+					} catch (error) {
+						response = error && error.data;
+						if (!response || !response.deleteActive || !response.hasMore || !(Number(response.batchProcessed) > 0)) {
+							throw error;
+						}
+						if (Array.isArray(response.errors) && response.errors.length) {
+							pushToast({ type: 'error', text: error.message || response.message });
+						}
+					}
 					latestDelete = response && typeof response === 'object' ? response : {};
+					rememberMediaLibraryReplacementResult('delete', latestDelete);
 					return {
 						line: response.message || __('Delete Originals chunk complete.', 'ultracache'),
 						progressIncrement: Math.max(0, Number(response.batchProcessed || 0)),
 						successIncrement: Math.max(0, Number(response.batchDeleted || 0)),
 						skippedIncrement: Math.max(0, Number(response.batchAlreadyMissing || 0)),
-						failedIncrement: 0,
+						failedIncrement: Math.max(0, Number(response.batchFailed || 0)),
 					};
 				},
 				buildCompletionNotice: () => latestDelete.deleteComplete
 					? { type: 'success', text: __('Delete Originals complete. Review the site and retain your external backup until testing is finished.', 'ultracache') }
 					: { type: 'warning', text: latestDelete.message || __('Delete Originals stopped before completion.', 'ultracache') },
-				onCompleted: async () => { await refreshMediaLibraryReplacementWorkflowStatus(); },
+				onCompleted: () => { refreshMediaLibraryReplacementStatusAfterWork('delete', latestDelete); },
 				markProcessComplete: () => {
 					setProcess((current) => Object.assign({}, current, { active: false, complete: true, cancellable: false, cancelRequested: false, showWhenInactive: true }));
 				},
 				getFailureText: () => __('Delete Originals failed.', 'ultracache'),
 				onReleaseFailure: () => pushToast({ type: 'warning', text: __('Delete Originals finished, but its dashboard lease could not be released immediately.', 'ultracache') }),
-				onPaused: async () => {
-					await refreshMediaLibraryReplacementWorkflowStatus();
+				onPaused: () => {
+					refreshMediaLibraryReplacementStatusAfterWork('delete', latestDelete);
 					setProcess((current) => Object.assign({}, current, { active: false, complete: false, cancellable: false, showWhenInactive: true }));
 					pushToast({ type: 'success', text: __('Delete Originals paused. Resume continues from the remaining verified server rows.', 'ultracache') });
 				},
@@ -1560,7 +1619,7 @@
 
 		function shouldConfirmMediaLibraryReplacementPrepare() {
 			const prepare = getMediaLibraryReplacementPrepareStatus();
-			return (!prepare.activeStep && !prepare.prepareComplete) || !!prepare.prepareFailed;
+			return (!prepare.activeStep && !prepare.prepareComplete) || (!!prepare.prepareFailed && !prepare.canRetryPrepare);
 		}
 
 		async function confirmMediaLibraryReplacementWarning() {
@@ -1586,7 +1645,7 @@
 				pushToast({ type: 'error', text: recovery.restartBlockedReason || __('The current replacement plan cannot be restarted.', 'ultracache') });
 				return;
 			}
-			if (!confirmationGranted) {
+			if (confirmationGranted !== true) {
 				openMediaLibraryReplacementWarning('restart');
 				return;
 			}
@@ -1609,6 +1668,7 @@
 				setMediaLibraryReplacementCleanupPreview(null);
 				setMediaLibraryReplacementCleanupPreviewOpen(false);
 				setMediaLibraryReplacementStatus(response || null);
+				refreshMediaLibraryReplacementStatusAfterWork('restart', response);
 				pushToast({ type: 'success', text: response && response.message ? response.message : __('The replacement plan was cleared.', 'ultracache') });
 			} catch (error) {
 				pushToast({ type: 'error', text: error && error.message ? error.message : __('The replacement plan could not be restarted.', 'ultracache') });
@@ -1627,9 +1687,11 @@
 			let response = null;
 			try {
 				response = await apiRequest('media_library_replacement_recover', { mode: recoveryMode });
-				setMediaLibraryReplacementStatus(response || null);
+				if (response && response.success && response.do) {
+					refreshMediaLibraryReplacementStatusAfterWork('do', response.do);
+				}
 				pushToast({
-					type: response && response.success ? 'success' : 'error',
+					type: response && response.success ? (response.warning ? 'warning' : 'success') : 'error',
 					text: response && response.message ? response.message : __('Media Library replacement recovery is ready.', 'ultracache'),
 				});
 			} catch (error) {
@@ -1666,16 +1728,7 @@
 
 
 		function getMediaLibraryReplacementRunnerUnavailableMessage() {
-			const guard = mediaLibraryReplacementStatus && mediaLibraryReplacementStatus.startGuard
-				? mediaLibraryReplacementStatus.startGuard
-				: null;
-			if (guard && guard.allowed !== true) {
-				return guard.message || __('Media Library replacement cannot start until every required target-format file is ready.', 'ultracache');
-			}
-			if (guard && guard.allowed === true) {
-				return __('Readiness, Prepare, Do, Verify, and Delete Originals use the shared resumable runner.', 'ultracache');
-			}
-			return __('The replacement workflow is locked. Complete the server-side readiness inventory before the shared resumable runner is connected.', 'ultracache');
+			return __('The Media Library replacement runner is unavailable. Refresh the dashboard to load the current plugin state.', 'ultracache');
 		}
 
 		function showMediaLibraryReplacementRunnerUnavailable() {
@@ -1698,7 +1751,7 @@
 					reason = __('Media Library replacement is busy.', 'ultracache');
 				} else if (replacementPolicyChanged) {
 					reason = '';
-				} else if (prepareStatus.prepareFailed) {
+				} else if (prepareStatus.prepareFailed && !prepareStatus.canRetryPrepare) {
 					reason = __('Preparation failed. Open Advanced / Recovery and click “Restart Replacement Plan”, then run “Prepare Replacement” again.', 'ultracache');
 				} else if (prepareStatus.decisionsRequired) {
 					reason = prepareStatus.message || __('Open Decide Blockers and resolve every blocker group to finalize Prepare.', 'ultracache');
@@ -1716,13 +1769,13 @@
 				} else if (!isCurrent) {
 					reason = getMediaLibraryReplacementStepInactiveReason(step, stage);
 				} else if (!doStatus.doReady && !doStatus.doComplete) {
-					reason = doStatus.message || __('Do is blocked until Prepare and the hard pre-Do guard are complete.', 'ultracache');
+					reason = doStatus.message || __('Complete Prepare before running Do.', 'ultracache');
 				}
 			} else if (step === 'verify' && isMediaLibraryReplacementVerifyRunnerReady()) {
 				const verifyStatus = getMediaLibraryReplacementVerifyStatus();
 				if (busy || mediaConversionTestBusy || mediaLibraryReplacementBusy) {
 					reason = __('Media Library replacement is busy.', 'ultracache');
-				} else if (!isCurrent) {
+				} else if (!isCurrent && !verifyStatus.verifyComplete) {
 					reason = getMediaLibraryReplacementStepInactiveReason(step, stage);
 				} else if (!verifyStatus.verifyReady && !verifyStatus.verifyComplete) {
 					reason = verifyStatus.message || __('Verify is blocked until Do is complete.', 'ultracache');
@@ -1772,9 +1825,6 @@
 			if (!deleteStatus.deleteReady) {
 				return deleteStatus.message || __('Run Verify first. Delete Originals unlocks only after verification and cleanup readiness are clean.', 'ultracache');
 			}
-			if (Number(deleteStatus.total || 0) <= 0) {
-				return __('There are no original JPG/PNG files ready to delete.', 'ultracache');
-			}
 			return '';
 		}
 
@@ -1787,18 +1837,22 @@
 			let readiness = getMediaLibraryReplacementReadinessStatus();
 			let readinessJustCompleted = false;
 
-			if (!readiness.inventoryComplete) {
-				await runMediaLibraryReplacementReadiness(!!forceRestart || !!readiness.inventoryComplete, true);
-				const workflow = await refreshMediaLibraryReplacementWorkflowStatus();
-				readiness = workflow && workflow.readiness && typeof workflow.readiness === 'object'
-					? workflow.readiness
-					: getMediaLibraryReplacementReadinessStatus();
+			if (!readiness.inventoryComplete || forceRestart || !getMediaLibraryReplacementPrepareStatus().activeStep) {
+				// Keep target generation, but its inventory is not approval for Prepare.
+				try {
+					const readinessResult = await runMediaLibraryReplacementReadiness(!!forceRestart, true);
+					if (readinessResult && readinessResult.userCancelled) return;
+					if (readinessResult && typeof readinessResult === 'object') { readiness = readinessResult; }
+				}
+				catch (error) {
+					reportNonFatalAdminError('media-replacement.readiness', error, { severity: 'error' });
+					pushToast({ type: 'error', text: error && error.message ? error.message : __('Replacement readiness failed.', 'ultracache') });
+				}
+				if (cancelRequestedRef.current) return;
 				readinessJustCompleted = !!readiness.inventoryComplete;
 			}
 
-			if (!readiness.inventoryComplete) {
-				return;
-			}
+			if (cancelRequestedRef.current) return;
 
 			return runMediaLibraryReplacementPrepare(!!forceRestart, readiness, readinessJustCompleted);
 		}
@@ -1908,28 +1962,21 @@
 				}
 			});
 			(response && Array.isArray(response.items) ? response.items : []).forEach((item) => {
-				if (item && item.id && item.decision) {
+				// An older saved value has unknown scope. Display it from the page
+				// data, but only submit it if the user actually changes that file.
+				if (item && item.id && item.decision && item.decisionOrigin !== 'legacy') {
 					decisions['item:' + String(item.id)] = String(item.decision);
 				}
 			});
 			return decisions;
 		}
 
-		function assertMediaLibraryReplacementBlockersResponse(response, minimumGroupCount = 0) {
+		function assertMediaLibraryReplacementBlockersResponse(response) {
 			if (!response || response.success !== true) {
-				throw new Error(response && response.message
-					? String(response.message)
-					: __('Blocker decisions could not be loaded.', 'ultracache'));
+				throw new Error(response && response.message ? String(response.message) : __('Blocker decisions could not be loaded.', 'ultracache'));
 			}
 			if (!Array.isArray(response.groups) || !Array.isArray(response.items)) {
-				throw new Error(__('The blocker response is incomplete. Refresh the workflow status and open Decide Blockers again.', 'ultracache'));
-			}
-			const groupCount = Math.max(0, Number(response.groupCount || 0));
-			if (groupCount !== response.groups.length) {
-				throw new Error(__('The blocker response group count is inconsistent. Refresh the workflow status and open Decide Blockers again.', 'ultracache'));
-			}
-			if (groupCount < Math.max(0, Number(minimumGroupCount || 0))) {
-				throw new Error(__('The blocker response did not contain the groups reported by Prepare. Refresh the workflow status and open Decide Blockers again.', 'ultracache'));
+				throw new Error(__('The blocker response is incomplete.', 'ultracache'));
 			}
 			return response;
 		}
@@ -1943,9 +1990,10 @@
 			});
 		}
 
-		async function loadMediaLibraryReplacementBlockersPage(offset = 0, blockerCode = '', resetDecisions = false, openWhenLoaded = false, minimumGroupCount = 0) {
+		async function loadMediaLibraryReplacementBlockersPage(offset = 0, blockerCode = '', resetDecisions = false, openWhenLoaded = false) {
 			const response = await fetchMediaLibraryReplacementBlockersPage(offset, blockerCode);
-			assertMediaLibraryReplacementBlockersResponse(response, minimumGroupCount);
+			assertMediaLibraryReplacementBlockersResponse(response);
+			if (response.statisticsError) { pushToast({ type: 'error', text: __('Blocker choices loaded, but statistics could not be read: ', 'ultracache') + response.statisticsError }); }
 			const decisions = getMediaLibraryReplacementBlockerDecisionsFromResponse(response);
 			if (resetDecisions) {
 				setMediaLibraryReplacementBlockerDecisions(decisions);
@@ -1966,10 +2014,6 @@
 
 		async function openMediaLibraryReplacementBlockersModal() {
 			if (busy || mediaConversionTestBusy || mediaLibraryReplacementBusy) return;
-			const prepareStatus = mediaLibraryReplacementStatus && mediaLibraryReplacementStatus.prepare && typeof mediaLibraryReplacementStatus.prepare === 'object'
-				? mediaLibraryReplacementStatus.prepare
-				: {};
-			const minimumGroupCount = Math.max(0, Number(prepareStatus.unresolvedBlockerGroups || 0)) > 0 || !!prepareStatus.decisionsRequired ? 1 : 0;
 			setMediaLibraryReplacementBusy(true);
 			setMediaLibraryReplacementBlockersModal({
 				open: false,
@@ -1978,7 +2022,7 @@
 				error: '',
 			});
 			try {
-				await loadMediaLibraryReplacementBlockersPage(0, '', true, true, minimumGroupCount);
+				await loadMediaLibraryReplacementBlockersPage(0, '', true, true);
 			} catch (error) {
 				const message = error && error.message ? error.message : __('Blocker decisions could not be loaded.', 'ultracache');
 				setMediaLibraryReplacementBlockersModal({
@@ -1997,7 +2041,7 @@
 			if (mediaLibraryReplacementBusy) return;
 			setMediaLibraryReplacementBusy(true);
 			try {
-				await loadMediaLibraryReplacementBlockersPage(offset, blockerCode, false, true, 0);
+				await loadMediaLibraryReplacementBlockersPage(offset, blockerCode, false, true);
 			} catch (error) {
 				pushToast({ type: 'error', text: error && error.message ? error.message : __('Blocker page could not be loaded.', 'ultracache') });
 			} finally {
@@ -2010,34 +2054,30 @@
 			const groups = Array.isArray(preview.groups) ? preview.groups : [];
 			const decisionState = mediaLibraryReplacementBlockerDecisions || {};
 			const decisions = groups.map((group) => ({ blockerCode: String(group.code || ''), decision: String(decisionState[String(group.code || '')] || '') }));
-			const itemDecisions = Object.keys(decisionState).filter((key) => key.indexOf('item:') === 0 && String(decisionState[key] || '') !== '').map((key) => ({
+			const itemDecisions = Object.keys(decisionState).filter((key) => key.indexOf('item:') === 0).map((key) => ({
 				itemId: Math.max(0, Number(key.slice(5) || 0)),
 				decision: String(decisionState[key] || ''),
 			})).filter((entry) => entry.itemId > 0);
+			const legacyResolutions = groups.map((group) => ({
+				blockerCode: String(group.code || ''),
+				resolution: String(decisionState['legacy:' + String(group.code || '')] || ''),
+			})).filter((entry) => entry.resolution);
 			if (decisions.some((entry) => !entry.blockerCode || !entry.decision)) {
 				pushToast({ type: 'error', text: __('Choose a group decision for every blocker group. Individual file decisions can then override the group policy.', 'ultracache') }); return;
 			}
 			setMediaLibraryReplacementBusy(true);
 			try {
-				const response = await apiRequest('media_library_replacement_blocker_decisions', { decisions, itemDecisions });
+				const response = await apiRequest('media_library_replacement_blocker_decisions', { decisions, itemDecisions, legacyResolutions });
 				setMediaLibraryReplacementBlockersOpen(false);
+				if (response.prepare) { rememberMediaLibraryReplacementResult('prepare', response.prepare); }
+				if (response.statisticsError) { pushToast({ type: 'error', text: __('Blocker decisions were saved, but statistics could not be read: ', 'ultracache') + response.statisticsError }); }
 				pushToast({ type: 'success', text: response.message || __('Blocker decisions saved.', 'ultracache') });
 				if (response && response.resumePrepare) {
-					const resumeStep = String(response.resumeStep || 'pre_do_validate');
-					const prepareOverride = Object.assign({}, getMediaLibraryReplacementPrepareStatus(), {
-						activeStep: resumeStep,
-						decisionsRequired: false,
-						prepareComplete: false,
-						prepareFailed: false,
-						hasMore: true,
-						message: String(response.message || ''),
-					});
-					setMediaLibraryReplacementStatus((current) => Object.assign({}, current || {}, { prepare: prepareOverride }));
+					const prepareOverride = response.prepare;
 					setMediaLibraryReplacementBusy(false);
 					return runMediaLibraryReplacementPrepare(false, getMediaLibraryReplacementReadinessStatus(), false, prepareOverride);
 				}
-				try { await refreshMediaLibraryReplacementWorkflowStatus(); }
-				catch (statusError) { reportNonFatalAdminError('media-replacement.blocker-save-status-refresh', statusError, { severity: 'debug', dedupeKey: 'media-replacement.blocker-save-status-refresh', dedupeWindowMs: 30000 }); }
+				refreshMediaLibraryReplacementStatusAfterWork('prepare', response.prepare);
 			} catch (error) { pushToast({ type: 'error', text: error && error.message ? error.message : __('Blocker decisions could not be saved.', 'ultracache') }); }
 			finally { setMediaLibraryReplacementBusy(false); }
 		}

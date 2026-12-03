@@ -136,7 +136,7 @@ trait Ultra_Cache_WP_Warm_Decision_Trait
             'running' === $state['cronStatus']
             && (
                 '' === $state['cronToken']
-                || $state['cronLeaseExpiresAt'] <= $now
+                || self::cron_warm_execution_owner_has_ended((string) $state['cronToken'])
             )
         ) {
             $state['cronStatus'] = 'expired';
@@ -145,7 +145,7 @@ trait Ultra_Cache_WP_Warm_Decision_Trait
             $state['cronCurrentUrl'] = '';
             $state['cronCurrentStage'] = '';
             $state['decisionGeneration']++;
-            $state['lastDecisionReason'] = 'cron_lease_expired';
+            $state['lastDecisionReason'] = 'cron_execution_owner_ended';
             $cron_expired = true;
         }
 
@@ -293,8 +293,7 @@ trait Ultra_Cache_WP_Warm_Decision_Trait
         $now = $now > 0 ? (int) $now : time();
         return !self::has_valid_foreground_warm_decision($state, $now)
             && 'running' === $state['cronStatus']
-            && '' !== $state['cronToken']
-            && $state['cronLeaseExpiresAt'] > $now;
+            && '' !== $state['cronToken'];
     }
 
     /**
@@ -481,6 +480,8 @@ trait Ultra_Cache_WP_Warm_Decision_Trait
             return array(
                 'success' => false,
                 'message' => self::maybe_translate('Foreground warm-up ownership could not be acquired.'),
+                'reason' => (string) ($mutation['reason'] ?? ''),
+                'error' => (string) ($mutation['error'] ?? ''),
                 'state' => self::get_manual_warm_status(),
             );
         }
@@ -558,7 +559,7 @@ trait Ultra_Cache_WP_Warm_Decision_Trait
         );
 
         if (empty($mutation['success'])) {
-            return array('success' => false, 'message' => self::maybe_translate('Foreground warm-up ownership could not be verified.'), 'reason' => $rejected ?: (string) ($mutation['reason'] ?? ''), 'state' => self::get_manual_warm_status());
+            return array('success' => false, 'message' => self::maybe_translate('Foreground warm-up ownership could not be verified.'), 'reason' => $rejected ?: (string) ($mutation['reason'] ?? ''), 'error' => (string) ($mutation['error'] ?? ''), 'state' => self::get_manual_warm_status());
         }
 
         return array(
@@ -850,13 +851,9 @@ trait Ultra_Cache_WP_Warm_Decision_Trait
                     $rejected = 'foreground_active';
                     return null;
                 }
-                if (
-                    self::has_valid_cron_warm_decision($state, $now)
-                    && !hash_equals((string) $state['cronToken'], $token)
-                ) {
-                    $rejected = 'cron_active';
-                    return null;
-                }
+                // The caller already acquired the shared physical cron mutex.
+                // Replace a prior decision under that owner, without a second
+                // timer-based admission system.
 
                 $same_owner = 'running' === $state['cronStatus']
                     && '' !== $state['cronToken']
@@ -1012,8 +1009,26 @@ trait Ultra_Cache_WP_Warm_Decision_Trait
     private static function clear_cron_warm_decision($reason = 'cron_cleared')
     {
         $reason = sanitize_key((string) $reason);
+        $released_token = '';
+        $owner_read_error = '';
         $mutation = self::mutate_warm_decision_state(
-            static function ($state) use ($reason) {
+            static function ($state) use ($reason, &$released_token, &$owner_read_error) {
+                $released_token = (string) $state['cronToken'];
+                $owner_read_error = '';
+                if ('' === $released_token) {
+                    // A preceding cancellation may have committed its decision
+                    // while the physical DELETE failed. Retry that actual
+                    // resource event, without requiring the old decision copy.
+                    global $wpdb;
+                    $token = (string) $wpdb->get_var($wpdb->prepare(
+                        "SELECT token FROM %i WHERE lock_name = %s AND record_kind = 'lock' LIMIT 1",
+                        ultracache_get_locks_table_name(), self::get_cron_warm_lock_name()
+                    ));
+                    $owner_read_error = (string) $wpdb->last_error;
+                    // Recovery is currently writing the shared queue resource;
+                    // it is not the cancelled page worker whose slot we release.
+                    if (0 !== strpos($token, 'queue-recovery-')) { $released_token = $token; }
+                }
                 $state['cronToken'] = '';
                 $state['cronStatus'] = 'released';
                 $state['cronHeartbeatAt'] = time();
@@ -1026,7 +1041,34 @@ trait Ultra_Cache_WP_Warm_Decision_Trait
             }
         );
 
-        return !empty($mutation['success']);
+        if (empty($mutation['success'])) {
+            if (class_exists('Ultra_Cache_Error_History')) {
+                Ultra_Cache_Error_History::record('warm_queue', 'worker_cancel_failed',
+                    'Could not cancel cron execution. ' . ($GLOBALS['wpdb']->last_error ?? ''),
+                    array('stage' => $reason));
+            }
+            return false;
+        }
+        if ('' !== $owner_read_error) {
+            if (class_exists('Ultra_Cache_Error_History')) {
+                Ultra_Cache_Error_History::record('warm_queue', 'worker_release_failed',
+                    'Could not identify cancelled cron execution. ' . $owner_read_error,
+                    array('stage' => $reason));
+            }
+            return false;
+        }
+        // Stop/Flush already invalidated this generation. The old request may
+        // still be receiving HTTP, but it must not occupy the cancelled slot.
+        if ('' !== $released_token && !ultracache_release_lock(self::get_cron_warm_lock_name(), $released_token)
+            && '' !== ($GLOBALS['wpdb']->last_error ?? '')) {
+            if (class_exists('Ultra_Cache_Error_History')) {
+                Ultra_Cache_Error_History::record('warm_queue', 'worker_release_failed',
+                    'Could not release cancelled cron execution. ' . $GLOBALS['wpdb']->last_error,
+                    array('stage' => $reason));
+            }
+            return false;
+        }
+        return true;
     }
 
     /**

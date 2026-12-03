@@ -81,6 +81,11 @@ trait Ultra_Cache_Media_Replacement_Facade_Trait {
 					'is_valid_generated_media_file'                 => function ($file, $format, $context = '') {
 						return $this->is_valid_generated_media_file($file, $format, $context);
 					},
+					'generate_replacement_source' => function ($source_file, $format) {
+						$generated = 'avif' === $format ? $this->to_avif($source_file) : $this->to_webp($source_file);
+						return array('success' => (bool) $generated, 'path' => 'avif' === $format ? $this->get_avif_path_from_source($source_file) : $this->get_webp_path_from_source($source_file),
+							'message' => (string) (($this->last_media_conversion_failure['failureDetail'] ?? '') ?: ($this->last_media_conversion_failure['skipDetail'] ?? '')));
+					},
 					'media_queue_table_exists'                      => function () {
 						return $this->media_queue_table_exists();
 					},
@@ -111,6 +116,12 @@ trait Ultra_Cache_Media_Replacement_Facade_Trait {
 					'get_media_queue_readiness_diagnostics'       => function ($attachment_ids, $format) {
 						return $this->get_media_queue_readiness_diagnostics($attachment_ids, $format);
 					},
+					'upsert_media_queue_item'                     => function ($attachment_id, $format, $status, $last_error, $attempts, $force_pending) {
+						return $this->upsert_media_queue_item($attachment_id, $format, $status, $last_error, $attempts, $force_pending);
+					},
+					'process_media_queue_batch'                   => function (array $args) {
+						return $this->process_media_queue_batch($args);
+					},
 				)
 			);
 		}
@@ -118,171 +129,186 @@ trait Ultra_Cache_Media_Replacement_Facade_Trait {
 		return $this->media_replacement_manager;
 	}
 
+    /** Convert a failed durable progress write into the existing API error shape. */
+    private function call_media_replacement_service($method, array $arguments = array()) {
+        try {
+            return $this->get_media_replacement_manager()->{$method}(...$arguments);
+        } catch (Ultra_Cache_Media_Replacement_Storage_Exception $error) {
+            $message = $error->getMessage();
+            try {
+                Ultra_Cache_Error_History::record('media_replacement', 'workflow_storage_failed', $message,
+                    array('action' => $method, 'detail' => $message));
+            } catch (Throwable $ignored) {
+                // Diagnostics cannot replace the real storage failure or veto
+                // other independent media operations.
+            }
+            return array('success' => false, 'storageError' => true, 'readyForReplacement' => false,
+                'code' => 'media_replacement_state_not_saved',
+                'message' => $message);
+        }
+    }
+
 	public function prepare_media_library_replacement_foundation($args = array()) {
-		return $this->get_media_replacement_manager()->prepare_media_library_replacement_foundation($args);
+		return $this->call_media_replacement_service('prepare_media_library_replacement_foundation', array($args));
 	}
 
 	public function get_media_library_replacement_cleanup_preview($args = array()) {
-		return $this->get_media_replacement_manager()->get_media_library_replacement_cleanup_preview($args);
+		return $this->call_media_replacement_service('get_media_library_replacement_cleanup_preview', array($args));
 	}
 
 	public function scan_media_library_replacement_database_references($args = array()) {
-		return $this->get_media_replacement_manager()->scan_media_library_replacement_database_references($args);
+		return $this->call_media_replacement_service('scan_media_library_replacement_database_references', array($args));
 	}
 
 	public function match_media_library_replacement_database_references($args = array()) {
-		return $this->get_media_replacement_manager()->match_media_library_replacement_database_references($args);
+		return $this->call_media_replacement_service('match_media_library_replacement_database_references', array($args));
 	}
 
 	public function apply_media_library_replacement_database_replacements($args = array()) {
-		return $this->get_media_replacement_manager()->apply_media_library_replacement_database_replacements($args);
+		return $this->call_media_replacement_service('apply_media_library_replacement_database_replacements', array($args));
 	}
 
 	public function verify_media_library_replacement_database_replacements($args = array()) {
-		return $this->get_media_replacement_manager()->verify_media_library_replacement_database_replacements($args);
+		return $this->call_media_replacement_service('verify_media_library_replacement_database_replacements', array($args));
 	}
 
 	public function rollback_media_library_replacement_database_replacements($args = array()) {
-		return $this->get_media_replacement_manager()->rollback_media_library_replacement_database_replacements($args);
+		return $this->call_media_replacement_service('rollback_media_library_replacement_database_replacements', array($args));
 	}
 
 	public function get_media_library_replacement_database_replacement_preview($args = array()) {
-		return $this->get_media_replacement_manager()->get_media_library_replacement_database_replacement_preview($args);
+		return $this->call_media_replacement_service('get_media_library_replacement_database_replacement_preview', array($args));
 	}
 
 	public function copy_media_library_replacement_files($args = array()) {
-		return $this->get_media_replacement_manager()->copy_media_library_replacement_files($args);
+		return $this->call_media_replacement_service('copy_media_library_replacement_files', array($args));
 	}
 
 	public function prepare_media_library_replacement_metadata_updates($args = array()) {
-		return $this->get_media_replacement_manager()->prepare_media_library_replacement_metadata_updates($args);
+		return $this->call_media_replacement_service('prepare_media_library_replacement_metadata_updates', array($args));
 	}
 
 	public function apply_media_library_replacement_metadata_updates($args = array()) {
-		return $this->get_media_replacement_manager()->apply_media_library_replacement_metadata_updates($args);
+		return $this->call_media_replacement_service('apply_media_library_replacement_metadata_updates', array($args));
 	}
 
 	public function rollback_media_library_replacement_metadata_updates($args = array()) {
-		return $this->get_media_replacement_manager()->rollback_media_library_replacement_metadata_updates($args);
-	}
-
-	public function get_media_library_replacement_start_guard($args = array()) {
-		return $this->get_media_replacement_manager()->get_media_library_replacement_start_guard($args);
+		return $this->call_media_replacement_service('rollback_media_library_replacement_metadata_updates', array($args));
 	}
 
 	public function get_media_library_replacement_readiness_status() {
-		return $this->get_media_replacement_manager()->get_media_library_replacement_readiness_status();
+		return $this->call_media_replacement_service('get_media_library_replacement_readiness_status', array());
 	}
 
 	public function scan_media_library_replacement_readiness_inventory($args = array()) {
-		return $this->get_media_replacement_manager()->scan_media_library_replacement_readiness_inventory($args);
+		return $this->call_media_replacement_service('scan_media_library_replacement_readiness_inventory', array($args));
 	}
 
 	public function get_media_library_replacement_blockers($args = array()) {
-		return $this->get_media_replacement_manager()->get_media_library_replacement_blockers($args);
+		return $this->call_media_replacement_service('get_media_library_replacement_blockers', array($args));
 	}
 
 	public function save_media_library_replacement_blocker_decisions($args = array()) {
-		return $this->get_media_replacement_manager()->save_media_library_replacement_blocker_decisions($args);
+		return $this->call_media_replacement_service('save_media_library_replacement_blocker_decisions', array($args));
 	}
 
 	public function scan_media_library_replacement_eligible_items($args = array()) {
-		return $this->get_media_replacement_manager()->scan_media_library_replacement_eligible_items($args);
+		return $this->call_media_replacement_service('scan_media_library_replacement_eligible_items', array($args));
 	}
 
 	public function expand_media_library_replacement_intermediate_sizes($args = array()) {
-		return $this->get_media_replacement_manager()->expand_media_library_replacement_intermediate_sizes($args);
+		return $this->call_media_replacement_service('expand_media_library_replacement_intermediate_sizes', array($args));
 	}
 
 	public function ensure_media_replacement_tables() {
-		return $this->get_media_replacement_manager()->ensure_media_replacement_tables();
+		return $this->call_media_replacement_service('ensure_media_replacement_tables', array());
 	}
 
 	public function get_media_library_replacement_session_status() {
-		return $this->get_media_replacement_manager()->get_media_library_replacement_session_status();
+		return $this->call_media_replacement_service('get_media_library_replacement_session_status', array());
 	}
 
 	public function restart_media_library_replacement_workflow() {
-		return $this->get_media_replacement_manager()->restart_media_library_replacement_workflow();
+		return $this->call_media_replacement_service('restart_media_library_replacement_workflow', array());
 	}
 
 	public function recover_media_library_replacement_do($mode = 'continue') {
-		return $this->get_media_replacement_manager()->recover_media_library_replacement_do($mode);
+		return $this->call_media_replacement_service('recover_media_library_replacement_do', array($mode));
 	}
 
 	public function manage_media_library_replacement_session($action, $token = '', $active_step = 'readiness', $owner = 'dashboard') {
-		return $this->get_media_replacement_manager()->manage_media_library_replacement_session($action, $token, $active_step, $owner);
+		return $this->call_media_replacement_service('manage_media_library_replacement_session', array($action, $token, $active_step, $owner));
 	}
 
 	public function scan_media_library_replacement_theme_css_references($args = array()) {
-		return $this->get_media_replacement_manager()->scan_media_library_replacement_theme_css_references($args);
+		return $this->call_media_replacement_service('scan_media_library_replacement_theme_css_references', array($args));
 	}
 
 	public function get_media_library_replacement_theme_css_replacement_preview($args = array()) {
-		return $this->get_media_replacement_manager()->get_media_library_replacement_theme_css_replacement_preview($args);
+		return $this->call_media_replacement_service('get_media_library_replacement_theme_css_replacement_preview', array($args));
 	}
 
 	public function apply_media_library_replacement_theme_css_replacements($args = array()) {
-		return $this->get_media_replacement_manager()->apply_media_library_replacement_theme_css_replacements($args);
+		return $this->call_media_replacement_service('apply_media_library_replacement_theme_css_replacements', array($args));
 	}
 
 	public function verify_media_library_replacement_theme_css_replacements($args = array()) {
-		return $this->get_media_replacement_manager()->verify_media_library_replacement_theme_css_replacements($args);
+		return $this->call_media_replacement_service('verify_media_library_replacement_theme_css_replacements', array($args));
 	}
 
 	public function get_media_library_replacement_workflow_status($args = array()) {
-		return $this->get_media_replacement_manager()->get_media_library_replacement_workflow_status($args);
+		return $this->call_media_replacement_service('get_media_library_replacement_workflow_status', array($args));
 	}
 
 	public function get_media_library_replacement_mapping_preview($args = array()) {
-		return $this->get_media_replacement_manager()->get_media_library_replacement_mapping_preview($args);
+		return $this->call_media_replacement_service('get_media_library_replacement_mapping_preview', array($args));
 	}
 
 	public function get_media_library_replacement_pre_do_guard($args = array()) {
-		return $this->get_media_replacement_manager()->get_media_library_replacement_pre_do_guard($args);
+		return $this->call_media_replacement_service('get_media_library_replacement_pre_do_guard', array($args));
 	}
 
 	public function get_media_library_replacement_prepare_status() {
-		return $this->get_media_replacement_manager()->get_media_library_replacement_prepare_status();
+		return $this->call_media_replacement_service('get_media_library_replacement_prepare_status', array());
 	}
 
 	public function run_media_library_replacement_prepare_chunk($args = array()) {
-		return $this->get_media_replacement_manager()->run_media_library_replacement_prepare_chunk($args);
+		return $this->call_media_replacement_service('run_media_library_replacement_prepare_chunk', array($args));
 	}
 
 	public function get_media_library_replacement_do_status() {
-		return $this->get_media_replacement_manager()->get_media_library_replacement_do_status();
+		return $this->call_media_replacement_service('get_media_library_replacement_do_status', array());
 	}
 
 	public function run_media_library_replacement_do_chunk($args = array()) {
-		return $this->get_media_replacement_manager()->run_media_library_replacement_do_chunk($args);
+		return $this->call_media_replacement_service('run_media_library_replacement_do_chunk', array($args));
 	}
 
 	public function get_media_library_replacement_verify_status() {
-		return $this->get_media_replacement_manager()->get_media_library_replacement_verify_status();
+		return $this->call_media_replacement_service('get_media_library_replacement_verify_status', array());
 	}
 
 	public function run_media_library_replacement_verify_chunk($args = array()) {
-		return $this->get_media_replacement_manager()->run_media_library_replacement_verify_chunk($args);
+		return $this->call_media_replacement_service('run_media_library_replacement_verify_chunk', array($args));
 	}
 
 	public function get_media_library_replacement_rollback_status() {
-		return $this->get_media_replacement_manager()->get_media_library_replacement_rollback_status();
+		return $this->call_media_replacement_service('get_media_library_replacement_rollback_status', array());
 	}
 
 	public function run_media_library_replacement_rollback_chunk($args = array()) {
-		return $this->get_media_replacement_manager()->run_media_library_replacement_rollback_chunk($args);
+		return $this->call_media_replacement_service('run_media_library_replacement_rollback_chunk', array($args));
 	}
 
 	public function get_media_library_replacement_delete_status() {
-		return $this->get_media_replacement_manager()->get_media_library_replacement_delete_status();
+		return $this->call_media_replacement_service('get_media_library_replacement_delete_status', array());
 	}
 
 	public function confirm_media_library_replacement_delete($args = array()) {
-		return $this->get_media_replacement_manager()->confirm_media_library_replacement_delete($args);
+		return $this->call_media_replacement_service('confirm_media_library_replacement_delete', array($args));
 	}
 
 	public function run_media_library_replacement_delete_chunk($args = array()) {
-		return $this->get_media_replacement_manager()->run_media_library_replacement_delete_chunk($args);
+		return $this->call_media_replacement_service('run_media_library_replacement_delete_chunk', array($args));
 	}
 }

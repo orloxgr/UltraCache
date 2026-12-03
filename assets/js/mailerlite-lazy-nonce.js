@@ -22,49 +22,48 @@
     return normalizeEndpointUrl(url) === normalizeEndpointUrl(ajaxUrl);
   }
 
-  function toBodyString(body) {
-    try {
-      if (!body) { return ''; }
-      if (typeof body === 'string') { return body; }
-      if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) { return body.toString(); }
-      if (typeof FormData !== 'undefined' && body instanceof FormData) {
-        var parts = [];
-        body.forEach(function(value, key){ parts.push(encodeURIComponent(key) + '=' + encodeURIComponent(String(value))); });
-        return parts.join('&');
-      }
-    } catch (e) {}
-    return '';
-  }
-
   function getRequestUrl(input) {
     try {
       if (typeof input === 'string') { return input; }
       if (input && typeof input.url === 'string') { return input.url; }
+      if (input && typeof input.href === 'string') { return input.href; }
     } catch (e) {}
     return '';
   }
 
-  function isMailerLiteNonceRequest(input, init) {
-    var url = getRequestUrl(input);
-    var body = toBodyString(init && init.body ? init.body : '');
-    if (!isConfiguredAjaxEndpoint(url)) { return false; }
-    return body.indexOf('ml_create_nonce') !== -1 || body.indexOf('action=ml_create_nonce') !== -1 || body.indexOf('action%3Dml_create_nonce') !== -1;
-  }
-
-  function getNonceFromBody(body) {
-    var str = toBodyString(body);
-    var match = str.match(/(?:^|&)ml_nonce=([^&]*)/);
-    if (!match) { return ''; }
-    try { return decodeURIComponent(match[1].replace(/\+/g, ' ')); } catch (e) { return match[1]; }
+  function cachedRequestNonce(input, init) {
+    if (!isConfiguredAjaxEndpoint(getRequestUrl(input)) || typeof window.Response !== 'function') { return ''; }
+    try {
+      if ((init.signal && init.signal.aborted) || (!Object.prototype.hasOwnProperty.call(init, 'signal') && input && input.signal && input.signal.aborted)) { return ''; }
+      var method = String(init.method || (input && input.method) || 'GET').toUpperCase();
+      if (method !== 'POST' || !Object.prototype.hasOwnProperty.call(init, 'body')) { return ''; }
+      // Request-owned streams and unsupported bodies retain native Fetch
+      // consumption, rejection and abort behavior. Inspect only explicit forms.
+      var body = init.body;
+      var headers = new window.Headers(init.headers || (input && input.headers) || {});
+      var contentType = String(headers.get('Content-Type') || '').toLowerCase();
+      var params = null;
+      if (typeof FormData !== 'undefined' && body instanceof FormData) {
+        if (contentType && contentType.indexOf('multipart/form-data') !== 0) { return ''; }
+        params = body;
+      } else if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) {
+        if (contentType && contentType.indexOf('application/x-www-form-urlencoded') !== 0) { return ''; }
+        params = body;
+      } else if (typeof body === 'string' && contentType.indexOf('application/x-www-form-urlencoded') === 0) {
+        params = new URLSearchParams(body);
+      }
+      if (!params) { return ''; }
+      var actions = params.getAll('action');
+      var nonces = params.getAll('ml_nonce');
+      if (actions.length !== 1 || actions[0] !== 'ml_create_nonce' || nonces.length !== 1 || typeof nonces[0] !== 'string') { return ''; }
+      return nonces[0];
+    } catch (e) { return ''; }
   }
 
   function fakeNonceResponse(nonce) {
-    return Promise.resolve({
-      ok: true,
-      status: 200,
-      json: function(){ return Promise.resolve({ success: true, data: { ml_nonce: nonce || '' } }); },
-      text: function(){ return Promise.resolve('{"success":true,"data":{"ml_nonce":"' + String(nonce || '').replace(/"/g, '\\"') + '"}}'); }
-    });
+    return Promise.resolve(new window.Response(JSON.stringify({ success: true, data: { ml_nonce: nonce } }), {
+      status: 200, headers: { 'Content-Type': 'application/json; charset=UTF-8' }
+    }));
   }
 
   function formLooksLikeMailerLite(form) {
@@ -88,8 +87,34 @@
 
   function setSubmitDisabled(form, disabled) {
     try {
-      var buttons = form.querySelectorAll('.mailerlite-subscribe-submit, button[type="submit"], input[type="submit"]');
-      for (var i = 0; i < buttons.length; i++) { buttons[i].disabled = !!disabled; }
+      var snapshot = form.__ultracacheMlDisabledSnapshot;
+      if (disabled) {
+        if (snapshot) { return; }
+        snapshot = [];
+        var buttons = form.querySelectorAll('.mailerlite-subscribe-submit, button[type="submit"], input[type="submit"]');
+        for (var i = 0; i < buttons.length; i++) { snapshot.push({ button: buttons[i], disabled: buttons[i].disabled }); }
+        form.__ultracacheMlDisabledSnapshot = snapshot;
+        snapshot.forEach(function (item) { item.button.disabled = true; });
+        if (typeof window.MutationObserver === 'function') {
+          var observeChanges = function (records) {
+            records.forEach(function (record) {
+              snapshot.forEach(function (item) { if (record.target === item.button) { item.changed = true; } });
+            });
+          };
+          var observer = new window.MutationObserver(observeChanges);
+          snapshot.forEach(function (item) { observer.observe(item.button, { attributes: true, attributeFilter: ['disabled'] }); });
+          form.__ultracacheMlDisabledObserver = { observer: observer, collect: observeChanges };
+        }
+      } else if (snapshot) {
+        var observation = form.__ultracacheMlDisabledObserver;
+        if (observation) {
+          observation.collect(observation.observer.takeRecords());
+          observation.observer.disconnect();
+          delete form.__ultracacheMlDisabledObserver;
+        }
+        snapshot.forEach(function (item) { if (!item.changed && item.button.disabled) { item.button.disabled = item.disabled; } });
+        delete form.__ultracacheMlDisabledSnapshot;
+      }
     } catch (e) {}
   }
 
@@ -131,10 +156,8 @@
   }
 
   window.fetch = function(input, init) {
-    if (isMailerLiteNonceRequest(input, init || {})) {
-      var oldNonce = getNonceFromBody(init && init.body ? init.body : '');
-      return fakeNonceResponse(oldNonce);
-    }
+    var nonce = cachedRequestNonce(input, init || {});
+    if (nonce) { return fakeNonceResponse(nonce); }
     return realFetch.apply(this, arguments);
   };
 
@@ -152,23 +175,41 @@
 
   document.addEventListener('submit', function(event){
     var form = event && event.target ? event.target : null;
-    if (!formLooksLikeMailerLite(form) || form.__ultracacheMlNonceReady) { return; }
+    if (!formLooksLikeMailerLite(form)) { return; }
+    if (form.__ultracacheMlNonceReady) {
+      // A newer native submit supersedes an older queued automatic replay.
+      form.__ultracacheMlSubmissionPending = false;
+      return;
+    }
 
     event.preventDefault();
     event.stopImmediatePropagation();
+    if (form.__ultracacheMlSubmissionPending) { return; }
+    form.__ultracacheMlSubmissionPending = true;
+    var submitter = event.submitter || null;
     setSubmitDisabled(form, true);
 
     refreshFormNonce(form).then(function(ok){
       if (!ok) {
+        form.__ultracacheMlSubmissionPending = false;
         setSubmitDisabled(form, false);
         return;
       }
       setTimeout(function(){
+        if (!form.__ultracacheMlSubmissionPending) { return; }
+        form.__ultracacheMlSubmissionPending = false;
+        if (form.isConnected === false || (submitter && (submitter.form !== form || submitter.disabled || !/^(submit|image)$/.test(String(submitter.type || '').toLowerCase())))) { return; }
         if (typeof form.requestSubmit === 'function') {
-          form.requestSubmit();
+          form.requestSubmit(submitter || undefined);
         } else {
-          var submitEvent = document.createEvent('Event');
-          submitEvent.initEvent('submit', true, true);
+          var submitEvent;
+          if (typeof window.SubmitEvent === 'function') {
+            submitEvent = new window.SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: submitter });
+          } else {
+            submitEvent = document.createEvent('Event');
+            submitEvent.initEvent('submit', true, true);
+            if (submitter) { Object.defineProperty(submitEvent, 'submitter', { value: submitter }); }
+          }
           form.dispatchEvent(submitEvent);
         }
       }, 0);

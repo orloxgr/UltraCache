@@ -55,14 +55,20 @@ trait ULTRACACHE_CLI_Settings_Stats_Trait
             }
             $value = $this->coerce_setting_value($key, $args[2]);
             $patch = array($key => $value);
+            if (method_exists('Ultra_Cache_WP', 'normalize_javascript_strategy_patch')) {
+                $patch = Ultra_Cache_WP::normalize_javascript_strategy_patch($patch, $current);
+            }
             if (method_exists('Ultra_Cache_WP', 'normalize_page_delivery_mode_patch')) {
                 $patch = Ultra_Cache_WP::normalize_page_delivery_mode_patch($patch);
             }
             $next = array_merge($current, $patch);
-            $response = Ultra_Cache_WP::persist_dashboard_settings($next);
+            $response = Ultra_Cache_WP::persist_dashboard_settings($next, array('patch' => array($key => $value)));
 
             if (is_wp_error($response)) {
                 WP_CLI::error($response->get_error_message());
+            }
+            if (!is_array($response) || empty($response['success'])) {
+                WP_CLI::error('Settings could not be saved.');
             }
 
             $updated = $this->get_dashboard_settings();
@@ -74,145 +80,6 @@ trait ULTRACACHE_CLI_Settings_Stats_Trait
         WP_CLI::error('Invalid action. Use list, get, or set.');
     }
 
-    /**
-     * Read or reset persistent cache analytics counters.
-     *
-     * ## OPTIONS
-     *
-     * [<action>]
-     * : One of show or reset. Default: show.
-     *
-     * [--format=<format>]
-     * : Output format for show: table or json. Default: table.
-     *
-     * ## EXAMPLES
-     *
-     *     wp ultracache stats
-     *     wp ultracache stats --format=json
-     *     wp ultracache stats reset
-     */
-
-    public function stats($args, $assoc_args)
-    {
-        $action = !empty($args[0]) ? strtolower((string) $args[0]) : 'show';
-        $format = !empty($assoc_args['format']) ? (string) $assoc_args['format'] : 'table';
-
-        if ('reset' === $action) {
-            $reset = false;
-
-            foreach (array('Ultra_Cache_Engine') as $class) {
-                if (class_exists($class) && method_exists($class, 'reset_analytics')) {
-                    call_user_func(array($class, 'reset_analytics'));
-                    $reset = true;
-                    break;
-                }
-            }
-
-            if (class_exists('Ultra_Cache_Object_Cache_Manager') && method_exists('Ultra_Cache_Object_Cache_Manager', 'reset_metrics')) {
-                Ultra_Cache_Object_Cache_Manager::reset_metrics();
-                $reset = true;
-            }
-
-            if (!$reset) {
-                WP_CLI::error('Analytics reset is not available.');
-            }
-
-            WP_CLI::success('UltraCache analytics counters were reset.');
-            return;
-        }
-
-        if ('show' !== $action) {
-            WP_CLI::error('Invalid action. Use show or reset.');
-        }
-
-        $payload = array(
-            'pageCacheFiles' => 0,
-            'pageCacheHits' => 0,
-            'pageCacheMisses' => 0,
-            'pageCacheBypasses' => 0,
-            'pageCacheStores' => 0,
-            'pageCacheStoreSkips' => 0,
-            'pageCacheHitRatio' => 0.0,
-            'pageCacheStaleHits' => 0,
-            'pageCacheBackgroundRevalidations' => 0,
-            'pageCacheBucketHits' => array('orig' => 0, 'webp' => 0, 'avif' => 0),
-            'pageCacheEncodingHits' => array('identity' => 0, 'gzip' => 0, 'brotli' => 0),
-            'topBypassReasons' => array(),
-            'lastPurge' => array(),
-            'lastWarm' => array(),
-            'warmSuccessCount' => 0,
-            'warmFailureCount' => 0,
-            'objectCacheEntries' => 0,
-            'objectCacheSizeBytes' => 0,
-            'objectCacheSizeHuman' => '',
-            'objectCacheSelectedBackend' => '',
-            'objectCacheActiveBackend' => '',
-            'objectCacheFallbackActive' => false,
-            'objectCacheStatsSource' => '',
-            'objectCacheRedisEntries' => 0,
-            'objectCacheApcuEntries' => 0,
-            'objectCacheDiskEntries' => 0,
-            'objectCacheHits' => 0,
-            'objectCacheMisses' => 0,
-            'objectCacheHitRatio' => 0.0,
-        );
-
-        foreach (array('Ultra_Cache_Engine') as $class) {
-            if (!class_exists($class)) {
-                continue;
-            }
-
-            if (method_exists($class, 'get_stats')) {
-                $engine_stats = call_user_func(array($class, 'get_stats'));
-                if (is_array($engine_stats)) {
-                    $payload['pageCacheFiles'] = (int) ($engine_stats['pageCacheFiles'] ?? $payload['pageCacheFiles']);
-                }
-            }
-
-            if (method_exists($class, 'get_analytics_stats')) {
-                $analytics = call_user_func(array($class, 'get_analytics_stats'));
-                if (is_array($analytics)) {
-                    $payload['pageCacheHits'] = (int) ($analytics['pageCacheHits'] ?? 0);
-                    $payload['pageCacheMisses'] = (int) ($analytics['pageCacheMisses'] ?? 0);
-                    $payload['pageCacheBypasses'] = (int) ($analytics['pageCacheBypasses'] ?? 0);
-                    $payload['pageCacheStores'] = (int) ($analytics['pageCacheStores'] ?? 0);
-                    $payload['pageCacheStoreSkips'] = (int) ($analytics['pageCacheStoreSkips'] ?? 0);
-                    $payload['pageCacheHitRatio'] = (float) ($analytics['pageCacheHitRatio'] ?? 0);
-                    $payload['pageCacheStaleHits'] = (int) ($analytics['pageCacheStaleHits'] ?? 0);
-                    $payload['pageCacheBackgroundRevalidations'] = (int) ($analytics['pageCacheBackgroundRevalidations'] ?? 0);
-                    $payload['pageCacheBucketHits'] = (array) ($analytics['pageCacheBucketHits'] ?? $payload['pageCacheBucketHits']);
-                    $payload['pageCacheEncodingHits'] = (array) ($analytics['pageCacheEncodingHits'] ?? $payload['pageCacheEncodingHits']);
-                    $payload['topBypassReasons'] = (array) ($analytics['topBypassReasons'] ?? array());
-                    $payload['lastPurge'] = (array) ($analytics['lastPurge'] ?? array());
-                    $payload['lastWarm'] = (array) ($analytics['lastWarm'] ?? array());
-                    $payload['warmSuccessCount'] = (int) ($analytics['warmSuccessCount'] ?? 0);
-                    $payload['warmFailureCount'] = (int) ($analytics['warmFailureCount'] ?? 0);
-                }
-                break;
-            }
-        }
-
-        if (class_exists('Ultra_Cache_Object_Cache_Manager') && method_exists('Ultra_Cache_Object_Cache_Manager', 'get_stats')) {
-            $object_stats = Ultra_Cache_Object_Cache_Manager::get_stats();
-            if (is_array($object_stats)) {
-                $payload['objectCacheEntries'] = (int) ($object_stats['objectCacheEntries'] ?? 0);
-                $payload['objectCacheSizeBytes'] = (int) ($object_stats['objectCacheSizeBytes'] ?? 0);
-                $payload['objectCacheSizeHuman'] = (string) ($object_stats['objectCacheSizeHuman'] ?? '');
-                $payload['objectCacheSelectedBackend'] = (string) ($object_stats['objectCacheSelectedBackend'] ?? '');
-                $payload['objectCacheActiveBackend'] = (string) ($object_stats['objectCacheActiveBackend'] ?? ($object_stats['objectCacheBackend'] ?? ''));
-                $payload['objectCacheFallbackActive'] = !empty($object_stats['objectCacheFallbackActive']);
-                $payload['objectCacheStatsSource'] = (string) ($object_stats['objectCacheStatsSource'] ?? '');
-                $payload['objectCacheRedisEntries'] = (int) ($object_stats['objectCacheRedisEntries'] ?? 0);
-                $payload['objectCacheApcuEntries'] = (int) ($object_stats['objectCacheApcuEntries'] ?? 0);
-                $payload['objectCacheDiskEntries'] = (int) ($object_stats['objectCacheDiskEntries'] ?? 0);
-                $payload['objectCacheHits'] = (int) ($object_stats['objectCacheHits'] ?? 0);
-                $payload['objectCacheMisses'] = (int) ($object_stats['objectCacheMisses'] ?? 0);
-                $payload['objectCacheHitRatio'] = (float) ($object_stats['objectCacheHitRatio'] ?? 0);
-            }
-        }
-
-        $this->output_assoc($payload, $format);
-    }
 
 
     /**
@@ -296,7 +163,6 @@ trait ULTRACACHE_CLI_Settings_Stats_Trait
         $checks = array();
         $settings = $this->get_dashboard_settings();
         $diagnostics = $this->get_dashboard_diagnostics();
-        $stats = $this->get_dashboard_stats();
 
         $this->self_test_add_check(
             $checks,
@@ -353,8 +219,8 @@ trait ULTRACACHE_CLI_Settings_Stats_Trait
             $this->get_file_owner_summary($object_cache)
         );
 
-        $selected_backend = (string) ($object_status['selectedBackend'] ?? ($stats['objectCacheSelectedBackend'] ?? ''));
-        $active_backend = (string) ($object_status['activeBackend'] ?? ($stats['objectCacheActiveBackend'] ?? ''));
+        $selected_backend = (string) ($object_status['selectedBackend'] ?? '');
+        $active_backend = (string) ($object_status['activeBackend'] ?? '');
         $this->self_test_add_check(
             $checks,
             'Object cache backend truth',
@@ -382,17 +248,16 @@ trait ULTRACACHE_CLI_Settings_Stats_Trait
             is_array($payload_probe) ? $payload_probe : array()
         );
 
-        $manifest_path = ultracache_generated_asset_dir('css-bundles', 'manifest.json');
         $css_bundle_expected = !empty($settings['homepageCssBundleEnabled']);
-        $manifest_raw = ($css_bundle_expected && file_exists($manifest_path) && is_readable($manifest_path)) ? ultracache_safe_file_get_contents($manifest_path, 'wp_cli_css_bundle_manifest_read', true) : '';
-        $manifest_ok = !$css_bundle_expected || (is_string($manifest_raw) && is_array(json_decode((string) $manifest_raw, true)));
+        $registry = $css_bundle_expected ? Ultra_Cache_CSS_Build_Store::selection_counts() : array();
+        $registry_ok = !is_wp_error($registry);
         $this->self_test_add_check(
             $checks,
-            'CSS bundle manifest',
-            $manifest_ok,
-            $css_bundle_expected ? ($manifest_ok ? 'CSS bundle manifest is readable.' : 'CSS bundling is enabled but manifest is missing or invalid.') : 'CSS bundling disabled; manifest not required.',
+            'CSS bundle SQL registry',
+            $registry_ok,
+            !$css_bundle_expected ? 'CSS bundling disabled.' : ($registry_ok ? 'CSS bundle SQL registry is readable.' : $registry->get_error_message()),
             'warning',
-            array('manifestPath' => $manifest_path)
+            $registry_ok ? $registry : array('error' => $registry->get_error_code())
         );
 
         $cron_status = class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_cron_warm_status') ? Ultra_Cache_WP::get_cron_warm_status() : array();

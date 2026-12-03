@@ -3,7 +3,7 @@
  * Plugin Name: UltraCache - Cache and Speed Optimization
  * Plugin URI: https://github.com/orloxgr/ultracache
  * Description: WordPress page cache, object cache, media optimization, Varnish purge tools, warm-up, and performance diagnostics.
- * Version: 3.13.17
+ * Version: 3.13.18
  * Author: Byron Iniotakis
  * Requires at least: 6.9
  * Requires PHP: 8.1
@@ -18,7 +18,7 @@ if (!defined('ABSPATH')) {
 }
 
 if (!defined('ULTRACACHE_VERSION')) {
-    define('ULTRACACHE_VERSION', '3.13.17');
+    define('ULTRACACHE_VERSION', '3.13.18');
 }
 if (!defined('ULTRACACHE_FILE')) {
     define('ULTRACACHE_FILE', __FILE__);
@@ -40,16 +40,39 @@ if (!defined('ULTRACACHE_URL')) {
 }
 
 require_once ULTRACACHE_PATH . 'includes/core/functions.php';
-require_once ULTRACACHE_PATH . 'includes/core/html-variant-functions.php';
+require_once ULTRACACHE_PATH . 'includes/core/lifecycle-contract.php';
+require_once ULTRACACHE_PATH . 'includes/core/html-cache-functions.php';
 require_once ULTRACACHE_PATH . 'includes/core/srcset-functions.php';
+if (isset($_GET['ultracache_part_measure'])) {
+    require_once ULTRACACHE_PATH . 'includes/profiler/class-part-delivery-preview.php';
+}
 require_once ULTRACACHE_PATH . 'includes/integrations/varnish/esi/functions.php';
+require_once ULTRACACHE_PATH . 'includes/integrations/varnish/esi/class-varnish-delivery.php';
+require_once ULTRACACHE_PATH . 'includes/integrations/varnish/esi/class-public-selection.php';
+require_once ULTRACACHE_PATH . 'includes/integrations/varnish/esi/class-guest-publication.php';
 require_once ULTRACACHE_PATH . 'includes/integrations/litespeed/esi/functions.php';
+require_once ULTRACACHE_PATH . 'includes/core/class-esi-nonces.php';
+require_once ULTRACACHE_PATH . 'includes/core/class-esi-widgets.php';
+require_once ULTRACACHE_PATH . 'includes/core/class-esi-wordpress-parts.php';
+if (isset($_SERVER['HTTP_X_ULTRACACHE_PART_SCAN_SAMPLE'])
+    && is_string($_SERVER['HTTP_X_ULTRACACHE_PART_SCAN_SAMPLE'])
+    && preg_match('/\Apt[0-9]+_[a-f0-9]{40}\z/D', $_SERVER['HTTP_X_ULTRACACHE_PART_SCAN_SAMPLE'])) {
+    require_once ULTRACACHE_PATH . 'includes/profiler/part-scan-bootstrap.php';
+}
+require_once ULTRACACHE_PATH . 'includes/core/class-esi-comments.php';
+require_once ULTRACACHE_PATH . 'includes/core/class-esi-yith-wishlist.php';
+require_once ULTRACACHE_PATH . 'includes/core/class-esi-user-switching.php';
+require_once ULTRACACHE_PATH . 'includes/core/class-public-variants.php';
+require_once ULTRACACHE_PATH . 'includes/core/class-esi-wcml.php';
+require_once ULTRACACHE_PATH . 'includes/core/class-polls-application-state.php';
+require_once ULTRACACHE_PATH . 'includes/integrations/woocommerce/class-woocommerce-application-state.php';
 require_once ULTRACACHE_PATH . 'includes/integrations/woocommerce/functions.php';
 require_once ULTRACACHE_PATH . 'includes/bootstrap/class-class-loader.php';
 Ultra_Cache_Class_Loader::register();
 if (!defined('ULTRACACHE_SETTINGS_KEY')) {
     define('ULTRACACHE_SETTINGS_KEY', 'ultracache_settings');
 }
+require_once ULTRACACHE_PATH . 'includes/integrations/varnish/esi/class-public-selection-registration.php';
 if (!defined('ULTRACACHE_CRON_WARM_STATE_KEY')) {
     define('ULTRACACHE_CRON_WARM_STATE_KEY', 'ultracache_cron_warm_state');
 }
@@ -91,129 +114,33 @@ if (!defined('ULTRACACHE_OBJECT_CACHE_DIR')) {
 }
 
 
-require_once ultracache_plugin_dir('includes/fonts/functions.php');
-require_once ultracache_plugin_dir('includes/settings/class-settings-trait.php');
-require_once ultracache_plugin_dir('includes/settings/class-settings-persistence-trait.php');
-require_once ultracache_plugin_dir('includes/admin/class-admin-trait.php');
-require_once ultracache_plugin_dir('includes/integrations/class-varnish-trait.php');
-require_once ultracache_plugin_dir('includes/integrations/elementor/class-elementor-cache-coherency-trait.php');
-require_once ultracache_plugin_dir('includes/integrations/real-cookie-banner/class-real-cookie-banner-compatibility-trait.php');
-require_once ultracache_plugin_dir('includes/integrations/complianz/class-complianz-compatibility-trait.php');
-require_once ultracache_plugin_dir('includes/integrations/varnish/esi/class-varnish-esi-endpoint-trait.php');
-require_once ultracache_plugin_dir('includes/integrations/litespeed/esi/class-litespeed-esi-endpoint-trait.php');
-require_once ultracache_plugin_dir('includes/integrations/varnish/esi/class-varnish-esi-lifecycle-trait.php');
-require_once ultracache_plugin_dir('includes/diagnostics/class-diagnostics-trait.php');
-require_once ultracache_plugin_dir('includes/bootstrap/class-bootstrap-trait.php');
-require_once ultracache_plugin_dir('includes/cache/class-dropin-reconciliation-trait.php');
-require_once ultracache_plugin_dir('includes/runtime/class-runtime-config-trait.php');
-require_once ultracache_plugin_dir('includes/integrations/wpml/class-wpml-topology-trait.php');
-require_once ultracache_plugin_dir('includes/integrations/multilingual/class-multilingual-topology-trait.php');
-require_once ultracache_plugin_dir('includes/integrations/litespeed/class-litespeed-metrics-trait.php');
-require_once ultracache_plugin_dir('includes/integrations/litespeed/class-litespeed-transport-trait.php');
-require_once ultracache_plugin_dir('includes/integrations/litespeed/class-litespeed-control-trait.php');
-require_once ultracache_plugin_dir('includes/integrations/litespeed/class-litespeed-queue-trait.php');
-require_once ultracache_plugin_dir('includes/integrations/litespeed/class-litespeed-refill-trait.php');
-require_once ultracache_plugin_dir('includes/integrations/litespeed/class-litespeed-diagnostics-trait.php');
-require_once ultracache_plugin_dir('includes/runtime/class-runtime-cache-services-trait.php');
-require_once ultracache_plugin_dir('includes/setup/class-setup-planning-trait.php');
-require_once ultracache_plugin_dir('includes/setup/class-setup-apache-static-capability-trait.php');
-require_once ultracache_plugin_dir('includes/setup/class-setup-wizard-trait.php');
-require_once ultracache_plugin_dir('includes/warmup/class-warm-plan-trait.php');
-require_once ultracache_plugin_dir('includes/warmup/class-warm-rate-trait.php');
-require_once ultracache_plugin_dir('includes/warmup/class-warm-coordination-access-trait.php');
-require_once ultracache_plugin_dir('includes/warmup/class-warm-decision-trait.php');
-require_once ultracache_plugin_dir('includes/warmup/class-warm-status-trait.php');
-require_once ultracache_plugin_dir('includes/warmup/class-cron-warm-orchestrator-trait.php');
-require_once ultracache_plugin_dir('includes/warmup/class-targeted-warm-pipeline-trait.php');
-require_once ultracache_plugin_dir('includes/maintenance/class-scheduled-maintenance-trait.php');
-require_once ultracache_plugin_dir('includes/maintenance/class-update-cache-invalidation-trait.php');
-require_once ultracache_plugin_dir('includes/storage/class-cache-asset-registry-trait.php');
-require_once ultracache_plugin_dir('includes/server/class-server-rules-trait.php');
-require_once ultracache_plugin_dir('includes/server/class-wp-config-manager-trait.php');
-require_once ultracache_plugin_dir('includes/lifecycle/class-plugin-data-cleanup-trait.php');
-
-class Ultra_Cache_WP
-{
-    use Ultra_Cache_WP_Bootstrap_Trait;
-    use Ultra_Cache_WP_Dropin_Reconciliation_Trait;
-    use Ultra_Cache_WP_Runtime_Config_Trait;
-    use Ultra_Cache_WP_Multilingual_Topology_Trait;
-    use Ultra_Cache_WP_LiteSpeed_Metrics_Trait;
-    use Ultra_Cache_WP_LiteSpeed_Transport_Trait;
-    use Ultra_Cache_WP_LiteSpeed_Control_Trait;
-    use Ultra_Cache_WP_LiteSpeed_Queue_Trait;
-    use Ultra_Cache_WP_LiteSpeed_Refill_Trait;
-    use Ultra_Cache_WP_LiteSpeed_Diagnostics_Trait;
-    use Ultra_Cache_WP_Runtime_Cache_Services_Trait;
-    use Ultra_Cache_WP_Setup_Planning_Trait;
-    use Ultra_Cache_WP_Setup_Apache_Static_Capability_Trait;
-    use Ultra_Cache_WP_Setup_Wizard_Trait;
-    use Ultra_Cache_WP_Warm_Plan_Trait;
-    use Ultra_Cache_WP_Warm_Rate_Trait;
-    use Ultra_Cache_WP_Warm_Coordination_Access_Trait;
-    use Ultra_Cache_WP_Warm_Decision_Trait;
-    use Ultra_Cache_WP_Warm_Status_Trait;
-    use Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait;
-    use Ultra_Cache_WP_Targeted_Warm_Pipeline_Trait;
-    use Ultra_Cache_WP_Scheduled_Maintenance_Trait;
-    use Ultra_Cache_WP_Update_Cache_Invalidation_Trait;
-    use Ultra_Cache_WP_Cache_Asset_Registry_Trait;
-    use Ultra_Cache_WP_Server_Rules_Trait;
-    use Ultra_Cache_WP_Config_Manager_Trait;
-    use Ultra_Cache_WP_Plugin_Data_Cleanup_Trait;
-    use Ultra_Cache_WP_Settings_Trait;
-    use Ultra_Cache_WP_Settings_Persistence_Trait;
-    use Ultra_Cache_WP_Admin_Trait;
-    use Ultra_Cache_WP_Varnish_Trait;
-    use Ultra_Cache_WP_Elementor_Cache_Coherency_Trait;
-    use Ultra_Cache_WP_Real_Cookie_Banner_Compatibility_Trait;
-    use Ultra_Cache_WP_Complianz_Compatibility_Trait;
-    use Ultra_Cache_WP_Varnish_ESI_Endpoint_Trait;
-    use Ultra_Cache_WP_LiteSpeed_ESI_Endpoint_Trait;
-    use Ultra_Cache_WP_Varnish_ESI_Lifecycle_Trait;
-    use Ultra_Cache_WP_Diagnostics_Trait;
-
-    /** @var Ultra_Cache_WP|null */
-    private static $instance = null;
-
-    /** @var array|null */
-    private static $dashboard_settings_cache = null;
-
-    /** @var array|null */
-    private static $settings_cache = null;
-    /** @var bool Temporarily suppress automatic cron warm starts while scheduled cleanup purges cache. */
-    private static $suppress_after_purge_warm = false;
-
-    /** @var bool Current request owns the disposable warm-runtime upgrade reset. */
-    private static $public_warm_runtime_reset_active = false;
-
-    /** @var bool Coalesced WooCommerce routing-contract synchronization is pending. */
-    private static $woocommerce_endpoint_contract_sync_pending = false;
-
-    /** @var bool A late WPML public-topology comparison is pending. */
-    private static $wpml_topology_reconciliation_pending = false;
-
-    /** @var bool WPML topology reconciliation is currently mutating cache state. */
-    private static $wpml_topology_reconciliation_running = false;
-
-    /** @var string Source that requested the late WPML public-topology comparison. */
-    private static $wpml_topology_reconciliation_source = '';
-
-    /** @var bool A late provider-neutral multilingual topology comparison is pending. */
-    private static $multilingual_topology_reconciliation_pending = false;
-
-    /** @var bool Provider-neutral multilingual topology reconciliation is mutating cache state. */
-    private static $multilingual_topology_reconciliation_running = false;
-
-    /** @var string Source that requested the late multilingual topology comparison. */
-    private static $multilingual_topology_reconciliation_source = '';
-}
+require_once ULTRACACHE_PATH . 'includes/bootstrap/class-ultra-cache-wp-definition.php';
 
 function ultracache_ultracache()
 {
+    if ('' === Ultra_Cache_Storage_Lifecycle::current_hint() && !did_action('plugins_loaded')) {
+        // Core has not loaded pluggable functions while including active plugins.
+        // Only the first storage initialization is deferred; normal boot is unchanged.
+        static $scheduled = false;
+        if (!$scheduled) { add_action('plugins_loaded', 'ultracache_ultracache', -PHP_INT_MAX); $scheduled = true; }
+        return null;
+    }
+    $storage = Ultra_Cache_WP::ensure_sql_storage_revision();
+    if (is_wp_error($storage)) {
+        add_action('admin_notices', static function () use ($storage) {
+            if (current_user_can('manage_options')) { echo '<div class="notice notice-error"><p>' . esc_html('UltraCache SQL storage initialization needs attention: ' . $storage->get_error_message()) . '</p></div>'; }
+        });
+        return null;
+    }
+    if (!defined('ULTRACACHE_STORAGE_INCARNATION')) { define('ULTRACACHE_STORAGE_INCARNATION', $storage); }
     return Ultra_Cache_WP::instance();
 }
 
 register_activation_hook(__FILE__, array('Ultra_Cache_WP', 'activate'));
 register_deactivation_hook(__FILE__, array('Ultra_Cache_WP', 'deactivate'));
 ultracache_ultracache();
+// Ordinary requests do not load the private session observer or its SQL store.
+if (isset($_SERVER['HTTP_X_ULTRACACHE_SESSION_SOURCE'])) {
+    require_once ULTRACACHE_PATH . 'includes/session/class-php-session-source.php';
+    Ultra_Cache_PHP_Session_Source::bootstrap();
+}

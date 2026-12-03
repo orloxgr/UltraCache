@@ -11,6 +11,175 @@ if (!defined('ABSPATH')) {
 
 trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
 {
+        /** Actual discovery errors for the current request/batch; recording is optional. */
+        private $warm_discovery_failures = array();
+        private $warm_discovery_error_count = 0;
+        /** Explicit selection for this manual discovery request, independent of saving preferences. */
+        private $manual_warm_scope_settings_current_request = null;
+
+        public function get_warm_discovery_error_count() { return (int) $this->warm_discovery_error_count; }
+
+        private function record_warm_discovery_failure($stage, Throwable $error, array $retry)
+        {
+            $language = (string) ($retry['language'] ?? $this->get_current_warm_language_code());
+            $retry = array_merge($retry, array('type' => 'warm_discovery', 'language' => $language));
+            $identity = (string) ($retry['postId'] ?? $retry['termId'] ?? $retry['menuId'] ?? $retry['postType'] ?? $retry['taxonomy'] ?? 'saved-menus');
+            $message = sprintf(
+                /* translators: 1: discovery stage, 2: source identity, 3: original failure. */
+                __('Warm URL discovery failed (%1$s, %2$s): %3$s', 'ultracache'), $stage, $identity, $error->getMessage()
+            );
+            $this->warm_discovery_failures[] = array('stage' => (string) $stage, 'source' => $identity, 'language' => $language, 'message' => $message, 'retry' => $retry);
+            try {
+                Ultra_Cache_Error_History::record('warm_discovery', (string) $stage . '_failed', $message,
+                    array('action' => 'discover_urls', 'stage' => (string) $stage, 'source_kind' => (string) $retry['kind'],
+                        'source_identity' => $identity, 'detail' => wp_json_encode(array('language' => $language))), $retry);
+            } catch (Throwable $recording_error) {
+                // Keep the batch warning and independent valid sources even without history.
+            }
+        }
+
+        /** Read one native source batch and retain real failures independently of valid data. */
+        private function read_warm_discovery_ids($kind, $identity, array $args) : array
+        {
+            global $wpdb;
+            $queries_before = (int) $wpdb->num_queries;
+            $retry = 'post_query' === $kind
+                ? array('kind' => $kind, 'postType' => (string) $identity)
+                : array('kind' => $kind, 'taxonomy' => (string) $identity);
+            try {
+                $ids = 'post_query' === $kind ? get_posts($args) : get_terms($args);
+                if (is_wp_error($ids)) {
+                    throw new RuntimeException('[' . $ids->get_error_code() . '] ' . $ids->get_error_message());
+                }
+                // A native SQL failure can otherwise look exactly like an empty source.
+                // An old error on a cache hit is not a new failure of this read.
+                if ((int) $wpdb->num_queries > $queries_before && '' !== (string) $wpdb->last_error) {
+                    $database_error = (string) $wpdb->last_error;
+                    // WordPress may cache the failed read as an empty query result.
+                    // Expire that query group at the actual failure, so a later
+                    // request reads the source again instead of hiding the error.
+                    try {
+                        if (!wp_cache_set('last_changed', microtime(), 'post_query' === $kind ? 'posts' : 'terms')) {
+                            throw new RuntimeException('Could not expire query cache after the source SQL failure.');
+                        }
+                    } catch (Throwable $cache_error) {
+                        $this->record_warm_discovery_failure('query_cache', $cache_error, $retry);
+                    }
+                    $this->record_warm_discovery_failure($kind, new RuntimeException($database_error), $retry);
+                }
+                return (array) $ids;
+            } catch (Throwable $error) {
+                $this->record_warm_discovery_failure($kind, $error, $retry);
+                return array();
+            }
+        }
+
+        /** Read one failed source batch. Its cursor advances native IDs, not just valid URLs. */
+        public function get_warm_discovery_retry_batch(array $retry, $cursor = '', $limit = 200, array $selection = array())
+        {
+            $kind = (string) ($retry['kind'] ?? '');
+            if (!in_array($kind, array('permalink', 'menu_list', 'menu_items', 'post_query', 'term_query', 'term_link'), true)) {
+                return new WP_Error('warm_discovery_retry_invalid', __('Unknown warm discovery source.', 'ultracache'), array('status' => 400));
+            }
+            if (('permalink' === $kind && absint($retry['postId'] ?? 0) < 1)
+                || ('menu_items' === $kind && absint($retry['menuId'] ?? 0) < 1)
+                || ('post_query' === $kind && '' === sanitize_key($retry['postType'] ?? ''))
+                || (in_array($kind, array('term_query', 'term_link'), true) && '' === sanitize_key($retry['taxonomy'] ?? ''))
+                || ('term_link' === $kind && absint($retry['termId'] ?? 0) < 1)) {
+                return new WP_Error('warm_discovery_source_invalid', __('The recorded source identity is invalid.', 'ultracache'), array('status' => 400));
+            }
+            $language = (string) ($retry['language'] ?? '');
+            if ('' !== $language && (!function_exists('ultracache_multilingual_get_active_language_codes')
+                || !in_array($language, array_map('strval', ultracache_multilingual_get_active_language_codes()), true))) {
+                return new WP_Error('warm_discovery_language_unavailable', __('The recorded source language is no longer available.', 'ultracache'), array('status' => 400));
+            }
+            $offset = max(0, (int) $cursor);
+            $limit = max(1, (int) $limit);
+            $start = count($this->warm_discovery_failures);
+            $has_more = false;
+            $next_offset = $offset;
+            try {
+                $urls = $this->run_warm_language_context($language, function () use ($kind, $retry, $selection, $offset, $limit, &$has_more, &$next_offset) {
+                    if (in_array($kind, array('post_query', 'term_query'), true)) {
+                        $identity = sanitize_key($retry['postType'] ?? $retry['taxonomy']);
+                        $args = array('fields' => 'ids', 'order' => 'ASC', 'offset' => $offset, 'cache_results' => false);
+                        $args = 'post_query' === $kind
+                            ? array_merge($args, array('post_type' => $identity, 'post_status' => 'publish', 'posts_per_page' => $limit,
+                                'orderby' => 'ID', 'suppress_filters' => false, 'no_found_rows' => true,
+                                'update_post_meta_cache' => false, 'update_post_term_cache' => false))
+                            : array_merge($args, array('taxonomy' => $identity, 'hide_empty' => false, 'number' => $limit, 'orderby' => 'term_id'));
+                        $ids = $this->read_warm_discovery_ids($kind, $identity, $args);
+                        $next_offset += count($ids);
+                        $has_more = count($ids) === $limit;
+                        $urls = array();
+                        foreach ($ids as $id) {
+                            $url = 'post_query' === $kind ? $this->safe_get_permalink($id) : $this->safe_get_term_link($id, $identity);
+                            if ('' !== $url) { $urls[] = $url; }
+                        }
+                        return $urls;
+                    }
+                    if ('permalink' === $kind) {
+                        $post = get_post(absint($retry['postId'] ?? 0));
+                        if (!$post || 'publish' !== $post->post_status) { return array(); }
+                        $url = $this->safe_get_permalink($post->ID);
+                        return '' !== $url ? array($url) : array();
+                    }
+                    if ('term_link' === $kind) {
+                        $url = $this->safe_get_term_link(absint($retry['termId']), sanitize_key($retry['taxonomy']));
+                        return '' !== $url ? array($url) : array();
+                    }
+                    if ('menu_list' === $kind) {
+                        $this->get_warm_nav_menu_options();
+                        $urls = $this->get_safe_nav_menu_urls($selection['warmMenuLocation'] ?? null, $selection['warmMenuDepth'] ?? null);
+                    } else {
+                        $urls = $this->get_safe_nav_menu_urls('menu-' . absint($retry['menuId']), (string) ($retry['depth'] ?? 'all'));
+                    }
+                    $next_offset += count(array_slice($urls, $offset, $limit));
+                    $has_more = $next_offset < count($urls);
+                    return array_slice($urls, $offset, $limit);
+                });
+            } catch (Throwable $error) {
+                $this->record_warm_discovery_failure('source_retry', $error, $retry);
+                $urls = array();
+            }
+            if (is_wp_error($urls)) { return $urls; }
+            $urls = array_values(array_unique(array_filter((array) $urls, function ($url) { return $this->is_cacheable_local_url($url); })));
+            $failures = array_slice($this->warm_discovery_failures, $start);
+            return array('items' => $urls, 'cursor' => (string) $cursor, 'nextCursor' => $has_more ? (string) $next_offset : '',
+                'hasMore' => $has_more, 'limit' => $limit, 'total' => max(count($urls), $next_offset),
+                'discoveryErrorCount' => count($failures), 'discoveryErrors' => $failures);
+        }
+
+        /** Retry only a recorded source kind, then enqueue its current local URLs. */
+        public function retry_warm_discovery_source(array $retry)
+        {
+            $urls = array(); $cursor = ''; $failure = null;
+            do {
+                $batch = $this->get_warm_discovery_retry_batch($retry, $cursor);
+                if (is_wp_error($batch)) { return $batch; }
+                foreach ($batch['items'] as $url) { $urls[$url] = $url; }
+                if ($batch['discoveryErrors']) { $failure = end($batch['discoveryErrors']); }
+                $cursor = $batch['nextCursor'];
+            } while ($batch['hasMore']);
+            $urls = array_values($urls);
+            if (!$urls) {
+                if ($failure) { return new WP_Error('warm_discovery_retry_failed', $failure['message'], array('status' => 500)); }
+                return array('success' => true, 'queued' => false, 'queuedUrlCount' => 0,
+                    'message' => __('The source is readable again; it currently has no eligible published URLs to warm.', 'ultracache'));
+            }
+            $result = Ultra_Cache_WP::enqueue_targeted_warm_pipeline_urls($urls, false, 'discovery-retry');
+            if (empty($result['success'])) {
+                return new WP_Error('warm_discovery_queue_failed', $result['message'] ?? __('Recovered URLs could not be queued for warm-up.', 'ultracache'), array('status' => 500));
+            }
+            if ($failure) {
+                return new WP_Error('warm_discovery_retry_failed', $failure['message'] . ' ' . sprintf(
+                    /* translators: %d: recovered URL count. */
+                    __('%d recovered URL(s) were queued; the source still reports errors.', 'ultracache'), count($urls)),
+                    array('status' => 500, 'queued' => true, 'queuedUrlCount' => count($urls)));
+            }
+            return $result;
+        }
+
         /** Provider-native language currently selected for URL-only discovery. */
         private $warm_multilingual_context_code = '';
 
@@ -117,39 +286,39 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
             return home_url('/');
         }
 
-        /** Return the language assigned to one post through WPML's public API. */
+        /** Return the provider-assigned language of one translated post. */
         private function get_wpml_post_language_code($post_id)
         {
             $post_id = absint($post_id);
             $post_type = $post_id > 0 ? get_post_type($post_id) : '';
-            if ($post_id < 1 || '' === (string) $post_type || !function_exists('ultracache_wpml_get_element_language_code')) {
+            if ($post_id < 1 || '' === (string) $post_type || !function_exists('ultracache_multilingual_get_element_language_code')) {
                 return '';
             }
 
-            return ultracache_wpml_get_element_language_code($post_id, $post_type);
+            return ultracache_multilingual_get_element_language_code($post_id, $post_type);
         }
 
-        /** Return the language assigned to one taxonomy term through WPML's public API. */
+        /** Return the provider-assigned language of one translated taxonomy term. */
         private function get_wpml_term_language_code($term_id, $taxonomy)
         {
-            if (!function_exists('ultracache_wpml_get_element_language_code')) {
+            if (!function_exists('ultracache_multilingual_get_element_language_code')) {
                 return '';
             }
 
-            return ultracache_wpml_get_element_language_code(absint($term_id), sanitize_key((string) $taxonomy));
+            return ultracache_multilingual_get_element_language_code(absint($term_id), sanitize_key((string) $taxonomy));
         }
 
         /** Build a provider-aware post affected-URL plan. */
-        private function get_affected_url_plan_for_post($post_id, $language_code = '')
+        private function get_affected_url_plan_for_post($post_id, $language_code = '', $filter_warm_sources = false)
         {
             $post_id = absint($post_id);
             $provider = function_exists('ultracache_multilingual_get_provider')
                 ? ultracache_multilingual_get_provider()
                 : 'none';
 
-            // WPML keeps translated-object semantics: one translation change is
+            // Translated-object providers keep object identity: one translation change is
             // resolved only in that translation's public language context.
-            if ('wpml' === $provider) {
+            if (in_array($provider, array('wpml', 'polylang'), true)) {
                 if ('' === (string) $language_code) {
                     $language_code = $this->get_wpml_post_language_code($post_id);
                 }
@@ -170,6 +339,9 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
                     );
                 });
 
+                if ($filter_warm_sources) {
+                    $plan = $this->run_warm_language_context($language_code, fn() => $this->filter_automatic_warm_plan_sources($plan));
+                }
                 return $this->filter_wpml_affected_plan_warm_by_policy($plan, $language_code);
             }
 
@@ -190,11 +362,12 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
             // TranslatePress and future shared-object renderers expose one
             // WordPress object through multiple public language URLs. Expand
             // only those URLs; unrelated objects remain outside the plan.
+            if ($filter_warm_sources) { $plan = $this->filter_automatic_warm_plan_sources($plan); }
             return $this->expand_affected_url_plan_for_shared_object_renderings($plan);
         }
 
         /** Build a provider-aware taxonomy-term affected-URL plan. */
-        private function get_affected_url_plan_for_term($term_id, $taxonomy, $language_code = '')
+        private function get_affected_url_plan_for_term($term_id, $taxonomy, $language_code = '', $filter_warm_sources = false)
         {
             $term_id = absint($term_id);
             $taxonomy = sanitize_key((string) $taxonomy);
@@ -202,7 +375,7 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
                 ? ultracache_multilingual_get_provider()
                 : 'none';
 
-            if ('wpml' === $provider) {
+            if (in_array($provider, array('wpml', 'polylang'), true)) {
                 if ('' === (string) $language_code) {
                     $language_code = $this->get_wpml_term_language_code($term_id, $taxonomy);
                 }
@@ -221,6 +394,9 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
                     );
                 });
 
+                if ($filter_warm_sources) {
+                    $plan = $this->run_warm_language_context($language_code, fn() => $this->filter_automatic_warm_plan_sources($plan));
+                }
                 return $this->filter_wpml_affected_plan_warm_by_policy($plan, $language_code);
             }
 
@@ -236,6 +412,7 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
                 )
             );
 
+            if ($filter_warm_sources) { $plan = $this->filter_automatic_warm_plan_sources($plan); }
             return $this->expand_affected_url_plan_for_shared_object_renderings($plan);
         }
         /** Expand one affected plan only for shared-object multilingual renderers. */
@@ -408,7 +585,7 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
             $urls = array();
             if (!empty($args['includeSiteFront'])) {
                 foreach ($this->get_site_front_urls(false) as $seed_url) {
-                    $this->append_related_url($urls, $seed_url);
+                    $this->append_related_url($urls, $seed_url, 'homepage');
                 }
             }
 
@@ -423,7 +600,7 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
 
             $permalink = get_permalink($post_id);
             if ($permalink) {
-                $this->append_related_url($urls, $permalink);
+                $this->append_related_url($urls, $permalink, $this->affected_post_source_key($post->post_type));
                 if (!empty($args['includePostCommentsFeed'])) {
                     $comments_feed = get_post_comments_feed_link($post_id);
                     if ($comments_feed) {
@@ -435,12 +612,12 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
             if ('post' === $post->post_type) {
                 $blog_base_url = $this->get_posts_index_url();
                 if ($blog_base_url) {
-                    $this->append_related_url($urls, $blog_base_url);
+                    $this->append_related_url($urls, $blog_base_url, 'homepage');
                     if (!empty($args['includeFeeds'])) {
                         $this->append_related_url($urls, $this->build_archive_feed_url($blog_base_url));
                     }
                     if (!empty($args['includePagination'])) {
-                        $this->append_paged_related_url($urls, $blog_base_url, $this->get_post_listing_page_number($post));
+                        $this->append_paged_related_url($urls, $blog_base_url, $this->get_post_listing_page_number($post), 'homepage');
                     }
                 }
             }
@@ -449,12 +626,12 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
             if ($post_type_object && !empty($post_type_object->has_archive)) {
                 $archive_url = get_post_type_archive_link($post->post_type);
                 if ($archive_url) {
-                    $this->append_related_url($urls, $archive_url);
+                    $this->append_related_url($urls, $archive_url, $this->affected_post_source_key($post->post_type));
                     if (!empty($args['includeFeeds'])) {
                         $this->append_related_url($urls, $this->build_archive_feed_url($archive_url));
                     }
                     if (!empty($args['includePagination'])) {
-                        $this->append_paged_related_url($urls, $archive_url, $this->get_post_type_archive_page_number($post));
+                        $this->append_paged_related_url($urls, $archive_url, $this->get_post_type_archive_page_number($post), $this->affected_post_source_key($post->post_type));
                     }
                 }
             }
@@ -462,12 +639,12 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
             if ('product' === $post->post_type && function_exists('wc_get_page_permalink')) {
                 $shop_url = wc_get_page_permalink('shop');
                 if ($shop_url) {
-                    $this->append_related_url($urls, $shop_url);
+                    $this->append_related_url($urls, $shop_url, 'woocommerce_products');
                     if (!empty($args['includeFeeds'])) {
                         $this->append_related_url($urls, $this->build_archive_feed_url($shop_url));
                     }
                     if (!empty($args['includePagination'])) {
-                        $this->append_paged_related_url($urls, $shop_url, $this->get_post_type_archive_page_number($post));
+                        $this->append_paged_related_url($urls, $shop_url, $this->get_post_type_archive_page_number($post), 'woocommerce_products');
                     }
                 }
             }
@@ -475,12 +652,12 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
             if (!empty($args['includeAuthorArchive']) && 'post' === $post->post_type && !empty($post->post_author)) {
                 $author_url = get_author_posts_url((int) $post->post_author);
                 if ($author_url) {
-                    $this->append_related_url($urls, $author_url);
+                    $this->append_related_url($urls, $author_url, 'posts');
                     if (!empty($args['includeFeeds'])) {
                         $this->append_related_url($urls, $this->build_archive_feed_url($author_url));
                     }
                     if (!empty($args['includePagination'])) {
-                        $this->append_paged_related_url($urls, $author_url, $this->get_author_archive_page_number($post));
+                        $this->append_paged_related_url($urls, $author_url, $this->get_author_archive_page_number($post), 'posts');
                     }
                 }
             }
@@ -507,12 +684,12 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
                         continue;
                     }
 
-                    $this->append_related_url($urls, $term_link);
+                    $this->append_related_url($urls, $term_link, $this->affected_taxonomy_source_key($taxonomy));
                     if (!empty($args['includeFeeds'])) {
                         $this->append_related_url($urls, $this->build_archive_feed_url($term_link));
                     }
                     if (!empty($args['includePagination'])) {
-                        $this->append_paged_related_url($urls, $term_link, $this->get_term_archive_page_number($post, $taxonomy, (int) $term->term_id));
+                        $this->append_paged_related_url($urls, $term_link, $this->get_term_archive_page_number($post, $taxonomy, (int) $term->term_id), $this->affected_taxonomy_source_key($taxonomy));
                     }
                 }
             }
@@ -533,7 +710,7 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
             $urls = array();
             if (!empty($args['includeSiteFront'])) {
                 foreach ($this->get_site_front_urls(false) as $seed_url) {
-                    $this->append_related_url($urls, $seed_url);
+                    $this->append_related_url($urls, $seed_url, 'homepage');
                 }
             }
 
@@ -548,12 +725,12 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
 
             $term_link = get_term_link($term);
             if (!is_wp_error($term_link) && $term_link) {
-                $this->append_related_url($urls, $term_link);
+                $this->append_related_url($urls, $term_link, $this->affected_taxonomy_source_key($taxonomy));
                 if (!empty($args['includeFeeds'])) {
                     $this->append_related_url($urls, $this->build_archive_feed_url($term_link));
                 }
                 if (!empty($args['includePagination']) && (int) $term->count > $this->get_archive_posts_per_page($this->get_primary_post_type_for_taxonomy($taxonomy))) {
-                    $this->append_paged_related_url($urls, $term_link, 2);
+                    $this->append_paged_related_url($urls, $term_link, 2, $this->affected_taxonomy_source_key($taxonomy));
                 }
             }
 
@@ -564,14 +741,14 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
                     if ($post_type_object && !empty($post_type_object->has_archive)) {
                         $archive_url = get_post_type_archive_link($object_type);
                         if ($archive_url) {
-                            $this->append_related_url($urls, $archive_url);
+                            $this->append_related_url($urls, $archive_url, $this->affected_post_source_key($object_type));
                         }
                     }
 
                     if ('product' === $object_type && function_exists('wc_get_page_permalink')) {
                         $shop_url = wc_get_page_permalink('shop');
                         if ($shop_url) {
-                            $this->append_related_url($urls, $shop_url);
+                            $this->append_related_url($urls, $shop_url, 'woocommerce_products');
                         }
                     }
                 }
@@ -654,7 +831,37 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
 
             return $this->get_current_warm_home_url();
         }
-        private function append_related_url(array &$urls, $url)
+        private $affected_url_source_memberships = array();
+        private $affected_menu_source_urls = array();
+
+        private function affected_post_source_key($post_type)
+        {
+            return array('page' => 'pages', 'post' => 'posts', 'product' => 'woocommerce_products')[$post_type] ?? 'custom_post_types';
+        }
+
+        private function affected_taxonomy_source_key($taxonomy)
+        {
+            return array('category' => 'categories', 'post_tag' => 'tags',
+                'product_cat' => 'woocommerce_product_taxonomies', 'product_tag' => 'woocommerce_product_taxonomies')[$taxonomy] ?? 'custom_taxonomies';
+        }
+
+        private function filter_automatic_warm_plan_sources(array $plan)
+        {
+            $sources = $this->get_full_site_warm_sources_lookup();
+            $language = (string) $this->warm_multilingual_context_code;
+            if (isset($sources['menus']) && !isset($this->affected_menu_source_urls[$language])) {
+                $this->affected_menu_source_urls[$language] = array_fill_keys(array_map(array($this, 'normalize_url'), $this->get_safe_nav_menu_urls()), true);
+            }
+            $menus = $this->affected_menu_source_urls[$language] ?? array();
+            $plan['warmUrls'] = array_values(array_filter((array) ($plan['warmUrls'] ?? array()), function ($url) use ($sources, $menus) {
+                $url = $this->normalize_url($url);
+                return !empty(array_intersect_key($this->affected_url_source_memberships[$url] ?? array(), $sources))
+                    || (isset($sources['menus']) && isset($menus[$url]));
+            }));
+            return $plan;
+        }
+
+        private function append_related_url(array &$urls, $url, $source = '')
         {
             $url = $this->translate_warm_url_for_context((string) $url);
 
@@ -664,16 +871,17 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
             }
 
             $urls[$normalized_url] = $normalized_url;
+            if ('' !== $source) { $this->affected_url_source_memberships[$normalized_url][$source] = true; }
             return true;
         }
-        private function append_paged_related_url(array &$urls, $base_url, $page_number)
+        private function append_paged_related_url(array &$urls, $base_url, $page_number, $source = '')
         {
             $page_number = (int) $page_number;
             if ($page_number <= 1) {
                 return false;
             }
 
-            return $this->append_related_url($urls, $this->build_paged_archive_url($base_url, $page_number));
+            return $this->append_related_url($urls, $this->build_paged_archive_url($base_url, $page_number), $source);
         }
         private function build_paged_archive_url($base_url, $page_number)
         {
@@ -718,12 +926,12 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
                     continue;
                 }
 
-                $this->append_related_url($urls, $archive_url);
+                $this->append_related_url($urls, $archive_url, 'posts');
                 if (!empty($args['includeFeeds'])) {
                     $this->append_related_url($urls, $this->build_archive_feed_url($archive_url));
                 }
                 if (!empty($args['includePagination'])) {
-                    $this->append_paged_related_url($urls, $archive_url, $this->get_date_archive_page_number($post, $period));
+                    $this->append_paged_related_url($urls, $archive_url, $this->get_date_archive_page_number($post, $period), 'posts');
                 }
             }
         }
@@ -961,11 +1169,11 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
         }
         public function get_crawl_scope_summary($scope_settings_override = null)
         {
+            $discovery_errors_before = count($this->warm_discovery_failures);
             $scope_settings = is_array($scope_settings_override) ? $this->normalize_warm_scope_settings_array($scope_settings_override) : $this->get_warm_scope_settings();
-            $max_urls = (int) apply_filters('ultracache_max_crawl_urls', 5000);
-            if ($max_urls <= 0) {
-                $max_urls = 5000;
-            }
+            // This read-only preview budget never limits actual warm discovery.
+            $legacy_sample = apply_filters_deprecated('ultracache_max_crawl_urls', array(5000), ULTRACACHE_VERSION, 'ultracache_crawl_summary_sample_limit', 'URL discovery now continues until source exhaustion. This legacy filter only affects source-count previews.');
+            $max_urls = max(1, (int) apply_filters('ultracache_crawl_summary_sample_limit', $legacy_sample));
 
             $source_summary = $this->get_full_site_warm_source_breakdown($max_urls, $scope_settings);
             $menu_options = $this->get_warm_nav_menu_options();
@@ -991,7 +1199,11 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
                 'storedAt' => 0,
                 'discoveredTotal' => max(0, (int) ($source_summary['discoveredTotal'] ?? 0)),
                 'estimatedTotal' => max(0, (int) ($source_summary['estimatedTotal'] ?? 0)),
-                'maxUrls' => $max_urls,
+                'maxUrls' => 0,
+                'maxUrlsPerLanguage' => 0,
+                'discoveryErrorCount' => count($this->warm_discovery_failures) - $discovery_errors_before,
+                'countsAreEstimates' => true,
+                'summarySampleLimitPerLanguage' => $max_urls,
                 'defaultScheduledWarmLimit' => 9,
                 'suggestedScheduledWarmLimit' => max(0, (int) ($source_summary['defaultScheduledWarmLimit'] ?? 0)),
                 'scheduledWarmLimitDerived' => false,
@@ -1069,7 +1281,7 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
                 return array();
             }
 
-            $ids = get_posts(
+            $ids = $this->read_warm_discovery_ids('post_query', $post_type,
                 array(
                     'post_type'              => $post_type,
                     'post_status'            => 'publish',
@@ -1101,7 +1313,7 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
                 return array();
             }
 
-            $term_ids = get_terms(
+            $term_ids = $this->read_warm_discovery_ids('term_query', $taxonomy,
                 array(
                     'taxonomy'   => $taxonomy,
                     'hide_empty' => false,
@@ -1112,7 +1324,7 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
                 )
             );
 
-            if (is_wp_error($term_ids) || empty($term_ids)) {
+            if (empty($term_ids)) {
                 return array();
             }
 
@@ -1243,82 +1455,51 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
 
             return array();
         }
-        /** Expand one selected full-site source across every active multilingual language. */
-        private function get_full_site_warm_source_urls($source, $remaining, $scope_settings = null)
-        {
-            $remaining = max(0, (int) $remaining);
-            if ($remaining <= 0) {
-                return array();
-            }
-
-            $urls = array();
-            $seen = array();
-            foreach ($this->get_warm_language_codes() as $language_code) {
-                if (count($urls) >= $remaining) {
-                    break;
-                }
-
-                $language_urls = $this->run_warm_language_context(
-                    $language_code,
-                    function () use ($source, $remaining, $scope_settings, &$urls) {
-                        return $this->get_full_site_warm_source_urls_for_current_language(
-                            $source,
-                            max(1, $remaining - count($urls)),
-                            $scope_settings
-                        );
-                    }
-                );
-
-                foreach ((array) $language_urls as $url) {
-                    $url = is_string($url) ? trim($url) : '';
-                    if ('' === $url || !$this->is_cacheable_local_url($url)) {
-                        continue;
-                    }
-                    $key = $url;
-                    if (isset($seen[$key])) {
-                        continue;
-                    }
-                    $seen[$key] = true;
-                    $urls[] = $url;
-                    if (count($urls) >= $remaining) {
-                        break;
-                    }
-                }
-            }
-
-            return array_values($urls);
-        }
-
+        /** Estimate source counts with a read-only sample budget; never bounds warming. */
         private function get_full_site_warm_source_breakdown($max_urls = 5000, $scope_settings = null)
         {
             $max_urls = max(1, (int) $max_urls);
-            $selected = $this->get_full_site_warm_sources_lookup($scope_settings);
             $seen = array();
-            $breakdown = array();
-            $source_counts = array();
-
-            foreach ($this->get_full_site_warm_source_order() as $source) {
-                if (!isset($selected[$source])) {
-                    continue;
-                }
-                $before = count($seen);
-                $remaining = max(0, $max_urls - $before);
-                $urls = $remaining > 0 ? $this->get_full_site_warm_source_urls($source, $remaining, $scope_settings) : array();
-                $this->add_full_site_warm_source_urls($seen, $breakdown, $source, $urls, $max_urls);
-                $source_counts[$source] = max(0, count($seen) - $before);
-                if (count($seen) >= $max_urls) {
-                    break;
+            $aggregate = array();
+            foreach ($this->get_warm_language_codes() as $language_code) {
+                $part = $this->run_warm_language_context($language_code, function () use ($max_urls, $scope_settings) {
+                    $selected = $this->get_full_site_warm_sources_lookup($scope_settings);
+                    $local_seen = array();
+                    $rows = array();
+                    $by_source = array();
+                    foreach ($this->get_full_site_warm_source_order() as $source) {
+                        if (!isset($selected[$source])) { continue; }
+                        $before = $local_seen;
+                        $remaining = max(0, $max_urls - count($local_seen));
+                        // Earlier sources can overlap this source (static home,
+                        // blog index or menu links). Do not charge them twice.
+                        $urls = $remaining > 0 ? $this->get_full_site_warm_source_urls_for_current_language($source, min(5000, $remaining + count($local_seen)), $scope_settings) : array();
+                        $this->add_full_site_warm_source_urls($local_seen, $rows, $source, $urls, $max_urls);
+                        $by_source[$source] = array_values(array_diff_key($local_seen, $before));
+                    }
+                    return array('rows' => $rows, 'urls' => $by_source);
+                });
+                foreach ($part['rows'] as $row) {
+                    $source = $row['key'];
+                    if (!isset($aggregate[$source])) { $aggregate[$source] = array('key' => $source, 'label' => $row['label'], 'count' => 0, 'rawCount' => 0); }
+                    $aggregate[$source]['rawCount'] += (int) $row['rawCount'];
+                    foreach ($part['urls'][$source] as $url) {
+                        if (!isset($seen[$url])) { $seen[$url] = true; ++$aggregate[$source]['count']; }
+                    }
                 }
             }
-
+            $breakdown = array();
+            $source_counts = array();
+            foreach ($this->get_full_site_warm_source_order() as $source) {
+                if (isset($aggregate[$source])) { $breakdown[] = $aggregate[$source]; $source_counts[$source] = $aggregate[$source]['count']; }
+            }
             $discovered_total = count($seen);
-
             return array(
                 'breakdown' => $breakdown,
                 'sourceCounts' => $source_counts,
                 'discoveredTotal' => $discovered_total,
-                'estimatedTotal' => min($max_urls, $discovered_total),
-                'defaultScheduledWarmLimit' => min($max_urls, $discovered_total),
+                'estimatedTotal' => $discovered_total,
+                'defaultScheduledWarmLimit' => $discovered_total,
             );
         }
         private function get_crawl_seed_urls($scope = 'full')
@@ -1367,12 +1548,12 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
             if (
                 '' !== $language_code
                 && function_exists('ultracache_multilingual_get_provider')
-                && 'wpml' === ultracache_multilingual_get_provider()
-                && function_exists('ultracache_wpml_get_translated_object_id')
+                && in_array(ultracache_multilingual_get_provider(), array('wpml', 'polylang'), true)
+                && function_exists('ultracache_multilingual_get_translated_object_id')
             ) {
                 $post_type = get_post_type($post_id);
                 $translated_id = '' !== (string) $post_type
-                    ? ultracache_wpml_get_translated_object_id($post_id, (string) $post_type, $language_code)
+                    ? ultracache_multilingual_get_translated_object_id($post_id, (string) $post_type, $language_code)
                     : 0;
                 if ($translated_id < 1) {
                     return '';
@@ -1383,6 +1564,7 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
             try {
                 $permalink = get_permalink($post_id);
             } catch (Throwable $e) {
+                $this->record_warm_discovery_failure('permalink', $e, array('kind' => 'permalink', 'postId' => $post_id));
                 return '';
             }
 
@@ -1403,18 +1585,26 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
             if (
                 '' !== $language_code
                 && function_exists('ultracache_multilingual_get_provider')
-                && 'wpml' === ultracache_multilingual_get_provider()
-                && function_exists('ultracache_wpml_get_translated_object_id')
+                && in_array(ultracache_multilingual_get_provider(), array('wpml', 'polylang'), true)
+                && function_exists('ultracache_multilingual_get_translated_object_id')
             ) {
-                $translated_id = ultracache_wpml_get_translated_object_id($term_id, $taxonomy, $language_code);
+                $translated_id = ultracache_multilingual_get_translated_object_id($term_id, $taxonomy, $language_code);
                 if ($translated_id < 1) {
                     return '';
                 }
                 $term_id = $translated_id;
             }
 
-            $term_link = get_term_link($term_id, $taxonomy);
-            if (is_wp_error($term_link) || !$term_link) {
+            try {
+                $term_link = get_term_link($term_id, $taxonomy);
+                if (is_wp_error($term_link)) {
+                    throw new RuntimeException('[' . $term_link->get_error_code() . '] ' . $term_link->get_error_message());
+                }
+            } catch (Throwable $error) {
+                $this->record_warm_discovery_failure('term_link', $error, array('kind' => 'term_link', 'termId' => $term_id, 'taxonomy' => $taxonomy));
+                return '';
+            }
+            if (!$term_link) {
                 return '';
             }
 
@@ -1422,6 +1612,9 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
         }
         private function get_warm_scope_settings($raw = null)
         {
+            if (null === $raw && null !== $this->manual_warm_scope_settings_current_request) {
+                return $this->manual_warm_scope_settings_current_request;
+            }
             /*
              * Deliberately read the saved dashboard option directly here by default. This helper is
              * used while dashboard defaults are being built, so calling get_settings() or
@@ -1626,6 +1819,7 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
             try {
                 $menus = function_exists('wp_get_nav_menus') ? wp_get_nav_menus() : array();
             } catch (Throwable $e) {
+                $this->record_warm_discovery_failure('menu_list', $e, array('kind' => 'menu_list'));
                 $menus = array();
             }
 
@@ -1743,6 +1937,7 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
             try {
                 $items = wp_get_nav_menu_items($menu_id);
             } catch (Throwable $e) {
+                $this->record_warm_discovery_failure('menu_items', $e, array('kind' => 'menu_items', 'menuId' => $menu_id, 'depth' => $menu_depth));
                 $items = array();
             }
 
@@ -1770,7 +1965,24 @@ trait Ultra_Cache_Engine_Warm_URL_Discovery_Trait
 
                 $url = $this->normalize_menu_warm_url($url);
                 if ('' !== $url) {
-                    $url = $this->translate_warm_url_for_context($url);
+                    $language_code = $this->get_current_warm_language_code();
+                    $object_url = '';
+                    // Saved object links already supply their identity; URL-only routing
+                    // cannot resolve a different translated post/term slug.
+                    if (is_object($item) && '' !== $language_code
+                        && function_exists('ultracache_multilingual_get_provider') && in_array(ultracache_multilingual_get_provider(), array('wpml', 'polylang'), true)
+                        && function_exists('ultracache_multilingual_get_translated_object_id')
+                        && in_array((string) ($item->type ?? ''), array('post_type', 'taxonomy'), true)) {
+                        $translated_id = ultracache_multilingual_get_translated_object_id($item->object_id ?? 0, $item->object ?? '', $language_code);
+                        if ($translated_id > 0) {
+                            $resolved = 'taxonomy' === $item->type ? get_term_link($translated_id, $item->object) : get_permalink($translated_id);
+                            if (is_string($resolved)) { $object_url = $resolved; }
+                        } else { continue; }
+                    }
+                    $url = '' !== $object_url ? $object_url
+                        : ('' !== $language_code && function_exists('ultracache_multilingual_translate_url')
+                            ? ultracache_multilingual_translate_url($url, $language_code)
+                            : $this->translate_warm_url_for_context($url));
                 }
                 if ('' !== $url && $this->is_cacheable_local_url($url)) {
                     $urls[] = $url;

@@ -123,7 +123,13 @@ trait ULTRACACHE_CLI_Media_Replacement_Trait
         }
 
         $summary = $this->run_media_replacement_cli_stage($media, $stage, $assoc_args, $format);
-        $this->print_media_replacement_cli_status($summary['workflow'], $format);
+        $reported = $summary['workflow'];
+        $reported['success'] = !empty($summary['success']);
+        $reported['cli'] = array_diff_key($summary, array('workflow' => true));
+        if (!empty($summary['message'])) {
+            $reported['message'] = $summary['message'];
+        }
+        $this->print_media_replacement_cli_status($reported, $format);
 
         if (empty($summary['success'])) {
             WP_CLI::error((string) ($summary['message'] ?? 'Media Library replacement stage failed.'));
@@ -157,10 +163,7 @@ trait ULTRACACHE_CLI_Media_Replacement_Trait
             if (!empty($status['prepareFailed'])) {
                 return (string) ($status['message'] ?? 'Prepare failed. Restart the non-destructive replacement plan before running it again.');
             }
-            if (!empty($status['prepareComplete']) || !empty($status['hasMore']) || !empty($workflow['startGuard']['allowed'])) {
-                return '';
-            }
-            return (string) ($workflow['startGuard']['message'] ?? $status['message'] ?? 'Prepare is not ready. Complete replacement readiness first.');
+            return '';
         }
 
         if ('do' === $stage) {
@@ -223,7 +226,6 @@ trait ULTRACACHE_CLI_Media_Replacement_Trait
         $message = '';
         $pause_reason = '';
         $release_action = 'pause';
-        $last_signature = '';
         $confirmation_token = '';
 
         try {
@@ -264,9 +266,16 @@ $confirmation = $media->confirm_media_library_replacement_delete();
                 }
 
                 $before = $this->get_media_replacement_cli_stage_status($media, $stage);
-                if ($this->is_media_replacement_cli_stage_complete($stage, $before)) {
+                // An explicit Verify command starts a current pass even when a
+                // previous pass completed. Subsequent chunks still stop at EOF.
+                if ($this->is_media_replacement_cli_stage_complete($stage, $before) && ('verify' !== $stage || $batches > 0)) {
                     $complete = true;
                     $release_action = 'end';
+                    break;
+                }
+                if ('prepare' === $stage && !empty($before['decisionsRequired'])) {
+                    $pause_reason = 'decisions_required';
+                    $message = (string) $before['message'];
                     break;
                 }
                 if ($this->is_media_replacement_cli_stage_failed($stage, $before)) {
@@ -285,19 +294,38 @@ $confirmation = $media->confirm_media_library_replacement_delete();
                 );
 
                 if (empty($result['success'])) {
-                    throw new RuntimeException((string) ($result['message'] ?? ucfirst($stage) . ' chunk failed.'));
+                    $prepare_continues = 'prepare' === $stage && !empty($result['partial']) && !empty($result['hasMore'])
+                        && empty($result['retryRequired']) && empty($result['prepareFailed']);
+                    $do_continues = 'do' === $stage && !empty($result['partial']) && !empty($result['doReady'])
+                        && !empty($result['hasMore']) && empty($result['doFailed']);
+                    $verify_continues = 'verify' === $stage && !empty($result['partial']) && !empty($result['verifyReady'])
+                        && !empty($result['hasMore']) && empty($result['verifyFailed']);
+                    $delete_continues = 'delete' === $stage && !empty($result['deleteActive']) && !empty($result['hasMore']) && !empty($result['batchProcessed']);
+                    if (!$prepare_continues && !$do_continues && !$verify_continues && !$delete_continues) {
+                        throw new RuntimeException((string) ($result['message'] ?? ucfirst($stage) . ' chunk failed.'));
+                    }
+                    $success = false;
+                    $message = (string) ($result['message'] ?? 'An original file was retained. Other selected files are continuing.');
+                    if ('json' !== $format && 'yaml' !== $format && ($prepare_continues || $do_continues || $verify_continues || !empty($result['errors']))) {
+                        WP_CLI::warning($message);
+                    }
                 }
 
                 $after = $this->get_media_replacement_cli_stage_status($media, $stage);
                 $complete = $this->is_media_replacement_cli_stage_complete($stage, $after);
-                $signature = $this->get_media_replacement_cli_progress_signature($stage, $after);
 
                 if ('json' !== $format && 'yaml' !== $format) {
                     WP_CLI::log($this->format_media_replacement_cli_progress_line($stage, $after, $batches));
                 }
 
                 if ($complete) {
+                    if ('prepare' === $stage && !empty($result['success'])) { $success = true; }
                     $release_action = 'end';
+                    break;
+                }
+                if ('prepare' === $stage && !empty($after['decisionsRequired'])) {
+                    $pause_reason = 'decisions_required';
+                    $message = (string) $after['message'];
                     break;
                 }
 
@@ -306,11 +334,6 @@ $confirmation = $media->confirm_media_library_replacement_delete();
                     break;
                 }
 
-                if ('' !== $last_signature && hash_equals($last_signature, $signature)) {
-                    $pause_reason = 'no_progress';
-                    break;
-                }
-                $last_signature = $signature;
             } while (true);
         } catch (Throwable $error) {
             $success = false;
@@ -424,19 +447,6 @@ $confirmation = $media->confirm_media_library_replacement_delete();
             return !empty($status['doFailed']);
         }
         return false;
-    }
-
-    private function get_media_replacement_cli_progress_signature($stage, array $status)
-    {
-        return wp_json_encode(array(
-            'stage' => $stage,
-            'status' => (string) ($status['status'] ?? ''),
-            'runStatus' => (string) ($status['runStatus'] ?? ''),
-            'activeStep' => (string) ($status['activeStep'] ?? ''),
-            'processed' => (int) ($status['processed'] ?? $status['scannedAttachments'] ?? 0),
-            'total' => (int) ($status['total'] ?? $status['candidateAttachments'] ?? 0),
-            'hasMore' => !empty($status['hasMore']),
-        ));
     }
 
     private function format_media_replacement_cli_progress_line($stage, array $status, $batch)

@@ -11,6 +11,30 @@ trait Ultra_Cache_Media_Replacement_Blockers_Trait
 {
     // phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- UltraCache owns and validates its replacement registry table.
 
+    /** Check the actual query before any following query can erase its cause. */
+    private function check_media_replacement_blocker_query($stage)
+    {
+        global $wpdb;
+        if ('' !== (string) $wpdb->last_error) {
+            throw new Ultra_Cache_Media_Replacement_Storage_Exception(
+                'Media replacement blocker storage (' . $stage . '): ' . $wpdb->last_error
+            );
+        }
+    }
+
+    /** History delivery is independent of the operation's original failure. */
+    private function media_replacement_blocker_storage_failure($action, $detail)
+    {
+        $message = __('Media replacement blocker storage failed.', 'ultracache') . ' ' . $detail;
+        try {
+            Ultra_Cache_Error_History::record('media_replacement', 'blocker_storage_failed', $message,
+                array('action' => $action, 'stage' => 'blocker-decisions', 'detail' => $detail));
+        } catch (Throwable $ignored) {
+            // Retain the actual operation result even when diagnostics are unavailable.
+        }
+        return array('success' => false, 'storageError' => true, 'message' => $message);
+    }
+
     private function get_media_replacement_scan_queue_blocker($attachment_id, $relative_path, $target_format, $default_code, $default_detail)
     {
         $diagnostics = $this->get_media_replacement_readiness_queue_status_map(array(absint($attachment_id)), $target_format);
@@ -59,7 +83,7 @@ trait Ultra_Cache_Media_Replacement_Blockers_Trait
             return $result;
         }
         $filesystem = $this->optimized_storage_filesystem();
-        if (!$filesystem || !method_exists($filesystem, 'exists') || !$filesystem->exists($target_file)) {
+        if (!$filesystem || !method_exists($filesystem, 'exists') || !$filesystem->exists(ultracache_filesystem_provider_path($filesystem, $target_file))) {
             return $result;
         }
         $result['destination_existed'] = 1;
@@ -87,6 +111,24 @@ trait Ultra_Cache_Media_Replacement_Blockers_Trait
         return array('exclude_attachment');
     }
 
+    /** An actual newly observed destination conflict is an ordinary file choice. */
+    private function record_media_replacement_publication_blocker(array $row, array $fingerprint, $detail)
+    {
+        global $wpdb;
+        $written = $wpdb->update($this->get_media_replacement_items_table_name(), array(
+            'status' => 'blocked', 'blocker_code' => 'existing_destination_collision',
+            'blocker_detail' => (string) $detail, 'error_message' => null,
+            'decision' => '', 'decision_generation' => '', 'decided_by' => 0, 'decided_at' => null,
+            'destination_existed' => 1,
+            'destination_previous_size' => (int) ($fingerprint['size'] ?? 0),
+            'destination_previous_hash' => (string) ($fingerprint['hash'] ?? ''),
+            'updated_at' => current_time('mysql', true),
+        ), array('id' => absint($row['id'])));
+        if (false === $written) {
+            throw new Ultra_Cache_Media_Replacement_Storage_Exception(__('The new destination choice could not be saved.', 'ultracache') . ' ' . (string) $wpdb->last_error);
+        }
+    }
+
     private function get_media_replacement_blocker_title($blocker_code)
     {
         $titles = array(
@@ -103,113 +145,152 @@ trait Ultra_Cache_Media_Replacement_Blockers_Trait
         return isset($titles[$blocker_code]) ? $titles[$blocker_code] : ucwords(str_replace('_', ' ', $blocker_code));
     }
 
-    private function get_media_replacement_blocker_summary()
+    /** Actual choices and unresolved membership, independent of display counts. */
+    private function get_media_replacement_blocker_groups()
     {
         global $wpdb;
-
-        $table = $this->get_media_replacement_items_table_name();
-        if ('' === $table || !($wpdb instanceof wpdb)) {
-            return array('groups' => array(), 'groupCount' => 0, 'unresolvedGroups' => 0, 'affectedAttachments' => 0, 'affectedVariants' => 0);
-        }
-
-        $rows = $wpdb->get_results(
-            $wpdb->prepare(
-                "SELECT blocker_code,
-                        COUNT(*) AS variant_count,
-                        COUNT(DISTINCT attachment_id) AS attachment_count,
-                        SUM(CASE WHEN status = 'blocked' THEN 1 ELSE 0 END) AS unresolved_count,
-                        COUNT(DISTINCT NULLIF(decision, '')) AS decision_count,
-                        MAX(decision) AS decision,
-                        MAX(blocker_detail) AS blocker_detail
-                 FROM %i
-                 WHERE blocker_code <> ''
-                 GROUP BY blocker_code
-                 ORDER BY blocker_code ASC",
-                $table
-            ),
-            ARRAY_A
-        );
-
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT blocker_code,
+                MIN(NULLIF(decision, '')) AS first_decision, MAX(NULLIF(decision, '')) AS last_decision,
+                MIN(CASE WHEN LEFT(decision_generation, 2) IN ('g:', 'i:', 'l:') THEN SUBSTRING(decision_generation, 3) END) AS first_group_decision,
+                MAX(CASE WHEN LEFT(decision_generation, 2) IN ('g:', 'i:', 'l:') THEN SUBSTRING(decision_generation, 3) END) AS last_group_decision,
+                MAX(CASE WHEN status = 'blocked' THEN 1 ELSE 0 END) AS unresolved,
+                MAX(CASE WHEN decision <> '' AND LEFT(decision_generation, 2) NOT IN ('g:', 'i:') THEN 1 ELSE 0 END) AS has_legacy_choices,
+                MAX(blocker_detail) AS blocker_detail
+             FROM %i WHERE blocker_code <> '' GROUP BY blocker_code ORDER BY blocker_code ASC",
+            $this->get_media_replacement_items_table_name()), ARRAY_A);
+        $this->check_media_replacement_blocker_query('group-choices');
         $workflow = $this->get_media_replacement_workflow_state();
-        $group_decisions = is_array($workflow['blocker_group_decisions'] ?? null)
-            ? $workflow['blocker_group_decisions']
-            : array();
+        $defaults = (array) ($workflow['blocker_group_decisions'] ?? array());
         $groups = array();
-        $affected_variants = 0;
-        $unresolved_groups = 0;
         foreach ((array) $rows as $row) {
-            $code = sanitize_key((string) ($row['blocker_code'] ?? ''));
-            if ('' === $code) {
-                continue;
-            }
-            $unresolved = max(0, (int) ($row['unresolved_count'] ?? 0));
-            if ($unresolved > 0) {
-                $unresolved_groups++;
-            }
-            $variant_count = max(0, (int) ($row['variant_count'] ?? 0));
-            $attachment_count = max(0, (int) ($row['attachment_count'] ?? 0));
-            $affected_variants += $variant_count;
-            $groups[] = array(
-                'code'               => $code,
-                'title'              => $this->get_media_replacement_blocker_title($code),
-                'detail'             => sanitize_text_field((string) ($row['blocker_detail'] ?? '')),
-                'attachmentCount'    => $attachment_count,
-                'variantCount'       => $variant_count,
-                'unresolvedVariants' => $unresolved,
-                'resolved'           => 0 === $unresolved,
-                'decision'           => isset($group_decisions[$code])
-                    ? sanitize_key((string) $group_decisions[$code])
-                    : (1 === (int) ($row['decision_count'] ?? 0) ? sanitize_key((string) ($row['decision'] ?? '')) : ''),
-                'actions'            => $this->get_media_replacement_blocker_actions($code),
-            );
+            $code = sanitize_key((string) $row['blocker_code']);
+            $group_choice = $row['first_group_decision'];
+            $choice = null !== $group_choice && $group_choice === $row['last_group_decision']
+                ? $group_choice : ($defaults[$code] ?? ($row['first_decision'] === $row['last_decision'] ? $row['first_decision'] : ''));
+            $groups[] = array('code' => $code, 'title' => $this->get_media_replacement_blocker_title($code),
+                'detail' => sanitize_text_field((string) $row['blocker_detail']),
+                'attachmentCount' => null, 'variantCount' => null, 'unresolvedVariants' => null,
+                'resolved' => empty($row['unresolved']), 'decision' => sanitize_key((string) $choice),
+                'legacyChoices' => null, 'hasLegacyChoices' => !empty($row['has_legacy_choices']),
+                'actions' => $this->get_media_replacement_blocker_actions($code));
         }
+        return $groups;
+    }
 
-        $affected_attachments = (int) $wpdb->get_var(
-            $wpdb->prepare("SELECT COUNT(DISTINCT attachment_id) FROM %i WHERE blocker_code <> ''", $table)
-        );
+    private function get_media_replacement_blocker_summary($groups = null)
+    {
+        global $wpdb;
+        $groups = is_array($groups) ? $groups : $this->get_media_replacement_blocker_groups();
+        $table = $this->get_media_replacement_items_table_name();
+        $rows = $wpdb->get_results($wpdb->prepare(
+            "SELECT blocker_code, COUNT(*) AS variant_count, COUNT(DISTINCT attachment_id) AS attachment_count,
+                SUM(CASE WHEN status = 'blocked' THEN 1 ELSE 0 END) AS unresolved_count,
+                SUM(CASE WHEN LEFT(decision_generation, 2) = 'i:' THEN 1 ELSE 0 END) AS individual_overrides,
+                SUM(CASE WHEN decision <> '' AND LEFT(decision_generation, 2) NOT IN ('g:', 'i:') THEN 1 ELSE 0 END) AS legacy_choices
+             FROM %i WHERE blocker_code <> '' GROUP BY blocker_code ORDER BY blocker_code ASC", $table), ARRAY_A);
+        $this->check_media_replacement_blocker_query('group-summary');
+        $counts = array();
+        foreach ((array) $rows as $row) { $counts[(string) $row['blocker_code']] = $row; }
+        $variants = 0; $overrides = 0; $unresolved = 0;
+        foreach ($groups as &$group) {
+            $row = $counts[$group['code']] ?? array();
+            $group['attachmentCount'] = (int) ($row['attachment_count'] ?? 0);
+            $group['variantCount'] = (int) ($row['variant_count'] ?? 0);
+            $group['unresolvedVariants'] = (int) ($row['unresolved_count'] ?? 0);
+            $group['legacyChoices'] = (int) ($row['legacy_choices'] ?? 0);
+            $variants += $group['variantCount']; $overrides += (int) ($row['individual_overrides'] ?? 0);
+            if (!$group['resolved']) { $unresolved++; }
+        }
+        unset($group);
+        $attachments = $wpdb->get_var($wpdb->prepare("SELECT COUNT(DISTINCT attachment_id) FROM %i WHERE blocker_code <> ''", $table));
+        $this->check_media_replacement_blocker_query('affected-attachments');
+        return array('groups' => $groups, 'groupCount' => count($groups), 'unresolvedGroups' => $unresolved,
+            'affectedAttachments' => (int) $attachments, 'affectedVariants' => $variants, 'individualOverrides' => $overrides);
+    }
 
-        return array(
-            'groups'              => $groups,
-            'groupCount'          => count($groups),
-            'unresolvedGroups'    => $unresolved_groups,
-            'affectedAttachments' => max(0, $affected_attachments),
-            'affectedVariants'    => $affected_variants,
-        );
+    /** Actual group identities are needed to apply choices, not their display counts. */
+    private function get_media_replacement_blocker_codes($unresolved_only = false)
+    {
+        global $wpdb;
+        $codes = $wpdb->get_col($wpdb->prepare(
+            "SELECT DISTINCT blocker_code FROM %i WHERE blocker_code <> ''" . ($unresolved_only ? " AND status = 'blocked'" : '') . " ORDER BY blocker_code ASC",
+            $this->get_media_replacement_items_table_name()
+        ));
+        $this->check_media_replacement_blocker_query('group-identities');
+        return array_values(array_filter(array_map('sanitize_key', (array) $codes)));
+    }
+
+    /** Statistics describe committed work; they never approve it. */
+    private function get_media_replacement_optional_blocker_statistics($groups = null)
+    {
+        global $wpdb;
+        try {
+            $summary = $this->get_media_replacement_blocker_summary($groups);
+            $excluded = $wpdb->get_var($wpdb->prepare(
+                'SELECT COUNT(DISTINCT attachment_id) FROM %i WHERE status = %s',
+                $this->get_media_replacement_items_table_name(), 'excluded'
+            ));
+            $this->check_media_replacement_blocker_query('excluded-count');
+            return array_merge($summary, array('statisticsAvailable' => true, 'statisticsError' => '', 'excludedAttachments' => (int) $excluded));
+        } catch (Throwable $error) {
+            $detail = $error->getMessage();
+            $this->record_media_replacement_resource_failure('blocker-statistics', 'blocker_statistics_read_failed', array(),
+                array('code' => 'blocker_statistics_read_failed', 'message' => $detail));
+            return array('statisticsAvailable' => false, 'statisticsError' => $detail,
+                'groupCount' => null, 'unresolvedGroups' => null, 'affectedAttachments' => null,
+                'affectedVariants' => null, 'individualOverrides' => null, 'excludedAttachments' => null);
+        }
     }
 
     public function get_media_library_replacement_blockers($args = array())
+    {
+        try {
+            return $this->load_media_library_replacement_blockers($args);
+        } catch (Throwable $error) {
+            return $this->media_replacement_blocker_storage_failure('load-blockers', $error->getMessage());
+        }
+    }
+
+    private function load_media_library_replacement_blockers($args)
     {
         global $wpdb;
 
         $args = is_array($args) ? $args : array();
         $table = $this->get_media_replacement_items_table_name();
-        if ('' === $table || !($wpdb instanceof wpdb) || !$this->media_replacement_items_table_exists() || !$this->media_replacement_has_registry_rows()) {
+        if ('' === $table || !($wpdb instanceof wpdb) || !$this->media_replacement_items_table_exists()) {
             return array('success' => false, 'message' => __('Run Prepare Replacement before reviewing blockers.', 'ultracache'));
         }
 
-        $summary = $this->get_media_replacement_blocker_summary();
+        $groups = $this->get_media_replacement_blocker_groups();
         $requested_code = sanitize_key((string) ($args['blocker_code'] ?? $args['blockerCode'] ?? ''));
-        if ('' === $requested_code && !empty($summary['groups'][0]['code'])) {
-            $requested_code = (string) $summary['groups'][0]['code'];
+        if ('' === $requested_code && !empty($groups[0]['code'])) {
+            $requested_code = (string) $groups[0]['code'];
         }
         $limit = max(1, min(200, absint($args['limit'] ?? 100)));
         $offset = max(0, absint($args['offset'] ?? 0));
         $items = array();
-        $total = 0;
+        $total = null; $has_more = false; $page_error = '';
 
         if ('' !== $requested_code) {
-            $total = (int) $wpdb->get_var($wpdb->prepare('SELECT COUNT(*) FROM %i WHERE blocker_code = %s', $table, $requested_code));
             $rows = $wpdb->get_results(
                 $wpdb->prepare(
-                    'SELECT id, attachment_id, item_scope, size_name, target_format, old_relative_path, generated_file_path, new_relative_path, new_file_path, status, blocker_code, blocker_detail, decision, error_message FROM %i WHERE blocker_code = %s ORDER BY attachment_id ASC, id ASC LIMIT %d OFFSET %d',
+                    'SELECT id, attachment_id, item_scope, size_name, target_format, old_relative_path, generated_file_path, new_relative_path, new_file_path, status, blocker_code, blocker_detail, decision, decision_generation, error_message FROM %i WHERE blocker_code = %s ORDER BY attachment_id ASC, id ASC LIMIT %d OFFSET %d',
                     $table,
                     $requested_code,
-                    $limit,
+                    $limit + 1,
                     $offset
                 ),
                 ARRAY_A
             );
+            $this->check_media_replacement_blocker_query('page-items');
+            $has_more = count((array) $rows) > $limit;
+            $rows = array_slice((array) $rows, 0, $limit);
             foreach ((array) $rows as $row) {
+                $effective_decision = sanitize_key((string) ($row['decision'] ?? ''));
+                $origin = substr((string) ($row['decision_generation'] ?? ''), 0, 2);
+                $decision_origin = '' === $effective_decision ? 'unresolved'
+                    : ('g:' === $origin ? 'group' : ('i:' === $origin ? 'item' : 'legacy'));
                 $items[] = array(
                     'id'              => absint($row['id'] ?? 0),
                     'attachmentId'    => absint($row['attachment_id'] ?? 0),
@@ -223,28 +304,46 @@ trait Ultra_Cache_Media_Replacement_Blockers_Trait
                     'status'          => sanitize_key((string) ($row['status'] ?? '')),
                     'blockerCode'     => sanitize_key((string) ($row['blocker_code'] ?? '')),
                     'detail'          => sanitize_text_field((string) ($row['blocker_detail'] ?: $row['error_message'] ?? '')),
-                    'decision'        => sanitize_key((string) ($row['decision'] ?? '')),
+                    'decision'        => in_array($decision_origin, array('item', 'legacy'), true) ? $effective_decision : '',
+                    'effectiveDecision' => $effective_decision,
+                    'decisionOrigin'  => $decision_origin,
                     'actions'         => $this->get_media_replacement_blocker_actions((string) ($row['blocker_code'] ?? '')),
                 );
             }
         }
 
+        $summary = $this->get_media_replacement_optional_blocker_statistics($groups);
+        if (!empty($summary['statisticsAvailable'])) { $groups = $summary['groups']; }
+        if ('' !== $requested_code) {
+            try {
+                $total = $wpdb->get_var($wpdb->prepare('SELECT COUNT(*) FROM %i WHERE blocker_code = %s', $table, $requested_code));
+                $this->check_media_replacement_blocker_query('page-count');
+                $total = (int) $total;
+            } catch (Throwable $error) {
+                $total = null; $page_error = $error->getMessage();
+                $this->record_media_replacement_resource_failure('blocker-page-statistics', 'blocker_statistics_read_failed', array(),
+                    array('code' => 'blocker_statistics_read_failed', 'message' => $page_error));
+            }
+        }
+        $unresolved = count(array_filter($groups, static function ($group) { return !$group['resolved']; }));
         return array(
-            'success'             => true,
-            'message'             => empty($summary['groupCount']) ? __('Prepare found no blocker decisions.', 'ultracache') : __('Prepare blocker decisions loaded.', 'ultracache'),
-            'groups'              => $summary['groups'],
-            'groupCount'          => $summary['groupCount'],
-            'unresolvedGroups'    => $summary['unresolvedGroups'],
+            'success'              => true,
+            'message'             => empty($groups) ? __('Prepare found no blocker decisions.', 'ultracache') : __('Prepare blocker decisions loaded.', 'ultracache'),
+            'groups'              => $groups,
+            'groupCount'          => count($groups),
+            'unresolvedGroups'    => $unresolved,
             'affectedAttachments' => $summary['affectedAttachments'],
             'affectedVariants'    => $summary['affectedVariants'],
-            'decisionsComplete'   => 0 === (int) $summary['unresolvedGroups'],
+            'decisionsComplete'   => 0 === $unresolved,
+            'statisticsAvailable' => !empty($summary['statisticsAvailable']) && '' === $page_error,
+            'statisticsError' => implode(' | ', array_filter(array($summary['statisticsError'], $page_error))),
             'activeBlockerCode'   => $requested_code,
             'items'               => $items,
             'returned'            => count($items),
-            'total'               => max(0, $total),
+            'total'               => $total,
             'limit'               => $limit,
             'offset'              => $offset,
-            'hasMore'             => ($offset + count($items)) < $total,
+            'hasMore'             => $has_more,
             'previousOffset'      => max(0, $offset - $limit),
             'nextOffset'          => $offset + count($items),
         );
@@ -259,9 +358,22 @@ trait Ultra_Cache_Media_Replacement_Blockers_Trait
         if ('' === $table || '' === $blocker_code || '' === $decision || !($wpdb instanceof wpdb)) {
             return false;
         }
+        // Reuse the dormant legacy column for choice origin and the actual group
+        // default. This is data, never a generation/approval prerequisite.
+        // Older rows lost their origin: keep their final choice until explicitly
+        // changed instead of guessing which files should inherit.
+        if (false === $wpdb->query($wpdb->prepare(
+            "UPDATE %i SET decision_generation = CASE
+                WHEN LEFT(decision_generation, 2) = 'i:' THEN %s
+                WHEN decision <> '' AND LEFT(decision_generation, 2) <> 'g:' THEN %s
+                ELSE %s END WHERE blocker_code = %s",
+            $table, 'i:' . $decision, 'l:' . $decision, 'g:' . $decision, $blocker_code
+        ))) {
+            return false;
+        }
         return false !== $wpdb->query(
             $wpdb->prepare(
-                'UPDATE %i SET decision = %s, decided_by = %d, decided_at = %s, updated_at = %s WHERE blocker_code = %s',
+                "UPDATE %i SET decision = %s, decided_by = %d, decided_at = %s, updated_at = %s WHERE blocker_code = %s AND LEFT(decision_generation, 2) = 'g:'",
                 $table,
                 $decision,
                 $user_id,
@@ -272,20 +384,36 @@ trait Ultra_Cache_Media_Replacement_Blockers_Trait
         );
     }
 
-    private function persist_media_replacement_blocker_item_decision($item_id, $decision, $user_id, $decided_at)
+    /** Resolve only unknown old choices, by an explicit optional group action. */
+    private function persist_media_replacement_legacy_choices($code, $resolution, $group_decision, $user_id, $decided_at)
+    {
+        global $wpdb;
+        return false !== $wpdb->query($wpdb->prepare(
+            "UPDATE %i SET decision = CASE WHEN %s = 'use_group' THEN %s ELSE decision END,
+                decision_generation = %s, decided_by = %d, decided_at = %s, updated_at = %s
+                WHERE blocker_code = %s AND LEFT(decision_generation, 2) = 'l:'",
+            $this->get_media_replacement_items_table_name(), $resolution, $group_decision,
+            ('use_group' === $resolution ? 'g:' : 'i:') . $group_decision,
+            $user_id, $decided_at, $decided_at, $code
+        ));
+    }
+
+    private function persist_media_replacement_blocker_item_decision($item_id, $decision, $group_decision, $user_id, $decided_at)
     {
         global $wpdb;
         $table = $this->get_media_replacement_items_table_name();
         $item_id = absint($item_id);
         $decision = sanitize_key((string) $decision);
-        if ('' === $table || $item_id <= 0 || '' === $decision || !($wpdb instanceof wpdb)) {
+        $group_decision = sanitize_key((string) $group_decision);
+        if ('' === $table || $item_id <= 0 || '' === $group_decision || !($wpdb instanceof wpdb)) {
             return false;
         }
         return false !== $wpdb->query(
             $wpdb->prepare(
-                'UPDATE %i SET decision = %s, decided_by = %d, decided_at = %s, updated_at = %s WHERE id = %d',
+                'UPDATE %i SET decision = %s, decision_generation = %s, decided_by = %d, decided_at = %s, updated_at = %s WHERE id = %d',
                 $table,
-                $decision,
+                '' === $decision ? $group_decision : $decision,
+                ('' === $decision ? 'g:' : 'i:') . $group_decision,
                 $user_id,
                 $decided_at,
                 $decided_at,
@@ -294,184 +422,51 @@ trait Ultra_Cache_Media_Replacement_Blockers_Trait
         );
     }
 
-    private function exclude_media_replacement_attachments(array $attachment_ids, $decided_at)
+    /** Apply the final decision to its row, never to its attachment siblings. */
+    private function apply_media_replacement_file_decisions($updated_at)
     {
         global $wpdb;
         $table = $this->get_media_replacement_items_table_name();
-        $attachment_ids = array_values(array_filter(array_unique(array_map('absint', $attachment_ids))));
-        if ('' === $table || empty($attachment_ids) || !($wpdb instanceof wpdb)) {
-            return 0;
+        // Keep the legacy action key so saved plans and older admin tabs remain readable.
+        if (false === $wpdb->query($wpdb->prepare(
+            'UPDATE %i SET status = %s, updated_at = %s WHERE blocker_code <> %s AND decision = %s',
+            $table, 'excluded', $updated_at, '', 'exclude_attachment'
+        ))) {
+            $this->check_media_replacement_blocker_query('file-exclusion');
+            throw new Ultra_Cache_Media_Replacement_Storage_Exception('File exclusion write was not acknowledged.');
         }
-        $updated = 0;
-        foreach (array_chunk($attachment_ids, 20) as $chunk) {
-            $chunk = array_pad($chunk, 20, 0);
-            $result = $wpdb->query(
-                $wpdb->prepare(
-                    'UPDATE %i SET status = %s, updated_at = %s WHERE attachment_id IN (%d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d)',
-                    $table,
-                    'excluded',
-                    $decided_at,
-                    $chunk[0],
-                    $chunk[1],
-                    $chunk[2],
-                    $chunk[3],
-                    $chunk[4],
-                    $chunk[5],
-                    $chunk[6],
-                    $chunk[7],
-                    $chunk[8],
-                    $chunk[9],
-                    $chunk[10],
-                    $chunk[11],
-                    $chunk[12],
-                    $chunk[13],
-                    $chunk[14],
-                    $chunk[15],
-                    $chunk[16],
-                    $chunk[17],
-                    $chunk[18],
-                    $chunk[19]
-                )
-            );
-            if (false === $result) {
-                return false;
+        // Keep cancels the selected file's unapplied reference changes too.
+        // Do not discard already applied records needed by explicit Rollback.
+        foreach (array($this->get_media_replacement_refs_table_name(), $this->get_media_replacement_file_refs_table_name()) as $refs_table) {
+            if (false === $wpdb->query($wpdb->prepare(
+                'DELETE r FROM %i r INNER JOIN %i i ON i.id = r.item_id WHERE i.status = %s AND r.status = %s',
+                $refs_table, $table, 'excluded', 'pending'
+            ))) {
+                $this->check_media_replacement_blocker_query('kept-file-planned-references');
+                throw new Ultra_Cache_Media_Replacement_Storage_Exception('Kept file reference cancellation was not acknowledged.');
             }
-            $updated += (int) $result;
         }
-        return $updated;
-    }
-
-    private function defer_media_replacement_blocked_attachments()
-    {
-        global $wpdb;
-        $table = $this->get_media_replacement_items_table_name();
-        if ('' === $table || !($wpdb instanceof wpdb)) {
-            return false;
-        }
-        $attachment_ids = $wpdb->get_col($wpdb->prepare(
-            'SELECT DISTINCT attachment_id FROM %i WHERE status = %s AND blocker_code <> %s',
-            $table,
-            'blocked',
-            ''
+        // Also release siblings deferred/excluded by older attachment-wide decisions.
+        $activated = $wpdb->query($wpdb->prepare(
+            'UPDATE %i SET status = %s, updated_at = %s WHERE status IN (%s, %s, %s) AND (decision = %s OR blocker_code = %s)',
+            $table, 'matched', $updated_at, 'blocked', 'blocked_dependency', 'excluded', 'overwrite_with_backup', ''
         ));
-        if (!is_array($attachment_ids)) {
-            return false;
+        if (false === $activated) {
+            $this->check_media_replacement_blocker_query('file-activation');
+            throw new Ultra_Cache_Media_Replacement_Storage_Exception('File activation write was not acknowledged.');
         }
-        $attachment_ids = array_values(array_filter(array_unique(array_map('absint', $attachment_ids))));
-        if (empty($attachment_ids)) {
-            return 0;
-        }
-        $updated = 0;
-        foreach (array_chunk($attachment_ids, 20) as $chunk) {
-            $chunk = array_pad($chunk, 20, 0);
-            $result = $wpdb->query(
-                $wpdb->prepare(
-                    'UPDATE %i SET status = %s, updated_at = %s WHERE status = %s AND attachment_id IN (%d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d)',
-                    $table,
-                    'blocked_dependency',
-                    current_time('mysql', true),
-                    'matched',
-                    $chunk[0],
-                    $chunk[1],
-                    $chunk[2],
-                    $chunk[3],
-                    $chunk[4],
-                    $chunk[5],
-                    $chunk[6],
-                    $chunk[7],
-                    $chunk[8],
-                    $chunk[9],
-                    $chunk[10],
-                    $chunk[11],
-                    $chunk[12],
-                    $chunk[13],
-                    $chunk[14],
-                    $chunk[15],
-                    $chunk[16],
-                    $chunk[17],
-                    $chunk[18],
-                    $chunk[19]
-                )
-            );
-            if (false === $result) {
-                return false;
-            }
-            $updated += (int) $result;
-        }
-        return $updated;
+        return (int) $activated;
     }
 
-    private function get_media_replacement_overwrite_attachment_ids()
+    private function get_media_replacement_pending_attachment_ids()
     {
         global $wpdb;
-        $table = $this->get_media_replacement_items_table_name();
-        if ('' === $table || !($wpdb instanceof wpdb)) {
-            return array();
-        }
         $rows = $wpdb->get_col($wpdb->prepare(
-            "SELECT DISTINCT selected.attachment_id
-             FROM %i selected
-             WHERE selected.decision = %s
-               AND NOT EXISTS (
-                   SELECT 1 FROM %i excluded
-                   WHERE excluded.attachment_id = selected.attachment_id
-                     AND excluded.decision = %s
-               )",
-            $table,
-            'overwrite_with_backup',
-            $table,
-            'exclude_attachment'
+            'SELECT DISTINCT attachment_id FROM %i WHERE status = %s',
+            $this->get_media_replacement_items_table_name(), 'matched'
         ));
+        $this->check_media_replacement_blocker_query('pending-attachments');
         return is_array($rows) ? array_values(array_filter(array_unique(array_map('absint', $rows)))) : array();
-    }
-
-    private function activate_media_replacement_overwrite_attachments(array $attachment_ids, $updated_at)
-    {
-        global $wpdb;
-        $table = $this->get_media_replacement_items_table_name();
-        $attachment_ids = array_values(array_filter(array_unique(array_map('absint', $attachment_ids))));
-        if ('' === $table || empty($attachment_ids) || !($wpdb instanceof wpdb)) {
-            return 0;
-        }
-        $updated = 0;
-        foreach (array_chunk($attachment_ids, 20) as $chunk) {
-            $chunk = array_pad($chunk, 20, 0);
-            $result = $wpdb->query(
-                $wpdb->prepare(
-                    'UPDATE %i SET status = %s, updated_at = %s WHERE status IN (%s, %s) AND attachment_id IN (%d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d)',
-                    $table,
-                    'matched',
-                    $updated_at,
-                    'blocked',
-                    'blocked_dependency',
-                    $chunk[0],
-                    $chunk[1],
-                    $chunk[2],
-                    $chunk[3],
-                    $chunk[4],
-                    $chunk[5],
-                    $chunk[6],
-                    $chunk[7],
-                    $chunk[8],
-                    $chunk[9],
-                    $chunk[10],
-                    $chunk[11],
-                    $chunk[12],
-                    $chunk[13],
-                    $chunk[14],
-                    $chunk[15],
-                    $chunk[16],
-                    $chunk[17],
-                    $chunk[18],
-                    $chunk[19]
-                )
-            );
-            if (false === $result) {
-                return false;
-            }
-            $updated += (int) $result;
-        }
-        return $updated;
     }
 
     private function reset_media_replacement_reference_matches_for_attachments(array $attachment_ids)
@@ -516,6 +511,7 @@ trait Ultra_Cache_Media_Replacement_Blockers_Trait
                 ),
                 ARRAY_A
             );
+            $this->check_media_replacement_blocker_query('reference-reset-items');
             if (!is_array($rows)) {
                 return false;
             }
@@ -573,11 +569,12 @@ trait Ultra_Cache_Media_Replacement_Blockers_Trait
             $chunk = array_pad($chunk, 20, '!');
             if (false === $wpdb->query(
                 $wpdb->prepare(
-                    'UPDATE %i SET matched_item_id = 0, status = %s, error_message = NULL, updated_at = %s WHERE status = %s AND url_path_hash IN (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)',
+                    'UPDATE %i SET matched_item_id = 0, status = %s, error_message = NULL, updated_at = %s WHERE status IN (%s, %s) AND url_path_hash IN (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)',
                     $index_table,
                     'indexed',
                     current_time('mysql', true),
                     'unmatched',
+                    'matched',
                     $chunk[0],
                     $chunk[1],
                     $chunk[2],
@@ -608,6 +605,15 @@ trait Ultra_Cache_Media_Replacement_Blockers_Trait
 
     public function save_media_library_replacement_blocker_decisions($args = array())
     {
+        try {
+            return $this->persist_media_library_replacement_blocker_decisions($args);
+        } catch (Throwable $error) {
+            return $this->media_replacement_blocker_storage_failure('save-decisions', $error->getMessage());
+        }
+    }
+
+    private function persist_media_library_replacement_blocker_decisions($args)
+    {
         global $wpdb;
 
         $args = is_array($args) ? $args : array();
@@ -615,21 +621,14 @@ trait Ultra_Cache_Media_Replacement_Blockers_Trait
         $item_decisions = isset($args['item_decisions']) && is_array($args['item_decisions']) ? $args['item_decisions'] : (isset($args['itemDecisions']) && is_array($args['itemDecisions']) ? $args['itemDecisions'] : array());
         $state = $this->get_media_replacement_workflow_state();
         $table = $this->get_media_replacement_items_table_name();
-        if ('' === $table || !($wpdb instanceof wpdb) || !$this->media_replacement_has_registry_rows()) {
+        if ('' === $table || !($wpdb instanceof wpdb)) {
             return array('success' => false, 'blocked' => true, 'message' => __('Run Prepare Replacement before saving blocker decisions.', 'ultracache'));
         }
         if (!in_array((string) $state['active_step'], array('decisions_required', 'prepare_blocked'), true) && (int) $state['unresolved_blocker_groups'] <= 0) {
             return array('success' => false, 'blocked' => true, 'message' => __('The singleton replacement workflow is not awaiting blocker decisions.', 'ultracache'));
         }
 
-        $current_summary = $this->get_media_replacement_blocker_summary();
-        $current_groups = array();
-        foreach ((array) ($current_summary['groups'] ?? array()) as $group) {
-            $code = sanitize_key((string) ($group['code'] ?? ''));
-            if ('' !== $code) {
-                $current_groups[$code] = $group;
-            }
-        }
+        $current_groups = array_fill_keys($this->get_media_replacement_blocker_codes(), true);
         if (empty($current_groups)) {
             return array('success' => false, 'blocked' => true, 'message' => __('The prepared replacement plan no longer contains blocker groups.', 'ultracache'));
         }
@@ -652,6 +651,17 @@ trait Ultra_Cache_Media_Replacement_Blockers_Trait
             }
         }
 
+        $legacy_resolutions = $args['legacy_resolutions'] ?? $args['legacyResolutions'] ?? array();
+        $legacy_resolution_map = array();
+        foreach ((array) $legacy_resolutions as $entry) {
+            $code = is_array($entry) ? sanitize_key((string) ($entry['blockerCode'] ?? '')) : '';
+            $resolution = is_array($entry) ? sanitize_key((string) ($entry['resolution'] ?? '')) : '';
+            if (!isset($current_groups[$code]) || !in_array($resolution, array('keep_file_choices', 'use_group'), true)) {
+                return array('success' => false, 'blocked' => true, 'message' => __('One or more older file-choice actions are invalid.', 'ultracache'));
+            }
+            $legacy_resolution_map[$code] = $resolution;
+        }
+
         $item_decision_map = array();
         foreach ($item_decisions as $entry) {
             if (!is_array($entry)) {
@@ -659,7 +669,9 @@ trait Ultra_Cache_Media_Replacement_Blockers_Trait
             }
             $item_id = absint($entry['itemId'] ?? $entry['id'] ?? 0);
             $decision = sanitize_key((string) ($entry['decision'] ?? ''));
-            if ($item_id <= 0 || '' === $decision) {
+            // An explicit empty choice means Use group decision. Omission means
+            // leave that file's existing override alone (including other pages).
+            if ($item_id <= 0 || !array_key_exists('decision', $entry)) {
                 return array('success' => false, 'blocked' => true, 'message' => __('One or more individual file decisions are invalid.', 'ultracache'));
             }
             if (isset($item_decision_map[$item_id]) && $item_decision_map[$item_id] !== $decision) {
@@ -699,6 +711,7 @@ trait Ultra_Cache_Media_Replacement_Blockers_Trait
                     ),
                     ARRAY_A
                 );
+                $this->check_media_replacement_blocker_query('individual-items');
                 foreach ((array) $rows as $row) {
                     $item_rows[absint($row['id'] ?? 0)] = sanitize_key((string) ($row['blocker_code'] ?? ''));
                 }
@@ -708,7 +721,7 @@ trait Ultra_Cache_Media_Replacement_Blockers_Trait
             }
             foreach ($item_decision_map as $item_id => $decision) {
                 $code = (string) ($item_rows[$item_id] ?? '');
-                if ('' === $code || !isset($current_groups[$code]) || !in_array($decision, $this->get_media_replacement_blocker_actions($code), true)) {
+                if ('' === $code || !isset($current_groups[$code]) || ('' !== $decision && !in_array($decision, $this->get_media_replacement_blocker_actions($code), true))) {
                     return array('success' => false, 'blocked' => true, 'message' => __('One or more individual file decisions are not valid for their blocker group.', 'ultracache'));
                 }
             }
@@ -718,148 +731,107 @@ trait Ultra_Cache_Media_Replacement_Blockers_Trait
         $now = current_time('mysql', true);
         $overwrite_attachment_ids = array();
         $activated_rows = 0;
-        $excluded_attachments = 0;
-        $active_rows = 0;
-        $summary = array();
-        $wpdb->query('START TRANSACTION');
+        // Choices, their actual reference-plan changes and the resume point
+        // belong to one commit. No optional statistics participate in it.
+        $tables = array($table, $this->get_media_replacement_refs_table_name(),
+            $this->get_media_replacement_ref_index_table_name(), $this->get_media_replacement_file_refs_table_name(),
+            $this->get_media_replacement_theme_css_files_table_name(), $this->get_media_replacement_workflow_table_name());
+        if (!$this->begin_media_replacement_transaction($tables)) {
+            return $this->media_replacement_blocker_storage_failure('save-decisions',
+                'transaction-start: ' . ($wpdb->last_error ?: __('The blocker decision transaction could not start.', 'ultracache')));
+        }
         try {
             foreach ($decision_map as $code => $decision) {
                 if (!$this->persist_media_replacement_blocker_group_decision($code, $decision, $user_id, $now)) {
                     throw new RuntimeException('decision_persist_failed');
                 }
             }
+            foreach ($legacy_resolution_map as $code => $resolution) {
+                if (!$this->persist_media_replacement_legacy_choices($code, $resolution, $decision_map[$code], $user_id, $now)) {
+                    throw new RuntimeException('legacy_decision_persist_failed');
+                }
+            }
             foreach ($item_decision_map as $item_id => $decision) {
-                if (!$this->persist_media_replacement_blocker_item_decision($item_id, $decision, $user_id, $now)) {
+                if (!$this->persist_media_replacement_blocker_item_decision($item_id, $decision, $decision_map[$item_rows[$item_id]], $user_id, $now)) {
                     throw new RuntimeException('item_decision_persist_failed');
                 }
             }
-
-            $attachment_ids = $wpdb->get_col($wpdb->prepare(
-                'SELECT DISTINCT attachment_id FROM %i WHERE blocker_code <> %s AND decision = %s',
-                $table,
-                '',
-                'exclude_attachment'
-            ));
-            if (!is_array($attachment_ids) || false === $this->exclude_media_replacement_attachments($attachment_ids, $now)) {
-                throw new RuntimeException('attachment_exclusion_failed');
+            $activated_rows = $this->apply_media_replacement_file_decisions($now);
+            $overwrite_attachment_ids = $this->get_media_replacement_pending_attachment_ids();
+            if ($overwrite_attachment_ids) {
+                if (!$this->reset_media_replacement_reference_matches_for_attachments($overwrite_attachment_ids)
+                    || !$this->reset_media_replacement_theme_css_refs()) {
+                    throw new RuntimeException('decided_reference_plans_reset_failed');
+                }
+                $state['theme_css_scan'] = array();
+                $state['theme_css_manifest'] = array();
+                $state['theme_css_stream'] = array();
             }
-
-            $overwrite_attachment_ids = $this->get_media_replacement_overwrite_attachment_ids();
-            $activated_rows = $this->activate_media_replacement_overwrite_attachments($overwrite_attachment_ids, $now);
-            if (false === $activated_rows) {
-                throw new RuntimeException('collision_decision_failed');
+            // This is the next real work item, not an aggregate approval count.
+            $active_item = $wpdb->get_var($wpdb->prepare('SELECT id FROM %i WHERE status <> %s LIMIT 1', $table, 'excluded'));
+            $this->check_media_replacement_blocker_query('next-selected-item');
+            $has_work = null !== $active_item;
+            $state['blocker_groups'] = count($current_groups);
+            $state['unresolved_blocker_groups'] = 0;
+            $state['blocker_group_decisions'] = $decision_map;
+            $state['decisions_completed_at'] = $now;
+            $state['workflow_updated_at'] = $now;
+            $state['updated_at'] = $now;
+            $state['heartbeat_at'] = $now;
+            $state['last_error'] = '';
+            $state['pre_do_validation_cursor_item_id'] = 0;
+            $state['pre_do_validated_items'] = 0;
+            $state['pre_do_validation_failed'] = 0;
+            $state['pre_do_guard_completed_at'] = '';
+            $state['pre_do_plan_fingerprint'] = '';
+            $state['prepare_completed_at'] = '';
+            $state['completed_at'] = '';
+            if (!$has_work) {
+                $resume_step = '';
+                $state['status'] = 'completed';
+                $state['run_status'] = 'completed';
+                $state['active_step'] = 'kept_originals';
+                $state['workflow_stage'] = 'complete';
+                $state['workflow_message'] = __('All prepared blocker groups were resolved by keeping their affected files as originals. No replacement work remains.', 'ultracache');
+                $state['prepare_completed_at'] = $now;
+                $state['confirmation_tokens'] = array();
+                $state['completed_at'] = $now;
+            } else {
+                $resume_step = $overwrite_attachment_ids ? 'copy' : 'prepare_complete';
+                $state['status'] = $overwrite_attachment_ids ? 'copying' : 'completed';
+                $state['run_status'] = 'paused';
+                $state['active_step'] = $resume_step;
+                $state['workflow_stage'] = 'prepare';
+                if ($overwrite_attachment_ids) { $state['confirmation_tokens'] = array(); }
+                $state['workflow_message'] = $overwrite_attachment_ids
+                    ? __('Blocker decisions are saved. Prepare is finalizing the affected file, database, and Theme CSS plans; Apply remains a separate user action.', 'ultracache')
+                    : __('Blocker decisions are saved. Prepare is complete; Apply remains a separate user action.', 'ultracache');
+                if (!$overwrite_attachment_ids) { $state = $this->complete_media_replacement_prepare($state); }
             }
-
-            $summary = $this->get_media_replacement_blocker_summary();
-            if ((int) $summary['unresolvedGroups'] > 0) {
-                throw new RuntimeException('unresolved_groups_remain');
-            }
-
-            $excluded_attachments = (int) $wpdb->get_var($wpdb->prepare(
-                'SELECT COUNT(DISTINCT attachment_id) FROM %i WHERE status = %s',
-                $table,
-                'excluded'
-            ));
-            $active_rows = (int) $wpdb->get_var($wpdb->prepare(
-                'SELECT COUNT(*) FROM %i WHERE status <> %s',
-                $table,
-                'excluded'
-            ));
-            if ('' !== (string) $wpdb->last_error) {
-                throw new RuntimeException('decision_summary_failed');
-            }
-            $wpdb->query('COMMIT');
+            $state = $this->update_media_replacement_workflow_state($state);
+            if (false === $wpdb->query('COMMIT')) { throw new RuntimeException('decision_commit_failed'); }
         } catch (Throwable $exception) {
+            $detail = $exception instanceof Ultra_Cache_Media_Replacement_Storage_Exception
+                ? $exception->getMessage()
+                : $exception->getMessage() . ('' !== (string) $wpdb->last_error ? ': ' . $wpdb->last_error : '');
             $wpdb->query('ROLLBACK');
-            $message = __('Blocker decisions could not be saved atomically. Reload the decision plan and try again.', 'ultracache');
-            if ('unresolved_groups_remain' === $exception->getMessage()) {
-                $message = __('Choose a decision for every blocker group before continuing Prepare.', 'ultracache');
-            }
-            return array('success' => false, 'blocked' => true, 'message' => $message);
-        }
+            throw new Ultra_Cache_Media_Replacement_Storage_Exception($detail, 0, $exception);
+        } finally { $this->media_replacement_transaction_active = false; }
 
-        if (!empty($overwrite_attachment_ids)) {
-            if (!$this->reset_media_replacement_reference_matches_for_attachments($overwrite_attachment_ids)
-                || !$this->reset_media_replacement_theme_css_refs()
-            ) {
-                $state['status'] = 'failed';
-                $state['run_status'] = 'failed';
-                $state['active_step'] = 'prepare_failed';
-                $state['last_error'] = __('Blocker decisions were saved, but the affected database or Theme CSS plans could not be reset. Use Restart Replacement Plan.', 'ultracache');
-                $state['updated_at'] = $now;
-                $this->update_media_replacement_workflow_state($state);
-                return array('success' => false, 'blocked' => true, 'message' => $state['last_error']);
-            }
-        }
-
-        $state['blocker_groups'] = max(0, (int) ($summary['groupCount'] ?? 0));
-        $state['blocker_items'] = max(0, (int) ($summary['affectedVariants'] ?? 0));
-        $state['unresolved_blocker_groups'] = 0;
-        $state['excluded_attachments'] = max(0, $excluded_attachments);
-        $state['blocker_group_decisions'] = $decision_map;
-        $state['blocker_item_overrides'] = count($item_decision_map);
-        $state['decisions_completed_at'] = $now;
-        $state['workflow_updated_at'] = $now;
-        $state['updated_at'] = $now;
-        $state['heartbeat_at'] = $now;
-        $state['last_error'] = '';
-
-        if ($active_rows <= 0) {
-            $state['status'] = 'completed';
-            $state['run_status'] = 'completed';
-            $state['active_step'] = 'delete_complete';
-            $state['workflow_stage'] = 'complete';
-            $state['workflow_message'] = __('All prepared blocker groups were resolved by keeping their affected attachments as originals. No replacement work remains.', 'ultracache');
-            $state['prepare_completed_at'] = $now;
-            $state['pre_do_guard_completed_at'] = $now;
-            $state['pre_do_plan_fingerprint'] = hash('sha256', wp_json_encode(array(
-                'result' => 'all_attachments_excluded',
-                'excluded_attachments' => max(0, $excluded_attachments),
-                'prepared_at' => (string) $state['prepare_started_at'],
-            )));
-            $state['completed_at'] = $now;
-            $this->update_media_replacement_workflow_state($state);
-            return array_merge(array(
-                'success' => true,
-                'message' => __('All affected attachments will remain original. No replacement work remains for this prepared plan.', 'ultracache'),
-                'resumePrepare' => false,
-                'applyStarted' => false,
-                'noReplacementWork' => true,
-                'individualOverrides' => count($item_decision_map),
-            ), $summary);
-        }
-
-        $resume_step = !empty($overwrite_attachment_ids) ? 'copy' : 'pre_do_validate';
-        $state['status'] = 'copy' === $resume_step ? 'copying' : 'validating_pre_do';
-        $state['run_status'] = 'paused';
-        $state['active_step'] = $resume_step;
-        $state['workflow_stage'] = 'prepare';
-        if (!empty($overwrite_attachment_ids)) {
-            $state['confirmation_tokens'] = array();
-        }
-        $state['pre_do_validation_cursor_item_id'] = 0;
-        $state['pre_do_validated_items'] = 0;
-        $state['pre_do_validation_failed'] = 0;
-        $state['pre_do_guard_completed_at'] = '';
-        $state['pre_do_plan_fingerprint'] = '';
-        $state['prepare_completed_at'] = '';
-        $state['completed_at'] = '';
-        $state['workflow_message'] = !empty($overwrite_attachment_ids)
-            ? __('Blocker decisions are saved. Prepare is finalizing the affected file, database, and Theme CSS plans; Apply remains a separate user action.', 'ultracache')
-            : __('Blocker decisions are saved. Prepare is running the final pre-Do guard; Apply remains a separate user action.', 'ultracache');
-        $this->update_media_replacement_workflow_state($state);
-
-        return array_merge(array(
+        $statistics = $this->get_media_replacement_optional_blocker_statistics();
+        return array_merge($statistics, array(
             'success' => true,
-            'message' => __('All blocker decisions were saved. Prepare will finish, but Apply will not start automatically.', 'ultracache'),
-            'resumePrepare' => true,
+            'message' => $has_work
+                ? __('All blocker decisions were saved. Prepare will finish, but Apply will not start automatically.', 'ultracache')
+                : __('All affected files will remain original. No replacement work remains for this prepared plan.', 'ultracache'),
+            'resumePrepare' => $has_work,
             'resumeStep' => $resume_step,
             'activatedAttachments' => count($overwrite_attachment_ids),
             'activatedRows' => max(0, (int) $activated_rows),
             'applyStarted' => false,
-            'noReplacementWork' => false,
-            'individualOverrides' => count($item_decision_map),
-        ), $summary);
+            'noReplacementWork' => !$has_work,
+            'prepare' => $this->get_media_replacement_prepare_phase_status($state),
+        ));
     }
 
 }

@@ -79,7 +79,7 @@
 			return null;
 		}
 
-		return h('div', { className: 'uc-toast-viewport' },
+		return h('div', { className: 'uc-toast-viewport', role: 'region', 'aria-label': __('Notifications', 'ultracache'), 'aria-live': 'polite', 'aria-relevant': 'additions text' },
 			toasts.map((toast) => {
 				const tone = toast && toast.type ? toast.type : 'info';
 				const actions = toast && Array.isArray(toast.actions) ? toast.actions : [];
@@ -189,19 +189,44 @@
 		]);
 	}
 
-	function SupportModal({ open, isMobile, onClose, onHireClick }) {
+	function useModalFocus(open, dialogRef, onClose) {
+		const onCloseRef = useRef(onClose);
+		onCloseRef.current = onClose;
 		useEffect(() => {
-			if (!open) {
+			if (!open || !dialogRef.current) {
 				return undefined;
 			}
+			const dialog = dialogRef.current;
+			const previousFocus = document.activeElement;
+			const focusable = () => Array.from(dialog.querySelectorAll('a[href],button,input,select,textarea,[tabindex]')).filter((node) => !node.disabled && node.tabIndex >= 0 && node.getClientRects().length > 0);
+			const focusFirst = () => (focusable()[0] || dialog).focus({ preventScroll: true });
+			focusFirst();
 			const handleKeyDown = (event) => {
 				if ('Escape' === event.key) {
-					onClose();
+					event.preventDefault();
+					event.stopPropagation();
+					if (typeof onCloseRef.current === 'function') { onCloseRef.current(); }
+				} else if ('Tab' === event.key) {
+					const nodes = focusable();
+					const first = nodes[0];
+					const last = nodes[nodes.length - 1];
+					if (!first || !dialog.contains(document.activeElement) || (event.shiftKey ? document.activeElement === first : document.activeElement === last)) {
+						event.preventDefault();
+						(event.shiftKey ? last || dialog : first || dialog).focus({ preventScroll: true });
+					}
 				}
 			};
-			window.addEventListener('keydown', handleKeyDown);
-			return () => window.removeEventListener('keydown', handleKeyDown);
-		}, [open, onClose]);
+			window.addEventListener('keydown', handleKeyDown, true);
+			return () => {
+				window.removeEventListener('keydown', handleKeyDown, true);
+				if (previousFocus && previousFocus.isConnected && typeof previousFocus.focus === 'function') { previousFocus.focus({ preventScroll: true }); }
+			};
+		}, [open]);
+	}
+
+	function SupportModal({ open, isMobile, onClose, onHireClick }) {
+		const dialogRef = useRef(null);
+		useModalFocus(open, dialogRef, onClose);
 
 		if (!open) {
 			return null;
@@ -217,6 +242,8 @@
 		}, [
 			h('div', {
 				className: 'uc-support-modal__dialog',
+				ref: dialogRef,
+				tabIndex: -1,
 				onClick: (event) => event.stopPropagation(),
 				role: 'dialog',
 				'aria-modal': 'true',
@@ -420,11 +447,11 @@
 				},
 				{
 					question: __("What does Flush All Cache remove?", 'ultracache'),
-					answer: __("It clears the UltraCache page cache, flushes the active UltraCache Object Cache, invalidates rebuildable frontend cache data, and can also purge selected external/server cache layers when those options are enabled. It does not delete WordPress content, original Media Library files, generated AVIF/WebP images, or the local Google Fonts cache.", 'ultracache'),
+					answer: __("It clears the UltraCache page cache and related Warm/invalidation queues, flushes the active UltraCache Object Cache, invalidates rebuildable frontend cache data, and can also purge selected external/server cache layers when those options are enabled. It does not delete WordPress content, original Media Library files, generated AVIF/WebP images, or the local Google Fonts cache.", 'ultracache'),
 				},
 				{
 					question: __("Should I flush the cache after editing a post or page?", 'ultracache'),
-					answer: __("Normally no. When Warm affected pages after save is enabled, UltraCache clears and warms the related URLs automatically. Use Flush All Cache after broader changes such as theme updates, global CSS or JavaScript changes, plugin changes that alter frontend output, or major optimization-setting changes.", 'ultracache'),
+					answer: __("Automatic invalidation is controlled by Purge affected pages after save. Warm after content changes independently chooses whether to rebuild the saved page or related pages. Use Flush All Cache after broader changes such as theme updates, global CSS or JavaScript changes, plugin changes that alter frontend output, or major optimization-setting changes.", 'ultracache'),
 				},
 				{
 					question: __("Why can the first uncached visit be slower?", 'ultracache'),
@@ -453,8 +480,8 @@
 					answer: __("No. URLs are added to a controlled queue and processed according to the warm-up settings and available server resources.", 'ultracache'),
 				},
 				{
-					question: __("What does Warm affected pages after save do?", 'ultracache'),
-					answer: __("When content changes, UltraCache builds one canonical affected-URL plan, purges its old HTML and CSS cache, and queues the cacheable pages for HTML, configured CSS bundle, and optional Varnish rebuild without warming the entire site.", 'ultracache'),
+					question: __("What does Warm after content changes do?", 'ultracache'),
+					answer: __("After real content changes, choose Off, the saved page only, or the saved page and related pages. Automatic Warm uses five-minute batches and only sources selected in Full-site warm-up sources. Purge affected pages after save independently controls invalidation.", 'ultracache'),
 				},
 				{
 					question: __("How does background full-site warm-up start?", 'ultracache'),
@@ -463,7 +490,7 @@
 				{
 					question: __("How do I run a full-site warm-up from WP-CLI?", 'ultracache'),
 					content: h('div', { className: 'uc-version-help-modal__faq-answer uc-version-help-modal__faq-answer--rich' }, [
-						h('p', { key: 'overview' }, __("This command uses UltraCache's existing full-site URL discovery and foreground warm-up pipeline. It warms the original, WebP, and AVIF HTML buckets, builds Separate CSS Bundles, and runs verified Varnish or LiteSpeed stages for the same URLs. Dynamic cart, checkout, account, and other non-cacheable pages are skipped normally.", 'ultracache')),
+						h('p', { key: 'overview' }, __("This command uses UltraCache's existing full-site URL discovery and foreground warm-up pipeline. It prepares one HTML publication per real public cookie context, builds Separate CSS Bundles, and runs verified Varnish or LiteSpeed stages for the same URLs. Dynamic cart, checkout, account, and other non-cacheable pages are skipped normally.", 'ultracache')),
 						h('p', { key: 'paths' }, __("Replace the three example paths with the PHP executable, WP-CLI file, and WordPress installation paths on your server:", 'ultracache')),
 						h('pre', { className: 'uc-version-help-modal__faq-code', key: 'command' }, h('code', null, [
 							'/full/path/to/php \\',
@@ -471,15 +498,14 @@
 							'    -d max_execution_time=0 \\',
 							'    /full/path/to/wp/wp \\',
 							'    --path=/full/path/to/wordpress \\',
-							'    ultracache warm_html_all_css \\',
-							'    --buckets=orig,webp,avif',
+							'    ultracache warm_html_all_css',
 						].join('\n'))),
 						h('p', { key: 'ownership' }, __("WP-CLI runs as a foreground warm-up owner. A newer UI or WP-CLI warm-up takes ownership, while background cron work yields automatically.", 'ultracache')),
 					]),
 				},
 				{
 					question: __("Does cache warm-up also convert images?", 'ultracache'),
-					answer: __("No. Page warm-up and image conversion are separate operations. Use AVIF / WebP Batch Conversion to prepare existing Media Library images.", 'ultracache'),
+					answer: __("No. Page warm-up and image conversion are separate operations. Use AVIF / WebP Batch Optimization to prepare existing Media Library images.", 'ultracache'),
 				},
 				{
 					question: __("Can a very large warm-up selection take a long time?", 'ultracache'),
@@ -496,8 +522,8 @@
 					answer: __("Defer downloads a script during page loading but executes it after the HTML has been parsed. Delay postpones execution until the configured trigger, such as interaction or timing.", 'ultracache'),
 				},
 				{
-					question: __("What are Defer parallel execution and Delay parallel execution?", 'ultracache'),
-					answer: __("They control parallel execution separately for the Defer and Delay script groups. They are not first-party and third-party switches.", 'ultracache'),
+					question: __("What are First-party parallel execution and Third-party parallel execution?", 'ultracache'),
+					answer: __("They independently enable parallel execution for same-origin and third-party JavaScript in Defer and Delay modes. Script families and declared dependencies keep their order. Turning one switch on does not turn on parallel execution for the other origin group.", 'ultracache'),
 				},
 				{
 					question: __("What should I do if a menu, slider, form, or popup stops working?", 'ultracache'),
@@ -784,7 +810,7 @@
 						h('p', { key: 'http' }, [
 							h('strong', { key: 'label' }, __("Use HTTP PURGE when Admin / BAN is not available.", 'ultracache')),
 							' ',
-							__("Many managed hosts expose only a local HTTP purge endpoint. UltraCache can still invalidate and refill exact URLs correctly, but site-wide clearing may need known-URL purges plus TTL expiry unless the host exposes additional verified HTTP capabilities.", 'ultracache'),
+							__("Many managed hosts expose a local HTTP purge endpoint. Targeted invalidation uses its configured method; site-wide clearing sends a host expression to the receiver. Capability scans describe observed behavior without disabling configured operations. Shared-cache lifetime follows Automation & Scheduling.", 'ultracache'),
 						]),
 						h('p', { key: 'meaning' }, __("Choosing Admin / BAN does not mean exact invalidation is missing. Exact BAN performs that job in Admin mode, so Exact PURGE is shown as “Unavailable in Admin/BAN mode.” That label describes the selected control method, not a lost feature. Choose the mode your server actually exposes, then use Redetect Varnish Capabilities to see which capabilities are Supported.", 'ultracache')),
 					]),
@@ -890,36 +916,8 @@
 
 
 	function VersionHelpModal({ open, version, onClose }) {
-		const closeButtonRef = useRef(null);
-		const onCloseRef = useRef(onClose);
-
-		useEffect(() => {
-			onCloseRef.current = onClose;
-		}, [onClose]);
-
-		useEffect(() => {
-			if (!open) {
-				return undefined;
-			}
-
-			const handleKeyDown = (event) => {
-				if ('Escape' === event.key && typeof onCloseRef.current === 'function') {
-					onCloseRef.current();
-				}
-			};
-
-			window.addEventListener('keydown', handleKeyDown);
-			const focusTimer = window.setTimeout(() => {
-				if (closeButtonRef.current && typeof closeButtonRef.current.focus === 'function') {
-					closeButtonRef.current.focus({ preventScroll: true });
-				}
-			}, 0);
-
-			return () => {
-				window.clearTimeout(focusTimer);
-				window.removeEventListener('keydown', handleKeyDown);
-			};
-		}, [open]);
+		const dialogRef = useRef(null);
+		useModalFocus(open, dialogRef, onClose);
 
 		if (!open) {
 			return null;
@@ -936,6 +934,8 @@
 		}, [
 			h('div', {
 				className: 'uc-version-help-modal__dialog',
+				ref: dialogRef,
+				tabIndex: -1,
 				id: 'uc-version-help-modal',
 				onClick: (event) => event.stopPropagation(),
 				role: 'dialog',
@@ -948,13 +948,16 @@
 					type: 'button',
 					className: 'uc-support-modal__close',
 					onClick: onClose,
-					ref: closeButtonRef,
 					'aria-label': __('Close UltraCache help', 'ultracache'),
 					key: 'close',
 				}, '×'),
 				h('div', { className: 'uc-support-modal__eyebrow', key: 'eyebrow' }, currentVersion ? ('UltraCache ' + currentVersion) : 'UltraCache'),
 				h('h3', { className: 'uc-support-modal__title', id: titleId, key: 'title' }, currentVersion ? ('Help for ' + currentVersion) : __('UltraCache help', 'ultracache')),
 				h('p', { className: 'uc-version-help-modal__intro', id: descriptionId, key: 'intro' }, __('For most WordPress websites, use Start Wizard from Overview. The same Setup Wizard is used on fresh installations and when you run it again later. If you prefer to configure UltraCache yourself, follow the Manual Setup below; every location matches the current dashboard tabs.', 'ultracache')),
+				h('div', { className: 'uc-version-help-modal__section', key: 'storage-upgrades' }, [
+					h('h4', { className: 'uc-version-help-modal__section-title', key: 'title' }, __('Storage upgrades', 'ultracache')),
+					h('p', { className: 'uc-version-help-modal__section-copy', key: 'copy' }, __('Upgrading from dev.1295 or earlier clears the previous UltraCache settings and generated caches. Re-enter your configuration using Start Wizard or the manual controls. WordPress/WooCommerce content, original uploads and required media replacement/restore records are preserved. The reset runs when SQL storage is first initialized; reopening the dashboard or applying later updates to initialized storage preserves the new configuration.', 'ultracache')),
+				]),
 				h('div', { className: 'uc-version-help-modal__section', key: 'recommended-setup' }, [
 					h('h4', { className: 'uc-version-help-modal__section-title', key: 'title' }, __('Recommended setup', 'ultracache')),
 					h('p', { className: 'uc-version-help-modal__section-copy', key: 'copy' }, __('Open Overview and use Start Wizard. UltraCache analyzes the environment, applies the recommended configuration, uses your selected Object Cache backend and warm-up scope, validates compression and image conversion, converts homepage media live, and runs deterministic JavaScript diagnostics.', 'ultracache')),
@@ -963,14 +966,14 @@
 					h('h4', { className: 'uc-version-help-modal__section-title', key: 'title' }, __('Manual Setup', 'ultracache')),
 					h('p', { className: 'uc-version-help-modal__section-copy', key: 'copy' }, __('Use this checklist when you want to review or configure the important setup choices manually instead of relying on the automatic setup workflow.', 'ultracache')),
 					h('ol', { className: 'uc-version-help-modal__steps', key: 'steps' }, [
-						h('li', { key: 'compression' }, [h('strong', null, __('Cache → Cache Engine: check HTML Compression.', 'ultracache')), ' ', __('Open the HTML Compression dropdown so UltraCache can run the live check. Keep Server managed when the web server already compresses HTML; otherwise select an available UltraCache Brotli or gzip mode.', 'ultracache')]),
+						h('li', { key: 'compression' }, [h('strong', null, __('Cache → Cache Engine: check HTML Compression.', 'ultracache')), ' ', __('Opening Cache runs the live HTML compression check; reopening the dropdown refreshes it. Server managed is required when the server already supplies gzip or Brotli; otherwise select an available UltraCache encoder.', 'ultracache')]),
 						h('li', { key: 'menu-warm' }, [h('strong', null, __('Cache → Warm Cache: select the main menu and depth.', 'ultracache')), ' ', __('Choose the primary frontend menu. Depth 1 is the recommended starting point for most websites.', 'ultracache')]),
 						h('li', { key: 'full-warm' }, [h('strong', null, __('Cache → Warm Cache: choose Full-site warm-up sources.', 'ultracache')), ' ', __('Homepage / blog index, Selected menu URLs, Pages, Posts, and Categories are the recommended general-purpose sources. Add extra sources only when the site needs them.', 'ultracache')]),
 						h('li', { key: 'uploads' }, [h('strong', null, __('Media → Media Optimization: configure new uploads.', 'ultracache')), ' ', __('Enable Convert new uploads only after the selected output format passes the Image conversion test.', 'ultracache')]),
 						h('li', { key: 'max-side' }, [h('strong', null, __('Media → Media Optimization: set Maximum upload image side.', 'ultracache')), ' ', __('1920 pixels is appropriate for most modern websites. Increase it only when larger source images are genuinely required.', 'ultracache')]),
 						h('li', { key: 'format' }, [h('strong', null, __('Media → Media Optimization: choose image formats.', 'ultracache')), ' ', __('Prefer AVIF with WebP fallback when both formats pass the live conversion test. Use WebP when AVIF is unavailable or fails validation.', 'ultracache')]),
 						h('li', { key: 'compression-level' }, [h('strong', null, __('Media → Media Optimization: choose Image compression level.', 'ultracache')), ' ', __('Compact provides a strong reduction in file size with little visible difference for normal website images.', 'ultracache')]),
-						h('li', { key: 'image-test' }, [h('strong', null, __('Media → AVIF / WebP Batch Conversion: run Image conversion test.', 'ultracache')), ' ', __('Run Image conversion test and then Check test before the first batch or before enabling upload conversion for a new format.', 'ultracache')]),
+						h('li', { key: 'image-test' }, [h('strong', null, __('Media → AVIF / WebP Batch Optimization: run Image conversion test.', 'ultracache')), ' ', __('Run Image conversion test and then Check test before the first batch or before enabling upload conversion for a new format.', 'ultracache')]),
 						h('li', { key: 'fonts' }, [h('strong', null, __('Fonts & CSS → Fonts Optimization: enable the main font optimizations.', 'ultracache')), ' ', __('Enable Local Google Fonts Optimization, Bundle Generated Font-Mix CSS, and Delay icon fonts.', 'ultracache')]),
 						h('li', { key: 'woo' }, [h('strong', null, __('Javascript → WooCommerce: use Suppress empty-cart execution when applicable.', 'ultracache')), ' ', __('Use the empty-cart suppression strategy on WooCommerce sites to avoid unnecessary cart-fragment work for anonymous empty-cart pages.', 'ultracache')]),
 						h('li', { key: 'mailerlite' }, [h('strong', null, __('Advanced → Advanced settings: enable Lazy MailerLite nonce refresh when applicable.', 'ultracache')), ' ', __('Enable it only when the website uses MailerLite forms.', 'ultracache')]),
@@ -985,7 +988,7 @@
 						h('li', { key: 'flush' }, __('Overview → Flush All Cache clears the previous cached output.', 'ultracache')),
 						h('li', { key: 'homepage' }, __('Cache → Warm Cache → Warm Up Homepage prepares the front page immediately; Also warm CSS bundles controls whether the configured CSS bundle scope is included.', 'ultracache')),
 						h('li', { key: 'menu' }, __('Cache → Warm Cache → Warm Up Configured Menu prepares the selected menu URLs; Also warm CSS bundles controls whether the configured CSS bundle scope is included.', 'ultracache')),
-						h('li', { key: 'media' }, __('Media → AVIF / WebP Batch Conversion → Start / Resume Conversion prepares existing Media Library images.', 'ultracache')),
+						h('li', { key: 'media' }, __('Media → AVIF / WebP Batch Optimization → Start / Resume Optimization prepares existing Media Library images.', 'ultracache')),
 						h('li', { key: 'full' }, __('Overview → Warm Site starts or resumes the configured full-site warm-up.', 'ultracache')),
 					]),
 				]),
@@ -1082,7 +1085,7 @@
 	}
 
 	function SettingsAccordionCard({ title, description, children, keyName, hidden, defaultOpen, className }) {
-		return h('div', { className: classNames('uc-card', className), hidden: !!hidden, key: (keyName || String(title || 'settings-accordion')) + '-card' }, [
+        return h('div', { id: keyName || undefined, className: classNames('uc-card', className), hidden: !!hidden, key: (keyName || String(title || 'settings-accordion')) + '-card' }, [
 			AccordionBox({ title, description, children, keyName, defaultOpen }),
 		]);
 	}
@@ -1104,8 +1107,6 @@
 		useEffect(() => {
 			if (enabled) {
 				setOpen(true);
-			} else {
-				setOpen(false);
 			}
 		}, [enabled]);
 
@@ -1113,7 +1114,7 @@
 		const disabledReason = toggleDisabled ? String(toggleDisabledReason || '') : '';
 		const toggleTitle = disabledReason || String(mainDescription || '');
 		const handleEnabledChange = (value) => {
-			setOpen(!!value);
+			if (value) { setOpen(true); }
 			if (typeof onEnabledChange === 'function') {
 				onEnabledChange(!!value);
 			}
@@ -1127,13 +1128,10 @@
 				h('button', {
 					type: 'button',
 					className: 'uc-integration-accordion__summary',
-					disabled: !enabled,
-					'aria-expanded': enabled && open ? 'true' : 'false',
+					'aria-expanded': open ? 'true' : 'false',
 					'aria-controls': bodyId,
 					onClick: () => {
-						if (enabled) {
-							setOpen((current) => !current);
-						}
+						setOpen((current) => !current);
 					},
 					key: 'summary',
 				}, [
@@ -1143,7 +1141,7 @@
 						!enabled ? h('span', { className: 'uc-integration-accordion__status', key: 'status' }, __('Disabled', 'ultracache')) : null,
 					]),
 					h('span', {
-						className: classNames('uc-integration-accordion__chevron', enabled && open ? 'is-open' : ''),
+						className: classNames('uc-integration-accordion__chevron', open ? 'is-open' : ''),
 						'aria-hidden': 'true',
 						key: 'chevron',
 					}, '▸'),
@@ -1165,7 +1163,7 @@
 					]),
 				]),
 			]),
-			enabled && open
+			open
 				? h('div', { className: 'uc-integration-accordion__body', id: bodyId, key: 'body' }, children)
 				: null,
 		]);
@@ -1189,7 +1187,7 @@
 		]);
 	}
 
-	function Button({ onClick, disabled, children, variant }) {
+	function Button({ onClick, disabled, children, variant, 'aria-expanded': expanded, 'aria-controls': controls }) {
 		const styleClass =
 			variant === 'primary'
 				? 'uc-btn--primary text-white'
@@ -1205,6 +1203,8 @@
 				className: classNames('uc-btn', styleClass, 'disabled:opacity-50 disabled:cursor-not-allowed'),
 				onClick,
 				disabled,
+				'aria-expanded': expanded,
+				'aria-controls': controls,
 			},
 			children
 		);
@@ -1267,12 +1267,21 @@
 		]);
 	}
 
-	function TextAreaField({ label, description, value, onChange, disabled, placeholder, tooltip }) {
+	let fieldControlSequence = 0;
+	function useFieldControlId(id) {
+		const generated = useRef(null);
+		if (!generated.current) { generated.current = 'uc-field-' + (++fieldControlSequence); }
+		return id || generated.current;
+	}
+
+	function TextAreaField({ label, description, value, onChange, disabled, placeholder, tooltip, id }) {
+		const controlId = useFieldControlId(id);
 		const helpText = getOptionHelpText(label, description, tooltip);
 		return h('div', { className: 'uc-field-wrap' }, [
-			h('label', { className: 'uc-field-label' }, renderLabelWithHelp(label, helpText)),
+			h('label', { className: 'uc-field-label', htmlFor: controlId }, renderLabelWithHelp(label, helpText)),
 			description ? h('div', { className: 'text-xs text-zinc-500 mb-2' }, description) : null,
 			h('textarea', {
+				id: controlId,
 				className: 'uc-field-input uc-field-textarea',
 				value: value || '',
 				disabled: !!disabled,
@@ -1282,13 +1291,20 @@
 		]);
 	}
 
-	function SaveableTextAreaField({ label, description, value, onSave, disabled, placeholder, saveLabel, populateLabel, populateBusyLabel, onPopulate, populateWarning, appendRequest, tooltip }) {
+	function SaveableTextAreaField({ label, description, value, onSave, disabled, placeholder, saveLabel, populateLabel, populateBusyLabel, onPopulate, populateWarning, resetValue, resetLabel, appendRequest, tooltip, id }) {
+		const controlId = useFieldControlId(id);
 		const [draft, setDraft] = useState(value || '');
 		const [populateBusy, setPopulateBusy] = useState(false);
+		const [saveBusy, setSaveBusy] = useState(false);
+		const [saveFailed, setSaveFailed] = useState(false);
+		const saving = useRef(false);
+		const previousValue = useRef(String(value || ''));
 		const helpText = getOptionHelpText(label, description, tooltip);
 
 		useEffect(() => {
-			setDraft(value || '');
+			const oldValue = previousValue.current;
+			previousValue.current = String(value || '');
+			setDraft(current => saving.current || saveFailed || current !== oldValue ? current : String(value || ''));
 		}, [value]);
 
 		useEffect(() => {
@@ -1300,9 +1316,19 @@
 
 		const currentValue = String(value || '');
 		const draftValue = String(draft || '');
-		const hasChanges = draftValue !== currentValue;
+		const hasChanges = saveFailed || draftValue !== currentValue;
 		const hasPopulate = typeof onPopulate === 'function';
 		const hasDraftContent = draftValue.trim().length > 0;
+
+		async function handleSaveClick() {
+			if (disabled || saveBusy) return;
+			saving.current = true; setSaveBusy(true); setSaveFailed(false);
+			try {
+				const result = await onSave(draftValue);
+				if (result === false || result === null || (result && result.success === false)) { throw new Error('Save failed'); }
+			} catch (error) { setSaveFailed(true); }
+			finally { saving.current = false; setSaveBusy(false); }
+		}
 
 		async function handlePopulateClick() {
 			if (!hasPopulate || populateBusy || disabled) {
@@ -1327,37 +1353,45 @@
 		}
 
 		return h('div', { className: 'uc-field-wrap' }, [
-			h('label', { className: 'uc-field-label' }, renderLabelWithHelp(label, helpText)),
+			h('label', { className: 'uc-field-label', htmlFor: controlId }, renderLabelWithHelp(label, helpText)),
 			description ? h('div', { className: 'text-xs text-zinc-500 mb-2' }, description) : null,
 			h('textarea', {
+				id: controlId,
 				className: 'uc-field-input uc-field-textarea',
 				value: draft,
-				disabled: !!disabled,
+				disabled: !!disabled || saveBusy,
 				placeholder: placeholder || '',
 				onChange: (e) => setDraft(e.target.value),
 			}),
 			hasPopulate && hasDraftContent ? h('div', { className: 'mt-2 text-xs text-amber-300 bg-amber-500/10 rounded-xl px-3 py-2' }, populateWarning || 'Your current whitelist will be replaced.') : null,
-			h('div', { className: 'mt-3 flex items-center justify-between gap-3' }, [
+			h('div', { className: 'mt-3 flex flex-wrap items-center justify-between gap-3' }, [
 				hasPopulate ? h(Button, {
 					onClick: handlePopulateClick,
-					disabled: !!disabled || populateBusy,
+					disabled: !!disabled || populateBusy || saveBusy,
 				}, populateBusy ? (populateBusyLabel || 'Populating…') : (populateLabel || 'Populate')) : h('span', { 'aria-hidden': 'true' }, ''),
+				typeof resetValue === 'string' ? h(Button, {
+					onClick: () => setDraft(resetValue),
+					disabled: !!disabled || populateBusy || saveBusy,
+				}, resetLabel || 'Reset Defaults') : null,
 				h(Button, {
-					onClick: () => onSave(draftValue),
-					disabled: !!disabled || !hasChanges,
+					onClick: handleSaveClick,
+					disabled: !!disabled || saveBusy || !hasChanges,
 					variant: 'primary',
-				}, saveLabel || 'Save'),
+				}, saveBusy ? 'Saving…' : (saveFailed ? 'Retry Save' : (saveLabel || 'Save'))),
 			]),
+			saveFailed ? h('div', { className: 'mt-2 text-xs text-red-400', role: 'alert' }, 'Save failed. Your draft is kept; retry Save.') : null,
 		]);
 	}
 
-	function NumberField({ label, description, value, onChange, disabled, min, step, tooltip }) {
+	function NumberField({ label, description, value, onChange, disabled, min, step, tooltip, id }) {
+		const controlId = useFieldControlId(id);
 		const helpText = getOptionHelpText(label, description, tooltip);
 		return h('div', { className: 'uc-field-wrap' }, [
-			label ? h('label', { className: 'uc-field-label' }, renderLabelWithHelp(label, helpText)) : null,
+			label ? h('label', { className: 'uc-field-label', htmlFor: controlId }, renderLabelWithHelp(label, helpText)) : null,
 			description ? h('div', { className: 'text-xs text-zinc-500 mb-2' }, description) : null,
 			h('input', {
 				type: 'number',
+				id: controlId,
 				className: 'uc-field-input',
 				value: value,
 				disabled: !!disabled,
@@ -1368,23 +1402,57 @@
 		]);
 	}
 
-	function NumberRow({ label, description, value, onChange, disabled, min, max, step, className, tooltip }) {
+	function CommittedNumberInput({ value, onChange, allowEmpty = false, ...props }) {
+		const editing = useRef(false);
+		const [draft, setDraft] = useState(() => String(value ?? ''));
+		useEffect(() => {
+			if (!editing.current) { setDraft(String(value ?? '')); }
+		}, [value]);
+		return h('input', Object.assign({}, props, {
+			value: draft,
+			onFocus: () => { editing.current = true; },
+			onChange: (event) => setDraft(event.target.value),
+			onBlur: (event) => {
+				editing.current = false;
+				const input = event.currentTarget;
+				if (allowEmpty && input.validity.badInput) { input.reportValidity(); return; }
+				// Empty commits are opt-in; other numeric controls keep unfinished edits.
+				if (input.value === '' && !input.validity.badInput) {
+					setDraft(allowEmpty ? '' : String(value ?? ''));
+					if (allowEmpty && value !== '' && value != null) { onChange(''); }
+					return;
+				}
+				// Committed values use the existing Save/API validation. Do not
+				// silently replace an invalid choice with the previous setting.
+				const next = input.value === '' ? '' : input.valueAsNumber;
+				setDraft(String(next));
+				const previous = allowEmpty && (value === '' || value == null) ? '' : Number(value);
+				if (next !== previous) { onChange(next); }
+			},
+			onKeyDown: (event) => {
+				if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur(); }
+			},
+		}));
+	}
+
+	function NumberRow({ label, description, value, onChange, disabled, min, max, step, className, tooltip, commitOnBlur, allowEmpty }) {
 		const helpText = getOptionHelpText(label, description, tooltip);
 		return h('div', { className: classNames('uc-number-row flex items-center justify-between gap-4 py-4', className || '') }, [
 			h('div', { key: 'left', className: 'min-w-0 pr-4' }, [
 				label ? h('div', { className: 'text-sm font-medium text-white' }, renderLabelWithHelp(label, helpText)) : null,
 				description ? h('div', { className: 'text-xs text-zinc-500 mt-1' }, description) : null,
 			]),
-			h('input', {
+			h(commitOnBlur ? CommittedNumberInput : 'input', {
 				key: 'right',
 				type: 'number',
 				className: 'uc-field-input uc-number-row-input',
 				value: value,
 				disabled: !!disabled,
-				min: typeof min === 'number' ? min : 0,
+				min: min === null ? undefined : (typeof min === 'number' ? min : 0),
 				max: typeof max === 'number' ? max : undefined,
 				step: typeof step === 'number' ? step : 1,
-				onChange: (e) => onChange(e.target.value),
+				onChange: commitOnBlur ? onChange : (e) => onChange(e.target.value),
+				...(commitOnBlur ? { allowEmpty: !!allowEmpty } : {}),
 			}),
 		]);
 	}
@@ -1418,10 +1486,12 @@
 		]);
 	}
 
-	function TextField({ label, description, value, onChange, disabled, placeholder, onKeyDown, type, autoComplete, name, tooltip }) {
+	function TextField({ label, description, value, onChange, disabled, placeholder, onKeyDown, type, autoComplete, name, tooltip, id }) {
+		const controlId = useFieldControlId(id);
 		const helpText = getOptionHelpText(label, description, tooltip);
 		const inputProps = {
 			type: type || 'text',
+			id: controlId,
 			className: 'uc-field-input',
 			value: value || '',
 			disabled: !!disabled,
@@ -1432,7 +1502,7 @@
 			onKeyDown: onKeyDown,
 		};
 		return h('div', { className: 'uc-field-wrap' }, [
-			label ? h('label', { className: 'uc-field-label' }, renderLabelWithHelp(label, helpText)) : null,
+			label ? h('label', { className: 'uc-field-label', htmlFor: controlId }, renderLabelWithHelp(label, helpText)) : null,
 			description ? h('div', { className: 'text-xs text-zinc-500 mb-2' }, description) : null,
 			'password' === type
 				? h('form', {
@@ -1445,14 +1515,15 @@
 	}
 
 	function SelectField({ label, description, value, onChange, disabled, options, tooltip, hideDescription, id, name, dataSettingKey }) {
+		const controlId = useFieldControlId(id);
 		const helpText = getOptionHelpText(label, description, tooltip);
 		return h('div', { className: 'uc-field-wrap' }, [
-			label ? h('label', { className: 'block text-sm font-medium text-white' }, renderLabelWithHelp(label, helpText)) : null,
+			label ? h('label', { className: 'block text-sm font-medium text-white', htmlFor: controlId }, renderLabelWithHelp(label, helpText)) : null,
 			description ? h('div', { className: 'text-xs text-zinc-500 mt-1 mb-2' }, description) : null,
 			h('div', { className: 'uc-select-wrap' }, [
 				h('select', {
 					className: 'uc-field-input uc-field-select',
-					id: id || undefined,
+					id: controlId,
 					name: name || undefined,
 					'data-ultracache-setting-key': dataSettingKey || undefined,
 					value: value || '',
@@ -1537,12 +1608,14 @@
 		]);
 	}
 
-	function MultiSelectField({ label, description, value, onChange, disabled, options, tooltip }) {
+	function MultiSelectField({ label, description, value, onChange, disabled, options, tooltip, itemLabel, itemsLabel, placeholder, emptyLabel, unselectedLabel, bulkActions }) {
 		const helpText = getOptionHelpText(label, description, tooltip);
 		const selected = splitWarmSourceList(value);
 		const availableOptions = Array.isArray(options) ? options : [];
 		const selectedMap = {};
 		selected.forEach((item) => { selectedMap[item] = true; });
+		const availableValues = availableOptions.map(option => String(option.value || '').trim()).filter(Boolean);
+		const allSelected = availableValues.length > 0 && availableValues.every(item => selectedMap[item]);
 
 		function toggleValue(nextValue, checked) {
 			const cleanValue = String(nextValue || '').trim();
@@ -1562,9 +1635,21 @@
 			description ? h('div', { className: 'text-xs text-zinc-500 mt-1 mb-2' }, description) : null,
 			h('details', { className: classNames('uc-switch-dropdown', disabled ? 'opacity-60 pointer-events-none' : '') }, [
 				h('summary', { className: 'uc-switch-dropdown-summary' }, [
-					h('span', { key: 'label' }, selected.length ? (selected.length + ' source' + (selected.length === 1 ? '' : 's') + ' selected') : 'Select full-site sources'),
+					h('span', { key: 'label' }, selected.length ? (selected.length + ' ' + (selected.length === 1 ? (itemLabel || 'source') : (itemsLabel || 'sources')) + ' selected') : (placeholder || 'Select full-site sources')),
 					h('span', { key: 'icon', className: 'uc-select-icon', 'aria-hidden': 'true' }, '▾'),
 				]),
+				bulkActions && availableValues.length ? h('div', { className: 'flex gap-2 mt-2', key: 'bulk-actions' }, [
+					h('button', {
+						type: 'button', className: 'uc-btn !py-2 !px-3 text-xs',
+						disabled: !!disabled || allSelected,
+						onClick: () => { if (!disabled) { onChange(joinWarmSourceList(availableValues)); } },
+					}, __('Select all', 'ultracache')),
+					h('button', {
+						type: 'button', className: 'uc-btn !py-2 !px-3 text-xs',
+						disabled: !!disabled || !selected.length,
+						onClick: () => { if (!disabled) { onChange(''); } },
+					}, __('Clear all', 'ultracache')),
+				]) : null,
 				h('div', { className: 'uc-switch-dropdown-panel' }, availableOptions.length ? availableOptions.map((option) => {
 					const optionValue = String(option.value || '');
 					const checked = !!selectedMap[optionValue];
@@ -1580,9 +1665,9 @@
 							h('span', { className: 'slider' }),
 						]),
 					]);
-				}) : h('div', { className: 'text-xs text-zinc-500 px-3 py-3' }, __("No sources detected.", 'ultracache'))),
+				}) : h('div', { className: 'text-xs text-zinc-500 px-3 py-3' }, emptyLabel || __("No sources detected.", 'ultracache'))),
 			]),
-			h('div', { className: 'text-[11px] text-zinc-500 mt-2' }, selected.length ? ('Selected: ' + selected.length) : 'No sources selected. Full-site warm buttons stay off.'),
+			h('div', { className: 'text-[11px] text-zinc-500 mt-2' }, selected.length ? ('Selected: ' + selected.length) : (unselectedLabel || 'No sources selected in this list.')),
 		]);
 	}
 
@@ -1640,11 +1725,14 @@
 		const percent = isJsDependencyScan
 			? Math.max(0, Math.min(100, Math.round(Number(process.jsProgressPercent || 0))))
 			: (safeTotal > 0 ? Math.min(100, Math.round((safeCurrent / safeTotal) * 100)) : 0);
-		const progressText = isJsDependencyScan && !process.active
+		const statisticsAvailable = process.statisticsAvailable !== false;
+		const progressText = !statisticsAvailable
+			? (process.complete ? __('Complete · statistics unavailable', 'ultracache') : __('Statistics unavailable', 'ultracache'))
+			: isJsDependencyScan && !process.active
 			? (process.failed ? 'Failed' : 'Complete')
 			: (safeTotal > 0
 				? safeCurrent + ' / ' + safeTotal + (process.queueBuilding ? ' (building queue)' : '') + ' (' + percent + '%)'
-				: (process.complete ? 'Complete' : (process.queueBuilding ? 'Building queue…' : 'Preparing…')));
+				: (process.complete ? 'Complete' : (['media_replacement_delete', 'media_replacement_rollback'].includes(process.type) ? 'Processed ' + safeCurrent + ' · total unavailable' : (process.queueBuilding ? 'Building queue…' : 'Preparing…'))));
 		const unitText = process.type === 'media' && Number(process.unitCount || 0) > 0
 			? ('Image units checked: ' + Math.max(0, Number(process.unitCount || 0)))
 			: '';
@@ -1698,7 +1786,7 @@
 					process.currentItem ? h('span', { key: 'stage-url' }, ' · ' + String(process.currentItem)) : null,
 				])
 				: null,
-			h('div', { className: 'w-full bg-zinc-800 h-1 rounded-full overflow-hidden', key: 'bar-wrap' }, [
+			!statisticsAvailable ? h('progress', { className: 'w-full h-1', key: 'bar-unknown', max: 1, 'aria-label': __('Overall Progress', 'ultracache'), 'aria-valuetext': progressText, 'aria-busy': !!process.active }) : h('div', { className: 'w-full bg-zinc-800 h-1 rounded-full overflow-hidden', key: 'bar-wrap' }, [
 				h('div', {
 					className: 'bg-emerald-500 h-full transition-all duration-300',
 					style: { width: percent + '%' },
@@ -1720,7 +1808,7 @@
 					]
 					: (process.type === 'media'
 					? [
-						h('span', { className: 'text-emerald-400 font-bold', key: 'checked' }, 'Attachments checked: ' + safeCurrent + (safeTotal > 0 ? ' / ' + safeTotal : '')),
+						h('span', { className: 'text-emerald-400 font-bold', key: 'checked' }, 'Media items checked: ' + safeCurrent + (safeTotal > 0 ? ' / ' + safeTotal : '')),
 						h('span', { className: 'text-zinc-400 font-bold', key: 'units' }, 'Image units checked: ' + Math.max(0, Number(process.unitCount || 0))),
 						h('span', { className: avifCount > 0 ? 'text-emerald-400 font-bold' : 'text-zinc-500 font-bold', key: 'avif' }, 'AVIF generated: ' + avifCount),
 						h('span', { className: webpCount > 0 ? 'text-emerald-400 font-bold' : 'text-zinc-500 font-bold', key: 'webp' }, 'WebP generated: ' + webpCount),
@@ -1754,6 +1842,8 @@
 
 	admin.define('ui', {
 		configure,
+		renderLabelWithHelp,
+		useModalFocus,
 		ToastViewport,
 		SupportInlineCard,
 		SupportModal,
@@ -1770,6 +1860,7 @@
 		SaveableTextAreaField,
 		NumberField,
 		NumberRow,
+        CommittedNumberInput,
 		TextRow,
 		TextField,
 		SelectField,

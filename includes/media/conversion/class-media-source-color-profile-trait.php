@@ -46,7 +46,9 @@ trait Ultra_Cache_Media_Source_Color_Profile_Trait
             $detected = $this->media_webp_has_icc_profile($source_file);
             $result['detector'] = 'webp-iccp';
         } elseif ('image/avif' === $mime) {
-            $detected = $this->media_avif_has_icc_profile($source_file);
+            $nclx = array();
+            $detected = $this->media_avif_has_icc_profile($source_file, $nclx);
+            $result['nclx'] = $nclx;
             $result['detector'] = 'avif-colr';
         } else {
             $detected = null;
@@ -58,6 +60,11 @@ trait Ultra_Cache_Media_Source_Color_Profile_Trait
         }
 
         $this->media_source_color_profile_inspection_memo[$key] = $result;
+        if (empty($result['determinate']) && class_exists('Ultra_Cache_Error_History')) {
+            Ultra_Cache_Error_History::record('media_inspection', 'color_profile_inconclusive',
+                __('Color-profile inspection was inconclusive. Conversion can continue with the available encoders; preservation of unrecognized metadata is not confirmed.', 'ultracache'),
+                array('severity' => 'warning', 'file' => $source_file, 'stage' => 'color_profile', 'detail' => wp_json_encode(array('detector' => $result['detector'], 'mime' => $mime))));
+        }
         return $result;
     }
 
@@ -81,7 +88,9 @@ trait Ultra_Cache_Media_Source_Color_Profile_Trait
         }
 
         $inspection = $this->inspect_media_source_color_profile($source_file);
-        return empty($inspection['determinate']) || !empty($inspection['hasProfile']);
+        // Unknown metadata does not establish a profile requiring preservation.
+        // An actual profile still follows the selected preservation policy.
+        return !empty($inspection['hasProfile']) || ('image/avif' === ($inspection['mime'] ?? '') && !empty($inspection['nclx']));
     }
 
     private function get_color_profile_encoder_skip_message() {
@@ -102,9 +111,7 @@ trait Ultra_Cache_Media_Source_Color_Profile_Trait
             return null;
         }
         $offset = 2;
-        $segments = 0;
-        $limit = max(16, min(2048, (int) apply_filters('ultracache_media_color_profile_max_jpeg_segments', 256, $source_file, $size)));
-        while ($offset < $size && ++$segments <= $limit) {
+        while ($offset < $size) {
             $marker_read = ultracache_safe_stream_read_chunk($source_file, $offset, 2, 'media_color_profile_jpeg_marker');
             $marker_bytes = is_array($marker_read) ? (string) ($marker_read['data'] ?? '') : '';
             if (2 !== strlen($marker_bytes) || "\xFF" !== $marker_bytes[0]) {
@@ -154,7 +161,7 @@ trait Ultra_Cache_Media_Source_Color_Profile_Trait
             }
             $offset = $payload_offset + $payload_length;
         }
-        return $segments > $limit ? null : false;
+        return null;
     }
 
     /** @return bool|null */
@@ -168,9 +175,7 @@ trait Ultra_Cache_Media_Source_Color_Profile_Trait
             return null;
         }
         $offset = 8;
-        $chunks = 0;
-        $limit = max(16, min(4096, (int) apply_filters('ultracache_media_color_profile_max_png_chunks', 256, $source_file, $size)));
-        while ($offset <= $size - 12 && ++$chunks <= $limit) {
+        while ($offset <= $size - 12) {
             $header = ultracache_safe_stream_read_chunk($source_file, $offset, 8, 'media_color_profile_png_chunk');
             $bytes = is_array($header) ? (string) ($header['data'] ?? '') : '';
             if (8 !== strlen($bytes)) {
@@ -190,7 +195,7 @@ trait Ultra_Cache_Media_Source_Color_Profile_Trait
             }
             $offset += 12 + $length;
         }
-        return $chunks > $limit ? null : false;
+        return null;
     }
 
     /** @return bool|null */
@@ -211,9 +216,7 @@ trait Ultra_Cache_Media_Source_Color_Profile_Trait
         }
         $riff_end = $declared_end;
         $offset = 12;
-        $chunks = 0;
-        $limit = max(16, min(4096, (int) apply_filters('ultracache_media_color_profile_max_webp_chunks', 256, $source_file, $size)));
-        while ($offset <= $riff_end - 8 && ++$chunks <= $limit) {
+        while ($offset <= $riff_end - 8) {
             $chunk = ultracache_safe_stream_read_chunk($source_file, $offset, 8, 'media_color_profile_webp_chunk');
             $chunk_bytes = is_array($chunk) ? (string) ($chunk['data'] ?? '') : '';
             if (8 !== strlen($chunk_bytes)) {
@@ -231,50 +234,69 @@ trait Ultra_Cache_Media_Source_Color_Profile_Trait
             }
             $offset += 8 + $padded;
         }
-        return $chunks > $limit ? null : false;
+        return $offset === $riff_end ? false : null;
     }
 
     /** @return bool|null */
-    private function media_avif_has_icc_profile($source_file) {
-        if (!function_exists('ultracache_safe_stream_read_chunk') || !function_exists('ultracache_safe_filesize')) {
+    private function media_avif_has_icc_profile($source_file, &$nclx = null) {
+        if (!ultracache_is_allowed_readable_path($source_file, 'media_color_profile_avif_header')) {
             return null;
         }
-        $size = max(0, (int) ultracache_safe_filesize($source_file, 'media_color_profile_avif_size'));
-        if ($size < 16) {
-            return null;
-        }
-        $header = ultracache_safe_stream_read_chunk($source_file, 0, 16, 'media_color_profile_avif_header');
-        $bytes = is_array($header) ? (string) ($header['data'] ?? '') : '';
-        if (16 !== strlen($bytes) || 'ftyp' !== substr($bytes, 4, 4)) {
-            return null;
-        }
-
-        $box_count = 0;
-        $max_boxes = max(64, min(65536, (int) apply_filters('ultracache_media_color_profile_max_avif_boxes', 4096, $source_file, $size)));
-        return $this->media_avif_box_range_has_icc_profile($source_file, 0, $size, 0, $box_count, $max_boxes);
+        // One inspection owns one source view. Reopening and authorizing the
+        // pathname for every box header repeats filesystem work and can mix
+        // different files if the pathname is replaced during the inspection.
+        $result = $this->with_native_media_source_file($source_file, function ($native_file) use ($source_file, &$nclx) {
+            $stream = ultracache_filesystem_open_stream($native_file, 'rb', $native_error);
+            if (!is_resource($stream)) {
+                ultracache_filesystem_failure('AVIF profile read open failed', array('path' => $source_file,
+                    'context' => 'media_color_profile_avif_header', 'native_error' => $native_error));
+                return null;
+            }
+            try {
+                $stat = fstat($stream);
+                $size = is_array($stat) ? (int) $stat['size'] : 0;
+                if ($size < 16) { return null; }
+                $reader = static function ($offset, $length, $context) use ($stream, $source_file) {
+                    if (0 !== @fseek($stream, $offset)) {
+                        ultracache_filesystem_failure('AVIF profile read seek failed', array('path' => $source_file,
+                            'offset' => $offset, 'context' => $context));
+                        return false;
+                    }
+                    $bytes = ultracache_safe_fread($stream, $length, $context);
+                    return is_string($bytes) ? array('data' => $bytes) : false;
+                };
+                $header = $reader(0, 16, 'media_color_profile_avif_header');
+                $bytes = is_array($header) ? (string) ($header['data'] ?? '') : '';
+                if (16 !== strlen($bytes) || 'ftyp' !== substr($bytes, 4, 4)) { return null; }
+                return array('icc' => $this->media_avif_box_range_has_icc_profile($reader, 0, $size, $nclx));
+            } finally { fclose($stream); }
+        });
+        return is_array($result) ? $result['icc'] : null;
     }
 
     /**
-     * Inspect a bounded ISO-BMFF box range for an AVIF colr property carrying
-     * an embedded ICC profile. Unknown boxes are skipped by their declared size.
+     * Inspect the complete finite ISO-BMFF range for an AVIF colr property.
+     * Unknown boxes are skipped by their declared size; a parent stack avoids
+     * imposing a recursion-depth or total-box limit on readable metadata.
      *
      * @return bool|null
      */
-    private function media_avif_box_range_has_icc_profile($source_file, $start, $end, $depth, &$box_count, $max_boxes) {
+    private function media_avif_box_range_has_icc_profile(callable $reader, $start, $end, &$nclx = null) {
         $start = max(0, (int) $start);
         $end = max($start, (int) $end);
-        $depth = max(0, (int) $depth);
-        if ($depth > 8) {
-            return null;
-        }
-
         $offset = $start;
-        while ($offset < $end) {
-            if (++$box_count > $max_boxes || $offset > $end - 8) {
+        $parents = array();
+        while (true) {
+            if ($offset === $end) {
+                if (empty($parents)) { return false; }
+                list($offset, $end) = array_pop($parents);
+                continue;
+            }
+            if ($offset > $end - 8) {
                 return null;
             }
 
-            $header_read = ultracache_safe_stream_read_chunk($source_file, $offset, 8, 'media_color_profile_avif_box_header');
+            $header_read = $reader($offset, 8, 'media_color_profile_avif_box_header');
             $header = is_array($header_read) ? (string) ($header_read['data'] ?? '') : '';
             if (8 !== strlen($header)) {
                 return null;
@@ -289,7 +311,7 @@ trait Ultra_Cache_Media_Source_Color_Profile_Trait
                 if ($offset > $end - 16) {
                     return null;
                 }
-                $large_read = ultracache_safe_stream_read_chunk($source_file, $offset + 8, 8, 'media_color_profile_avif_large_box_size');
+                $large_read = $reader($offset + 8, 8, 'media_color_profile_avif_large_box_size');
                 $large = is_array($large_read) ? (string) ($large_read['data'] ?? '') : '';
                 if (8 !== strlen($large)) {
                     return null;
@@ -316,10 +338,18 @@ trait Ultra_Cache_Media_Source_Color_Profile_Trait
                 if ($payload_start > $box_end - 4) {
                     return null;
                 }
-                $type_read = ultracache_safe_stream_read_chunk($source_file, $payload_start, 4, 'media_color_profile_avif_colr_type');
+                $type_read = $reader($payload_start, 4, 'media_color_profile_avif_colr_type');
                 $color_type = is_array($type_read) ? (string) ($type_read['data'] ?? '') : '';
                 if ('rICC' === $color_type || 'prof' === $color_type) {
                     return true;
+                }
+                if ('nclx' === $color_type) {
+                    if ($payload_start > $box_end - 11) { return null; }
+                    $read = $reader($payload_start + 4, 7, 'media_color_profile_avif_nclx');
+                    $bytes = is_array($read) ? (string) ($read['data'] ?? '') : '';
+                    if (7 !== strlen($bytes)) { return null; }
+                    if (!is_array($nclx)) { $nclx = array(); }
+                    $nclx[] = unpack('nprimaries/ntransfer/nmatrix/Cflags', $bytes);
                 }
             }
 
@@ -330,16 +360,14 @@ trait Ultra_Cache_Media_Source_Color_Profile_Trait
                 $child_start = $payload_start;
             }
             if ($child_start > 0 && $child_start < $box_end) {
-                $nested = $this->media_avif_box_range_has_icc_profile($source_file, $child_start, $box_end, $depth + 1, $box_count, $max_boxes);
-                if (true === $nested || null === $nested) {
-                    return $nested;
-                }
+                $parents[] = array($box_end, $end);
+                $offset = $child_start;
+                $end = $box_end;
+                continue;
             }
 
             $offset = $box_end;
         }
-
-        return $offset === $end ? false : null;
     }
 
     /** @return array<string,string>|false */
@@ -348,7 +376,6 @@ trait Ultra_Cache_Media_Source_Color_Profile_Trait
             return false;
         }
         $profiles = array();
-        $max_bytes = max(65536, min(67108864, (int) apply_filters('ultracache_media_color_profile_max_bytes', 16777216)));
         try {
             foreach (array('icc', 'icm') as $type) {
                 $found = $image->getImageProfiles($type, true);
@@ -357,7 +384,10 @@ trait Ultra_Cache_Media_Source_Color_Profile_Trait
                 }
                 foreach ($found as $name => $data) {
                     $data = (string) $data;
-                    if ('' === $data || strlen($data) > $max_bytes) {
+                    // The native decoder has already returned these bytes.
+                    // A post-read size veto cannot protect that allocation and
+                    // would misreport an available profile as unreadable.
+                    if ('' === $data) {
                         continue;
                     }
                     $key = strtolower((string) $name);
@@ -410,9 +440,110 @@ trait Ultra_Cache_Media_Source_Color_Profile_Trait
         return $hashes;
     }
 
+    /** Read global PNG ICC metadata from the same actual native source callback. */
+    private function read_native_png_color_profiles($path, $chunk) {
+        $separator = strpos($chunk, "\0");
+        if (false === $separator || $separator + 2 > strlen($chunk) || 0 !== ord($chunk[$separator + 1])) {
+            throw new RuntimeException('The PNG ICC chunk has no supported compression field.');
+        }
+        if (function_exists('gzuncompress')) {
+            $profile = @gzuncompress(substr($chunk, $separator + 2));
+            if (false === $profile) { throw new RuntimeException('The PNG ICC profile could not be inflated.'); }
+            return '' !== $profile ? array('icc' => $profile) : array();
+        }
+        // A metadata payload does not require the static PNG coder when the
+        // native zlib reader is available. Use that coder only as a real fallback.
+        $image = new Imagick();
+        try {
+            $image->pingImage('PNG:' . $path);
+            $profiles = $this->capture_media_imagick_color_profiles($image);
+            if (!$profiles) {
+                $image->clear(); $image->readImage('PNG:' . $path);
+                $profiles = $this->capture_media_imagick_color_profiles($image);
+            }
+            return is_array($profiles) ? $profiles : array();
+        } finally { $image->clear(); }
+    }
+
+    /** Restore the container-global WebP ICC that native sequence writers omit. */
+    private function write_native_webp_color_profile($file, array $profiles) {
+        $profile = $profiles['icc'] ?? $profiles['icm'] ?? '';
+        if ('' === $profile) { return true; }
+        $input = fopen($file, 'rb'); $output = null; $temporary = '';
+        if (!is_resource($input)) { throw new RuntimeException('The native WebP output could not be opened for its ICC metadata.'); }
+        try {
+            $size = fstat($input)['size']; $head = fread($input, 12);
+            if (strlen($head) !== 12 || substr($head, 0, 4) !== 'RIFF' || substr($head, 8, 4) !== 'WEBP') { throw new RuntimeException('The native encoder did not write a WebP container.'); }
+            $extended = null; $flags = 0; $existing = null;
+            for ($offset = 12; $offset <= $size - 8;) {
+                fseek($input, $offset); $head = fread($input, 8); $length = unpack('Vvalue', substr($head, 4, 4))['value']; $type = substr($head, 0, 4);
+                if ($length > $size - $offset - 8) { throw new RuntimeException('The native WebP chunk extends beyond its bytes.'); }
+                if ('VP8X' === $type) { $extended = fread($input, $length); if (strlen($extended) !== 10) { throw new RuntimeException('The native WebP canvas header is invalid.'); } }
+                elseif ('ICCP' === $type) { $existing = fread($input, $length); }
+                elseif ('ANIM' === $type) { $flags |= 2; }
+                elseif ('ALPH' === $type) { $flags |= 16; }
+                elseif ('VP8L' === $type && $length >= 5) { $data = fread($input, 5); if (unpack('Vbits', substr($data, 1, 4))['bits'] & 0x10000000) { $flags |= 16; } }
+                $offset += 8 + $length + $length % 2;
+            }
+            if ($existing === $profile && null !== $extended && (ord($extended[0]) & 32)) { return true; }
+            if (null === $extended) {
+                $dimensions = getimagesize($file);
+                $extended = chr($flags) . "\0\0\0" . substr(pack('V', $dimensions[0] - 1), 0, 3) . substr(pack('V', $dimensions[1] - 1), 0, 3);
+            }
+            $extended[0] = chr(ord($extended[0]) | 32);
+            $temporary = tempnam(dirname($file), '.uc-icc-');
+            if (false === $temporary) { throw new RuntimeException('Native WebP ICC working storage is unavailable.'); }
+            $output = fopen($temporary, 'w+b');
+            if (!is_resource($output)) { throw new RuntimeException('Native WebP ICC working output could not be opened.'); }
+            $write = static function ($bytes) use ($output) {
+                if (fwrite($output, $bytes) !== strlen($bytes)) { throw new RuntimeException('The native WebP ICC output could not be written completely.'); }
+            };
+            $write("RIFF\0\0\0\0WEBPVP8X" . pack('V', 10) . $extended);
+            $write('ICCP' . pack('V', strlen($profile)) . $profile . (strlen($profile) % 2 ? "\0" : ''));
+            for ($offset = 12; $offset <= $size - 8;) {
+                fseek($input, $offset); $head = fread($input, 8); $length = unpack('Vvalue', substr($head, 4, 4))['value']; $type = substr($head, 0, 4);
+                $total = 8 + $length + $length % 2;
+                if (!in_array($type, array('ICCP', 'VP8X'), true)) {
+                    fseek($input, $offset);
+                    if (stream_copy_to_stream($input, $output, $total) !== $total) { throw new RuntimeException('The native WebP image chunks could not be copied completely.'); }
+                }
+                $offset += $total;
+            }
+            $length = ftell($output) - 8;
+            // RIFF's actual size field is uint32; truncating it would corrupt
+            // the generated container, rather than impose an application cap.
+            if ($length > 4294967295) { throw new RuntimeException('The generated WebP exceeds the RIFF container size field.'); }
+            fseek($output, 4); $write(pack('V', $length)); fclose($output); $output = null; fclose($input); $input = null;
+            if (!rename($temporary, $file)) { throw new RuntimeException('The native WebP ICC output could not replace its working file.'); }
+            $temporary = ''; clearstatcache(true, $file); return true;
+        } finally {
+            if (is_resource($input)) { fclose($input); }
+            if (is_resource($output)) { fclose($output); }
+            if ($temporary && is_file($temporary) && !@unlink($temporary)) { ultracache_filesystem_failure('native WebP ICC cleanup failed', array('path' => $temporary, 'context' => 'media_profile_output_cleanup')); }
+        }
+    }
+
     private function verify_media_imagick_output_color_profiles($output_file, array $expected_profiles, array $admission) {
         if (empty($expected_profiles)) {
             return true;
+        }
+        $format = strtolower(pathinfo($output_file, PATHINFO_EXTENSION));
+        if ('avif' === $format) {
+            $primary = array(); $tracks = $this->read_native_avif_tracks($output_file, $primary); $actual = $primary;
+            if ($this->native_media_output_contains_animation($output_file, 'avif')) {
+                $actual = array();
+                foreach ($tracks as $track) {
+                    if (empty($track['auxiliary'])) {
+                        $actual = $track['profiles'];
+                        if ($track['enabled']) { break; }
+                    }
+                }
+            }
+            return !array_diff($this->get_media_color_profile_hashes($expected_profiles), $this->get_media_color_profile_hashes($actual));
+        }
+        if ('webp' === $format) {
+            $metadata = $this->read_native_media_animation_timeline($output_file, 'image/webp');
+            return !array_diff($this->get_media_color_profile_hashes($expected_profiles), $this->get_media_color_profile_hashes($metadata['profiles']));
         }
         $decoded = null;
         $resource_state = array('applied' => false, 'previous' => array());
@@ -422,17 +553,28 @@ trait Ultra_Cache_Media_Source_Color_Profile_Trait
             if (false === $resource_state) {
                 return false;
             }
-            $loaded = method_exists($decoded, 'pingImage') ? $decoded->pingImage($output_file) : $decoded->readImage($output_file);
+            $used_ping = method_exists($decoded, 'pingImage');
+            $loaded = $used_ping ? $decoded->pingImage($output_file) : $decoded->readImage($output_file);
             if (!$loaded) {
                 return false;
             }
             $actual = $this->capture_media_imagick_color_profiles($decoded);
-            if (false === $actual) {
+            $expected_hashes = $this->get_media_color_profile_hashes($expected_profiles);
+            if (is_array($actual) && empty(array_diff($expected_hashes, $this->get_media_color_profile_hashes($actual)))) {
+                return true;
+            }
+            if (!$used_ping) {
                 return false;
             }
-            $expected_hashes = $this->get_media_color_profile_hashes($expected_profiles);
-            $actual_hashes = $this->get_media_color_profile_hashes($actual);
-            return empty(array_diff($expected_hashes, $actual_hashes));
+            // Some native coders (including WebP) omit profiles during ping
+            // even though a full read exposes the exact encoded ICC bytes.
+            // Check the real output before claiming the delegate discarded it.
+            $decoded->clear();
+            if (!$decoded->readImage($output_file)) {
+                return false;
+            }
+            $actual = $this->capture_media_imagick_color_profiles($decoded);
+            return is_array($actual) && empty(array_diff($expected_hashes, $this->get_media_color_profile_hashes($actual)));
         } catch (\Throwable $e) {
             return false;
         } finally {
@@ -452,14 +594,29 @@ trait Ultra_Cache_Media_Source_Color_Profile_Trait
 
     private function load_media_srgb_profile() {
         $path = ultracache_plugin_dir('assets/diagnostics/ultracache-srgb.icc');
-        if (!is_file($path) || !is_readable($path)) {
+        // This fixed resource belongs to the executing plugin installation,
+        // not to an independently selected public media filesystem.
+        $profile = ultracache_read_installed_plugin_file('assets/diagnostics/ultracache-srgb.icc', 'media_color_profile_srgb_asset');
+        if (!is_string($profile)) {
             return '';
         }
-        $profile = (string) ultracache_safe_file_get_contents($path, 'media_color_profile_srgb_asset', true);
         if (strlen($profile) < 128 || 'acsp' !== substr($profile, 36, 4)) {
+            ultracache_filesystem_failure('bundled media color profile invalid', array('path' => $path, 'context' => 'media_color_profile_srgb_asset'));
             return '';
         }
         return $profile;
+    }
+
+    /** Convert actual CMYK channels to the RGB representation required by the output. */
+    private function prepare_media_imagick_rgb_profiles($image, array $profiles, $ignore) {
+        if ($image->getImageColorspace() !== Imagick::COLORSPACE_CMYK) { return $profiles; }
+        $source_profiles = $profiles ?: $this->capture_media_imagick_color_profiles($image);
+        if ($source_profiles && $this->convert_media_imagick_image_to_srgb($image, $source_profiles)) {
+            return $ignore ? array() : array('icc' => $this->load_media_srgb_profile());
+        }
+        if (!$ignore && $profiles) { throw new RuntimeException('The native color manager could not convert the actual CMYK profile to RGB.'); }
+        if (!$image->transformImageColorspace(Imagick::COLORSPACE_SRGB)) { throw new RuntimeException('The native color manager could not convert CMYK pixels to RGB.'); }
+        return array();
     }
 
     private function convert_media_imagick_image_to_srgb($image, array $source_profiles) {

@@ -62,7 +62,6 @@
 			enabled: true,
 			startedAt: startedAt,
 			records: records,
-			maxRecords: 600,
 			record: function (record) {
 				if (!record || typeof record !== 'object') {
 					return;
@@ -83,9 +82,6 @@
 					initiator: String(record.initiator || ''),
 					atMs: typeof record.atMs === 'number' ? record.atMs : (now() - startedAt)
 				});
-				if (records.length > sink.maxRecords) {
-					records.splice(0, records.length - sink.maxRecords);
-				}
 			}
 		};
 		window.__ultracacheJsClassificationAudit = sink;
@@ -93,15 +89,32 @@
 	}
 
 	var classificationAudit = ensureClassificationAuditSink();
+	var scriptResourceRequests = [];
+	var scriptResourceObserver = null;
+	var resourceTimingSource = 'performance-timeline';
+	// Resource Timing's finite browser buffer can discard requests before the
+	// completed report. Observe actual entries as they arrive during this scan.
+	if (typeof window.PerformanceObserver === 'function') {
+		try {
+			scriptResourceObserver = new window.PerformanceObserver(function (list) {
+				list.getEntries().forEach(captureScriptResourceRequest);
+			});
+			scriptResourceObserver.observe({ type: 'resource', buffered: true });
+			resourceTimingSource = 'performance-observer-buffered';
+		} catch (e) { scriptResourceObserver = null; }
+	}
 	var errors = [];
 	var sentCount = 0;
-	var maxErrors = 120;
+	var functionalChecks = [];
+	var functionalChecksStarted = false;
+	var functionalChecksFinished = false;
 	var maxActivity = 18;
 	var storageKey = 'ultracacheRuntimeJsScan:' + scanId + (bridgeRunId ? ':' + bridgeRunId : '');
 	var recentActivity = [];
 	var originalOnError = window.onerror;
 	var originalOnUnhandledRejection = window.onunhandledrejection;
 	var originalSetTimeout = window.setTimeout;
+	var jqueryActivityProbeTimer = null;
 	var finalReportSent = false;
 	var errorKeys = {};
 	var errorGeneration = 0;
@@ -458,11 +471,11 @@
 	function addError(kind, message, source, line, column, detail) {
 		var item = {
 			kind: trimText(kind, 40),
-			message: trimText(message, 1000),
+			message: String(message || ''),
 			source: trimText(source, 1000),
 			line: Number(line || 0),
 			column: Number(column || 0),
-			detail: trimText(detail, 1000),
+			detail: String(detail || ''),
 			atMs: now() - startedAt
 		};
 
@@ -474,18 +487,50 @@
 		errorGeneration++;
 		errors.push(item);
 		window.__ultracacheRuntimeJsScan.errors = errors;
-		if (errors.length > maxErrors) {
-			errors = errors.slice(errors.length - maxErrors);
-			window.__ultracacheRuntimeJsScan.errors = errors;
+	}
+
+	function getResourceUrl(target) {
+		try {
+			if (!target || !target.getAttribute) {
+				return '';
+			}
+			return String(target.getAttribute('src') || target.getAttribute('href') || target.currentSrc || target.src || target.href || '');
+		} catch (e) {
+			return '';
+		}
+	}
+
+	function describeResourceTarget(target) {
+		try {
+			if (!target) {
+				return '';
+			}
+			var tag = target.tagName ? String(target.tagName).toLowerCase() : 'resource';
+			var id = target.id ? ('#' + target.id) : '';
+			var rel = target.rel ? (' rel=' + target.rel) : '';
+			var type = target.type ? (' type=' + target.type) : '';
+			return tag + id + rel + type;
+		} catch (e) {
+			return '';
 		}
 	}
 
 	function collectScripts() {
 		var list = [];
+		var registryEntries = {};
+		try {
+			var manifest = document.getElementById('ultracache-inline-registry-v1');
+			var registry = manifest ? JSON.parse(manifest.textContent || '') : null;
+			if (registry && registry.version === 1 && registry.entries) { registryEntries = registry.entries; }
+		} catch (e) { /* Keep collecting the actual DOM scripts when the manifest is unavailable. */ }
 		try {
 			var scripts = document.getElementsByTagName('script');
-			for (var i = 0; i < scripts.length && list.length < 240; i++) {
+			for (var i = 0; i < scripts.length; i++) {
 				var s = scripts[i];
+				if (s && s.id === 'ultracache-inline-registry-v1') { continue; }
+				var registryKey = s && s.getAttribute ? s.getAttribute('data-ultracache-inline-registry-key') : '';
+				var entry = registryKey && Object.prototype.hasOwnProperty.call(registryEntries, registryKey) ? registryEntries[registryKey] : null;
+				var registeredInline = !!(entry && typeof entry.code === 'string');
 				var src = s && s.getAttribute ? String(s.getAttribute('src') || s.getAttribute('data-ultracache-src') || s.getAttribute('data-ultracache-original-src') || '') : '';
 				var id = s && s.getAttribute ? String((s.id || '') || s.getAttribute('data-ultracache-id') || s.getAttribute('data-ultracache-handle') || '') : '';
 				var handle = s && s.getAttribute ? String(s.getAttribute('data-ultracache-handle') || '') : '';
@@ -494,24 +539,30 @@
 				var delayed = !!(s && (s.type === 'text/ultracache-delayed-js' || (s.hasAttribute && (s.hasAttribute('data-ultracache-src') || s.hasAttribute('data-ultracache-inline') || s.hasAttribute('data-ultracache-delayed')))));
 				var text = '';
 				if ((!src || delayed) && s && s.textContent) {
-					text = trimText(s.textContent, 60000);
+					text = String(s.textContent || '');
+				}
+				if (registeredInline) {
+					// The placeholder/dispatcher represents this inline segment, not its empty body or loader URL.
+					src = ''; text = entry.code;
+					id = String(entry.id || id); handle = String(entry.handle || handle);
+					delayed = entry.lane === 'delay';
 				}
 				list.push({
 					order: i,
 					executionSequence: Number(s && s.getAttribute ? (s.getAttribute('data-ultracache-executed-sequence') || 0) : 0),
 					executionLane: trimText(s && s.getAttribute ? (s.getAttribute('data-ultracache-executed-lane') || '') : '', 32),
-					family: trimText(s && s.getAttribute ? (s.getAttribute('data-ultracache-family') || '') : '', 160),
+					family: String(s && s.getAttribute ? (s.getAttribute('data-ultracache-family') || '') : ''),
 					familySequence: Number(s && s.getAttribute ? (s.getAttribute('data-ultracache-family-sequence') || 0) : 0),
 					familyPhase: trimText(s && s.getAttribute ? (s.getAttribute('data-ultracache-family-phase') || '') : '', 40),
-					id: trimText(id, 160),
-					handle: trimText(handle, 160),
-					src: trimText(src, 1200),
+					id: String(id),
+					handle: String(handle),
+					src: String(src),
 					type: trimText(s && s.type ? s.type : '', 120),
-					defer: !!(s && s.defer),
-					async: !!(s && s.async),
+					defer: registeredInline ? entry.lane === 'defer' : !!(s && s.defer),
+					async: registeredInline ? false : !!(s && s.async),
 					strategy: trimText(s && s.getAttribute ? (s.getAttribute('data-wp-strategy') || '') : '', 80),
 					delayed: delayed,
-					deps: deps.slice(0, 40),
+					deps: deps.slice(),
 					auditLane: trimText(s && s.getAttribute ? (s.getAttribute('data-ultracache-audit-lane') || '') : '', 32),
 					auditReason: trimText(s && s.getAttribute ? (s.getAttribute('data-ultracache-audit-reason') || '') : '', 160),
 					auditSource: trimText(s && s.getAttribute ? (s.getAttribute('data-ultracache-audit-source') || '') : '', 120),
@@ -546,7 +597,7 @@
 		var records = [];
 		try {
 			var scripts = document.getElementsByTagName('script');
-			for (var i = 0; i < scripts.length && records.length < 400; i++) {
+			for (var i = 0; i < scripts.length; i++) {
 				var script = scripts[i];
 				if (!script || !script.getAttribute) {
 					continue;
@@ -574,14 +625,30 @@
 		return records;
 	}
 
+	function captureScriptResourceRequest(entry) {
+		if (!entry || String(entry.initiatorType || '').toLowerCase() !== 'script') { return; }
+		var url = normalizeClassificationUrl(entry.name || '');
+		if (!url) { return; }
+		scriptResourceRequests.push({
+			url: url,
+			startTime: Number(entry.startTime || 0),
+			duration: Number(entry.duration || 0),
+			transferSize: Number(entry.transferSize || 0)
+		});
+	}
+
 	function collectScriptResourceRequests() {
+		if (scriptResourceObserver) {
+			scriptResourceObserver.takeRecords().forEach(captureScriptResourceRequest);
+			return scriptResourceRequests.slice();
+		}
 		var out = [];
 		if (!window.performance || typeof window.performance.getEntriesByType !== 'function') {
 			return out;
 		}
 		try {
 			var entries = window.performance.getEntriesByType('resource') || [];
-			for (var i = 0; i < entries.length && out.length < 500; i++) {
+			for (var i = 0; i < entries.length; i++) {
 				var entry = entries[i] || {};
 				if (String(entry.initiatorType || '').toLowerCase() !== 'script') {
 					continue;
@@ -640,7 +707,7 @@
 				var normalizedUrl = normalizeClassificationUrl(record.url || '');
 				var normalized = {
 					url: normalizedUrl,
-					handle: trimText(record.handle || '', 180),
+					handle: String(record.handle || ''),
 					lane: lane,
 					reason: trimText(record.reason || '', 180),
 					decisionSource: trimText(record.decisionSource || '', 120),
@@ -673,8 +740,9 @@
 
 		return {
 			enabled: true,
-			records: combined.slice(0, 600),
+			records: combined,
 			resourceRequests: resources,
+			resourceTimingSource: resourceTimingSource,
 			unclassifiedRequests: unclassified,
 			runtimeRegistry: runtimeRegistry,
 			invariantPassed: unclassified.length === 0 && runtimeRegistry.invariantPassed,
@@ -691,6 +759,7 @@
 			completed: !!completed,
 			scanContext: scanContext,
 			errors: errors.slice(0),
+			functionalChecks: functionalChecks,
 			scripts: collectScripts(),
 			classificationAudit: buildClassificationAuditPayload(),
 			userAgent: String(window.navigator && window.navigator.userAgent ? window.navigator.userAgent : ''),
@@ -803,7 +872,24 @@
 			return;
 		}
 
+        if (!functionalChecksFinished && !functionalChecksStarted) {
+            functionalChecksStarted = true;
+            // No clicks run outside the explicit diagnostic page. The helper is scan-only.
+            var run = window.UltraCacheRuntimeFunctionalChecks;
+            Promise.resolve().then(function () {
+                if (typeof run !== 'function') { return [{ id: 'scanner', adapter: 'unavailable', status: 'unsupported', reason: 'Functional scenario helper did not load.' }]; }
+                return run();
+            }).then(function (checks) { functionalChecks = checks; }, function (error) {
+                functionalChecks = [{ id: 'scanner', adapter: 'collector', status: 'failed', reason: String(error.message || error) }];
+            }).then(function () { functionalChecksFinished = true; finalizeReport(); });
+            return;
+        }
+        if (!functionalChecksFinished) { return; }
 		finalReportSent = true;
+		if (jqueryActivityProbeTimer !== null) {
+			window.clearTimeout(jqueryActivityProbeTimer);
+			jqueryActivityProbeTimer = null;
+		}
 		var payload = buildPayload(true);
 
 		// Manual Browser Runtime Scan uses one direct bridge delivery to the hidden iframe parent or visible scanner opener.
@@ -936,21 +1022,19 @@
 		return true;
 	}
 
-	function waitForJqueryActivityProbe(tries) {
-		if (installJqueryActivityProbe()) {
+	function waitForJqueryActivityProbe() {
+		jqueryActivityProbeTimer = null;
+		if (finalReportSent || installJqueryActivityProbe()) {
 			return;
 		}
-		if (tries > 240) {
-			return;
-		}
-		originalSetTimeout(function () {
-			waitForJqueryActivityProbe(tries + 1);
-		}, 25);
+		// A pending native source can publish jQuery at any point in this scan.
+		// Its observation ends with the actual report, not an attempt budget.
+		jqueryActivityProbeTimer = originalSetTimeout(waitForJqueryActivityProbe, 25);
 	}
 
 	function installNavigationLoopProbe() {
 		installTimeoutActivityProbe();
-		waitForJqueryActivityProbe(0);
+		waitForJqueryActivityProbe();
 		detectSameUrlReloadLoop();
 		window.addEventListener('beforeunload', function () {
 			var state = readScanState();
@@ -982,7 +1066,11 @@
 		window.__ultracacheRuntimeJsScan.debug.eventError = true;
 		var target = event.target || event.srcElement || null;
 		if (target && target !== window && (target.tagName || target.getAttribute)) {
-			return;
+			var resourceUrl = getResourceUrl(target);
+			if (resourceUrl) {
+				addError('resource-error', 'Resource failed to load', resourceUrl, 0, 0, describeResourceTarget(target));
+				return;
+			}
 		}
 		var detail = event.error ? asText(event.error && event.error.stack ? event.error.stack : event.error) : '';
 		addError('error', event.message || 'Script error', event.filename || '', event.lineno || 0, event.colno || 0, detail);
@@ -1051,17 +1139,19 @@
 				return true;
 			}
 			var nodes = document.querySelectorAll('script[type="text/ultracache-delayed-js"][data-ultracache-src],script[type="text/ultracache-delayed-js"][data-ultracache-inline="1"]');
-			if (!nodes || !nodes.length || !window.__ultracacheDelayLoader) {
+			if (!nodes || !nodes.length) {
 				return true;
 			}
 			for (var i = 0; i < nodes.length; i++) {
 				if (nodes[i].getAttribute('data-ultracache-loaded') !== '1') {
+					window.__ultracacheRuntimeJsScan.debug.pendingDelayedScripts = true;
+					window.__ultracacheRuntimeJsScan.debug.delayLoaderMissing = !window.__ultracacheDelayLoader;
 					return false;
 				}
 			}
 			return true;
 		} catch (e) {
-			return true;
+			return false;
 		}
 	}
 
@@ -1094,13 +1184,28 @@
 	}
 
 	function queueSettleFrame(callback) {
-		if (typeof window.requestAnimationFrame === 'function') {
-			window.requestAnimationFrame(function () {
-				window.requestAnimationFrame(callback);
-			});
+		if (typeof window.requestAnimationFrame !== 'function' || document.visibilityState === 'hidden') {
+			queueSettleTask(callback);
 			return;
 		}
-		queueSettleTask(callback);
+		var completed = false;
+		var frame = null;
+		function finish() {
+			if (completed) { return; }
+			completed = true;
+			document.removeEventListener('visibilitychange', onVisibilityChange, false);
+			if (frame !== null && typeof window.cancelAnimationFrame === 'function') { window.cancelAnimationFrame(frame); }
+			callback();
+		}
+		function onVisibilityChange() {
+			// A background tab cannot render the pending frame. Continue the same
+			// error-observation round through the event loop, without a new timer.
+			if (document.visibilityState === 'hidden') { queueSettleTask(finish); }
+		}
+		document.addEventListener('visibilitychange', onVisibilityChange, false);
+		frame = window.requestAnimationFrame(function () {
+			if (!completed) { frame = window.requestAnimationFrame(finish); }
+		});
 	}
 
 	function pendingObservedTimeoutHorizon() {

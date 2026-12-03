@@ -379,8 +379,7 @@ trait Ultra_Cache_WP_Varnish_Settings_Trait
         /**
          * Return the automatic Varnish connection state.
          *
-         * Legacy enable values are retained only as migration markers.
-         * Runtime behavior is derived from the saved connection marker, explicit
+         * Connection state is derived from the saved marker, explicit
          * connection fields, or an active isolated capability probe.
          *
          * @param array $settings Optional dashboard settings.
@@ -409,17 +408,14 @@ trait Ultra_Cache_WP_Varnish_Settings_Trait
                 return in_array(strtolower(trim((string) $value)), array('1', 'true', 'yes', 'on'), true);
             };
             $saved_marker = $normalize_boolean($settings['varnishConnectionConfigured'] ?? false);
-            $legacy_marker = $normalize_boolean($settings['sharedCacheDeliveryEnabled'] ?? false);
             $custom_connection = '' !== $normalized_servers
                 && $normalized_servers !== $default_endpoint;
             $test_probe = !empty($servers)
                 && self::is_varnish_capability_probe_connection_authorized($servers);
-            $configured = $saved_marker || $legacy_marker || $custom_connection || $test_probe;
+            $configured = $saved_marker || $custom_connection || $test_probe;
 
             if ($saved_marker) {
                 $source = 'saved-connection';
-            } elseif ($legacy_marker) {
-                $source = 'legacy-connection';
             } elseif ($custom_connection) {
                 $source = 'connection-fields';
             } elseif ($test_probe) {
@@ -436,7 +432,6 @@ trait Ultra_Cache_WP_Varnish_Settings_Trait
                 'servers' => $servers,
                 'endpointCount' => count($servers),
                 'savedMarker' => $saved_marker,
-                'legacyMarker' => $legacy_marker,
                 'customConnection' => $custom_connection,
                 'testProbe' => $test_probe,
             );
@@ -707,130 +702,45 @@ trait Ultra_Cache_WP_Varnish_Settings_Trait
 
             $fresh_ttl_minutes = max(1, min(525600, absint($settings['cacheFreshTtlMinutes'] ?? 1440)));
             $max_stale_minutes = max(
-                $fresh_ttl_minutes,
+                1,
                 min(525600, absint($settings['cacheMaxStaleMinutes'] ?? $fresh_ttl_minutes))
             );
-            $ttl_only_cap_minutes = max(
-                1,
-                min(1440, (int) apply_filters('ultracache_varnish_ttl_only_cap_minutes', 10, $settings))
-            );
-            $ttl_only_minutes = min($fresh_ttl_minutes, $ttl_only_cap_minutes);
             $stale_seconds = !empty($settings['staleWhileRevalidateEnabled'])
-                ? min(86400, max(0, ($max_stale_minutes - $fresh_ttl_minutes) * MINUTE_IN_SECONDS))
+                ? max(0, ($max_stale_minutes - $fresh_ttl_minutes) * MINUTE_IN_SECONDS)
                 : 0;
-            $pages_per_minute = max(0, min(600, absint($settings['cronWarmPagesPerMinute'] ?? 0)));
+            $pages_per_minute = max(0, absint($settings['cronWarmPagesPerMinute'] ?? 0));
             $scheduled_warm_enabled = $pages_per_minute > 0;
-            $refresh_threshold = max(50, min(95, (int) apply_filters(
-                'ultracache_varnish_refresh_ahead_threshold_percent',
-                85,
-                $settings
-            )));
-            $refresh_max_pages = max(1, min(10, (int) apply_filters(
-                'ultracache_varnish_refresh_ahead_max_pages',
-                $pages_per_minute > 0 ? $pages_per_minute : 5,
-                $settings
-            )));
-
             return array(
                 'freshTtlMinutes' => $fresh_ttl_minutes,
                 'maxStaleMinutes' => $max_stale_minutes,
-                'ttlOnlyMinutes' => $ttl_only_minutes,
+                'ttlOnlyMinutes' => $fresh_ttl_minutes,
                 'staleWhileRevalidateSeconds' => $stale_seconds,
                 'refillAfterTargetedInvalidation' => true,
                 'warmWithSiteWarmup' => true,
                 'scheduledWarmEnabled' => $scheduled_warm_enabled,
-                'refreshAheadEnabled' => $scheduled_warm_enabled && $stale_seconds > 0,
-                'refreshAheadThresholdPercent' => $refresh_threshold,
-                'refreshAheadMaxPages' => $refresh_max_pages,
-                'refreshAheadPinnedUrls' => '',
                 'pagesPerMinute' => $pages_per_minute,
-                'scheduledWarmLimit' => max(1, min(5000, absint($settings['scheduledWarmLimit'] ?? 9))),
+                'scheduledWarmLimit' => max(1, absint($settings['scheduledWarmLimit'] ?? 9)),
             );
         }
 
-        /**
-         * Return the effective standard shared-cache delivery mode.
-         *
-         * Shared-cache response headers are independent from Varnish control.
-         * The normal page-cache TTL requires verified exact URL and site-wide
-         * invalidation coverage; otherwise UltraCache uses the shorter
-         * expiry-only TTL.
-         *
-         * @param array $settings Optional dashboard settings.
-         * @return array
-         */
+        /** Shared response lifetime follows the selected settings, independently of control diagnostics. */
         public static function get_shared_cache_delivery_status(array $settings = array())
         {
-            if (empty($settings)) {
-                $settings = self::get_dashboard_settings();
-            }
-
-            $connection = self::get_varnish_connection_configuration_status($settings);
-            $enabled = self::is_varnish_enabled($settings) && !empty($connection['configured']);
+            if (empty($settings)) { $settings = self::get_dashboard_settings(); }
+            $enabled = self::is_varnish_enabled($settings);
             $automation = self::get_varnish_automation_policy($settings);
-            $managed_ttl_minutes = (int) $automation['freshTtlMinutes'];
-            $ttl_only_minutes = (int) $automation['ttlOnlyMinutes'];
-            $mode = self::sanitize_varnish_mode($settings['varnishCliMode'] ?? 'http');
-            $servers_raw = self::sanitize_varnish_servers_string($settings['varnishCliServers'] ?? '', $mode);
-            $servers = array_values(array_filter(array_map('trim', preg_split('/\s+/', $servers_raw))));
-            $runtime_key = function_exists('ultracache_get_varnish_password')
-                ? trim((string) ultracache_get_varnish_password())
-                : '';
-            $support = self::get_varnish_support_status();
-            $control_settings = array(
-                'enabled' => $enabled,
-                'mode' => $mode,
-                'method' => ('PURGE' === strtoupper((string) ($settings['varnishCliMethod'] ?? 'BAN'))) ? 'PURGE' : 'BAN',
-                'servers' => $servers,
-                'secretConfigured' => '' !== $runtime_key,
-                'support' => $support,
-            );
-            $exact_capability = method_exists(static::class, 'get_varnish_exact_invalidation_capability')
-                ? self::get_varnish_exact_invalidation_capability($control_settings)
-                : array('verified' => false, 'status' => 'unavailable', 'message' => '');
-            $exact_control_verified = !empty($exact_capability['verified']);
-            $method_capability = method_exists(static::class, 'get_varnish_flush_method_capabilities')
-                ? self::get_varnish_flush_method_capabilities($control_settings)
-                : array();
-            $topology = method_exists(static::class, 'get_varnish_html_flush_capability')
-                ? self::get_varnish_html_flush_capability()
-                : array();
-            $site_wide_control_verified = !empty($method_capability['htmlInvalidationSupported'])
-                || !empty($method_capability['hostInvalidationSupported']);
-            $control_proof_expires_at = 0;
-            $managed_control_verified = $exact_control_verified
-                && $site_wide_control_verified;
-            $delivery_mode = !$enabled ? 'disabled' : ($managed_control_verified ? 'managed' : 'ttl-only');
-            $ttl_minutes = !$enabled ? 0 : ($managed_control_verified ? $managed_ttl_minutes : $ttl_only_minutes);
-            $control_status = $managed_control_verified
-                ? 'managed-verified'
-                : ($exact_control_verified ? 'exact-only' : sanitize_key((string) ($exact_capability['status'] ?? 'not-verified')));
-            $control_message = $managed_control_verified
-                ? self::maybe_translate('Exact URL and site-wide invalidation are available for the configured Varnish control transport.')
-                : ($exact_control_verified
-                    ? self::maybe_translate('Exact URL invalidation is verified, but no site-wide invalidation scope is verified. Shared-cache delivery therefore remains on the shorter TTL.')
-                    : self::sanitize_varnish_string((string) ($exact_capability['message'] ?? '')));
-
+            $fresh = (int) $automation['freshTtlMinutes'];
             return array(
                 'enabled' => $enabled,
-                'mode' => $delivery_mode,
-                'controlConfigured' => !empty($connection['configured']),
-                'connectionSource' => sanitize_key((string) ($connection['source'] ?? 'not-configured')),
-                'controlVerified' => $managed_control_verified,
-                'exactControlVerified' => $exact_control_verified,
-                'siteWideControlVerified' => $site_wide_control_verified,
-                'controlProofExpiresAt' => $managed_control_verified ? $control_proof_expires_at : 0,
-                'controlStatus' => $control_status,
-                'controlMessage' => self::sanitize_varnish_string($control_message),
-                'ttlMinutes' => $ttl_minutes,
-                'ttlSeconds' => $ttl_minutes * MINUTE_IN_SECONDS,
-                'managedTtlMinutes' => $managed_ttl_minutes,
-                'ttlOnlyMinutes' => $ttl_only_minutes,
-                'message' => !$enabled
-                    ? self::maybe_translate('Standard shared-cache delivery is disabled.')
-                    : ($managed_control_verified
-                        ? self::maybe_translate_sprintf('Managed shared-cache delivery is active with a %d minute TTL because exact URL and site-wide invalidation are available.', $managed_ttl_minutes)
-                        : self::maybe_translate_sprintf('Shared-cache delivery is active in TTL-expiry-only mode with a %d minute TTL.', $ttl_only_minutes)),
+                'mode' => $enabled ? 'managed' : 'disabled',
+                'ttlMinutes' => $enabled ? $fresh : 0,
+                'ttlSeconds' => $enabled ? $fresh * MINUTE_IN_SECONDS : 0,
+                // Read-only compatibility aliases; there is no reduced TTL policy.
+                'managedTtlMinutes' => $fresh,
+                'ttlOnlyMinutes' => $fresh,
+                'message' => $enabled
+                    ? self::maybe_translate_sprintf('Shared-cache delivery is active with the configured %d minute TTL.', $fresh)
+                    : self::maybe_translate('Standard shared-cache delivery is disabled.'),
             );
         }
 
@@ -895,10 +805,6 @@ trait Ultra_Cache_WP_Varnish_Settings_Trait
                 'refillAfterTargetedInvalidation' => !empty($automation['refillAfterTargetedInvalidation']),
                 'warmDuringManualWarmup' => !empty($automation['warmWithSiteWarmup']),
                 'warmWithSiteWarmup' => !empty($automation['warmWithSiteWarmup']),
-                'refreshAheadEnabled' => !empty($automation['refreshAheadEnabled']),
-                'refreshAheadThresholdPercent' => (int) $automation['refreshAheadThresholdPercent'],
-                'refreshAheadMaxPages' => (int) $automation['refreshAheadMaxPages'],
-                'refreshAheadPinnedUrls' => '',
                 'automationPolicy' => $automation,
                 'effectiveMethod' => $effective_method,
                 'adminModeUsed' => ('admin' === $mode),

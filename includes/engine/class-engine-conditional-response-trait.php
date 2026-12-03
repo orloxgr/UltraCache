@@ -12,56 +12,25 @@ if (!defined('ABSPATH')) {
 trait Ultra_Cache_Engine_Conditional_Response_Trait
 {
     /**
-     * Build a bounded weak validator from the selected cached representation.
+     * Describe the exact selected response bytes, independently of path replacement.
      *
-     * @param string $file_path       Validated cache payload path.
-     * @param string $encoding_bucket Selected representation encoding.
+     * A caller which already read/rendered HTML supplies that same snapshot. The
+     * standalone path remains available for internal metadata callers.
+     *
+     * @param string      $file_path       Validated cache payload path.
+     * @param string      $encoding_bucket Selected representation encoding.
+     * @param string|null $html            Exact response snapshot, or read it once.
      * @return array
      */
-    private function get_cached_html_validator_metadata($file_path, $encoding_bucket = 'identity')
+    private function get_cached_html_validator_metadata($file_path, $encoding_bucket = 'identity', $html = null, $snapshot = null)
     {
-        $file_path = (string) $file_path;
-        clearstatcache(true, $file_path);
-        $stat = is_readable($file_path) ? stat($file_path) : false;
-        if (!is_array($stat)) {
-            return array();
-        }
-
-        $mtime = max(0, (int) ($stat['mtime'] ?? 0));
-        $size = max(0, (int) ($stat['size'] ?? 0));
-        $inode = max(0, (int) ($stat['ino'] ?? 0));
-        if ($mtime <= 0 || $size <= 0) {
-            return array();
-        }
-
-        $encoding_bucket = sanitize_key((string) $encoding_bucket);
-        if (!in_array($encoding_bucket, array('identity', 'gzip', 'brotli'), true)) {
-            $encoding_bucket = 'identity';
-        }
-
-        $signature = hash(
-            'sha256',
-            implode('|', array(
-                basename($file_path),
-                (string) $mtime,
-                (string) $size,
-                (string) $inode,
-                $encoding_bucket,
-            ))
-        );
-
-        return array(
-            'etag'         => 'W/"uc-' . substr($signature, 0, 32) . '"',
-            // phpcs:ignore WordPress.DateTime.RestrictedFunctions.date_date -- HTTP Last-Modified requires a non-localized IMF-fixdate in GMT.
-            'lastModified' => gmdate('D, d M Y H:i:s', $mtime) . ' GMT',
-            'mtime'        => $mtime,
-            'size'         => $size,
-            'encoding'     => $encoding_bucket,
-        );
+        if (null === $snapshot && null === $html) { $snapshot = ultracache_page_cache_open_snapshot($file_path); }
+        if (null === $html && is_array($snapshot)) { $html = ultracache_page_cache_read_snapshot($snapshot); }
+        return ultracache_page_cache_validator_metadata($html, $encoding_bucket, is_array($snapshot) ? $snapshot : array());
     }
 
     /**
-     * Send ETag and Last-Modified for a validated cached representation.
+     * Send the ETag for a validated cached representation.
      *
      * @param array $metadata Validator metadata.
      * @return void
@@ -74,9 +43,9 @@ trait Ultra_Cache_Engine_Conditional_Response_Trait
 
         if (!empty($metadata['etag'])) {
             header('ETag: ' . (string) $metadata['etag'], true);
-        }
-        if (!empty($metadata['lastModified'])) {
-            header('Last-Modified: ' . (string) $metadata['lastModified'], true);
+            if (!empty($metadata['date'])) { header('Date: ' . gmdate('D, d M Y H:i:s', $metadata['date']) . ' GMT', true); }
+            if (!empty($metadata['last_modified'])) { header('Last-Modified: ' . gmdate('D, d M Y H:i:s', $metadata['last_modified']) . ' GMT', true); }
+            else { header_remove('Last-Modified'); }
         }
     }
 
@@ -105,7 +74,7 @@ trait Ultra_Cache_Engine_Conditional_Response_Trait
      */
     private function cached_html_if_none_match_matches($request_value, $current_etag)
     {
-        $request_value = trim(substr((string) $request_value, 0, 4096));
+        $request_value = trim((string) $request_value);
         $current_etag = $this->normalize_cached_html_etag_for_comparison($current_etag);
         if ('' === $request_value || '' === $current_etag) {
             return false;
@@ -126,28 +95,10 @@ trait Ultra_Cache_Engine_Conditional_Response_Trait
     }
 
     /**
-     * Whether an If-Modified-Since value validates the selected representation.
-     *
-     * @param string $request_value Request header value.
-     * @param int    $mtime         Representation modification time.
-     * @return bool
-     */
-    private function cached_html_if_modified_since_matches($request_value, $mtime)
-    {
-        $request_value = trim(substr((string) $request_value, 0, 255));
-        $mtime = max(0, (int) $mtime);
-        if ('' === $request_value || $mtime <= 0) {
-            return false;
-        }
-
-        $request_time = strtotime($request_value);
-        return false !== $request_time && $mtime <= (int) $request_time;
-    }
-
-    /**
      * Whether this GET/HEAD request may receive a 304 response.
      *
-     * If-None-Match takes precedence over If-Modified-Since, as required by HTTP.
+     * ETags take precedence. Publication dates and their captured response Date
+     * keep an older response from validating a newer same-second publication.
      *
      * @param array $metadata Validator metadata.
      * @return bool
@@ -167,10 +118,7 @@ trait Ultra_Cache_Engine_Conditional_Response_Trait
             return $this->cached_html_if_none_match_matches($if_none_match, (string) ($metadata['etag'] ?? ''));
         }
 
-        return $this->cached_html_if_modified_since_matches(
-            (string) ultracache_server_value('HTTP_IF_MODIFIED_SINCE'),
-            (int) ($metadata['mtime'] ?? 0)
-        );
+        return ultracache_page_cache_if_modified_since_matches((string) ultracache_server_value('HTTP_IF_MODIFIED_SINCE'), $metadata);
     }
 
     /**

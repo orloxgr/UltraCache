@@ -30,7 +30,34 @@ function ultracache_is_allowed_socket_target($host, $port, $context = '')
     }
 
     if (false !== stripos($context, 'configured_varnish') || false !== stripos($context, 'trusted_infrastructure')) {
-        return (bool) apply_filters('ultracache_allow_configured_infrastructure_socket_target', true, $host, $port, $context);
+        $normalized = strtolower(trim($host, '[]'));
+        $local_hosts = array('localhost', '127.0.0.1', '::1');
+        foreach (array(home_url('/'), function_exists('site_url') ? site_url('/') : '') as $local_url) {
+            $local_hosts[] = strtolower(trim((string) wp_parse_url($local_url, PHP_URL_HOST), '[]'));
+        }
+        foreach (array('SERVER_ADDR', 'LOCAL_ADDR') as $server_key) {
+            $address = function_exists('ultracache_server_value') ? ultracache_server_value($server_key) : '';
+            if (filter_var($address, FILTER_VALIDATE_IP)) { $local_hosts[] = strtolower((string) $address); }
+        }
+        if (function_exists('gethostname')) { $local_hosts[] = strtolower((string) gethostname()); }
+        $allowed = in_array($normalized, array_filter($local_hosts), true);
+        // Context names alone confer no trust. Remote endpoints must match an
+        // administrator-saved host AND port, not an arbitrary private subnet.
+        $saved = function_exists('get_option') ? get_option('ultracache_settings', array()) : array();
+        $servers = is_array($saved) ? ($saved['varnishCliServers'] ?? '') : '';
+        foreach (preg_split('/[\s,;]+/', is_array($servers) ? implode(' ', $servers) : (string) $servers) as $endpoint) {
+            if ('' === $endpoint) { continue; }
+            $parts = wp_parse_url(preg_match('#^https?://#i', $endpoint) ? $endpoint : 'http://' . $endpoint);
+            if (!is_array($parts) || isset($parts['user']) || isset($parts['pass'])) { continue; }
+            $configured_host = strtolower(trim((string) ($parts['host'] ?? ''), '[]'));
+            $configured_port = isset($parts['port']) ? (int) $parts['port'] : (strtolower((string) ($parts['scheme'] ?? '')) === 'https' ? 443 : 80);
+            if ($configured_host === $normalized && $configured_port === $port) { $allowed = true; break; }
+        }
+        if (preg_match('/^(?:169\.254\.|0\.|255\.)/', $normalized)
+            || '::' === $normalized || preg_match('/^(?:fe[89ab]|ff)/i', $normalized) && filter_var($normalized, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
+            $allowed = false;
+        }
+        return (bool) apply_filters('ultracache_allow_configured_infrastructure_socket_target', $allowed, $host, $port, $context);
     }
 
     $home_host = wp_parse_url(home_url('/'), PHP_URL_HOST);
@@ -139,31 +166,46 @@ function ultracache_safe_fsockopen($host, $port, &$errno, &$errstr, $timeout = 0
  * same-site work, temporarily align cURL with the explicit request timeout just
  * before send, then remove the hook immediately after the scoped WordPress HTTP
  * request returns. A zero total timeout therefore has no UltraCache total-request
- * deadline; cURL's own native connection semantics still apply.
+ * deadline for blocking work; cURL's own native connection semantics still apply.
+ * Nonblocking dispatch keeps WordPress' transport deadlines unless its owner
+ * explicitly requests a positive bounded dispatch deadline. Zero never disables
+ * a nonblocking deadline: waiting forever can exhaust the receiving PHP pool.
  *
  * @param string $url                   Request URL.
  * @param array  $args                  WordPress HTTP API arguments.
  * @param bool   $safe                  Whether to use wp_safe_remote_request().
  * @param bool   $align_connect_timeout Whether the cURL connect timeout should follow the request timeout.
+ * @param bool   $align_nonblocking_timeout Honor a positive explicit dispatch deadline without Requests' one-second clamp.
  * @return array|WP_Error
  */
-function ultracache_wordpress_http_request_with_execution_timeout($url, array $args, $safe = true, $align_connect_timeout = false)
+function ultracache_wordpress_http_request_with_execution_timeout($url, array $args, $safe = true, $align_connect_timeout = false, $align_nonblocking_timeout = false)
 {
     $timeout = array_key_exists('timeout', $args) ? (float) $args['timeout'] : null;
     $needs_zero_override = null !== $timeout && $timeout <= 0;
     $needs_connect_alignment = null !== $timeout && $align_connect_timeout;
 
-    if ((!$needs_zero_override && !$needs_connect_alignment) || !function_exists('add_action') || !function_exists('remove_action')) {
+    $nonblocking = isset($args['blocking']) && false === $args['blocking'];
+    // Requests' cURL transport still waits in curl_exec for nonblocking sends
+    // and clamps its timeout to one second. An independent execution observer
+    // must not wait on the original PHP which is waiting for that response.
+    $bounded_dispatch = $nonblocking && $align_nonblocking_timeout && null !== $timeout && $timeout > 0;
+    if (($nonblocking && !$bounded_dispatch)
+        || (!$needs_zero_override && !$needs_connect_alignment) || !function_exists('add_action') || !function_exists('remove_action')) {
         return $safe ? wp_safe_remote_request($url, $args) : wp_remote_request($url, $args);
     }
 
-    $curl_callback = static function ($handle, $parsed_args, $request_url) use ($align_connect_timeout) {
+    $curl_callback = static function ($handle, $parsed_args, $request_url) use ($align_connect_timeout, $bounded_dispatch) {
         unset($request_url);
         if (!is_array($parsed_args) || !array_key_exists('timeout', $parsed_args)) {
             return;
         }
 
         $request_timeout = max(0.0, (float) $parsed_args['timeout']);
+        if ($bounded_dispatch && $request_timeout > 0 && defined('CURLOPT_TIMEOUT_MS')) {
+            // Only the explicitly opted-in metadata dispatch uses this positive
+            // deadline. Ordinary callers retain their existing transport rules.
+            curl_setopt($handle, CURLOPT_TIMEOUT_MS, (int) max(1, ceil($request_timeout * 1000)));
+        }
         if ($request_timeout <= 0) {
             if (defined('CURLOPT_TIMEOUT')) {
                 // phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt -- Scoped http_api_curl transport adjustment; the request itself uses the WordPress HTTP API.
@@ -224,21 +266,11 @@ function ultracache_safe_remote_request($url, array $args = array(), $context = 
     );
     $args = array_merge($defaults, $args);
     $args['redirection'] = max(0, min(5, (int) $args['redirection']));
-    $allow_long_loopback_timeout = 0 === strpos((string) $context, 'warm_url')
-        || 0 === strpos((string) $context, 'css_bundle_scan')
-        || 0 === strpos((string) $context, 'litespeed_')
-        || 0 === strpos((string) $context, 'litespeed-')
-        || 0 === strpos((string) $context, 'varnish_refill')
-        || 0 === strpos((string) $context, 'varnish_refresh_probe')
-        || 0 === strpos((string) $context, 'frontpage-font-pattern-scan')
-        || 0 === strpos((string) $context, 'frontend_compression_probe')
-        || 0 === strpos((string) $context, 'frontend_probe_target');
-    $args['timeout'] = $allow_long_loopback_timeout
-        ? max(0, (int) $args['timeout'])
-        : max(1, min(60, (int) $args['timeout']));
+    // The caller selects the request lifetime; context is diagnostic metadata.
+    $args['timeout'] = max(0, (float) $args['timeout']);
     $args['reject_unsafe_urls'] = true;
 
-    $response = ultracache_wordpress_http_request_with_execution_timeout($url, $args, true, $allow_long_loopback_timeout);
+    $response = ultracache_wordpress_http_request_with_execution_timeout($url, $args, true, true);
     if (is_wp_error($response)) {
         ultracache_debug_log('wp_safe_remote_request failed', array(
             'url' => (string) $url,
@@ -250,7 +282,7 @@ function ultracache_safe_remote_request($url, array $args = array(), $context = 
     return $response;
 }
 
-function ultracache_safe_configured_infrastructure_remote_request($url, array $args = array(), $context = '')
+function ultracache_safe_configured_infrastructure_remote_request($url, array $args = array(), $context = '', $align_nonblocking_timeout = false)
 {
     $url = is_string($url) ? trim($url) : '';
     if ('' === $url) {
@@ -265,7 +297,7 @@ function ultracache_safe_configured_infrastructure_remote_request($url, array $a
     $scheme = isset($parts['scheme']) ? strtolower((string) $parts['scheme']) : '';
     $host = isset($parts['host']) ? strtolower(trim((string) $parts['host'])) : '';
     $port = isset($parts['port']) ? (int) $parts['port'] : ('https' === $scheme ? 443 : 80);
-    if (!in_array($scheme, array('http', 'https'), true) || '' === $host || $port <= 0 || $port > 65535) {
+    if (!in_array($scheme, array('http', 'https'), true) || '' === $host || $port <= 0 || $port > 65535 || isset($parts['user']) || isset($parts['pass'])) {
         return new WP_Error('ultracache_invalid_infrastructure_url', __('Configured infrastructure URL must use http(s) with a valid host and port.', 'ultracache'));
     }
 
@@ -280,12 +312,12 @@ function ultracache_safe_configured_infrastructure_remote_request($url, array $a
         'user-agent' => 'UltraCache/' . (defined('ULTRACACHE_VERSION') ? ULTRACACHE_VERSION : 'unknown') . '; ' . home_url('/'),
     );
     $args = array_merge($defaults, $args);
-    $args['redirection'] = max(0, min(2, (int) $args['redirection']));
-    $args['timeout'] = max(1, min(60, (int) $args['timeout']));
+    $args['redirection'] = 0;
+    $args['timeout'] = max(0, (float) $args['timeout']);
     $args['reject_unsafe_urls'] = false;
 
     // phpcs:ignore WordPressVIPMinimum.Functions.RestrictedFunctions.wp_remote_request_wp_remote_request -- This wrapper is only used for administrator-configured same-server infrastructure endpoints after ultracache_is_allowed_socket_target() validation; wp_safe_remote_request() would block trusted loopback targets needed for Varnish/reverse-proxy integrations.
-    $response = wp_remote_request($url, $args);
+    $response = ultracache_wordpress_http_request_with_execution_timeout($url, $args, false, true, $align_nonblocking_timeout);
     if (is_wp_error($response)) {
         ultracache_debug_log('wp_remote_request infrastructure request failed', array(
             'url' => (string) $url,
@@ -306,7 +338,8 @@ function ultracache_get_loopback_ssl_status_state_name()
 function ultracache_get_loopback_ssl_status_fingerprint()
 {
     $payload = array(
-        'schema' => 1,
+        'schema' => 2,
+        'tlsPolicy' => 'verified-only',
         'siteOrigin' => function_exists('ultracache_get_configured_site_origin') ? ultracache_get_configured_site_origin() : '',
     );
 
@@ -442,9 +475,9 @@ function ultracache_get_allowed_frontend_ports_for_scheme($scheme, $host)
     }
 
     $public_urls = array();
-    if (function_exists('ultracache_get_public_site_topology')) {
-        $topology = ultracache_get_public_site_topology();
-        $public_urls = is_array($topology['multilingualPublicUrls'] ?? null) ? $topology['multilingualPublicUrls'] : array();
+    if (function_exists('ultracache_get_public_site_collection')) {
+        $topology = ultracache_get_public_site_collection();
+        $public_urls = is_array($topology['publicUrls'] ?? null) ? $topology['publicUrls'] : array();
     }
 
     if (empty($public_urls)) {
@@ -572,32 +605,7 @@ function ultracache_safe_loopback_remote_request($url, array $args = array(), $c
 
     $strict_args = $args;
     $strict_args['sslverify'] = true;
-    $response = ultracache_safe_remote_request($url, $strict_args, $context . ':strict');
-    if (!is_wp_error($response)) {
-        return $response;
-    }
-
-    if (!ultracache_is_ssl_verification_wp_error($response)) {
-        return $response;
-    }
-
-    $fallback_args = $args;
-    $fallback_args['sslverify'] = false;
-    $fallback = ultracache_safe_remote_request($url, $fallback_args, $context . ':fallback');
-    if (!is_wp_error($fallback)) {
-        ultracache_set_loopback_ssl_status(array(
-            'strictByDefault' => true,
-            'fallbackUsed'    => true,
-            'lastUrl'         => (string) $url,
-            'lastError'       => (string) $response->get_error_message(),
-            'context'         => (string) $context,
-            'message'         => function_exists('__') ? __('Strict local SSL verification failed and UltraCache temporarily retried the same-host HTTPS loopback request without certificate verification.', 'ultracache') : 'Strict local SSL verification failed and UltraCache temporarily retried the same-host HTTPS loopback request without certificate verification.',
-            'updatedAt'       => time(),
-        ));
-        return $fallback;
-    }
-
-    return $response;
+    return ultracache_safe_remote_request($url, $strict_args, $context . ':strict');
 }
 
 /**
@@ -885,6 +893,144 @@ function ultracache_normalize_host($host)
     return $host;
 }
 
+/** Current configured site URL, shared by full diagnostics and public consumers. */
+function ultracache_get_public_siteurl_input()
+{
+    $configured_siteurl = '';
+    $siteurl_candidates = array();
+    if (defined('WP_SITEURL')) {
+        $siteurl_candidates[] = (string) WP_SITEURL;
+    }
+    if (function_exists('get_option')) {
+        $siteurl_candidates[] = (string) get_option('siteurl');
+    }
+    foreach ($siteurl_candidates as $candidate) {
+        $candidate = function_exists('ultracache_normalize_configured_site_base')
+            ? ultracache_normalize_configured_site_base($candidate)
+            : '';
+        if ('' !== $candidate) {
+            $configured_siteurl = $candidate;
+            break;
+        }
+    }
+    return $configured_siteurl;
+}
+
+/** Build the requested public collection from this call's actual inputs. */
+function ultracache_build_public_site_collection($configured_home, $configured_siteurl, array $language_homes, $language_source, $generic_language_codes = false)
+{
+    $urls = array();
+    $add_url = static function ($url, $source = '', $language = '') use (&$urls, $generic_language_codes) {
+        $url = trim((string) $url);
+        if ('' === $url) {
+            return;
+        }
+
+        $parts = wp_parse_url($url);
+        if (!is_array($parts)) {
+            return;
+        }
+        $scheme = strtolower((string) ($parts['scheme'] ?? ''));
+        $host = ultracache_normalize_host((string) ($parts['host'] ?? ''));
+        if (!in_array($scheme, array('http', 'https'), true) || '' === $host) {
+            return;
+        }
+        if (!empty($parts['user']) || !empty($parts['pass'])) {
+            return;
+        }
+
+        $normalized_url = function_exists('esc_url_raw')
+            ? (string) esc_url_raw($url, array('http', 'https'))
+            : $url;
+        if ('' === $normalized_url) {
+            return;
+        }
+
+        if ($generic_language_codes && function_exists('ultracache_multilingual_normalize_language_code')) {
+            $language = ultracache_multilingual_normalize_language_code($language);
+        } elseif (function_exists('ultracache_wpml_normalize_language_code')) {
+            $language = ultracache_wpml_normalize_language_code($language);
+        } else {
+            $language = '';
+        }
+
+        $key = hash('sha256', $normalized_url . '|' . (string) $source . '|' . (string) $language);
+        $urls[$key] = array(
+            'url'      => $normalized_url,
+            'host'     => $host,
+            'scheme'   => $scheme,
+            'port'     => isset($parts['port']) ? (int) $parts['port'] : 0,
+            'source'   => (string) $source,
+            'language' => (string) $language,
+        );
+    };
+
+    $add_url($configured_home, 'configured_home');
+    $add_url($configured_siteurl, 'configured_siteurl');
+    if (function_exists('home_url')) {
+        $add_url(home_url('/'), 'current_home');
+    }
+    if (function_exists('site_url')) {
+        $add_url(site_url('/'), 'current_siteurl');
+    }
+    foreach ($language_homes as $language => $url) {
+        $add_url($url, $language_source, $language);
+    }
+
+    $hosts = array();
+    foreach ($urls as $entry) {
+        $host = (string) $entry['host'];
+        if (!isset($hosts[$host])) {
+            $hosts[$host] = array(
+                'host'      => $host,
+                'schemes'   => array(),
+                'ports'     => array(),
+                'languages' => array(),
+                'sources'   => array(),
+            );
+        }
+
+        $hosts[$host]['schemes'][$entry['scheme']] = true;
+        if ((int) $entry['port'] > 0) {
+            $hosts[$host]['ports'][(int) $entry['port']] = true;
+        }
+        if ('' !== (string) $entry['language']) {
+            $hosts[$host]['languages'][(string) $entry['language']] = true;
+        }
+        if ('' !== (string) $entry['source']) {
+            $hosts[$host]['sources'][(string) $entry['source']] = true;
+        }
+    }
+
+    ksort($hosts, SORT_STRING);
+    foreach ($hosts as &$host_entry) {
+        $host_entry['schemes'] = array_values(array_keys($host_entry['schemes']));
+        $host_entry['ports'] = array_map('intval', array_keys($host_entry['ports']));
+        $host_entry['languages'] = array_values(array_keys($host_entry['languages']));
+        $host_entry['sources'] = array_values(array_keys($host_entry['sources']));
+        sort($host_entry['schemes'], SORT_STRING);
+        sort($host_entry['ports'], SORT_NUMERIC);
+        sort($host_entry['languages'], SORT_STRING);
+        sort($host_entry['sources'], SORT_STRING);
+    }
+    unset($host_entry);
+
+    return array(
+        'publicUrls' => array_values($urls),
+        'hosts'      => $hosts,
+    );
+}
+
+/** Public URL/host consumers do not need the separate legacy WPML projection. */
+function ultracache_get_public_site_collection()
+{
+    $active = function_exists('ultracache_multilingual_is_active') && ultracache_multilingual_is_active();
+    $language_homes = $active && function_exists('ultracache_multilingual_get_language_root_urls')
+        ? ultracache_multilingual_get_language_root_urls() : array();
+    $configured_home = function_exists('ultracache_get_configured_site_base') ? ultracache_get_configured_site_base() : '';
+    return ultracache_build_public_site_collection($configured_home, ultracache_get_public_siteurl_input(), $language_homes, 'multilingual_language_home', true);
+}
+
 /**
  * Return UltraCache's known configured and language-aware public site topology.
  *
@@ -903,8 +1049,8 @@ function ultracache_get_public_site_topology()
         : 'none';
     $multilingual_active = function_exists('ultracache_multilingual_is_active')
         && ultracache_multilingual_is_active();
-    $generic_language_homes = $multilingual_active && function_exists('ultracache_multilingual_get_language_home_urls')
-        ? ultracache_multilingual_get_language_home_urls()
+    $generic_language_homes = $multilingual_active && function_exists('ultracache_multilingual_get_language_root_urls')
+        ? ultracache_multilingual_get_language_root_urls()
         : array();
     $wpml_active = function_exists('ultracache_wpml_is_active') && ultracache_wpml_is_active();
     $wpml_language_homes = $wpml_active && function_exists('ultracache_wpml_get_language_home_urls')
@@ -936,129 +1082,10 @@ function ultracache_get_public_site_topology()
         'multilingualHosts'            => array(),
     );
 
-    $configured_siteurl = '';
-    $siteurl_candidates = array();
-    if (defined('WP_SITEURL')) {
-        $siteurl_candidates[] = (string) WP_SITEURL;
-    }
-    if (function_exists('get_option')) {
-        $siteurl_candidates[] = (string) get_option('siteurl');
-    }
-    foreach ($siteurl_candidates as $candidate) {
-        $candidate = function_exists('ultracache_normalize_configured_site_base')
-            ? ultracache_normalize_configured_site_base($candidate)
-            : '';
-        if ('' !== $candidate) {
-            $configured_siteurl = $candidate;
-            break;
-        }
-    }
+    $configured_siteurl = ultracache_get_public_siteurl_input();
 
-    $build_collection = static function (array $language_homes, $language_source, $generic_language_codes = false) use ($topology, $configured_siteurl) {
-        $urls = array();
-        $add_url = static function ($url, $source = '', $language = '') use (&$urls, $generic_language_codes) {
-            $url = trim((string) $url);
-            if ('' === $url) {
-                return;
-            }
-
-            $parts = wp_parse_url($url);
-            if (!is_array($parts)) {
-                return;
-            }
-            $scheme = strtolower((string) ($parts['scheme'] ?? ''));
-            $host = ultracache_normalize_host((string) ($parts['host'] ?? ''));
-            if (!in_array($scheme, array('http', 'https'), true) || '' === $host) {
-                return;
-            }
-            if (!empty($parts['user']) || !empty($parts['pass'])) {
-                return;
-            }
-
-            $normalized_url = function_exists('esc_url_raw')
-                ? (string) esc_url_raw($url, array('http', 'https'))
-                : $url;
-            if ('' === $normalized_url) {
-                return;
-            }
-
-            if ($generic_language_codes && function_exists('ultracache_multilingual_normalize_language_code')) {
-                $language = ultracache_multilingual_normalize_language_code($language);
-            } elseif (function_exists('ultracache_wpml_normalize_language_code')) {
-                $language = ultracache_wpml_normalize_language_code($language);
-            } else {
-                $language = '';
-            }
-
-            $key = hash('sha256', $normalized_url . '|' . (string) $source . '|' . (string) $language);
-            $urls[$key] = array(
-                'url'      => $normalized_url,
-                'host'     => $host,
-                'scheme'   => $scheme,
-                'port'     => isset($parts['port']) ? (int) $parts['port'] : 0,
-                'source'   => (string) $source,
-                'language' => (string) $language,
-            );
-        };
-
-        $add_url($topology['configuredBase'], 'configured_home');
-        $add_url($configured_siteurl, 'configured_siteurl');
-        if (function_exists('home_url')) {
-            $add_url(home_url('/'), 'current_home');
-        }
-        if (function_exists('site_url')) {
-            $add_url(site_url('/'), 'current_siteurl');
-        }
-        foreach ($language_homes as $language => $url) {
-            $add_url($url, $language_source, $language);
-        }
-
-        $hosts = array();
-        foreach ($urls as $entry) {
-            $host = (string) $entry['host'];
-            if (!isset($hosts[$host])) {
-                $hosts[$host] = array(
-                    'host'      => $host,
-                    'schemes'   => array(),
-                    'ports'     => array(),
-                    'languages' => array(),
-                    'sources'   => array(),
-                );
-            }
-
-            $hosts[$host]['schemes'][$entry['scheme']] = true;
-            if ((int) $entry['port'] > 0) {
-                $hosts[$host]['ports'][(int) $entry['port']] = true;
-            }
-            if ('' !== (string) $entry['language']) {
-                $hosts[$host]['languages'][(string) $entry['language']] = true;
-            }
-            if ('' !== (string) $entry['source']) {
-                $hosts[$host]['sources'][(string) $entry['source']] = true;
-            }
-        }
-
-        ksort($hosts, SORT_STRING);
-        foreach ($hosts as &$host_entry) {
-            $host_entry['schemes'] = array_values(array_keys($host_entry['schemes']));
-            $host_entry['ports'] = array_map('intval', array_keys($host_entry['ports']));
-            $host_entry['languages'] = array_values(array_keys($host_entry['languages']));
-            $host_entry['sources'] = array_values(array_keys($host_entry['sources']));
-            sort($host_entry['schemes'], SORT_STRING);
-            sort($host_entry['ports'], SORT_NUMERIC);
-            sort($host_entry['languages'], SORT_STRING);
-            sort($host_entry['sources'], SORT_STRING);
-        }
-        unset($host_entry);
-
-        return array(
-            'publicUrls' => array_values($urls),
-            'hosts'      => $hosts,
-        );
-    };
-
-    $legacy = $build_collection($wpml_language_homes, 'wpml_language_home', false);
-    $generic = $build_collection($generic_language_homes, 'multilingual_language_home', true);
+    $legacy = ultracache_build_public_site_collection($topology['configuredBase'], $configured_siteurl, $wpml_language_homes, 'wpml_language_home', false);
+    $generic = ultracache_build_public_site_collection($topology['configuredBase'], $configured_siteurl, $generic_language_homes, 'multilingual_language_home', true);
     $topology['publicUrls'] = $legacy['publicUrls'];
     $topology['hosts'] = $legacy['hosts'];
     $topology['multilingualPublicUrls'] = $generic['publicUrls'];
@@ -1112,8 +1139,8 @@ function ultracache_get_frontpage_warm_targets($operation = '')
     }
 
     $operation = sanitize_key((string) $operation);
-    $homes = function_exists('ultracache_multilingual_get_language_home_urls')
-        ? ultracache_multilingual_get_language_home_urls()
+    $homes = function_exists('ultracache_multilingual_get_language_root_urls')
+        ? ultracache_multilingual_get_language_root_urls()
         : array();
     $ordered_homes = array();
 
@@ -1294,8 +1321,8 @@ function ultracache_is_trusted_public_host($host)
         return false;
     }
 
-    $topology = ultracache_get_public_site_topology();
-    return isset($topology['multilingualHosts'][$host]);
+    $topology = ultracache_get_public_site_collection();
+    return isset($topology['hosts'][$host]);
 }
 
 function ultracache_is_public_site_url($url)
@@ -1337,8 +1364,8 @@ function ultracache_is_public_site_url($url)
 function ultracache_get_trusted_hosts()
 {
     $hosts = array();
-    $topology = ultracache_get_public_site_topology();
-    foreach ((array) ($topology['multilingualHosts'] ?? array()) as $host => $entry) {
+    $topology = ultracache_get_public_site_collection();
+    foreach ((array) ($topology['hosts'] ?? array()) as $host => $entry) {
         $normalized = ultracache_normalize_host($host);
         if ('' !== $normalized) {
             $hosts[$normalized] = true;

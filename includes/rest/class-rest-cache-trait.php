@@ -5,29 +5,42 @@ if (!defined('ABSPATH')) {
 
 trait Ultra_Cache_Rest_Cache_Trait
 {
+    public function processing_progress($request)
+    {
+        $progress = Ultra_Cache_Processing_Results::page_progress($request->get_param('page'), $request->get_param('per_page'), rest_sanitize_boolean($request->get_param('export')));
+        if (is_wp_error($progress)) { $progress->add_data(array('status' => 500)); return $progress; }
+        foreach ($progress['items'] as &$item) {
+            $budget = null;
+            $item['url'] = ultracache_redact_sensitive_string($item['url'], 0, $budget, true);
+            $item['metadataError'] = ultracache_redact_sensitive_string($item['metadataError'], 0, $budget, true);
+            foreach ($item['results'] as &$result) {
+                $result['errorMessage'] = ultracache_redact_sensitive_string($result['errorMessage'], 0, $budget, true);
+            }
+            unset($result);
+        }
+        unset($item);
+        return new WP_REST_Response(array('success' => true, 'progress' => $progress), 200);
+    }
+
+    /** Read the source preview independently of committing settings. */
+    public function crawl_scope_summary()
+    {
+        try {
+            $summary = Ultra_Cache_WP::get_crawl_scope_summary();
+            if (!empty($summary['discoveryErrorCount'])) {
+                throw new RuntimeException(__('Warm-up source preview is incomplete. See Error History for the source failure.', 'ultracache'));
+            }
+            return new WP_REST_Response(array('success' => true, 'crawlScopeSummary' => $summary), 200);
+        } catch (Throwable $error) {
+            Ultra_Cache_WP::record_cache_purge_error('warm_sources', 'summary_failed', $error->getMessage(), array('stage' => 'source_preview'));
+            return new WP_Error('ultracache_crawl_scope_summary_failed', $error->getMessage(), array('status' => 500));
+        }
+    }
+
+    /** Lightweight cache/backend status for explicit dashboard actions. */
     public function get_stats()
     {
-        if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'are_cache_stats_enabled') && !Ultra_Cache_WP::are_cache_stats_enabled()) {
-            $payload = method_exists('Ultra_Cache_WP', 'get_cache_stats_disabled_payload')
-                ? Ultra_Cache_WP::get_cache_stats_disabled_payload('rest_stats_disabled')
-                : array(
-                    'success' => true,
-                    'enabled' => false,
-                    'disabled' => true,
-                    'message' => __('Cache stats are disabled.', 'ultracache'),
-                    'impact' => 'off',
-                    'timestamp' => time(),
-                );
-            return new WP_REST_Response($payload, 200);
-        }
-
-        if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_dashboard_stats_snapshot')) {
-            // Stats are ON, so the REST refresh must return a real dashboard snapshot.
-            // The hard zero-impact path is handled above when Count cache stats is OFF.
-            return new WP_REST_Response(Ultra_Cache_WP::get_dashboard_stats_snapshot(60, true), 200);
-        }
-
-        return new WP_REST_Response(array('success' => true), 200);
+        return new WP_REST_Response(Ultra_Cache_WP::get_dashboard_stats_snapshot(), 200);
     }
 
     public function refresh_storage_diagnostics()
@@ -39,7 +52,7 @@ trait Ultra_Cache_Rest_Cache_Trait
         $diagnostics = Ultra_Cache_WP::get_dashboard_diagnostics(true);
         return new WP_REST_Response(array(
             'success' => true,
-            'message' => __('Storage diagnostics refreshed.', 'ultracache'),
+            'message' => __('Storage and browser-header diagnostics refreshed.', 'ultracache'),
             'diagnostics' => $diagnostics,
         ), 200);
     }
@@ -85,6 +98,12 @@ trait Ultra_Cache_Rest_Cache_Trait
 
         $action = sanitize_key((string) $request->get_param('action'));
         $payload = array();
+        if ($request->has_param('preparationId')) {
+            $payload['preparation_id'] = sanitize_text_field((string) $request->get_param('preparationId'));
+        }
+        if ($request->has_param('restartPreparation')) {
+            $payload['restart_preparation'] = rest_sanitize_boolean($request->get_param('restartPreparation'));
+        }
         if ($request->has_param('currentStep')) {
             $payload['current_step'] = sanitize_key((string) $request->get_param('currentStep'));
         }
@@ -92,19 +111,41 @@ trait Ultra_Cache_Rest_Cache_Trait
             $completed_steps = $request->get_param('completedSteps');
             $payload['completed_steps'] = is_array($completed_steps) ? $completed_steps : array();
         }
+        if ($request->has_param('configurationSteps')) {
+            $steps = $request->get_param('configurationSteps');
+            $payload['configuration_steps'] = is_array($steps) ? $steps : array();
+        }
+        if ($request->has_param('configurationChoices')) {
+            $choices = $request->get_param('configurationChoices');
+            $payload['configuration_choices'] = is_array($choices) ? $choices : array();
+        }
+        if ($request->has_param('javascriptScanState')) {
+            $scan_state = $request->get_param('javascriptScanState');
+            $payload['javascript_scan'] = is_array($scan_state) ? $scan_state : array();
+        }
+        if ($request->has_param('warmCrawlerState')) {
+            $crawler_state = $request->get_param('warmCrawlerState');
+            $payload['warm_crawler'] = is_array($crawler_state) ? $crawler_state : array();
+        }
         if ($request->has_param('lastError')) {
             $payload['last_error'] = sanitize_text_field((string) $request->get_param('lastError'));
         }
         if ($request->has_param('lastErrorPhase')) {
             $payload['last_error_phase'] = sanitize_key((string) $request->get_param('lastErrorPhase'));
         }
+        foreach (array('warmScope' => 'warm_scope', 'javascriptStatus' => 'javascript_status', 'javascriptNotice' => 'javascript_notice') as $param => $field) {
+            if ($request->has_param($param)) {
+                $payload[$field] = (string) $request->get_param($param);
+            }
+        }
 
         $state = Ultra_Cache_WP::update_setup_wizard_state($action, $payload);
         if (is_wp_error($state)) {
             return new WP_REST_Response(array(
                 'success' => false,
+                'code' => $state->get_error_code(),
                 'message' => $state->get_error_message(),
-            ), 400);
+            ), 'ultracache_setup_wizard_write_failed' === $state->get_error_code() ? 500 : 400);
         }
 
         return new WP_REST_Response(array(
@@ -153,6 +194,47 @@ trait Ultra_Cache_Rest_Cache_Trait
         );
     }
 
+    /** Summarize actual layer outcomes, also after a pending native restart. */
+    private function summarize_purge_all_response(array $response)
+    {
+        $local_ok = isset($response['localFlush']['success']) ? (bool) $response['localFlush']['success'] : !empty($response['localCacheCleared']);
+        $messages = array();
+        if (!$local_ok) {
+            foreach ((array) ($response['localFlush']['stages'] ?? array()) as $stage => $result) {
+                if (empty($result['success'])) { $messages[] = $stage . ': ' . (string) ($result['message'] ?? 'Cache operation failed.'); }
+            }
+        }
+        $external_ok = true;
+        $external_failed = false;
+        $external_cleared = false;
+        $response['pending'] = false;
+        foreach ((array) ($response['externalFlush']['results'] ?? array()) as $layer => $result) {
+            if (!empty($result['success']) && empty($result['skipped'])) { $external_cleared = true; }
+            if (!empty($result['pending']) && 'opcache' === $layer) {
+                $response['pending'] = true;
+                $response['opcacheCompletion'] = $result['opcacheCompletion'];
+            }
+            if (empty($result['success'])) {
+                $external_ok = false;
+                if (empty($result['pending'])) { $external_failed = true; }
+                $messages[] = $layer . ': ' . (string) ($result['message'] ?? 'Cache was not cleared.');
+            }
+        }
+        if (isset($response['externalFlush'])) { $response['externalFlush']['success'] = $external_ok; }
+        $response['success'] = $local_ok && $external_ok && !$response['pending'];
+        $response['completed'] = !$response['pending'];
+        $response['partial'] = !$response['success'] && (!empty($response['localCacheCleared']) || !empty($response['partial']) || $external_cleared);
+        $response['message'] = $response['success']
+            ? __('Local UltraCache cache and selected external caches were cleared.', 'ultracache')
+            : (($local_ok && $response['pending'] && !$external_failed)
+                ? __('Local UltraCache cache was cleared; the selected OPcache reset is still pending.', 'ultracache') . ' ' . implode(' ', $messages)
+            : (($local_ok ? __('Local UltraCache cache was cleared, but external cache clearing did not complete.', 'ultracache')
+                : (!empty($response['localCacheCleared'])
+                    ? __('Local UltraCache cache was cleared, but the complete operation did not finish.', 'ultracache')
+                    : __('Local cache clearing did not complete.', 'ultracache'))) . ' ' . implode(' ', $messages)));
+        return $response;
+    }
+
     public function purge_all($request = null)
     {
         if (!$this->check_purge_all_permission()) {
@@ -170,7 +252,7 @@ trait Ultra_Cache_Rest_Cache_Trait
             );
         }
 
-        $purge_context = array();
+        $purge_context = array('reason' => 'manual_purge', 'source' => 'rest-purge-all');
         if ($request instanceof WP_REST_Request) {
             $reason = sanitize_key((string) $request->get_param('reason'));
             if ('' !== $reason) {
@@ -185,33 +267,40 @@ trait Ultra_Cache_Rest_Cache_Trait
             }
         }
 
+        // Do not reuse a preceding operation if local cleanup returns before
+        // its usual external-cache callbacks.
+        Ultra_Cache_WP::reset_varnish_after_purge_all_result();
+        Ultra_Cache_WP::reset_litespeed_after_purge_all_result();
         $success = (bool) $engine->purge_all($purge_context);
         $response = array('success' => $success);
-        if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_warmup_generation')) {
-            $response['warmupGeneration'] = Ultra_Cache_WP::get_warmup_generation();
+        if (method_exists($engine, 'get_last_purge_all_result')) {
+            $response['localFlush'] = $engine->get_last_purge_all_result();
+            $response['partial'] = !empty($response['localFlush']['partial']);
         }
-        if (!$success) {
-            $response['message'] = 'Flush All Cache is already running or the purge lock could not be acquired.';
-        }
-
-        if ($success && class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'maybe_start_cron_warmup_after_purge')) {
-            $response['cronWarm'] = class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_cron_warm_status') ? Ultra_Cache_WP::get_cron_warm_status() : array();
-        }
-
-        if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_engine_stats')) {
-            $response['stats'] = Ultra_Cache_WP::get_engine_stats();
-        }
-        if ($success && class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'maybe_flush_external_caches_after_purge')) {
+        $response['localCacheCleared'] = isset($response['localFlush']['cacheCleared']) ? (bool) $response['localFlush']['cacheCleared'] : $success;
+        if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'maybe_flush_external_caches_after_purge')) {
             $response['externalFlush'] = Ultra_Cache_WP::maybe_flush_external_caches_after_purge();
         }
-        if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_dashboard_diagnostics')) {
-            $response['diagnostics'] = Ultra_Cache_WP::get_dashboard_diagnostics();
-        }
-        if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_external_cache_detection')) {
-            $response['externalCaches'] = Ultra_Cache_WP::get_external_cache_detection(false);
+        $response = $this->summarize_purge_all_response($response);
+        // Return the invalidation generation and recorded layer status. Full
+        // statistics and diagnostics have their own read endpoints; those reads
+        // must not withhold the actual cache-clearing result.
+        $diagnostics = array('warmupGeneration' => 'get_warmup_generation', 'externalCaches' => 'get_external_cache_detection');
+        foreach ($diagnostics as $key => $method) {
+            if (!class_exists('Ultra_Cache_WP') || !method_exists('Ultra_Cache_WP', $method)) {
+                continue;
+            }
+            try {
+                // Clearing caches does not require a new server discovery probe.
+                $args = 'externalCaches' === $key ? array(false, false) : array();
+                $response[$key] = call_user_func_array(array('Ultra_Cache_WP', $method), $args);
+            } catch (Throwable $error) {
+                $response['diagnosticWarnings'][$key] = $error->getMessage();
+                Ultra_Cache_WP::record_cache_purge_error('cache_purge', 'diagnostic_failed', $error->getMessage(), array('stage' => $key));
+            }
         }
 
-        return new WP_REST_Response($response, $success ? 200 : 500);
+        return new WP_REST_Response($response, !empty($response['pending']) ? 202 : (!empty($response['success']) ? 200 : 500));
     }
 
     public function update_admin_theme(WP_REST_Request $request)
@@ -259,11 +348,14 @@ trait Ultra_Cache_Rest_Cache_Trait
     private function get_explicit_settings_patch(WP_REST_Request $request, array $allowed_keys)
     {
         $patch = array();
-        $json_params = $request->get_json_params();
-        $json_params = is_array($json_params) ? $json_params : array();
+        $body_params = $request->get_json_params();
+        if (!is_array($body_params)) {
+            $body_params = $request->get_body_params();
+        }
+        $body_params = is_array($body_params) ? $body_params : array();
         foreach ($allowed_keys as $key) {
-            if (array_key_exists($key, $json_params)) {
-                $patch[$key] = $json_params[$key];
+            if (array_key_exists($key, $body_params)) {
+                $patch[$key] = $body_params[$key];
             }
         }
 
@@ -316,7 +408,7 @@ trait Ultra_Cache_Rest_Cache_Trait
             array(
                 'success' => false,
                 'code'    => 'ultracache_infrastructure_permission_denied',
-                'message' => __('Configuring, testing, or flushing Redis, LiteSpeed, or Varnish requires manage_options plus plugin activation or network plugin management permission.', 'ultracache'),
+                'message' => __('This infrastructure operation requires manage_options plus plugin activation or network plugin management permission.', 'ultracache'),
             ),
             403
         );
@@ -336,7 +428,6 @@ trait Ultra_Cache_Rest_Cache_Trait
             'redisUseTls',
             'redisPersistent',
             'redisConnectTimeoutMs',
-            'redisReadTimeoutMs',
         );
         $litespeed_keys = array(
             'liteSpeedCacheEnabled',
@@ -345,6 +436,7 @@ trait Ultra_Cache_Rest_Cache_Trait
         $varnish_keys = array(
             'varnishCliEnabled',
             'configureVarnishConnection',
+            'varnishConnectionConfigured',
             'varnishCliMode',
             'varnishCliServers',
             'varnishCliKey',
@@ -384,11 +476,21 @@ trait Ultra_Cache_Rest_Cache_Trait
 
     public function update_settings(WP_REST_Request $request)
     {
+        $id = (string) $request->get_header('X-UltraCache-Settings-Operation');
+        if (!preg_match('/^ultracache_settings_[a-f0-9]{32}$/D', $id)) {
+            return $this->update_settings_actual($request);
+        }
+        return $this->observe_direct_rest_response($id, 'settings_save', 'settings save', fn() => $this->update_settings_actual($request));
+    }
+
+    private function update_settings_actual(WP_REST_Request $request)
+    {
         $allowed_keys = array_keys($this->get_settings_update_args());
         $patch = $this->get_explicit_settings_patch($request, $allowed_keys);
         $preserve_configured_infrastructure = !empty($patch['preserveConfiguredInfrastructure']);
         $runtime_js_scan_decision = isset($patch['runtimeJsScanDecision']) ? (string) $patch['runtimeJsScanDecision'] : '';
         unset($patch['preserveConfiguredInfrastructure'], $patch['runtimeJsScanDecision']);
+        $raw_patch = $patch;
         if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'normalize_page_delivery_mode_patch')) {
             $patch = Ultra_Cache_WP::normalize_page_delivery_mode_patch($patch);
         }
@@ -398,6 +500,9 @@ trait Ultra_Cache_Rest_Cache_Trait
         $current = class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_dashboard_settings')
             ? Ultra_Cache_WP::get_dashboard_settings()
             : $stored;
+        if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'normalize_javascript_strategy_patch')) {
+            $patch = Ultra_Cache_WP::normalize_javascript_strategy_patch($patch, $current);
+        }
         $runtime_scan_previous_javascript_strategy = sanitize_key((string) ($current['javascriptStrategy'] ?? 'off'));
         if (!in_array($runtime_scan_previous_javascript_strategy, array('off', 'defer', 'delay'), true)) {
             $runtime_scan_previous_javascript_strategy = 'off';
@@ -418,13 +523,26 @@ trait Ultra_Cache_Rest_Cache_Trait
         if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'persist_dashboard_settings')) {
             $response = Ultra_Cache_WP::persist_dashboard_settings(
                 $current,
-                array('preserveConfiguredInfrastructure' => $preserve_configured_infrastructure)
+                array(
+                    'preserveConfiguredInfrastructure' => $preserve_configured_infrastructure,
+                    'patch' => $raw_patch,
+                    'authorizePatch' => function (array $fresh, array $fresh_patch) use ($request) {
+                        if ($this->request_may_manage_infrastructure($fresh, $fresh_patch) && !$this->check_infrastructure_permission($request)) {
+                            return new WP_Error('ultracache_infrastructure_permission_denied', __('Infrastructure settings permission denied.', 'ultracache'));
+                        }
+                        if ($this->request_may_mutate_files($request, $fresh, $fresh_patch) && !$this->check_file_mutation_permission($request)) {
+                            return new WP_Error('ultracache_file_mutation_permission_denied', __('Managed file mutation permission denied.', 'ultracache'));
+                        }
+                        return true;
+                    },
+                )
             );
             if (is_wp_error($response)) {
                 $error_code = $response->get_error_code();
-                $status = 'ultracache_redis_settings_validation_failed' === $error_code
+                $status = in_array($error_code, array('ultracache_invalid_redis_database', 'ultracache_redis_settings_validation_failed', 'ultracache_apache_static_unsupported', 'ultracache_apache_static_unverified', 'ultracache_apache_static_capability_unavailable'), true)
                     ? 400
-                    : ('ultracache_infrastructure_permission_denied' === $error_code ? 403 : 500);
+                    : (in_array($error_code, array('ultracache_infrastructure_permission_denied', 'ultracache_file_mutation_permission_denied'), true) ? 403
+                        : ('ultracache_settings_write_conflict' === $error_code ? 409 : 500));
                 return new WP_REST_Response(
                     array(
                         'success' => false,
@@ -467,7 +585,7 @@ trait Ultra_Cache_Rest_Cache_Trait
                 $response['settings'] = Ultra_Cache_WP::get_dashboard_settings_for_client();
             }
 
-            return new WP_REST_Response($response, 200);
+            return new WP_REST_Response($response, isset($response['success']) && !$response['success'] ? 500 : 200);
         }
 
         update_option(ULTRACACHE_SETTINGS_KEY, $current);
@@ -523,7 +641,7 @@ trait Ultra_Cache_Rest_Cache_Trait
             return new WP_REST_Response(array('success' => false, 'message' => $result->get_error_message()), 500);
         }
 
-        return new WP_REST_Response($result, 200);
+        return new WP_REST_Response($result, !empty($result['success']) ? 200 : 500);
     }
 
     public function manual_warm_session(WP_REST_Request $request)
@@ -541,6 +659,9 @@ trait Ultra_Cache_Rest_Cache_Trait
         }
         if ('begin' === $action && method_exists('Ultra_Cache_WP', 'begin_manual_warmup_session')) {
             $result = Ultra_Cache_WP::begin_manual_warmup_session($job_type, $token);
+            if (empty($result['success'])) {
+                $this->record_dashboard_warm_priority_result($result, 'session-begin-' . $job_type, '');
+            }
             return new WP_REST_Response($result, !empty($result['success']) ? 200 : 409);
         }
         if ('pause' === $action && method_exists('Ultra_Cache_WP', 'pause_manual_warmup_session')) {
@@ -566,10 +687,6 @@ trait Ultra_Cache_Rest_Cache_Trait
         }
 
         $result = Ultra_Cache_WP::start_cron_warmup_queue('manual', false);
-        if (!empty($result['state'])) {
-            $result['diagnostics'] = class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_dashboard_diagnostics') ? Ultra_Cache_WP::get_dashboard_diagnostics() : array();
-            $result['stats'] = class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_engine_stats') ? Ultra_Cache_WP::get_engine_stats() : array();
-        }
         return new WP_REST_Response($result, 200);
     }
 
@@ -580,8 +697,6 @@ trait Ultra_Cache_Rest_Cache_Trait
         }
 
         $result = Ultra_Cache_WP::stop_cron_warmup_queue('manual');
-        $result['diagnostics'] = class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_dashboard_diagnostics') ? Ultra_Cache_WP::get_dashboard_diagnostics() : array();
-        $result['stats'] = class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_engine_stats') ? Ultra_Cache_WP::get_engine_stats() : array();
         return new WP_REST_Response($result, !empty($result['success']) ? 200 : 500);
     }
 
@@ -595,11 +710,16 @@ trait Ultra_Cache_Rest_Cache_Trait
             'invokedBy' => 'rest',
             'pagesPerMinute' => null !== $request->get_param('pagesPerMinute') ? absint($request->get_param('pagesPerMinute')) : null,
         ));
-        $result['diagnostics'] = class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_dashboard_diagnostics') ? Ultra_Cache_WP::get_dashboard_diagnostics() : array();
-        $result['stats'] = class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_engine_stats') ? Ultra_Cache_WP::get_engine_stats() : array();
         return new WP_REST_Response($result, !empty($result['success']) ? 200 : 500);
     }
 
+
+    public function varnish_queue_failures(WP_REST_Request $request)
+    {
+        $result = Ultra_Cache_WP::get_varnish_queue_failures(array(
+            'beforeId' => $request->get_param('beforeId'), 'snapshotId' => $request->get_param('snapshotId')));
+        return is_wp_error($result) ? $result : rest_ensure_response(array('success' => true, 'failures' => $result));
+    }
 
     public function varnish_discover(WP_REST_Request $request)
     {
@@ -654,9 +774,6 @@ trait Ultra_Cache_Rest_Cache_Trait
         if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_dashboard_settings_for_client')) {
             $result['settings'] = Ultra_Cache_WP::get_dashboard_settings_for_client();
         }
-        if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_engine_stats')) {
-            $result['stats'] = Ultra_Cache_WP::get_engine_stats();
-        }
 
         return new WP_REST_Response($result, !empty($result['success']) ? 200 : 500);
     }
@@ -668,6 +785,13 @@ trait Ultra_Cache_Rest_Cache_Trait
 
     public function varnish_test_behavior(WP_REST_Request $request)
     {
+        if (rest_sanitize_boolean($request->get_param('resumable'))) {
+            if (!$this->check_infrastructure_permission()) { return $this->infrastructure_forbidden_response(); }
+            $queued = new WP_REST_Request('POST', '/ultracache/v1/action-queue');
+            $queued->set_param('action', 'varnish_test');
+            $queued->set_param('params', array('diagnosticEnable' => rest_sanitize_boolean($request->get_param('diagnosticEnable'))));
+            return $this->enqueue_action_job($queued);
+        }
         return $this->run_varnish_exact_url_test_response(
             rest_sanitize_boolean($request->get_param('diagnosticEnable'))
         );
@@ -696,16 +820,13 @@ trait Ultra_Cache_Rest_Cache_Trait
         if (method_exists('Ultra_Cache_WP', 'get_dashboard_settings_for_client')) {
             $result['settings'] = Ultra_Cache_WP::get_dashboard_settings_for_client();
         }
-        if (method_exists('Ultra_Cache_WP', 'get_engine_stats')) {
-            $result['stats'] = Ultra_Cache_WP::get_engine_stats();
-        }
 
         return new WP_REST_Response($result, !empty($result['success']) ? 200 : 500);
     }
 
     public function varnish_flush_all($request = null)
     {
-        if (!$this->check_infrastructure_permission()) {
+        if (!$this->check_varnish_flush_permission($request)) {
             return $this->infrastructure_forbidden_response();
         }
 
@@ -746,8 +867,8 @@ trait Ultra_Cache_Rest_Cache_Trait
             return new WP_REST_Response(array('success' => false, 'message' => __('OPcache helper not available.', 'ultracache')), 500);
         }
 
-        $result = Ultra_Cache_WP::flush_opcache();
-        return new WP_REST_Response($result, !empty($result['success']) ? 200 : 500);
+        $result = Ultra_Cache_WP::flush_opcache(false);
+        return new WP_REST_Response($result, !empty($result['pending']) ? 202 : (!empty($result['success']) ? 200 : 500));
     }
 
     public function apcu_flush()
@@ -756,7 +877,7 @@ trait Ultra_Cache_Rest_Cache_Trait
             return new WP_REST_Response(array('success' => false, 'message' => __('APCu helper not available.', 'ultracache')), 500);
         }
 
-        $result = Ultra_Cache_WP::flush_apcu();
+        $result = Ultra_Cache_WP::flush_apcu(false);
         return new WP_REST_Response($result, !empty($result['success']) ? 200 : 500);
     }
 
@@ -767,9 +888,6 @@ trait Ultra_Cache_Rest_Cache_Trait
         }
 
         $result = Ultra_Cache_WP::redetect_external_caches();
-        if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_engine_stats')) {
-            $result['stats'] = Ultra_Cache_WP::get_engine_stats();
-        }
         return new WP_REST_Response($result, 200);
     }
 
@@ -780,16 +898,6 @@ trait Ultra_Cache_Rest_Cache_Trait
         }
 
         $result = Ultra_Cache_WP::flush_litespeed_cache();
-        return new WP_REST_Response($result, !empty($result['success']) ? 200 : 500);
-    }
-
-    public function nginx_flush()
-    {
-        if (!class_exists('Ultra_Cache_WP') || !method_exists('Ultra_Cache_WP', 'flush_nginx_cache')) {
-            return new WP_REST_Response(array('success' => false, 'message' => __('Nginx Cache helper not available.', 'ultracache')), 500);
-        }
-
-        $result = Ultra_Cache_WP::flush_nginx_cache();
         return new WP_REST_Response($result, !empty($result['success']) ? 200 : 500);
     }
 
@@ -809,7 +917,7 @@ trait Ultra_Cache_Rest_Cache_Trait
         }
 
         $settings = array();
-        foreach (array('redisHost', 'redisPort', 'redisUsername', 'redisPassword', 'clearRedisPassword', 'redisDatabase', 'redisPrefix', 'redisUseTls', 'redisPersistent', 'redisConnectTimeoutMs', 'redisReadTimeoutMs') as $key) {
+        foreach (array('redisHost', 'redisPort', 'redisUsername', 'redisPassword', 'clearRedisPassword', 'redisDatabase', 'redisPrefix', 'redisUseTls', 'redisPersistent', 'redisConnectTimeoutMs') as $key) {
             if (null !== $request->get_param($key)) {
                 $settings[$key] = $request->get_param($key);
             }
@@ -837,6 +945,9 @@ trait Ultra_Cache_Rest_Cache_Trait
                 $result['message'] = trim((string) ($result['message'] ?? '') . ' ' . (string) $payload_probe['message']);
             }
         }
+        if (!$capability_probe && empty($result['success'])) {
+            Ultra_Cache_WP::report_object_cache_diagnostic_failure($result, 'backend-test');
+        }
         $status = !empty($result['blocked']) ? 400 : (!empty($result['success']) ? 200 : 500);
         if ($capability_probe && empty($result['blocked'])) {
             // Optimal-settings auto-setup treats a determinate unavailable backend as a
@@ -849,9 +960,6 @@ trait Ultra_Cache_Rest_Cache_Trait
         }
         if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_dashboard_settings_for_client')) {
             $result['settings'] = Ultra_Cache_WP::get_dashboard_settings_for_client();
-        }
-        if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_engine_stats')) {
-            $result['stats'] = Ultra_Cache_WP::get_engine_stats();
         }
 
         return new WP_REST_Response($result, $status);
@@ -912,58 +1020,47 @@ trait Ultra_Cache_Rest_Cache_Trait
 
     public function object_cache_full_count()
     {
-        $stats = $this->resolve_engine_stats(true);
-        if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'persist_dashboard_stats_snapshot')) {
-            $stats['objectCacheStatsMeasured'] = true;
-            $stats['objectCacheStatsState'] = 'current';
-            $stats['dashboardStatsSnapshotCached'] = false;
-            $stats['dashboardStatsSnapshotPersistent'] = true;
-            $stats['dashboardStatsSnapshotAge'] = 0;
-            $stats['dashboardStatsSnapshotState'] = 'current';
-            $persistence = Ultra_Cache_WP::persist_dashboard_stats_snapshot($stats, time());
-            if (empty($persistence['success'])) {
-                $stats['dashboardStatsSnapshotPersistent'] = false;
-                $stats['dashboardStatsSnapshotPersistenceError'] = (string) ($persistence['reason'] ?? 'write_failed');
+        $request = new WP_REST_Request('POST', '/');
+        $request->set_param('action', 'object_cache_full_count');
+        $request->set_param('params', array());
+        return $this->enqueue_action_job($request);
+    }
+
+    private function complete_object_cache_full_count(array $object_stats)
+    {
+        $stats = $object_stats;
+        $complete = empty($stats['objectCacheStatsPartial']);
+        $stats['objectCacheStatsMeasured'] = $complete;
+        $stats['objectCacheStatsState'] = $complete ? 'current' : 'partial';
+        $stats['objectCacheStatsPersistent'] = true;
+        $stats['objectCacheStatsPersistenceError'] = '';
+        try {
+            $persistence = Ultra_Cache_WP::persist_dashboard_object_stats_snapshot($stats);
+        } catch (Throwable $error) {
+            $persistence = array('success' => false, 'error' => $error->getMessage());
+        }
+        if (empty($persistence['success'])) {
+            $stats['objectCacheStatsPersistent'] = false;
+            $stats['objectCacheStatsPersistenceError'] = (string) ($persistence['error'] ?? $persistence['reason'] ?? 'write_failed');
+            try {
+                Ultra_Cache_Error_History::record('object_count', 'snapshot_persistence_failed',
+                    $stats['objectCacheStatsPersistenceError'], array('stage' => 'snapshot_write', 'severity' => 'warning'));
+            } catch (Throwable $error) {
+                error_log('UltraCache object-count History write failed: ' . $error->getMessage());
             }
         }
 
         return new WP_REST_Response(array(
             'success' => true,
-            'message' => __('Full object-cache count completed.', 'ultracache'),
+            'complete' => $complete,
+            'message' => $complete
+                ? __('Full object-cache count completed.', 'ultracache')
+                : __('Object-cache count is incomplete; partial results are shown.', 'ultracache'),
             'stats' => $stats,
+            'statsScope' => 'object-cache',
         ), 200);
     }
 
-
-    private function is_dashboard_setting_enabled($key)
-    {
-        $settings = defined('ULTRACACHE_SETTINGS_KEY') ? get_option(ULTRACACHE_SETTINGS_KEY, array()) : array();
-        return is_array($settings) && !empty($settings[$key]);
-    }
-
-    private function guard_page_cache_enabled()
-    {
-        if (!$this->is_dashboard_setting_enabled('pageCacheEnabled')) {
-            return new WP_REST_Response(array(
-                'success' => false,
-                'message' => __('Please enable Page Caching first or select a profile before warming cache.', 'ultracache'),
-            ), 400);
-        }
-
-        return null;
-    }
-
-    private function guard_css_bundle_enabled()
-    {
-        if (!$this->is_dashboard_setting_enabled('homepageCssBundleEnabled')) {
-            return new WP_REST_Response(array(
-                'success' => false,
-                'message' => __('Please enable CSS Bundling before using CSS bundle actions.', 'ultracache'),
-            ), 400);
-        }
-
-        return null;
-    }
 
     public function get_urls(WP_REST_Request $request)
     {
@@ -980,7 +1077,17 @@ trait Ultra_Cache_Rest_Cache_Trait
         }
 
         if (method_exists($engine, 'get_crawl_urls_cursor_batch')) {
-            return new WP_REST_Response($engine->get_crawl_urls_cursor_batch($cursor, $limit, $scope, $operation, $language), 200);
+            $selection = array();
+            foreach (array('warmMenuLocation', 'warmMenuDepth', 'warmFullSiteSources') as $key) {
+                if ($request->has_param($key)) { $selection[$key] = (string) $request->get_param($key); }
+            }
+            if ($request->has_param('retrySource')) {
+                $retry = json_decode((string) $request->get_param('retrySource'), true);
+                if (!is_array($retry)) { return new WP_Error('warm_discovery_source_invalid', __('Invalid discovery source.', 'ultracache'), array('status' => 400)); }
+                $batch = $engine->get_warm_discovery_retry_batch($retry, $cursor, $limit, $selection);
+                return is_wp_error($batch) ? $batch : new WP_REST_Response($batch, 200);
+            }
+            return new WP_REST_Response($engine->get_crawl_urls_cursor_batch($cursor, $limit, $scope, $operation, $language, $selection ?: null), 200);
         }
 
         if (method_exists($engine, 'get_crawl_urls_batch')) {
@@ -1042,48 +1149,51 @@ trait Ultra_Cache_Rest_Cache_Trait
 
     public function crawl_page(WP_REST_Request $request)
     {
+        // Optional correlation observes this exact POST; it never approves the
+        // requested page or replays it through the generic action runner.
+        $id = (string) $request->get_header('X-UltraCache-Warm-Operation');
+        if (!preg_match('/^ultracache_warm_[a-f0-9]{32}$/D', $id)) {
+            return $this->crawl_page_actual($request);
+        }
+        return $this->observe_direct_rest_response($id, 'crawl_page', 'page warm', fn() => $this->crawl_page_actual($request));
+    }
+
+    private function crawl_page_actual(WP_REST_Request $request)
+    {
         $url = esc_url_raw((string) $request->get_param('url'));
         if ('' === $url) {
             return new WP_REST_Response(array('success' => false, 'message' => __('No URL provided.', 'ultracache')), 400);
         }
 
         $manual_token = sanitize_text_field((string) $request->get_param('manualToken'));
+        // The requested operation selects its stages; priority is bookkeeping.
+        $manual_warm = rest_sanitize_boolean($request->get_param('manualWarm')) || '' !== $manual_token;
         $manual_heartbeat = null;
         $manual_job_type = '';
         if ('' !== $manual_token && class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'renew_foreground_warmup_session')) {
             $manual_generation = 0;
-            $initial_renewal = Ultra_Cache_WP::renew_foreground_warmup_session($manual_token, 'ui', 'page-pipeline-start', $url);
+            try {
+                $initial_renewal = Ultra_Cache_WP::renew_foreground_warmup_session($manual_token, 'ui', 'page-pipeline-start', $url);
+            } catch (Throwable $error) {
+                $initial_renewal = array('success' => false, 'error' => $error->getMessage(), 'reason' => 'priority_exception');
+            }
+            $this->record_dashboard_warm_priority_result($initial_renewal, 'page-pipeline-start', $url);
             if (!empty($initial_renewal['success'])) {
                 $manual_generation = max(0, (int) ($initial_renewal['generation'] ?? 0));
                 $manual_job_type = sanitize_key((string) ($initial_renewal['state']['jobType'] ?? ''));
             }
-            $manual_heartbeat = static function ($stage = '') use ($manual_token, $manual_generation, $url) {
-                $manual_state = Ultra_Cache_WP::renew_foreground_warmup_session($manual_token, 'ui', $stage, $url, $manual_generation);
-                return !empty($manual_state['success']);
+            $manual_heartbeat = function ($stage = '') use ($manual_token, $manual_generation, $url) {
+                try {
+                    $manual_state = Ultra_Cache_WP::renew_foreground_warmup_session($manual_token, 'ui', $stage, $url, $manual_generation);
+                } catch (Throwable $error) {
+                    $manual_state = array('success' => false, 'error' => $error->getMessage(), 'reason' => 'priority_exception');
+                }
+                $this->record_dashboard_warm_priority_result($manual_state, $stage, $url);
+                // Priority bookkeeping cannot cancel this authenticated page
+                // request. Actual purge/source coordination owns publication;
+                // the dashboard observes Pause before dispatching its next page.
+                return true;
             };
-            if (empty($initial_renewal['success']) || $manual_generation < 1) {
-                $manual_state = method_exists('Ultra_Cache_WP', 'get_manual_warm_status')
-                    ? Ultra_Cache_WP::get_manual_warm_status()
-                    : array();
-                return new WP_REST_Response(array(
-                    'success' => false,
-                    'ownershipLost' => true,
-                    'message' => __('Foreground warm-up ownership could not be verified.', 'ultracache'),
-                    'state' => $manual_state,
-                ), 409);
-            }
-        }
-
-        $guard = $this->guard_page_cache_enabled();
-        if ($guard instanceof WP_REST_Response) {
-            return $guard;
-        }
-
-        if ((bool) $request->get_param('buildCssBundle')) {
-            $guard = $this->guard_css_bundle_enabled();
-            if ($guard instanceof WP_REST_Response) {
-                return $guard;
-            }
         }
 
         $engine = $this->get_engine();
@@ -1103,17 +1213,17 @@ trait Ultra_Cache_Rest_Cache_Trait
         }
         $warm_args = array(
             'build_css_bundle'      => $build_css_bundle,
-            'force_refresh'         => '' !== $manual_token,
-            'ignore_runtime_bypass' => '' !== $manual_token,
+            'force_refresh'         => $manual_warm,
+            'ignore_runtime_bypass' => $manual_warm,
             'purge_target_first'    => $purge_target_first,
         );
-        if ('' !== $manual_token && !$build_css_bundle) {
+        if ($manual_warm && !$build_css_bundle) {
             // Manual HTML-only warm buttons and multilingual CSS-policy exclusions
             // must not trigger the runner's automatic CSS bundle preparation path.
             $warm_args['skip_css_bundle'] = true;
         }
 
-        if ('' !== $manual_token && method_exists($engine, 'warm_page_pipeline')) {
+        if ($manual_warm && method_exists($engine, 'warm_page_pipeline')) {
             $warm_args['include_varnish'] = true;
             $warm_args['include_litespeed'] = true;
             $warm_args['warm_context'] = 'runtime_scan' === $manual_job_type ? 'runtime_scan' : 'manual';
@@ -1122,17 +1232,11 @@ trait Ultra_Cache_Rest_Cache_Trait
         } else {
             $result = $engine->warm_url($url, $warm_args);
         }
-        $transient_url_lock = (
-            !empty($result['coalesced'])
-            && !empty($result['retryable'])
-            && empty($result['terminal'])
-            && 'url-lock-busy' === (string) ($result['failureClass'] ?? '')
-        );
         $status = !empty($result['ownershipLost'])
             ? 409
             : (!empty($result['success']) || !empty($result['skipped'])
                 ? 200
-                : ($transient_url_lock ? 202 : 500));
+                : 500);
         return new WP_REST_Response($result, $status);
     }
 
@@ -1148,20 +1252,13 @@ trait Ultra_Cache_Rest_Cache_Trait
             return new WP_REST_Response(array('success' => false, 'message' => __('Cache engine not available.', 'ultracache')), 500);
         }
 
-        if (!method_exists($engine, 'is_cacheable_local_url') || !$engine->is_cacheable_local_url($url)) {
-            return new WP_REST_Response(array('success' => false, 'message' => __('Only local site URLs can be inspected.', 'ultracache')), 400);
-        }
-
+        // The read-only inspector normalizes paths and reports locality itself.
+        // Cache admission is a diagnostic result, not permission to inspect it.
         return new WP_REST_Response($engine->inspect_url($url), 200);
     }
 
     public function build_frontpage_css()
     {
-        $guard = $this->guard_css_bundle_enabled();
-        if ($guard instanceof WP_REST_Response) {
-            return $guard;
-        }
-
         $engine = $this->get_engine();
         if (!$engine || !method_exists($engine, 'build_frontpage_css_bundle')) {
             return new WP_REST_Response(array('success' => false, 'message' => __('Cache engine not available.', 'ultracache')), 500);
@@ -1171,29 +1268,60 @@ trait Ultra_Cache_Rest_Cache_Trait
         return new WP_REST_Response($result, !empty($result['success']) ? 200 : (!empty($result['skipped']) ? 200 : 500));
     }
 
-    private function begin_dashboard_warm_priority_session($job_type, $url)
+    /** Priority bookkeeping does not own an already claimed dashboard action. */
+    private function record_dashboard_warm_priority_result(array $result, $stage, $url)
+    {
+        $key = 'dashboard-warm-priority:' . hash('sha256', (string) $url);
+        try {
+            if (!empty($result['success'])) {
+                Ultra_Cache_Error_History::resolve_key($key);
+            } elseif ('ownership_mismatch' === (string) ($result['reason'] ?? '')) {
+                $state = is_array($result['state'] ?? null) ? $result['state'] : array();
+                Ultra_Cache_Error_History::record('warm_queue', 'foreground_priority_changed',
+                    'Foreground priority changed; the already requested page continues.',
+                    array('stage' => (string) $stage, 'url' => (string) $url, 'reason' => 'ownership_mismatch',
+                        'detail' => wp_json_encode(array('reason' => 'ownership_mismatch', 'status' => (string) ($state['status'] ?? ''),
+                            'generation' => (int) ($state['generation'] ?? 0), 'leaseExpiresAt' => (int) ($state['leaseExpiresAt'] ?? 0))), 'severity' => 'info'), array(), $key . ':changed');
+            } else {
+                Ultra_Cache_Error_History::record('warm_queue', 'foreground_priority_update_failed',
+                    (string) (($result['error'] ?? '') ?: ($result['message'] ?? 'Dashboard warm priority update failed.')),
+                    array('stage' => (string) $stage, 'url' => (string) $url, 'detail' => wp_json_encode(array('reason' => (string) ($result['reason'] ?? '')))), array(), $key);
+            }
+        } catch (Throwable $error) {
+            error_log('UltraCache warm priority: ' . (string) (($result['error'] ?? '') ?: ($result['message'] ?? '')) . ' History: ' . $error->getMessage());
+        }
+    }
+
+    private function begin_dashboard_warm_priority_session($job_type, $url, $preferred_token = '')
     {
         if (!class_exists('Ultra_Cache_WP') || !method_exists('Ultra_Cache_WP', 'begin_foreground_warmup_session')) {
             return array('success' => true, 'token' => '', 'heartbeat' => null);
         }
 
-        $session = Ultra_Cache_WP::begin_foreground_warmup_session('ui', $job_type);
+        try {
+            $session = Ultra_Cache_WP::begin_foreground_warmup_session('ui', $job_type, $preferred_token);
+        } catch (Throwable $error) {
+            $session = array('success' => false, 'error' => $error->getMessage(), 'reason' => 'priority_exception');
+        }
         if (empty($session['success']) || empty($session['token'])) {
-            return array(
-                'success' => false,
-                'message' => !empty($session['message']) ? (string) $session['message'] : __('Dashboard warm-up ownership could not be acquired.', 'ultracache'),
-            );
+            return $session;
         }
 
         $token = (string) $session['token'];
         $generation = max(0, (int) ($session['generation'] ?? 0));
         $url = esc_url_raw((string) $url);
-        $heartbeat = static function ($stage = '') use ($token, $generation, $url) {
-            if (!method_exists('Ultra_Cache_WP', 'renew_foreground_warmup_session')) {
-                return false;
+        $heartbeat = function ($stage = '') use ($token, $generation, $url) {
+            try {
+                $renewed = Ultra_Cache_WP::renew_foreground_warmup_session($token, 'ui', $stage, $url, $generation);
+            } catch (Throwable $error) {
+                $renewed = array('success' => false, 'error' => $error->getMessage(), 'reason' => 'priority_exception');
             }
-            $renewed = Ultra_Cache_WP::renew_foreground_warmup_session($token, 'ui', $stage, $url, $generation);
-            return !empty($renewed['success']);
+            $this->record_dashboard_warm_priority_result($renewed, $stage, $url);
+            $this->report_warm_action_response_progress($stage);
+            // The exact action worker, URL lock and publication barrier own
+            // this page. A priority refresh failure or a newer foreground
+            // command cannot revoke the independent work already requested.
+            return true;
         };
 
         return array('success' => true, 'token' => $token, 'generation' => $generation, 'heartbeat' => $heartbeat);
@@ -1209,20 +1337,18 @@ trait Ultra_Cache_Rest_Cache_Trait
 
     private function run_dashboard_warm_pipeline_with_lock_retry($engine, $url, array $args)
     {
-        $max_retries = max(0, min(5, (int) apply_filters('ultracache_dashboard_warm_lock_retries', 2)));
-        $attempt = 0;
-
         do {
             $result = $engine->warm_page_pipeline($url, $args);
-            if (empty($result['coalesced']) || $attempt >= $max_retries) {
+            if (empty($result['coalesced'])) {
                 return is_array($result) ? $result : array(
                     'success' => false,
                     'message' => __('Warm pipeline returned an invalid result.', 'ultracache'),
                 );
             }
 
-            sleep(min(2, $attempt + 1));
-            ++$attempt;
+            $heartbeat = $args['_queue_lease_heartbeat'] ?? null;
+            if (is_callable($heartbeat)) { $heartbeat('waiting-for-page-owner'); }
+            sleep(1);
         } while (true);
     }
 
@@ -1293,13 +1419,8 @@ trait Ultra_Cache_Rest_Cache_Trait
         return $this->maybe_refill_litespeed_after_dashboard_warm($result, $url);
     }
 
-    public function warm_frontpage_html(WP_REST_Request $request = null)
+    public function warm_frontpage_html(?WP_REST_Request $request = null)
     {
-        $guard = $this->guard_page_cache_enabled();
-        if ($guard instanceof WP_REST_Response) {
-            return $guard;
-        }
-
         $engine = $this->get_engine();
         if (!$engine || !method_exists($engine, 'warm_frontpage_html')) {
             return new WP_REST_Response(array('success' => false, 'message' => __('Cache engine not available.', 'ultracache')), 500);
@@ -1318,7 +1439,7 @@ trait Ultra_Cache_Rest_Cache_Trait
         $frontpage_url = (string) reset($targets);
         $priority = $this->begin_dashboard_warm_priority_session('warm', $frontpage_url);
         if (empty($priority['success'])) {
-            return new WP_REST_Response($priority, 409);
+            $this->record_dashboard_warm_priority_result($priority, 'priority-start', $frontpage_url);
         }
 
         try {
@@ -1332,7 +1453,7 @@ trait Ultra_Cache_Rest_Cache_Trait
                         'include_varnish'        => true,
                         'include_litespeed'      => true,
                         'warm_context'           => 'ui',
-                        '_queue_lease_heartbeat' => $priority['heartbeat'],
+                        '_queue_lease_heartbeat' => $priority['heartbeat'] ?? null,
                     ));
                     $results[] = $target_result;
                     if (!empty($target_result['ownershipLost'])) {
@@ -1358,18 +1479,8 @@ trait Ultra_Cache_Rest_Cache_Trait
         return new WP_REST_Response($result, $status);
     }
 
-    public function warm_frontpage_html_css(WP_REST_Request $request = null)
+    public function warm_frontpage_html_css(?WP_REST_Request $request = null)
     {
-        $guard = $this->guard_page_cache_enabled();
-        if ($guard instanceof WP_REST_Response) {
-            return $guard;
-        }
-
-        $guard = $this->guard_css_bundle_enabled();
-        if ($guard instanceof WP_REST_Response) {
-            return $guard;
-        }
-
         $engine = $this->get_engine();
         if (!$engine || !method_exists($engine, 'warm_frontpage_html_with_css')) {
             return new WP_REST_Response(array('success' => false, 'message' => __('Cache engine not available.', 'ultracache')), 500);
@@ -1388,7 +1499,7 @@ trait Ultra_Cache_Rest_Cache_Trait
         $frontpage_url = (string) reset($targets);
         $priority = $this->begin_dashboard_warm_priority_session('warm_css_homepage', $frontpage_url);
         if (empty($priority['success'])) {
-            return new WP_REST_Response($priority, 409);
+            $this->record_dashboard_warm_priority_result($priority, 'priority-start', $frontpage_url);
         }
 
         try {
@@ -1404,7 +1515,7 @@ trait Ultra_Cache_Rest_Cache_Trait
                         'include_varnish'        => true,
                         'include_litespeed'      => true,
                         'warm_context'           => 'ui',
-                        '_queue_lease_heartbeat' => $priority['heartbeat'],
+                        '_queue_lease_heartbeat' => $priority['heartbeat'] ?? null,
                     ));
                     $results[] = $target_result;
                     if (!empty($target_result['ownershipLost'])) {

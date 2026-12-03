@@ -170,7 +170,7 @@ trait Ultra_Cache_Engine_LiteSpeed_Response_Trait
      * @param string      $url       Optional exact public URL.
      * @return void
      */
-    private function send_litespeed_shared_html_headers($cacheable = true, $bucket = null, $url = '')
+    private function send_litespeed_shared_html_headers($cacheable = true, $url = '', $semantic_tags = null)
     {
         if (headers_sent()) {
             return;
@@ -188,7 +188,10 @@ trait Ultra_Cache_Engine_LiteSpeed_Response_Trait
         $litespeed_woocommerce_shared_parent = $litespeed_esi_parent
             && !empty($this->litespeed_woocommerce_esi_provisional_request);
 
-        if (!$cacheable || $this->response_forbids_litespeed_public_cache()) {
+        $public_cookie_values = ultracache_page_cache_public_cookie_values((array) ($settings['cookie_policy_rules'] ?? array()),
+            (array) ($_COOKIE ?? array()), ultracache_server_value('HTTP_COOKIE'));
+        if (!$cacheable || !empty($public_cookie_values) || $this->response_forbids_litespeed_public_cache()
+            || !Ultra_Cache_WP::litespeed_cache_rules_match_current_settings($settings)) {
             header('X-LiteSpeed-Cache-Control: no-cache' . ($litespeed_esi_parent ? ',esi=on' : ''), true);
             if ($litespeed_esi_parent) {
                 header('X-UltraCache-LiteSpeed-ESI: 1', true);
@@ -226,7 +229,7 @@ trait Ultra_Cache_Engine_LiteSpeed_Response_Trait
                 $tags[] = $url_tag;
             }
         }
-        foreach ($this->get_litespeed_semantic_tags_for_current_query($url) as $semantic_tag) {
+        foreach ((is_array($semantic_tags) ? $semantic_tags : $this->get_litespeed_semantic_tags_for_current_query($url)) as $semantic_tag) {
             $tags[] = $semantic_tag;
         }
         $tags = function_exists('ultracache_normalize_litespeed_cache_tags')
@@ -241,17 +244,7 @@ trait Ultra_Cache_Engine_LiteSpeed_Response_Trait
             header('X-LiteSpeed-Tag: ' . implode(',', array_values(array_unique($tags))), true);
         }
 
-        if ($this->should_vary_html_by_accept($settings)) {
-            $bucket = null === $bucket
-                ? ultracache_get_html_variant_bucket_for_accept(ultracache_server_value('HTTP_ACCEPT'), $settings)
-                : (string) $bucket;
-            $vary_value = $litespeed_woocommerce_shared_parent
-                ? 'uc_woo_esi_' . (in_array((string) $bucket, array('orig', 'webp', 'avif'), true) ? (string) $bucket : 'orig')
-                : (function_exists('ultracache_get_litespeed_vary_value_for_bucket')
-                    ? ultracache_get_litespeed_vary_value_for_bucket($bucket)
-                    : 'uc_orig');
-            header('X-LiteSpeed-Vary: value=' . $vary_value, true);
-        } elseif ($litespeed_woocommerce_shared_parent) {
+        if ($litespeed_woocommerce_shared_parent) {
             header('X-LiteSpeed-Vary: value=uc_woo_esi', true);
         }
     }

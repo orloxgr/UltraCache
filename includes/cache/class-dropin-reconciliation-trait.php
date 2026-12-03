@@ -11,6 +11,37 @@ if (!defined('ABSPATH')) {
 
 trait Ultra_Cache_WP_Dropin_Reconciliation_Trait
 {
+    /** Refresh installed generated code after an update, using saved settings. */
+    public function maybe_upgrade_loaded_object_cache_dropin()
+    {
+        // The loaded build makes ordinary requests a constant-time check, with
+        // no settings reads, source generation or filesystem connection.
+        if (function_exists('ultracache_object_cache_loaded_build')
+            && ULTRACACHE_VERSION === ultracache_object_cache_loaded_build()) {
+            return;
+        }
+        if (!function_exists('ultracache_object_cache_guard_normalize_path')
+            || !self::is_object_cache_enabled_raw_fast()) {
+            return;
+        }
+
+        // This internal code migration may refresh only an existing owned file.
+        // Installation, takeover, configuration and removal retain their own
+        // privileged paths. No request parameters participate in this operation.
+        $contents = ultracache_read_dropin('object-cache.php');
+        if (!ultracache_is_owned_dropin_contents('object-cache.php', $contents)) {
+            return;
+        }
+        if (preg_match('/Drop-in Build:\s*([^\r\n]+)/', $contents, $matches)
+            && ULTRACACHE_VERSION === trim($matches[1])) {
+            return;
+        }
+        Ultra_Cache_Object_Cache_Manager::reset_plugin_settings_cache();
+        // Publication verifies bytes and invalidates this target's OPcache;
+        // the new class is loaded on the next WordPress request.
+        Ultra_Cache_Object_Cache_Manager::setup_dropin();
+    }
+
     private static function should_run_bootstrap_reconcile_hooks()
     {
         if (defined('WP_CLI') && WP_CLI) {
@@ -49,7 +80,7 @@ trait Ultra_Cache_WP_Dropin_Reconciliation_Trait
             return;
         }
 
-        // Frontend traffic performs only a read-only drop-in health check.
+        // Lower-privilege dashboard requests perform only a read-only file check.
         // File writes/removals remain in admin, activation, settings-save, and WP-CLI contexts
         // so WordPress Filesystem API can be used where mutation is required.
         if (!$is_full_reconcile) {
@@ -68,10 +99,6 @@ trait Ultra_Cache_WP_Dropin_Reconciliation_Trait
             $status = method_exists('Ultra_Cache_Object_Cache_Manager', 'get_dropin_status_fast')
                 ? Ultra_Cache_Object_Cache_Manager::get_dropin_status_fast()
                 : array('healthy' => false, 'reason' => 'status_method_missing');
-
-            if (!empty($status['healthy']) && function_exists('wp_using_ext_object_cache')) {
-                wp_using_ext_object_cache(true);
-            }
 
             ultracache_request_profile_checkpoint('object_cache_reconcile_light_end', array(
                 'mode' => 'read_only_frontend',

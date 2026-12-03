@@ -9,11 +9,23 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
+class Ultra_Cache_Warm_Queue_Read_Exception extends RuntimeException {}
+
 trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
 {
+    private static $cron_warm_queue_read_guard = false;
+    private static $cron_warm_worker_runtime = null;
+
+    private static function note_cron_warm_queue_read_error()
+    {
+        if (self::$cron_warm_queue_read_guard) {
+            throw new Ultra_Cache_Warm_Queue_Read_Exception('Warm queue storage could not be read.');
+        }
+    }
+
     private static function get_cron_warm_queue_db_version()
     {
-        return '17';
+        return '18';
     }
 
     private static function get_cron_warm_queue_db_version_option_key()
@@ -307,9 +319,10 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
      *
      * @return bool
      */
-    private static function cron_warm_queue_table_read_ready()
+    private static function cron_warm_queue_table_read_ready($invalidate = false)
     {
         static $ready = null;
+        if ($invalidate) { $ready = null; return false; }
 
         if (is_bool($ready)) {
             return $ready;
@@ -321,16 +334,11 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             return false;
         }
 
-        if (self::get_cron_warm_queue_db_version() !== (string) get_option(self::get_cron_warm_queue_db_version_option_key(), '')) {
-            $ready = false;
-            return false;
-        }
-
-        // The stored schema version is authoritative for normal runtime/status reads.
-        // Structural verification is lifecycle-owned and must not add SHOW TABLES
-        // to repeated frontend/status hot paths.
-        $ready = true;
-        return true;
+        // Preserve the normal version-cache fast path. Missing bookkeeping
+        // must not hide a usable physical queue from status/runtime readers.
+        $ready = self::get_cron_warm_queue_db_version() === (string) get_option(self::get_cron_warm_queue_db_version_option_key(), '')
+            || (self::cron_warm_queue_table_exists() && self::cron_warm_queue_claim_schema_ready());
+        return $ready;
     }
 
     /**
@@ -361,7 +369,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             return false;
         }
 
-        $required = array('claim_token', 'claimed_at', 'lease_expires_at', 'rerun_requested', 'pending_targets', 'result_level', 'required_stages', 'completed_stages', 'rerun_completed_stages', 'source_contexts', 'full_site_outcome');
+        $required = array('id', 'url_hash', 'url', 'job_type', 'source_context', 'requires_verified_origin', 'position', 'status', 'result_level', 'claim_token', 'claimed_at', 'lease_expires_at', 'rerun_requested', 'pending_targets', 'required_stages', 'completed_stages', 'rerun_completed_stages', 'source_contexts', 'full_site_outcome', 'result_message', 'created_at', 'updated_at', 'processed_at', 'attempt_count', 'next_attempt_at');
         $ready = empty(array_diff($required, array_map('strval', $columns)));
         wp_cache_set($cache_key, $ready, 'ultracache', HOUR_IN_SECONDS);
         return $ready;
@@ -666,19 +674,13 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
         // Merge against the current database value instead of writing a CSV
         // assembled from an earlier SELECT. A visit and the active worker may
         // satisfy different stages concurrently; this fixed-set union preserves
-        // both writers regardless of update order.
+        // both writers regardless of update order. A visit does not approve a
+        // newer rerun or a content-save rebuild from an older cached document.
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Atomically merges real frontend cache stages into one active UltraCache-owned canonical row.
         $merged = $wpdb->query(
             $wpdb->prepare(
-                "UPDATE %i SET completed_stages = CONCAT_WS(',', IF(FIND_IN_SET('css_bundle', completed_stages) > 0 OR FIND_IN_SET('css_bundle', %s) > 0, 'css_bundle', NULL), IF(FIND_IN_SET('html', completed_stages) > 0 OR FIND_IN_SET('html', %s) > 0, 'html', NULL), IF(FIND_IN_SET('lcp_refresh', completed_stages) > 0 OR FIND_IN_SET('lcp_refresh', %s) > 0, 'lcp_refresh', NULL), IF(FIND_IN_SET('litespeed', completed_stages) > 0 OR FIND_IN_SET('litespeed', %s) > 0, 'litespeed', NULL), IF(FIND_IN_SET('varnish', completed_stages) > 0 OR FIND_IN_SET('varnish', %s) > 0, 'varnish', NULL)), rerun_completed_stages = CASE WHEN status = %s AND rerun_requested = %d THEN CONCAT_WS(',', IF(FIND_IN_SET('css_bundle', rerun_completed_stages) > 0 OR FIND_IN_SET('css_bundle', %s) > 0, 'css_bundle', NULL), IF(FIND_IN_SET('html', rerun_completed_stages) > 0 OR FIND_IN_SET('html', %s) > 0, 'html', NULL), IF(FIND_IN_SET('lcp_refresh', rerun_completed_stages) > 0 OR FIND_IN_SET('lcp_refresh', %s) > 0, 'lcp_refresh', NULL), IF(FIND_IN_SET('litespeed', rerun_completed_stages) > 0 OR FIND_IN_SET('litespeed', %s) > 0, 'litespeed', NULL), IF(FIND_IN_SET('varnish', rerun_completed_stages) > 0 OR FIND_IN_SET('varnish', %s) > 0, 'varnish', NULL)) ELSE rerun_completed_stages END, result_message = %s, updated_at = %d WHERE id = %d AND status IN (%s, %s)",
+                "UPDATE %i SET completed_stages = CONCAT_WS(',', IF(FIND_IN_SET('css_bundle', completed_stages) > 0 OR FIND_IN_SET('css_bundle', %s) > 0, 'css_bundle', NULL), IF(FIND_IN_SET('html', completed_stages) > 0 OR FIND_IN_SET('html', %s) > 0, 'html', NULL), IF(FIND_IN_SET('lcp_refresh', completed_stages) > 0 OR FIND_IN_SET('lcp_refresh', %s) > 0, 'lcp_refresh', NULL), IF(FIND_IN_SET('litespeed', completed_stages) > 0 OR FIND_IN_SET('litespeed', %s) > 0, 'litespeed', NULL), IF(FIND_IN_SET('varnish', completed_stages) > 0 OR FIND_IN_SET('varnish', %s) > 0, 'varnish', NULL)), result_message = %s, updated_at = %d WHERE id = %d AND status IN (%s, %s) AND source_context NOT REGEXP '^affected-' AND COALESCE(source_contexts, '') NOT REGEXP '(^|,)affected-'",
                 $table,
-                $stages_csv,
-                $stages_csv,
-                $stages_csv,
-                $stages_csv,
-                $stages_csv,
-                'processing',
-                1,
                 $stages_csv,
                 $stages_csv,
                 $stages_csv,
@@ -702,7 +704,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Conditionally completes one canonical pending row after an atomic stage merge.
         $completed_update = $wpdb->query(
             $wpdb->prepare(
-                "UPDATE %i SET status = %s, result_level = %s, result_message = %s, updated_at = %d, processed_at = %d, next_attempt_at = %d WHERE id = %d AND status = %s AND (FIND_IN_SET('css_bundle', required_stages) = 0 OR FIND_IN_SET('css_bundle', completed_stages) > 0) AND (FIND_IN_SET('html', required_stages) = 0 OR FIND_IN_SET('html', completed_stages) > 0) AND (FIND_IN_SET('lcp_refresh', required_stages) = 0 OR FIND_IN_SET('lcp_refresh', completed_stages) > 0) AND (FIND_IN_SET('litespeed', required_stages) = 0 OR FIND_IN_SET('litespeed', completed_stages) > 0) AND (FIND_IN_SET('varnish', required_stages) = 0 OR FIND_IN_SET('varnish', completed_stages) > 0)",
+                "UPDATE %i SET status = %s, result_level = %s, result_message = %s, updated_at = %d, processed_at = %d, next_attempt_at = %d WHERE id = %d AND status = %s AND source_context NOT REGEXP '^affected-' AND COALESCE(source_contexts, '') NOT REGEXP '(^|,)affected-' AND (FIND_IN_SET('css_bundle', required_stages) = 0 OR FIND_IN_SET('css_bundle', completed_stages) > 0) AND (FIND_IN_SET('html', required_stages) = 0 OR FIND_IN_SET('html', completed_stages) > 0) AND (FIND_IN_SET('lcp_refresh', required_stages) = 0 OR FIND_IN_SET('lcp_refresh', completed_stages) > 0) AND (FIND_IN_SET('litespeed', required_stages) = 0 OR FIND_IN_SET('litespeed', completed_stages) > 0) AND (FIND_IN_SET('varnish', required_stages) = 0 OR FIND_IN_SET('varnish', completed_stages) > 0)",
                 $table,
                 'done',
                 'success',
@@ -788,7 +790,10 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
     {
         $job_type = sanitize_key((string) $job_type);
         $source_context = sanitize_key((string) $source_context);
-        $stages = array('html');
+        if ('varnish_invalidate_only' === $job_type) { return array('varnish'); }
+        // Entry-time CSS preparation does not request an HTML publication.
+        // Explicit page Warm work still contributes HTML when rows coalesce.
+        $stages = ('css_bundle' === $job_type || 'css-bundle' === $source_context) ? array() : array('html');
 
         // The persistent queue row is the canonical stage contract. If the
         // user enabled Also Warm up CSS and CSS bundling is active, ordinary
@@ -815,14 +820,15 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
         }
         if (
             'varnish_invalidate' === $job_type
-            || in_array($source_context, array('varnish-invalidate', 'refresh-ahead'), true)
+            || 'varnish-invalidate' === $source_context
         ) {
             $stages[] = 'varnish';
         }
-        return explode(',', self::normalize_cron_warm_queue_csv(
+        $stages = self::normalize_cron_warm_queue_csv(
             $stages,
             array('html', 'css_bundle', 'lcp_refresh', 'varnish', 'litespeed')
-        ));
+        );
+        return '' === $stages ? array() : explode(',', $stages);
     }
 
     /**
@@ -859,6 +865,9 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
     private static function get_cron_warm_queue_row_required_stages(array $row)
     {
         $stored = (string) ($row['required_stages'] ?? '');
+        if ('varnish_invalidate' === ($row['job_type'] ?? '') && 'varnish' === $stored) {
+            return array('varnish');
+        }
         $inferred = self::get_cron_warm_queue_required_stages(
             (string) ($row['job_type'] ?? 'page_warm'),
             (string) ($row['source_context'] ?? ''),
@@ -892,16 +901,10 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
      */
     private static function cron_warm_queue_schema_is_current($force_schema_verify = false)
     {
-        if (self::get_cron_warm_queue_db_version() !== (string) get_option(self::get_cron_warm_queue_db_version_option_key(), '')) {
-            return false;
-        }
-
-        if (!$force_schema_verify) {
-            return true;
-        }
-
-        return self::cron_warm_queue_table_exists()
-            && self::cron_warm_queue_claim_schema_ready();
+        $version_current = self::get_cron_warm_queue_db_version() === (string) get_option(self::get_cron_warm_queue_db_version_option_key(), '');
+        if (!$version_current) { return false; }
+        if (!$force_schema_verify) { return true; }
+        return self::cron_warm_queue_table_exists() && self::cron_warm_queue_claim_schema_ready();
     }
 
     /**
@@ -918,7 +921,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
         }
 
         $table = self::get_cron_warm_queue_table_name();
-        $charset_collate = $wpdb->get_charset_collate();
+        $charset_collate = ultracache_sql_charset_collate();
         return "CREATE TABLE {$table} (
             id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
             url_hash varchar(40) NOT NULL DEFAULT '',
@@ -933,7 +936,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             claimed_at bigint(20) unsigned NOT NULL DEFAULT 0,
             lease_expires_at bigint(20) unsigned NOT NULL DEFAULT 0,
             rerun_requested tinyint(1) unsigned NOT NULL DEFAULT 0,
-            pending_targets text NULL,
+            pending_targets longtext NULL,
             required_stages varchar(255) NOT NULL DEFAULT 'html',
             completed_stages varchar(255) NOT NULL DEFAULT '',
             rerun_completed_stages varchar(255) NOT NULL DEFAULT '',
@@ -968,126 +971,121 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
         $table = self::get_cron_warm_queue_table_name();
         wp_cache_delete('ultracache_cron_warm_queue_table_exists_' . md5((string) $table), 'ultracache');
         wp_cache_delete('ultracache_cron_warm_queue_claim_schema_' . md5((string) $table), 'ultracache');
+        self::cron_warm_queue_table_read_ready(true);
     }
 
-    /**
-     * Recreate an empty canonical queue under one cross-request schema lock.
-     *
-     * Warm queue rows are disposable runtime. Any outdated or incomplete
-     * schema is dropped rather than migrated through private-development
-     * layouts.
-     *
-     * @param bool $force_recreate Drop even an already-current table.
-     * @return bool
-     */
-    private static function recreate_empty_cron_warm_queue_schema($force_recreate = false, $force_schema_verify = false)
+    /** Report actual schema maintenance failures without vetoing independent work. */
+    private static function report_warm_queue_schema_failure($code, $message)
+    {
+        if (class_exists('Ultra_Cache_Error_History')) {
+            Ultra_Cache_Error_History::record('warm_queue', $code, $message,
+                array('stage' => 'schema', 'detail' => self::get_cron_warm_queue_table_name()));
+        }
+    }
+
+    /** Record schema bookkeeping after the real table is usable; it is not admission. */
+    private static function update_warm_queue_schema_version()
     {
         global $wpdb;
-
-        if (!($wpdb instanceof wpdb) || !ultracache_ensure_locks_table()) {
-            return false;
+        $key = self::get_cron_warm_queue_db_version_option_key();
+        $version = self::get_cron_warm_queue_db_version();
+        if ($version === (string) get_option($key, '')) { return; }
+        $column = $wpdb->get_row($wpdb->prepare('SHOW COLUMNS FROM %i LIKE %s', self::get_cron_warm_queue_table_name(), 'pending_targets'), ARRAY_A);
+        $column_error = (string) $wpdb->last_error;
+        if (!is_array($column) || 'longtext' !== strtolower((string) ($column['Type'] ?? ''))) {
+            self::report_warm_queue_schema_failure('schema_update_failed', $column_error
+                ?: __('The warm queue is usable, but its endpoint progress column has not been upgraded to LONGTEXT.', 'ultracache'));
+            return;
         }
+        update_option($key, $version, false);
+        $write_error = (string) $wpdb->last_error;
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Verify optional schema bookkeeping without making it operation admission.
+        $stored = $wpdb->get_var($wpdb->prepare('SELECT option_value FROM %i WHERE option_name=%s', $wpdb->options, $key));
+        if ((string) $stored !== $version) {
+            self::report_warm_queue_schema_failure('schema_version_write_failed',
+                implode('; ', array_filter(array($write_error, (string) $wpdb->last_error)))
+                    ?: __('The warm queue is usable, but its schema version could not be stored.', 'ultracache'));
+        }
+    }
 
-        if (!$force_recreate && self::cron_warm_queue_schema_is_current($force_schema_verify)) {
+    /** Keep every real DDL error even when a later dbDelta statement succeeds. */
+    private static function apply_warm_queue_schema($sql)
+    {
+        global $wpdb;
+        $errors = array();
+        $table_pattern = '/^\\s*(?:CREATE|ALTER)\\s+TABLE\\s+`?' . preg_quote(self::get_cron_warm_queue_table_name(), '/') . '`?(?:\\s|$)/i';
+        $observe = static function ($next_query) use ($wpdb, $table_pattern, &$errors) {
+            if ('' !== (string) $wpdb->last_error && preg_match($table_pattern, (string) $wpdb->last_query)) {
+                $errors[] = (string) $wpdb->last_error;
+            }
+            return $next_query;
+        };
+        add_filter('query', $observe, PHP_INT_MAX);
+        if (class_exists('Ultra_Cache_WordPress_Comment_Mutations', false)) { Ultra_Cache_WordPress_Comment_Mutations::register(); }
+        try { dbDelta($sql); }
+        catch (\Throwable $error) { $errors[] = $error->getMessage(); }
+        finally { $observe(''); remove_filter('query', $observe, PHP_INT_MAX); }
+        return array_values(array_unique($errors));
+    }
+
+    /** Install/upgrade the actual queue additively, preserving its existing work. */
+    private static function ensure_cron_warm_queue_schema($force_schema_verify = false)
+    {
+        global $wpdb;
+        if (!($wpdb instanceof wpdb)) { return false; }
+        if ($force_schema_verify) { self::invalidate_cron_warm_queue_schema_cache(); }
+        if (self::cron_warm_queue_schema_is_current($force_schema_verify)) {
+            self::update_warm_queue_schema_version();
             return true;
         }
-
+        $usable = self::cron_warm_queue_table_exists() && self::cron_warm_queue_claim_schema_ready();
+        if (!ultracache_ensure_locks_table()) {
+            self::report_warm_queue_schema_failure('schema_update_failed', (string) $wpdb->last_error
+                ?: __('Warm queue schema maintenance could not initialize coordination storage.', 'ultracache'));
+            return $usable;
+        }
         $lock_token = 'queue-schema-' . gmdate('YmdHis') . '-' . wp_generate_password(20, false, false);
-        if (!ultracache_acquire_lock(
-            self::get_cron_warm_queue_schema_lock_name(),
-            $lock_token,
-            120,
-            array('forceRecreate' => (bool) $force_recreate, 'targetVersion' => self::get_cron_warm_queue_db_version())
-        )) {
-            if ($force_recreate) {
-                return false;
-            }
-
+        if (!ultracache_acquire_lock(self::get_cron_warm_queue_schema_lock_name(), $lock_token, 120,
+            array('targetVersion' => self::get_cron_warm_queue_db_version()))) {
+            if ('' !== (string) $wpdb->last_error) { self::report_warm_queue_schema_failure('schema_update_failed', $wpdb->last_error); }
+            if ($usable) { return true; }
             for ($attempt = 0; $attempt < 30; $attempt++) {
                 usleep(100000);
                 self::invalidate_cron_warm_queue_schema_cache();
-                if (self::cron_warm_queue_schema_is_current($force_schema_verify)) {
-                    return true;
-                }
+                if (self::cron_warm_queue_table_exists() && self::cron_warm_queue_claim_schema_ready()) { return true; }
             }
             return false;
         }
-
         try {
-            if (!$force_recreate && self::cron_warm_queue_schema_is_current($force_schema_verify)) {
+            self::invalidate_cron_warm_queue_schema_cache();
+            if (self::cron_warm_queue_schema_is_current(true)) {
+                self::update_warm_queue_schema_version();
                 return true;
             }
-
-            if (!ultracache_require_wordpress_admin_include('upgrade.php', 'dbDelta')) {
-                return false;
-            }
-
-            $table = self::get_cron_warm_queue_table_name();
-            if ('' === $table) {
-                return false;
-            }
-
-            if (self::cron_warm_queue_table_exists()) {
-                // phpcs:ignore WordPress.DB.DirectDatabaseQuery.SchemaChange,WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Outdated UltraCache warm rows are disposable runtime and are intentionally discarded before the current schema is created.
-                $dropped = $wpdb->query($wpdb->prepare('DROP TABLE IF EXISTS %i', $table));
-                if (false === $dropped) {
-                    return false;
-                }
-            }
-
-            delete_option(self::get_cron_warm_queue_db_version_option_key());
-            self::invalidate_cron_warm_queue_schema_cache();
-            wp_cache_flush_group('ultracache-warm-queue');
-
+            if (!ultracache_require_wordpress_admin_include('upgrade.php', 'dbDelta')) { return false; }
             $sql = self::get_cron_warm_queue_create_sql();
-            if ('' === $sql) {
-                return false;
-            }
-            dbDelta($sql);
+            if ('' === $sql) { return false; }
+            $schema_errors = self::apply_warm_queue_schema($sql);
+            $schema_error = implode('; ', $schema_errors);
             self::invalidate_cron_warm_queue_schema_cache();
-
             if (!self::cron_warm_queue_table_exists() || !self::cron_warm_queue_claim_schema_ready()) {
+                self::report_warm_queue_schema_failure('schema_update_failed', $schema_error ?: (string) $wpdb->last_error
+                    ?: __('The warm queue schema could not be installed or upgraded.', 'ultracache'));
                 return false;
             }
-
-            update_option(self::get_cron_warm_queue_db_version_option_key(), self::get_cron_warm_queue_db_version(), false);
+            if ('' !== $schema_error) { self::report_warm_queue_schema_failure('schema_update_failed', $schema_error); }
+            else { self::update_warm_queue_schema_version(); }
             return true;
         } finally {
             ultracache_release_lock(self::get_cron_warm_queue_schema_lock_name(), $lock_token);
         }
     }
 
-    /**
-     * Ensure the current disposable warm queue exists.
-     *
-     * Requests that do not own an incomplete public upgrade reset must not
-     * recreate or enqueue warm runtime while another request is resetting it.
-     *
-     * @return bool
-     */
+    /** Ensure usable queue storage independently of obsolete reset bookkeeping. */
     public static function ensure_cron_warm_queue_table($force_schema_verify = false)
     {
-        if (
-            !self::$public_warm_runtime_reset_active
-            && !self::is_public_warm_runtime_reset_complete()
-            && self::has_existing_ultracache_installation_evidence()
-        ) {
-            return false;
-        }
-
-        return self::recreate_empty_cron_warm_queue_schema(false, (bool) $force_schema_verify);
+        return self::ensure_cron_warm_queue_schema((bool) $force_schema_verify);
     }
-
-    /**
-     * Recreate the canonical warm queue for the public upgrade reset.
-     *
-     * @return bool
-     */
-    private static function recreate_cron_warm_queue_table_for_upgrade()
-    {
-        return self::recreate_empty_cron_warm_queue_schema(true);
-    }
-
 
     /**
      * Recreate an empty warm/Varnish queue at a Flush All generation boundary.
@@ -1225,7 +1223,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
         $table = self::get_cron_warm_queue_table_name();
         $now = time();
         $base_position = max(0, (int) $base_position);
-        $requested_job_type = in_array((string) $job_type, array('page_warm', 'css_bundle', 'lcp_refresh', 'varnish_invalidate'), true)
+        $requested_job_type = in_array((string) $job_type, array('page_warm', 'css_bundle', 'lcp_refresh', 'varnish_invalidate', 'varnish_invalidate_only'), true)
             ? (string) $job_type
             : 'page_warm';
         $source_context = substr(sanitize_key((string) $source_context), 0, 32);
@@ -1235,7 +1233,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                 $source_context = 'css-bundle';
             } elseif ('lcp_refresh' === $requested_job_type) {
                 $source_context = 'lcp-refresh';
-            } elseif ('varnish_invalidate' === $requested_job_type) {
+            } elseif (in_array($requested_job_type, array('varnish_invalidate', 'varnish_invalidate_only'), true)) {
                 $source_context = 'varnish-invalidate';
             }
         }
@@ -1246,7 +1244,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
         $source_contexts = self::normalize_cron_warm_queue_csv(
             $is_full_site_request ? self::get_cron_warm_full_site_context_marker() : $source_context
         );
-        $job_type = 'page_warm';
+        $job_type = 'varnish_invalidate_only' === $requested_job_type ? 'varnish_invalidate' : 'page_warm';
         $requires_verified_origin = (bool) $requires_verified_origin;
         $seen_urls = array();
         $full_site_member_hashes = $is_full_site_request
@@ -1282,6 +1280,10 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                 ),
                 array('html', 'css_bundle', 'lcp_refresh', 'varnish', 'litespeed')
             );
+            if ('' === $required_stages) {
+                ++$enqueue_summary['rejected'];
+                continue;
+            }
 
             $hash = sha1($url);
             if ($is_full_site_request && isset($full_site_member_hashes[$hash])) {
@@ -1383,7 +1385,16 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                 )
             );
             if (false === $result) {
+                $cause = (string) $wpdb->last_error;
+                $cause = '' !== $cause ? $cause : 'The warm queue INSERT failed.';
+                $enqueue_summary['errors'][] = array('url' => $url, 'message' => $cause);
                 ++$enqueue_summary['failed'];
+                try {
+                    if (class_exists('Ultra_Cache_Error_History')) {
+                        Ultra_Cache_Error_History::record('warmup', 'queue_write_failed', $cause,
+                            array('url' => $url, 'stage' => 'enqueue', 'detail' => $requested_job_type));
+                    }
+                } catch (Throwable $error) { unset($error); }
                 continue;
             }
 
@@ -1391,7 +1402,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             if ($is_full_site_request) {
                 $full_site_member_hashes[$hash] = self::get_cron_warm_full_site_context_marker();
             }
-            self::set_cron_warm_queue_url_hint($url);
+            if ('page_warm' === $job_type) { self::set_cron_warm_queue_url_hint($url); }
             if (0 === (int) $result) {
                 ++$enqueue_summary['coalesced'];
             } elseif (1 === (int) $result) {
@@ -1503,13 +1514,18 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
      * mapping. This queue item only rebuilds the affected page-cache variants;
      * it does not start a CSS bundle scan or a full-site crawl.
      *
-     * @param string $url Local page URL.
+     * @param string   $url Local page URL.
+     * @param WP_Error $error Exact enqueue failure, when requested by the caller.
      * @return bool
      */
-    public static function enqueue_lcp_refresh_url($url)
+    public static function enqueue_lcp_refresh_url($url, &$error = null)
     {
+        $error = null;
         $url = is_string($url) ? trim($url) : '';
         if ('' === $url || !self::ensure_cron_warm_queue_table()) {
+            global $wpdb;
+            $error = new WP_Error('ultracache_lcp_refresh_queue_unavailable',
+                !empty($wpdb->last_error) ? (string) $wpdb->last_error : self::maybe_translate('The LCP refresh queue is unavailable.'), array('status' => 500));
             return false;
         }
 
@@ -1519,6 +1535,8 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             || !method_exists($engine, 'is_lcp_observation_page_cacheable_url')
             || !$engine->is_lcp_observation_page_cacheable_url($url)
         ) {
+            $error = new WP_Error('ultracache_lcp_cache_refresh_unavailable',
+                self::maybe_translate('HTML cache refresh is unavailable for this URL under the current Page Cache settings.'), array('status' => 400));
             return false;
         }
 
@@ -1526,8 +1544,12 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
         $pending_before = self::count_cron_warm_pending_queue_rows();
         // Position page-specific refreshes at the front of the existing queue.
         // The unique (job_type, url_hash) key keeps one pending refresh per URL.
-        $inserted = self::insert_cron_warm_queue_urls(array($url), 0, 'lcp_refresh');
+        $accepted_urls = array();
+        $enqueue_summary = array();
+        $inserted = self::insert_cron_warm_queue_urls(array($url), 0, 'lcp_refresh', '', false, $accepted_urls, $enqueue_summary);
         if ($inserted < 1) {
+            $cause = (string) ($enqueue_summary['errors'][0]['message'] ?? self::maybe_translate('The LCP page refresh could not be queued.'));
+            $error = new WP_Error('ultracache_lcp_refresh_enqueue_failed', $cause, array('status' => 500));
             return false;
         }
 
@@ -1639,7 +1661,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
      *
      * @return int
      */
-    private static function recover_expired_cron_warm_queue_leases()
+    private static function recover_expired_cron_warm_queue_leases($execution_lock_token = '')
     {
         global $wpdb;
 
@@ -1647,46 +1669,73 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             return 0;
         }
 
-        $table = self::get_cron_warm_queue_table_name();
-        $now = time();
-        $stale_before = $now - self::get_cron_warm_queue_lease_seconds();
-        $message = self::maybe_translate('A previous queue worker lease expired; the row was returned to pending state without losing completed stage progress.');
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Recovers only abandoned processing leases in the UltraCache-owned queue.
-        $recovered = $wpdb->query(
-            $wpdb->prepare(
-                "UPDATE %i SET status = %s, result_level = CASE WHEN claim_token LIKE %s THEN result_level ELSE %s END, claim_token = %s, claimed_at = %d, lease_expires_at = %d, completed_stages = CASE WHEN rerun_requested = %d THEN rerun_completed_stages ELSE completed_stages END, rerun_completed_stages = %s, pending_targets = CASE WHEN rerun_requested = %d THEN %s ELSE pending_targets END, result_message = %s, attempt_count = CASE WHEN rerun_requested = %d THEN %d WHEN claim_token LIKE %s THEN attempt_count ELSE GREATEST(attempt_count - 1, 0) END, next_attempt_at = %d, updated_at = %d, processed_at = %d, rerun_requested = %d WHERE status = %s AND ((lease_expires_at > %d AND lease_expires_at <= %d) OR (lease_expires_at = %d AND claimed_at > %d AND claimed_at <= %d) OR (lease_expires_at = %d AND claimed_at = %d AND updated_at <= %d))",
-                $table,
-                'pending',
-                'varnish-%',
-                'retrying',
-                '',
-                0,
-                0,
-                1,
-                '',
-                1,
-                '',
-                $message,
-                1,
-                0,
-                'varnish-%',
-                $now + 30,
-                $now,
-                0,
-                0,
-                'processing',
-                0,
-                $now,
-                0,
-                0,
-                $stale_before,
-                0,
-                0,
-                $stale_before
-            )
-        );
+        // Recovery writes the same rows as a running worker. Use its physical
+        // mutex rather than treating a row timestamp as proof that it ended.
+        // A caller already inside that mutex supplies its existing owner token.
+        $recovery_token = '';
+        if ('' === (string) $execution_lock_token) {
+            $recovery_token = 'queue-recovery-' . wp_generate_password(20, false, false);
+            try {
+                $runtime = ultracache_create_native_worker_runtime();
+                if (!ultracache_acquire_lock(
+                    self::get_cron_warm_lock_name(),
+                    $recovery_token,
+                    self::get_cron_warm_queue_lease_seconds(),
+                    array('nativeRuntime' => $runtime['metadata'])
+                )) {
+                    return 0;
+                }
+            } catch (Throwable $error) {
+                if (class_exists('Ultra_Cache_Error_History')) {
+                    Ultra_Cache_Error_History::record('warm_queue', 'lease_recovery_failed',
+                        $error->getMessage(), array('stage' => 'queue-lease-recovery'));
+                }
+                return 0;
+            }
+        }
 
-        return false === $recovered ? 0 : max(0, (int) $recovered);
+        try {
+            $table = self::get_cron_warm_queue_table_name();
+            $now = time();
+            $message = self::maybe_translate('The previous queue execution owner ended; the row was returned to pending without losing completed stage progress.');
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Recovers only abandoned processing leases in the UltraCache-owned queue.
+            $recovered = $wpdb->query(
+                $wpdb->prepare(
+                    "UPDATE %i SET status = %s, result_level = CASE WHEN claim_token LIKE %s THEN result_level ELSE %s END, claim_token = %s, claimed_at = %d, lease_expires_at = %d, completed_stages = CASE WHEN rerun_requested = %d THEN rerun_completed_stages ELSE completed_stages END, rerun_completed_stages = %s, pending_targets = CASE WHEN rerun_requested = %d THEN %s ELSE pending_targets END, result_message = %s, attempt_count = CASE WHEN rerun_requested = %d THEN %d WHEN claim_token LIKE %s THEN attempt_count ELSE GREATEST(attempt_count - 1, 0) END, next_attempt_at = %d, updated_at = %d, processed_at = %d, rerun_requested = %d WHERE status = %s",
+                    $table,
+                    'pending',
+                    'varnish-%',
+                    'retrying',
+                    '',
+                    0,
+                    0,
+                    1,
+                    '',
+                    1,
+                    '',
+                    $message,
+                    1,
+                    0,
+                    'varnish-%',
+                    $now + 30,
+                    $now,
+                    0,
+                    0,
+                    'processing'
+                )
+            );
+
+            if (false === $recovered && class_exists('Ultra_Cache_Error_History')) {
+                Ultra_Cache_Error_History::record('warm_queue', 'lease_recovery_failed',
+                    self::maybe_translate('Could not recover abandoned warm queue rows.') . ' ' . $wpdb->last_error,
+                    array('stage' => 'queue-lease-recovery'));
+            }
+            return false === $recovered ? 0 : max(0, (int) $recovered);
+        } finally {
+            if ('' !== $recovery_token) {
+                ultracache_release_lock(self::get_cron_warm_lock_name(), $recovery_token);
+            }
+        }
     }
 
     /**
@@ -1695,7 +1744,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
      * @param array $candidate Candidate row loaded from the pending queue.
      * @return array
      */
-    private static function claim_cron_warm_queue_row(array $candidate)
+    private static function claim_cron_warm_queue_row(array $candidate, $ready_only = true)
     {
         global $wpdb;
 
@@ -1708,6 +1757,9 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
         $now = time();
         $claim_token = 'warm-' . wp_generate_password(32, false, false);
         $lease_expires_at = $now + self::get_cron_warm_queue_lease_seconds();
+        // Explicit selected-URL work can fulfill an older delayed retry now.
+        // Background workers retain their normal ready-time admission.
+        $ready_at = $ready_only ? $now : PHP_INT_MAX;
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Conditional UPDATE is the atomic claim primitive for one UltraCache-owned queue row.
         $claimed = $wpdb->query(
             $wpdb->prepare(
@@ -1721,7 +1773,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                 $now,
                 $row_id,
                 'pending',
-                $now
+                $ready_at
             )
         );
         if (1 !== (int) $claimed) {
@@ -1778,8 +1830,19 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             return true;
         }
 
-        // A second renewal inside the same second can legitimately leave the value unchanged.
-        // Read the authoritative row before treating that as lost ownership.
+        // Extension failure is not ownership loss while the shared execution
+        // mutex and the row token remain current. Preserve the SQL cause before the read clears it.
+        $renewal_error = false === $renewed ? (string) $wpdb->last_error : '';
+        if (false === $renewed && class_exists('Ultra_Cache_Error_History')) {
+            Ultra_Cache_Error_History::record(
+                'warm_queue',
+                'lease_renewal_failed',
+                self::maybe_translate('Could not extend the warm queue processing lease.') . (' '
+                    . ($renewal_error ?: self::maybe_translate('The database rejected the lease update.'))),
+                array('stage' => 'queue-lease-renewal', 'job_id' => $row_id)
+            );
+        }
+        // A same-second update may also legitimately leave the value unchanged.
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Ownership verification must read the authoritative UltraCache queue row.
         $current = $wpdb->get_row(
             $wpdb->prepare(
@@ -1792,8 +1855,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
 
         return is_array($current)
             && 'processing' === (string) ($current['status'] ?? '')
-            && hash_equals((string) ($current['claim_token'] ?? ''), $claim_token)
-            && (int) ($current['lease_expires_at'] ?? 0) >= $lease_expires_at;
+            && hash_equals((string) ($current['claim_token'] ?? ''), $claim_token);
     }
 
     /**
@@ -1814,7 +1876,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
         }
 
         $table = self::get_cron_warm_queue_table_name();
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Claim token keeps refresh-ahead phase state bound to the authoritative UltraCache queue owner.
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Claim token keeps pending target state bound to the authoritative UltraCache queue owner.
         $updated = $wpdb->query(
             $wpdb->prepare(
                 'UPDATE %i SET pending_targets = %s, updated_at = %d WHERE id = %d AND status = %s AND claim_token = %s',
@@ -1856,7 +1918,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
      * @param int    $delay   Delay before the next attempt.
      * @return bool
      */
-    private static function release_cron_warm_queue_claim(array $row, $message = '', $delay = 15)
+    private static function release_cron_warm_queue_claim(array $row, $message = '', $delay = 15, $completed_stages = null)
     {
         global $wpdb;
 
@@ -1871,12 +1933,14 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             $message = substr($message, 0, 2000);
         }
         $now = time();
-        $delay = max(0, min(600, absint($delay)));
+        $delay = max(0, absint($delay));
+        $checkpoint = null === $completed_stages ? '' : self::normalize_cron_warm_queue_csv($completed_stages, array('html', 'css_bundle', 'lcp_refresh', 'varnish', 'litespeed'));
+        $keep_completed = null === $completed_stages ? 'completed_stages' : $wpdb->prepare('%s', $checkpoint);
         $table = self::get_cron_warm_queue_table_name();
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Releases only the UltraCache queue row still owned by this claim token.
         $released = $wpdb->query(
             $wpdb->prepare(
-                "UPDATE %i SET status = %s, claim_token = %s, claimed_at = %d, lease_expires_at = %d, completed_stages = CASE WHEN rerun_requested = %d THEN rerun_completed_stages ELSE completed_stages END, rerun_completed_stages = %s, rerun_requested = %d, result_message = %s, attempt_count = GREATEST(attempt_count - 1, 0), next_attempt_at = %d, updated_at = %d, processed_at = %d WHERE id = %d AND status = %s AND claim_token = %s",
+                "UPDATE %i SET status = %s, claim_token = %s, claimed_at = %d, lease_expires_at = %d, completed_stages = CASE WHEN rerun_requested = %d THEN rerun_completed_stages ELSE {$keep_completed} END, rerun_completed_stages = %s, rerun_requested = %d, result_message = %s, attempt_count = GREATEST(attempt_count - 1, 0), next_attempt_at = %d, updated_at = %d, processed_at = %d WHERE id = %d AND status = %s AND claim_token = %s",
                 $table,
                 'pending',
                 '',
@@ -1906,11 +1970,14 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             'mixed' => false,
             'selectedClass' => '',
         );
-        $limit = max(0, min(600, absint($limit)));
+        $limit = max(0, absint($limit));
         $single_slot_preference = 'targeted' === sanitize_key((string) $single_slot_preference)
             ? 'targeted'
             : 'full_site';
-        if ($limit < 1 || !self::ensure_cron_warm_queue_table()) {
+        if ($limit < 1) { return array(); }
+        if (!self::ensure_cron_warm_queue_table()) {
+            $selection_meta['readError'] = true;
+            self::note_cron_warm_queue_read_error();
             return array();
         }
 
@@ -1931,7 +1998,12 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                 ARRAY_A
             );
 
-            return is_array($rows) ? $rows : array();
+            if (!is_array($rows) || '' !== (string) $wpdb->last_error) {
+                $selection_meta['readError'] = true;
+                self::note_cron_warm_queue_read_error();
+                return array();
+            }
+            return $rows;
         }
 
         $marker = self::get_cron_warm_full_site_context_marker();
@@ -1955,6 +2027,11 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             ),
             ARRAY_A
         );
+        if (!is_array($full_site_rows) || '' !== (string) $wpdb->last_error) {
+            $selection_meta['readError'] = true;
+            self::note_cron_warm_queue_read_error();
+            return array();
+        }
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Reads only active non-full-site work from the UltraCache-owned canonical queue.
         $targeted_rows = $wpdb->get_results(
             $wpdb->prepare(
@@ -1971,6 +2048,11 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             ARRAY_A
         );
 
+        if (!is_array($targeted_rows) || '' !== (string) $wpdb->last_error) {
+            $selection_meta['readError'] = true;
+            self::note_cron_warm_queue_read_error();
+            return array();
+        }
         $full_site_rows = is_array($full_site_rows) ? array_values($full_site_rows) : array();
         $targeted_rows = is_array($targeted_rows) ? array_values($targeted_rows) : array();
         $selection_meta['mixed'] = !empty($full_site_rows) && !empty($targeted_rows);
@@ -2038,12 +2120,13 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
 
         $queue_ready = $ensure_schema ? self::ensure_cron_warm_queue_table() : self::cron_warm_queue_table_read_ready();
         if (!$queue_ready) {
+            self::note_cron_warm_queue_read_error();
             return 0;
         }
 
         $table = self::get_cron_warm_queue_table_name();
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Cron warm queue count reads only UltraCache-owned rows.
-        return (int) $wpdb->get_var(
+        $count = $wpdb->get_var(
             $wpdb->prepare(
                 'SELECT COUNT(*) FROM %i WHERE status = %s AND job_type IN (%s, %s, %s)',
                 $table,
@@ -2053,6 +2136,12 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                 'lcp_refresh'
             )
         );
+
+        if (null === $count || '' !== (string) $wpdb->last_error) {
+            self::note_cron_warm_queue_read_error();
+            return 0;
+        }
+        return (int) $count;
     }
 
     private static function count_cron_warm_processing_queue_rows($ensure_schema = true)
@@ -2061,12 +2150,13 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
 
         $queue_ready = $ensure_schema ? self::ensure_cron_warm_queue_table() : self::cron_warm_queue_table_read_ready();
         if (!$queue_ready) {
+            self::note_cron_warm_queue_read_error();
             return 0;
         }
 
         $table = self::get_cron_warm_queue_table_name();
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Counts only actively claimed UltraCache warm queue rows.
-        return (int) $wpdb->get_var(
+        $count = $wpdb->get_var(
             $wpdb->prepare(
                 'SELECT COUNT(*) FROM %i WHERE status = %s AND job_type IN (%s, %s, %s)',
                 $table,
@@ -2076,6 +2166,12 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                 'lcp_refresh'
             )
         );
+
+        if (null === $count || '' !== (string) $wpdb->last_error) {
+            self::note_cron_warm_queue_read_error();
+            return 0;
+        }
+        return (int) $count;
     }
 
     private static function count_pending_lcp_refresh_queue_rows()
@@ -2208,12 +2304,12 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             }
         }
 
-        if (empty($failed) && empty($result['success']) && empty($result['skipped'])) {
+        if (empty($failed) && empty($result['success']) && empty($result['skipped']) && empty($result['deferred'])) {
             $failure_class = sanitize_key((string) ($result['failureClass'] ?? ''));
             $preferred = '';
             if (false !== strpos($failure_class, 'litespeed')) {
                 $preferred = 'litespeed';
-            } elseif (false !== strpos($failure_class, 'varnish') || false !== strpos($failure_class, 'refresh-ahead')) {
+            } elseif (false !== strpos($failure_class, 'varnish')) {
                 $preferred = 'varnish';
             } elseif (false !== strpos($failure_class, 'css')) {
                 $preferred = 'css_bundle';
@@ -2239,26 +2335,24 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
     }
 
     /**
-     * Return the retry policy for the stage that failed, preserving the legacy
-     * global filter as the HTML/default baseline.
+     * Return the retry cadence for the stage that failed. A transient failure
+     * remains retryable; an attempt counter cannot turn it into a terminal one.
      *
      * @param string $stage Canonical stage name.
-     * @return array{maxAttempts:int,delays:array}
+     * @return array{delays:array}
      */
     private static function get_cron_warm_stage_retry_policy($stage)
     {
         $stage = sanitize_key((string) $stage);
-        $legacy_max = max(1, min(10, (int) apply_filters('ultracache_warm_pipeline_max_attempts', 3)));
         $policies = array(
-            'html' => array('maxAttempts' => $legacy_max, 'delays' => array(30, 120, 300, 600)),
-            'css_bundle' => array('maxAttempts' => 3, 'delays' => array(60, 180, 600)),
-            'lcp_refresh' => array('maxAttempts' => 3, 'delays' => array(60, 300, 900)),
-            'varnish' => array('maxAttempts' => 5, 'delays' => array(30, 120, 300, 600, 900)),
-            'litespeed' => array('maxAttempts' => 5, 'delays' => array(30, 120, 300, 600, 900)),
+            'html' => array('delays' => array(30, 120, 300, 600)),
+            'css_bundle' => array('delays' => array(60, 180, 600)),
+            'lcp_refresh' => array('delays' => array(60, 300, 900)),
+            'varnish' => array('delays' => array(30, 120, 300, 600, 900)),
+            'litespeed' => array('delays' => array(30, 120, 300, 600, 900)),
         );
         $policy = $policies[$stage] ?? $policies['html'];
         $policy = apply_filters('ultracache_warm_pipeline_stage_retry_policy', $policy, $stage);
-        $max_attempts = max(1, min(10, (int) ($policy['maxAttempts'] ?? $legacy_max)));
         $delays = isset($policy['delays']) && is_array($policy['delays']) ? $policy['delays'] : array(30, 120, 300, 600);
         $delays = array_values(array_map(static function ($delay) {
             return max(1, min(3600, absint($delay)));
@@ -2266,7 +2360,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
         if (empty($delays)) {
             $delays = array(30);
         }
-        return array('maxAttempts' => $max_attempts, 'delays' => $delays);
+        return array('delays' => $delays);
     }
 
     private static function mark_cron_warm_queue_row_processed(array $row, $status, $message = '', $retryable = false, $result_level = '', $completed_stages = '', $failed_stages = '', $failure_class = '')
@@ -2312,14 +2406,12 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
         $retryable = (bool) $retryable;
         if ('error' === $status && $retryable) {
             $policy = self::get_cron_warm_stage_retry_policy($primary_failed_stage);
-            if ($stage_attempt_count < (int) $policy['maxAttempts']) {
-                $status = 'pending';
-                $retrying = true;
-                $processed_at = 0;
-                $persist_attempt_count = $stage_attempt_count;
-                $delay_index = max(0, min(count($policy['delays']) - 1, $stage_attempt_count - 1));
-                $next_attempt_at = time() + (int) $policy['delays'][$delay_index];
-            }
+            $status = 'pending';
+            $retrying = true;
+            $processed_at = 0;
+            $persist_attempt_count = $stage_attempt_count;
+            $delay_index = max(0, min(count($policy['delays']) - 1, $stage_attempt_count - 1));
+            $next_attempt_at = time() + (int) $policy['delays'][$delay_index];
         }
 
         $has_partial_progress = !empty($current_completed) && !empty($failed_stage_list);
@@ -2463,7 +2555,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
     }
 
     /**
-     * Read unique URL and canonical stage counters for the shared automation queue.
+     * Read unique cache targets and canonical stage counters for the shared automation queue.
      *
      * @return array
      */
@@ -2472,6 +2564,8 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
         global $wpdb;
 
         $status = array(
+            'ready' => false,
+            'error' => '',
             'pendingUrls' => 0,
             'processingUrls' => 0,
             'executablePendingUrls' => 0,
@@ -2500,6 +2594,8 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
         );
         $queue_ready = $ensure_schema ? self::ensure_cron_warm_queue_table() : self::cron_warm_queue_table_read_ready();
         if (!($wpdb instanceof wpdb) || !$queue_ready) {
+            $status['error'] = 'queue-storage-unavailable';
+            self::note_cron_warm_queue_read_error();
             return $status;
         }
 
@@ -2522,18 +2618,18 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                     COUNT(DISTINCT CASE WHEN status = %s AND next_attempt_at <= %d THEN url_hash ELSE NULL END) AS executable_pending_urls,
                     COUNT(DISTINCT CASE WHEN status = %s AND attempt_count > %d THEN url_hash ELSE NULL END) AS retrying_urls,
                     MIN(CASE WHEN status = %s AND attempt_count > %d AND next_attempt_at > %d THEN next_attempt_at ELSE NULL END) AS next_retry_at,
-                    COUNT(DISTINCT CASE WHEN status = %s AND job_type <> 'varnish_invalidate' AND FIND_IN_SET(%s, required_stages) > %d AND FIND_IN_SET(%s, completed_stages) = %d THEN CONCAT(url_hash, %s) ELSE NULL END) AS pending_html,
-                    COUNT(DISTINCT CASE WHEN status = %s AND job_type <> 'varnish_invalidate' AND FIND_IN_SET(%s, required_stages) > %d AND FIND_IN_SET(%s, completed_stages) = %d THEN CONCAT(url_hash, %s) ELSE NULL END) AS processing_html,
+                    COUNT(DISTINCT CASE WHEN status = %s AND job_type NOT IN ('varnish_invalidate','litespeed_invalidate') AND FIND_IN_SET(%s, required_stages) > %d AND FIND_IN_SET(%s, completed_stages) = %d THEN CONCAT(url_hash, %s) ELSE NULL END) AS pending_html,
+                    COUNT(DISTINCT CASE WHEN status = %s AND job_type NOT IN ('varnish_invalidate','litespeed_invalidate') AND FIND_IN_SET(%s, required_stages) > %d AND FIND_IN_SET(%s, completed_stages) = %d THEN CONCAT(url_hash, %s) ELSE NULL END) AS processing_html,
                     COUNT(DISTINCT CASE WHEN status = %s AND FIND_IN_SET(%s, required_stages) > %d AND FIND_IN_SET(%s, completed_stages) = %d THEN CONCAT(url_hash, %s) ELSE NULL END) AS pending_css,
                     COUNT(DISTINCT CASE WHEN status = %s AND FIND_IN_SET(%s, required_stages) > %d AND FIND_IN_SET(%s, completed_stages) = %d THEN CONCAT(url_hash, %s) ELSE NULL END) AS processing_css,
                     COUNT(DISTINCT CASE WHEN status = %s AND FIND_IN_SET(%s, required_stages) > %d AND FIND_IN_SET(%s, completed_stages) = %d THEN CONCAT(url_hash, %s) ELSE NULL END) AS pending_lcp,
                     COUNT(DISTINCT CASE WHEN status = %s AND FIND_IN_SET(%s, required_stages) > %d AND FIND_IN_SET(%s, completed_stages) = %d THEN CONCAT(url_hash, %s) ELSE NULL END) AS processing_lcp,
                     COUNT(DISTINCT CASE WHEN status = %s AND (job_type = %s OR (FIND_IN_SET(%s, required_stages) > %d AND FIND_IN_SET(%s, completed_stages) = %d)) THEN CONCAT(url_hash, %s) ELSE NULL END) AS pending_varnish,
                     COUNT(DISTINCT CASE WHEN status = %s AND (job_type = %s OR (FIND_IN_SET(%s, required_stages) > %d AND FIND_IN_SET(%s, completed_stages) = %d)) THEN CONCAT(url_hash, %s) ELSE NULL END) AS processing_varnish,
-                    COUNT(DISTINCT CASE WHEN status = %s AND FIND_IN_SET(%s, required_stages) > %d AND FIND_IN_SET(%s, completed_stages) = %d THEN CONCAT(url_hash, %s) ELSE NULL END) AS pending_litespeed,
-                    COUNT(DISTINCT CASE WHEN status = %s AND FIND_IN_SET(%s, required_stages) > %d AND FIND_IN_SET(%s, completed_stages) = %d THEN CONCAT(url_hash, %s) ELSE NULL END) AS processing_litespeed
+                    COUNT(DISTINCT CASE WHEN status = %s AND (job_type = %s OR (FIND_IN_SET(%s, required_stages) > %d AND FIND_IN_SET(%s, completed_stages) = %d)) THEN CONCAT(url_hash, %s) ELSE NULL END) AS pending_litespeed,
+                    COUNT(DISTINCT CASE WHEN status = %s AND (job_type = %s OR (FIND_IN_SET(%s, required_stages) > %d AND FIND_IN_SET(%s, completed_stages) = %d)) THEN CONCAT(url_hash, %s) ELSE NULL END) AS processing_litespeed
                 FROM %i
-                WHERE job_type IN (%s, %s, %s, %s)",
+                WHERE job_type IN (%s, %s, %s, %s, %s)",
                 'pending', 0,
                 'processing',
                 'pending', 0,
@@ -2555,20 +2651,24 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                 'processing', 'lcp_refresh', 0, 'lcp_refresh', 0, ':lcp_refresh',
                 'pending', 'varnish_invalidate', 'varnish', 0, 'varnish', 0, ':varnish',
                 'processing', 'varnish_invalidate', 'varnish', 0, 'varnish', 0, ':varnish',
-                'pending', 'litespeed', 0, 'litespeed', 0, ':litespeed',
-                'processing', 'litespeed', 0, 'litespeed', 0, ':litespeed',
+                'pending', 'litespeed_invalidate', 'litespeed', 0, 'litespeed', 0, ':litespeed',
+                'processing', 'litespeed_invalidate', 'litespeed', 0, 'litespeed', 0, ':litespeed',
                 $table,
                 'page_warm',
                 'css_bundle',
                 'lcp_refresh',
-                'varnish_invalidate'
+                'varnish_invalidate',
+                'litespeed_invalidate'
             ),
             ARRAY_A
         );
-        if (!is_array($row)) {
+        if (!is_array($row) || '' !== (string) $wpdb->last_error) {
+            $status['error'] = 'queue-read-failed';
+            self::note_cron_warm_queue_read_error();
             return $status;
         }
 
+        $status['ready'] = true;
         $status['lifecycle']['planned'] = max(0, (int) ($row['planned_rows'] ?? 0));
         $status['lifecycle']['processing'] = max(0, (int) ($row['processing_rows'] ?? 0));
         $status['lifecycle']['retrying'] = max(0, (int) ($row['retrying_rows'] ?? 0));
@@ -2716,12 +2816,49 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
         return ultracache_renew_lock($lock_name, $token, MINUTE_IN_SECONDS, $payload);
     }
 
+    /** Reconcile ended/replaced owners; an elapsed heartbeat is not a dead worker. */
+    private static function cron_warm_execution_owner_has_ended($token, $observed_lock = null)
+    {
+        try {
+            $lock = $observed_lock;
+            if (!is_array($lock)) {
+                global $wpdb;
+                // Observation reads the actual owner row; it never upgrades or
+                // approves a schema before an independent status/decision read.
+                $row = $wpdb->get_row($wpdb->prepare(
+                    "SELECT token, payload FROM %i WHERE lock_name = %s AND record_kind = 'lock' LIMIT 1",
+                    ultracache_get_locks_table_name(), self::get_cron_warm_lock_name()
+                ), ARRAY_A);
+                if ('' !== (string) $wpdb->last_error) {
+                    throw new RuntimeException('Could not observe the cron execution owner. ' . $wpdb->last_error);
+                }
+                $lock = is_array($row) ? array('token' => $row['token'],
+                    'payload' => json_decode((string) $row['payload'], true) ?: array()) : array();
+            }
+            if (empty($lock['token']) || !hash_equals((string) $lock['token'], (string) $token)) {
+                return true;
+            }
+            if (!empty($lock['payload']['nativeRuntime'])) {
+                return false === ultracache_native_worker_runtime_active($lock['payload']['nativeRuntime']);
+            }
+            // Legacy/cross-node metadata is not evidence that the worker ended.
+            // Acquisition still uses the shared lock helper's migration semantics.
+            return false;
+        } catch (Throwable $error) {
+            if (class_exists('Ultra_Cache_Error_History')) {
+                Ultra_Cache_Error_History::record('warm_queue', 'worker_observation_failed',
+                    $error->getMessage(), array('stage' => 'cron-worker-recovery'));
+            }
+            return false;
+        }
+    }
+
     private static function clear_expired_cron_warm_execution_lock()
     {
         $decision_recovery = self::recover_expired_warm_decision_leases();
         $decision_recovered = !empty($decision_recovery['cronExpired']);
 
-        if (!function_exists('ultracache_get_lock') || !function_exists('ultracache_release_lock')) {
+        if (!function_exists('ultracache_get_lock') || !function_exists('ultracache_release_expired_lock')) {
             return $decision_recovered;
         }
 
@@ -2730,7 +2867,10 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             return $decision_recovered;
         }
 
-        $released = ultracache_release_lock(self::get_cron_warm_lock_name(), (string) $lock['token']);
+        if (!self::cron_warm_execution_owner_has_ended((string) $lock['token'], $lock)) {
+            return $decision_recovered;
+        }
+        $released = ultracache_release_expired_lock(self::get_cron_warm_lock_name(), (string) $lock['token']);
         return $decision_recovered || $released;
     }
 
@@ -2770,7 +2910,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
 
         $total = $pending;
         $now = time();
-        self::save_cron_warm_state(array(
+        $saved = self::save_cron_warm_state(array(
             'active' => true,
             'reason' => 'queue_recovery',
             'cursor' => '',
@@ -2809,7 +2949,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             ),
         ));
 
-        return true;
+        return empty($saved['persistenceFailed']) && !empty($saved['active']);
     }
 
     public function handle_cron_warm_worker_recovery()
@@ -2847,6 +2987,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             $blocked = self::is_manual_warmup_blocking_cron();
             $resumed_state = false;
             $restored_schedule = false;
+            $queue_read_available = true;
 
             if (!$blocked) {
                 $resumed_state = self::resume_orphaned_cron_warm_queue_state();
@@ -2854,25 +2995,20 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                 $state = self::get_cron_warm_state();
                 $queued_pending = self::count_cron_warm_pending_queue_rows(false);
                 $queued_processing = self::count_cron_warm_processing_queue_rows(false);
-                $varnish_queue = method_exists(static::class, 'get_varnish_queue_stats')
-                    ? self::get_varnish_queue_stats()
-                    : array();
-                $has_varnish_work = max(0, (int) ($varnish_queue['pendingInvalidations'] ?? 0)) > 0
-                    || max(0, (int) ($varnish_queue['processingInvalidations'] ?? 0)) > 0;
+                $has_varnish_work = method_exists(static::class, 'has_pending_varnish_invalidation_rows')
+                    ? self::has_pending_varnish_invalidation_rows() : false;
+                $queue_read_available = null !== $has_varnish_work;
                 $litespeed_queue = method_exists(static::class, 'get_litespeed_invalidation_queue_stats')
                     ? self::get_litespeed_invalidation_queue_stats()
                     : array();
                 $has_litespeed_invalidation_work = max(0, (int) ($litespeed_queue['pending'] ?? 0)) > 0
                     || max(0, (int) ($litespeed_queue['processing'] ?? 0)) > 0;
-                $keep_varnish_refresh_ahead = method_exists(static::class, 'should_keep_varnish_refresh_ahead_cron')
-                    && self::should_keep_varnish_refresh_ahead_cron();
                 $settings = self::get_settings();
                 $generic_worker_enabled = self::get_shared_automation_pages_per_minute($settings) > 0;
                 $needs_worker = !empty($state['active'])
                     || ($generic_worker_enabled && ($queued_pending > 0 || $queued_processing > 0))
-                    || $has_varnish_work
-                    || $has_litespeed_invalidation_work
-                    || $keep_varnish_refresh_ahead;
+                    || true === $has_varnish_work
+                    || $has_litespeed_invalidation_work;
 
                 if ($needs_worker && self::get_next_cron_warm_scheduled_at() < 1) {
                     self::ensure_cron_warm_events_scheduled(1, true);
@@ -2915,6 +3051,9 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                 'resumedQueueState' => $resumed_state,
                 'restoredSchedule' => $restored_schedule,
                 'blockedByManualWarm' => $blocked,
+                'queueStateAvailable' => $queue_read_available,
+                'error' => !$queue_read_available,
+                'reason' => $queue_read_available ? '' : 'queue-read-failed',
             );
         } finally {
             if (function_exists('ultracache_release_lock')) {
@@ -2985,8 +3124,9 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                 $execution_mutex = ultracache_get_lock(self::get_cron_warm_lock_name());
             }
         }
-        $execution_mutex_active = !empty($execution_mutex['token']) && empty($execution_mutex['expired']);
-        $execution_mutex_expired = !empty($execution_mutex['token']) && !empty($execution_mutex['expired']);
+        $execution_mutex_active = !empty($execution_mutex['token'])
+            && !self::cron_warm_execution_owner_has_ended((string) $execution_mutex['token'], $execution_mutex);
+        $execution_mutex_expired = !empty($execution_mutex['token']) && !$execution_mutex_active;
         $has_work = !empty($state['active']) || $pending_urls > 0 || $processing_urls > 0;
         $recently_recovered = $recovery['lastRecoveredAt'] > time() - 5 * MINUTE_IN_SECONDS;
         $workload_type = self::normalize_cron_warm_workload_type(
@@ -3040,6 +3180,9 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             $message = $cron_expired
                 ? self::maybe_translate('An expired background ownership lease is waiting for automatic recovery.')
                 : self::maybe_translate('Automation work is pending without an executable worker schedule.');
+        } elseif (!empty($queue_status['lifecycle']['terminalErrors'])) {
+            $status = 'attention';
+            $message = self::maybe_translate('Automation work has failed. See Dashboard messages for the cause.');
         } else {
             $status = 'ready';
             $message = self::maybe_translate('No automation work is waiting.');
@@ -3219,40 +3362,12 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
         self::resume_deferred_lcp_refresh_queue();
         self::resume_deferred_targeted_page_warm_queue();
         self::resume_orphaned_cron_warm_queue_state();
-        if (self::count_cron_warm_pending_queue_rows() > 0 || (method_exists(static::class, 'has_pending_varnish_invalidation_rows') && self::has_pending_varnish_invalidation_rows())) {
-            self::ensure_cron_warm_events_scheduled(1, true);
+        $pending_varnish = method_exists(static::class, 'has_pending_varnish_invalidation_rows')
+            ? self::has_pending_varnish_invalidation_rows() : false;
+        if (self::count_cron_warm_pending_queue_rows() > 0 || true === $pending_varnish) {
+            return self::ensure_cron_warm_events_scheduled(1, true);
         }
-    }
-
-    /**
-     * Wait for the current queue owner to release its authoritative worker lock.
-     *
-     * The decision fence is cleared before this method is called, so the old
-     * owner cannot renew the lease and must stop at its next heartbeat. Waiting
-     * through the authoritative remaining lease prevents a stale in-flight page
-     * write from racing the cache-directory purge that follows.
-     *
-     * @return bool
-     */
-    private static function wait_for_cron_warm_execution_quiescence_after_cache_flush()
-    {
-        if (!function_exists('ultracache_get_lock') || !function_exists('ultracache_release_lock')) {
-            return true;
-        }
-
-        while (true) {
-            $lock = ultracache_get_lock(self::get_cron_warm_lock_name());
-            if (empty($lock['token'])) {
-                return true;
-            }
-
-            if (!empty($lock['expired'])) {
-                ultracache_release_lock(self::get_cron_warm_lock_name(), (string) $lock['token']);
-                continue;
-            }
-
-            usleep(100000);
-        }
+        return $pending_varnish;
     }
 
     public static function reset_cron_warmup_queue_after_cache_flush($reason = 'cache_flush', $preserve_foreground_token = '')
@@ -3271,10 +3386,17 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
         if (!$foreground_preserved) {
             self::reset_manual_warmup_session($reason);
         }
-        self::clear_cron_warm_decision('cache_flush_reset');
+        $decision_cleared = self::clear_cron_warm_decision('cache_flush_reset');
         $generation = self::bump_warmup_generation($reason);
         self::unschedule_cron_warm_events();
-        $worker_quiesced = self::wait_for_cron_warm_execution_quiescence_after_cache_flush();
+        if ($generation < 1) {
+            return array(
+                'queueResetSuccess' => false,
+                'generationPersisted' => false,
+                'foregroundPreserved' => (bool) $foreground_preserved,
+                'lastError' => self::maybe_translate('Flush All could not persist the warm generation.'),
+            );
+        }
         $state = self::get_default_cron_warm_state();
         // warm_rate is intentionally untouched. A flush resets queue/plan state
         // but cannot grant a second real-minute background allowance.
@@ -3286,20 +3408,39 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
         $state['updatedAt'] = time();
         $state['lastMessage'] = self::maybe_translate('Cron warm up queue reset after cache flush.');
         $state['warmupGeneration'] = $generation;
-        $queue_reset = $worker_quiesced && self::reset_cron_warm_queue_table_for_cache_flush();
-        self::reset_warm_plan_state();
+        // Queue claims are token-fenced. Actual HTML/CSS writers are drained
+        // by the caller under the shared publication barrier, not this lease.
+        $queue_reset = self::reset_cron_warm_queue_table_for_cache_flush();
+        $queue_reset = $queue_reset && $decision_cleared;
+        $plan_reset = self::reset_warm_plan_state();
+        $plan_reset_error = '';
+        if (!$plan_reset) {
+            global $wpdb;
+            $plan_reset_error = $wpdb instanceof wpdb ? (string) $wpdb->last_error : '';
+            if ('' === $plan_reset_error) { $plan_reset_error = self::maybe_translate('Full-site warm plan state could not be cleared.'); }
+            self::record_cache_purge_error('warmup', 'plan_reset_failed', $plan_reset_error,
+                array('stage' => 'warm_plan_reset', 'state' => self::get_warm_plan_state_name(), 'reason' => sanitize_key((string) $reason)));
+        }
+        $queue_reset = $queue_reset && $plan_reset;
         self::release_cron_warm_full_site_membership();
         if (!$queue_reset) {
-            $state['lastError'] = self::maybe_translate('Flush All could not recreate the warm queue cleanly.');
+            $state['lastError'] = !$decision_cleared
+                ? self::maybe_translate('Flush All could not cancel the previous warm worker cleanly.')
+                : (!$plan_reset
+                    ? self::maybe_translate('Flush All could not clear the previous full-site warm plan.') . ' ' . $plan_reset_error
+                    : self::maybe_translate('Flush All could not recreate the warm queue cleanly.'));
             $state['lastMessage'] = (string) $state['lastError'];
         }
         self::save_cron_warm_state($state);
         self::unschedule_cron_warm_events();
 
-        $status = self::get_cron_warm_status();
-        $status['queueResetSuccess'] = (bool) $queue_reset;
-        $status['foregroundPreserved'] = (bool) $foreground_preserved;
-        return $status;
+        // Callers need the reset outcome. Full queue/worker measurements have
+        // their own read endpoint and must not delay the following HTML purge.
+        return array(
+            'queueResetSuccess' => (bool) $queue_reset,
+            'foregroundPreserved' => (bool) $foreground_preserved,
+            'lastError' => (string) $state['lastError'],
+        );
     }
 
     private static function schedule_next_cron_warm_tick($delay_seconds = 5)
@@ -3396,11 +3537,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
 
         $existing_state = self::get_cron_warm_state();
         if (self::is_cron_warm_full_site_plan_fresh($existing_state) && !empty($existing_state['active'])) {
-            return array(
-                'success' => true,
-                'message' => self::maybe_translate('Full-site background warm-up is already queued or running.'),
-                'state' => self::get_cron_warm_status(),
-            );
+            return self::schedule_cron_warm_start(self::maybe_translate('Full-site background warm-up is already queued or running.'));
         }
 
         $lock_token = 'start-' . gmdate('YmdHis') . '-' . wp_generate_password(12, false, false);
@@ -3433,13 +3570,9 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                         self::maybe_translate('Full-site background warm-up resumed from its committed atomic plan.')
                     )
                     : false;
-                return array(
-                    'success' => true,
-                    'message' => $resumed
-                        ? self::maybe_translate('Full-site background warm-up resumed.')
-                        : self::maybe_translate('Full-site background warm-up is already queued or running.'),
-                    'state' => self::get_cron_warm_status(),
-                );
+                return self::schedule_cron_warm_start($resumed
+                    ? self::maybe_translate('Full-site background warm-up resumed.')
+                    : self::maybe_translate('Full-site background warm-up is already queued or running.'));
             }
 
             $pages_per_minute = max(0, (int) $settings['cron_warm_pages_per_minute']);
@@ -3456,16 +3589,20 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                 );
             }
             if (!empty($plan_start['alreadyActive'])) {
-                return array(
-                    'success' => true,
-                    'message' => self::maybe_translate('Full-site background warm-up is already queued or running.'),
-                    'state' => self::get_cron_warm_status(),
-                );
+                return self::schedule_cron_warm_start(self::maybe_translate('Full-site background warm-up is already queued or running.'));
             }
 
             // A new plan owns a fresh membership set while canonical targeted
             // rows and their stage state remain intact.
-            self::release_cron_warm_full_site_membership();
+            if (!self::release_cron_warm_full_site_membership()) {
+                self::stop_warm_plan('membership_cleanup_failed');
+                return array(
+                    'success' => false,
+                    'reason' => 'membership_cleanup_failed',
+                    'message' => self::maybe_translate('Previous full-site warm membership could not be cleared. Retry the warm-up.'),
+                    'state' => self::get_cron_warm_status(),
+                );
+            }
             $state = self::save_cron_warm_state(array(
                 'active'         => true,
                 'processed'      => 0,
@@ -3487,17 +3624,29 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                 'warmupGeneration' => self::get_warmup_generation(),
             ));
 
+            if (!empty($state['persistenceFailed'])) {
+                self::stop_warm_plan('worker_state_save_failed');
+                return array('success' => false, 'reason' => 'worker_state_save_failed', 'message' => (string) $state['lastError'], 'state' => self::get_cron_warm_status());
+            }
             self::unschedule_cron_warm_events();
-            self::ensure_cron_warm_events_scheduled(1);
-
-            return array(
-                'success' => true,
-                'message' => self::maybe_translate('Cron warm up queued.'),
-                'state'   => self::get_cron_warm_status(),
-            );
+            return self::schedule_cron_warm_start(self::maybe_translate('Cron warm up queued.'));
         } finally {
             self::release_cron_warm_lock($lock_token);
         }
+    }
+
+    private static function schedule_cron_warm_start($message)
+    {
+        $scheduled = (bool) self::ensure_cron_warm_events_scheduled(1);
+        $plan = self::get_warm_plan_state();
+        return array(
+            'success' => $scheduled,
+            'reason' => $scheduled ? '' : 'schedule_failed',
+            'message' => $scheduled ? (string) $message : self::maybe_translate('Warm-up state is saved, but its worker could not be scheduled. Retry the start.'),
+            // Return the committed plan identity/lifecycle. Queue progress is
+            // read independently through the full status endpoint.
+            'state' => array('active' => self::is_warm_plan_active($plan), 'warmPlan' => $plan),
+        );
     }
 
     public static function stop_cron_warmup_queue($reason = 'manual')
@@ -3513,18 +3662,31 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             ? self::maybe_translate('Background automation yielded to an active foreground warm-up.')
             : self::maybe_translate('Cron warm up stopped.');
         $yield_only = in_array($state['stopReason'], array('manual_warm_priority', 'foreground_warm_priority'), true);
-        self::clear_cron_warm_queue_table($yield_only);
+        $queue_cleared = self::clear_cron_warm_queue_table($yield_only);
+        $plan_stopped = true;
+        $membership_cleared = true;
         if (!$yield_only) {
-            self::stop_warm_plan($state['stopReason']);
-            self::release_cron_warm_full_site_membership();
+            $plan_stopped = !self::is_warm_plan_active(self::get_warm_plan_state()) || self::stop_warm_plan($state['stopReason']);
+            $membership_cleared = self::release_cron_warm_full_site_membership();
         }
-        self::save_cron_warm_state($state);
-        self::clear_cron_warm_decision('cron_stopped');
+        $state['lastError'] = !$queue_cleared
+            ? self::maybe_translate('Warm-up stop is incomplete because queue cleanup failed.')
+            : ((!$plan_stopped || !$membership_cleared) ? self::maybe_translate('Warm-up stop is incomplete because plan cleanup failed.') : '');
+        if ('' !== $state['lastError']) { $state['lastMessage'] = $state['lastError']; }
+        $saved = self::save_cron_warm_state($state);
+        $success = $queue_cleared && $plan_stopped && $membership_cleared && empty($saved['persistenceFailed']);
+        $decision_cleared = self::clear_cron_warm_decision('cron_stopped');
+        if (!$decision_cleared) {
+            $success = false;
+            $state['lastError'] = self::maybe_translate('Warm-up stop could not cancel the previous execution cleanly.');
+            $state['lastMessage'] = $state['lastError'];
+            $saved = self::save_cron_warm_state($state);
+        }
         self::unschedule_cron_warm_events();
 
         return array(
-            'success' => true,
-            'message' => (string) $state['lastMessage'],
+            'success' => $success,
+            'message' => (string) ($success ? $state['lastMessage'] : ($saved['lastError'] ?? self::maybe_translate('Warm-up stop could not be completed.'))),
             'state'   => self::get_cron_warm_status(),
         );
     }
@@ -3551,10 +3713,21 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
         }
 
         $now = time();
+        if (!self::$cron_warm_worker_runtime) {
+            try { self::$cron_warm_worker_runtime = ultracache_create_native_worker_runtime(); }
+            catch (Throwable $error) {
+                if (class_exists('Ultra_Cache_Error_History')) {
+                    Ultra_Cache_Error_History::record('warm_queue', 'worker_ownership_failed',
+                        $error->getMessage(), array('stage' => 'cron-worker-acquire'));
+                }
+                throw $error;
+            }
+        }
         $lock = array(
             'token' => $lock_token,
             'startedAt' => $now,
             'expiresAt' => $now + $lock_ttl,
+            'nativeRuntime' => self::$cron_warm_worker_runtime['metadata'],
         );
 
         if (!ultracache_acquire_lock(self::get_cron_warm_lock_name(), $lock_token, $lock_ttl, $lock)) {
@@ -3604,21 +3777,12 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             return false;
         }
 
-        $existing = ultracache_get_lock(self::get_cron_warm_lock_name());
-        if (empty($existing['token']) || !hash_equals((string) $existing['token'], $lock_token)) {
-            self::release_cron_warm_decision($lock_token, 'execution_mutex_missing');
-            return false;
-        }
-
-        $now = time();
-        $existing_payload = isset($existing['payload']) && is_array($existing['payload']) ? $existing['payload'] : array();
-        $lock = array(
-            'token' => $lock_token,
-            'startedAt' => !empty($existing_payload['startedAt']) ? (int) $existing_payload['startedAt'] : max(0, (int) ($existing['acquiredAt'] ?? $now)),
-            'expiresAt' => $now + $lock_ttl,
-        );
-
-        if (!ultracache_renew_lock(self::get_cron_warm_lock_name(), $lock_token, $lock_ttl, $lock)) {
+        // The token-guarded UPDATE establishes ownership itself. Keep existing
+        // payload metadata; a separate read must not revoke healthy execution.
+        if (!ultracache_renew_lock(self::get_cron_warm_lock_name(), $lock_token, $lock_ttl)) {
+            if ('' !== ($GLOBALS['wpdb']->last_error ?? '')) {
+                throw new RuntimeException('Could not renew cron execution lock. ' . $GLOBALS['wpdb']->last_error);
+            }
             self::release_cron_warm_decision($lock_token, 'execution_mutex_renew_failed');
             return false;
         }
@@ -3674,6 +3838,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             'done'      => array(),
             'totals'    => array(),
             'processed' => array(),
+            'discoveryErrors' => array(),
             'nextIndex' => 0,
         );
         foreach ($languages as $language_code) {
@@ -3681,6 +3846,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             $default['done'][$language_code] = false;
             $default['totals'][$language_code] = 0;
             $default['processed'][$language_code] = 0;
+            $default['discoveryErrors'][$language_code] = 0;
         }
 
         $cursor = trim((string) $cursor);
@@ -3709,6 +3875,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             'done'      => array(),
             'totals'    => array(),
             'processed' => array(),
+            'discoveryErrors' => array(),
             'nextIndex' => max(0, (int) ($decoded['nextIndex'] ?? 0)),
         );
         foreach ($stored_languages as $language_code) {
@@ -3716,6 +3883,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             $state['done'][$language_code] = !empty(($decoded['done'] ?? array())[$language_code]);
             $state['totals'][$language_code] = max(0, (int) (($decoded['totals'] ?? array())[$language_code] ?? 0));
             $state['processed'][$language_code] = max(0, (int) (($decoded['processed'] ?? array())[$language_code] ?? 0));
+            $state['discoveryErrors'][$language_code] = max(0, (int) (($decoded['discoveryErrors'] ?? array())[$language_code] ?? 0));
         }
         if (!empty($stored_languages)) {
             $state['nextIndex'] %= count($stored_languages);
@@ -3784,6 +3952,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
 
         $items = array();
         $seen = array();
+        $discovery_failures = array();
         $eligible_this_round = array_values(array_filter(
             $ordered,
             static function ($language_code) use ($state) {
@@ -3807,6 +3976,8 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                 $language_code
             );
 
+            $state['discoveryErrors'][$language_code] = max((int) ($state['discoveryErrors'][$language_code] ?? 0), (int) ($language_batch['discoveryErrorCount'] ?? 0));
+            $discovery_failures = array_merge($discovery_failures, (array) ($language_batch['discoveryErrors'] ?? array()));
             foreach ((array) ($language_batch['items'] ?? array()) as $url) {
                 $url = trim((string) $url);
                 if ('' === $url || isset($seen[$url])) {
@@ -3854,6 +4025,8 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             'nextCursor' => $has_more ? self::encode_cron_warm_multilingual_cursor($state) : '',
             'nextOffset' => $processed,
             'processed'  => $processed,
+            'discoveryErrorCount' => array_sum(array_map('intval', $state['discoveryErrors'])),
+            'discoveryErrors' => $discovery_failures,
             'hasMore'    => $has_more,
         );
     }
@@ -3929,6 +4102,9 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
         $message = $inserted < 1
             ? self::maybe_translate('No new unique full-site URLs were found in this discovery batch.')
             : self::maybe_translate('Full-site discovery added URLs alongside existing targeted automation.');
+        if (!empty($batch['discoveryErrorCount'])) {
+            $message .= ' ' . self::maybe_translate_sprintf('URL discovery reported %d failure(s); review Error history for the affected sources.', $batch['discoveryErrorCount']);
+        }
         $commit = self::commit_warm_plan_discovery_batch(
             $plan_record,
             $batch,
@@ -3940,7 +4116,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
 
         $state['pagesPerMinute'] = null === $configured_pages_per_minute
             ? $pages_per_minute
-            : max(0, min(600, absint($configured_pages_per_minute)));
+            : max(0, absint($configured_pages_per_minute));
         $state['total'] = max((int) ($state['total'] ?? 0), (int) ($batch['total'] ?? 0));
         $state['lastRunAt'] = $now;
         $state['updatedAt'] = $now;
@@ -3957,7 +4133,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
      * Resolve which background work classes may run during this cron tick.
      *
      * Varnish invalidation is correctness work with its own operation budget.
-     * Page warming, refill, and refresh-ahead remain controlled by the shared
+     * Page warming and refill remain controlled by the shared
      * background page rate.
      *
      * @param bool $manual_warm_active            Whether UI/WP-CLI owns execution.
@@ -4024,7 +4200,61 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
 
     public static function run_cron_warm_tick(array $args = array())
     {
-        self::ensure_cron_warm_queue_table();
+        $previous_read_guard = self::$cron_warm_queue_read_guard;
+        self::$cron_warm_queue_read_guard = true;
+        $litespeed_queue_run = array('processed' => 0);
+        $page_warm_run = array('failed' => 0, 'retrying' => 0, 'partial' => false, 'message' => '');
+        try {
+            $result = self::run_cron_warm_tick_internal($args, $litespeed_queue_run, $page_warm_run);
+            $result['liteSpeedQueue'] = $litespeed_queue_run;
+            if (!empty($litespeed_queue_run['failed']) || !empty($litespeed_queue_run['partial'])) {
+                // Cache work has already run independently from page warming.
+                // Preserve both outcomes, including early paused/idle returns.
+                $result['success'] = false;
+                $result['partial'] = !empty($result['partial']) || !empty($result['warmedThisRun']) || !empty($litespeed_queue_run['success']);
+                $result['warning'] = true;
+                $result['message'] = trim((string) ($result['message'] ?? '') . ' ' . (string) ($litespeed_queue_run['message'] ?? ''));
+            }
+            $varnish_queue_run = (array) ($result['varnishQueue'] ?? array());
+            if (!empty($varnish_queue_run['failedEndpointRequestCount']) || !empty($varnish_queue_run['failed'])
+                || !empty($varnish_queue_run['storageFailed']) || false === ($varnish_queue_run['refillSchedulingSuccess'] ?? true)) {
+                $result['success'] = false;
+                $result['partial'] = !empty($result['partial']) || !empty($result['warmedThisRun'])
+                    || !empty($litespeed_queue_run['success']) || !empty($varnish_queue_run['successfulEndpointRequestCount']);
+                $result['warning'] = true;
+                $result['message'] = trim((string) ($result['message'] ?? '') . ' ' . (string) ($varnish_queue_run['message'] ?? ''));
+            }
+            if ($page_warm_run['failed'] > 0) {
+                $result['success'] = false;
+                $result['partial'] = !empty($result['partial']) || $page_warm_run['partial'] || !empty($result['warmedThisRun'])
+                    || !empty($litespeed_queue_run['success']) || !empty($varnish_queue_run['successfulEndpointRequestCount']);
+                $result['warning'] = true;
+                $result['failedThisRun'] = $page_warm_run['failed'];
+                $result['retryingThisRun'] = $page_warm_run['retrying'];
+                $result['message'] = trim((string) ($result['message'] ?? '') . ' ' . $page_warm_run['message']);
+            }
+            return $result;
+        } catch (Ultra_Cache_Warm_Queue_Read_Exception $error) {
+            self::$cron_warm_queue_read_guard = false;
+            $state = self::get_cron_warm_state();
+            $state['active'] = true;
+            $state['completed'] = false;
+            $state['updatedAt'] = time();
+            $state['lastError'] = self::maybe_translate('Warm queue storage could not be read. The worker will retry.');
+            self::save_cron_warm_state($state);
+            self::ensure_cron_warm_events_scheduled(60);
+            return array('success' => false, 'reason' => 'queue-read-failed', 'message' => $state['lastError'], 'liteSpeedQueue' => $litespeed_queue_run, 'state' => self::get_cron_warm_status());
+        } finally {
+            self::$cron_warm_queue_read_guard = $previous_read_guard;
+        }
+    }
+
+
+    private static function run_cron_warm_tick_internal(array $args, array &$litespeed_queue_run, array &$page_warm_run)
+    {
+        if (!self::ensure_cron_warm_queue_table()) {
+            self::note_cron_warm_queue_read_error();
+        }
         self::recover_expired_cron_warm_queue_leases();
         $state = self::get_cron_warm_state();
         $manual_warm_active = self::is_manual_warmup_blocking_cron();
@@ -4032,7 +4262,7 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
         $settings_snapshot = self::get_settings();
         $configured_background_limit = self::get_shared_automation_pages_per_minute($settings_snapshot);
         $requested_background_limit = isset($args['pagesPerMinute']) && null !== $args['pagesPerMinute']
-            ? max(0, min(600, absint($args['pagesPerMinute'])))
+            ? max(0, absint($args['pagesPerMinute']))
             : null;
         $background_pages_per_minute = self::resolve_effective_warm_rate_limit(
             $configured_background_limit,
@@ -4078,9 +4308,6 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             $auxiliary_skip_reason = 'site-warm-priority';
         }
 
-        $varnish_refresh_ahead_run = $run_auxiliary_cache_work && method_exists(static::class, 'maybe_run_varnish_refresh_ahead')
-            ? self::maybe_run_varnish_refresh_ahead()
-            : array('ran' => false, 'reason' => $auxiliary_skip_reason);
         $varnish_queue_run = $run_varnish_invalidation_queue
             ? self::process_ready_varnish_queue_rows($varnish_queue_limit)
             : array(
@@ -4103,7 +4330,6 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                 'warmedThisRun' => 0,
                 'liteSpeedQueue' => $litespeed_queue_run,
                 'varnishQueue' => $varnish_queue_run,
-                'varnishRefreshAhead' => $varnish_refresh_ahead_run,
                 'state' => self::get_cron_warm_status(),
             );
         }
@@ -4115,79 +4341,8 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
             self::resume_deferred_targeted_page_warm_queue();
             $state = self::get_cron_warm_state();
         }
-        if (
-            method_exists(static::class, 'has_pending_litespeed_invalidation_rows')
-            && self::has_pending_litespeed_invalidation_rows()
-        ) {
-            $litespeed_queue = isset($litespeed_queue_run['queue']) && is_array($litespeed_queue_run['queue'])
-                ? $litespeed_queue_run['queue']
-                : (method_exists(static::class, 'get_litespeed_invalidation_queue_stats')
-                    ? self::get_litespeed_invalidation_queue_stats()
-                    : array());
-            $litespeed_delay = 1;
-            if (!empty($litespeed_queue['nextAttemptAt']) && (int) $litespeed_queue['nextAttemptAt'] > time()) {
-                $litespeed_delay = max(1, min(300, (int) $litespeed_queue['nextAttemptAt'] - time()));
-            }
-            self::ensure_cron_warm_events_scheduled($litespeed_delay, true);
-            $queue_reason = sanitize_key((string) ($litespeed_queue_run['reason'] ?? ''));
-            $message = in_array($queue_reason, array('foreground-warm-priority', 'manual-warm-priority'), true)
-                ? self::maybe_translate('Queued LiteSpeed invalidation is yielding to an active foreground warm-up.')
-                : self::maybe_translate('Persistent LiteSpeed invalidation is waiting for its next operation or retry window.');
-            if (!empty($state['active'])) {
-                $message .= ' ' . self::maybe_translate('Page warming will continue after LiteSpeed invalidation finishes.');
-            }
-            return array(
-                'success' => true,
-                'message' => $message,
-                'warmedThisRun' => 0,
-                'liteSpeedQueue' => $litespeed_queue_run,
-                'varnishQueue' => $varnish_queue_run,
-                'varnishRefreshAhead' => $varnish_refresh_ahead_run,
-                'state' => self::get_cron_warm_status(),
-            );
-        }
-
-        if (
-            method_exists(static::class, 'has_pending_varnish_invalidation_rows')
-            && self::has_pending_varnish_invalidation_rows()
-        ) {
-            $varnish_delay = self::get_varnish_invalidation_reschedule_delay($varnish_queue_run);
-            self::ensure_cron_warm_events_scheduled($varnish_delay, true);
-            $queue_reason = sanitize_key((string) ($varnish_queue_run['reason'] ?? ''));
-            if ('minute-budget-exhausted' === $queue_reason) {
-                $message = self::maybe_translate('The Varnish invalidation operation budget is exhausted for this minute; invalidation will continue in the next minute.');
-            } elseif ('foreground-warm-priority' === $queue_reason || 'manual-warm-priority' === $queue_reason) {
-                $message = self::maybe_translate('Queued Varnish invalidation is yielding to an active foreground warm-up.');
-            } else {
-                $message = self::maybe_translate('Persistent Varnish invalidation is waiting for its next operation or retry window.');
-            }
-            $page_work_waiting = !empty($state['active'])
-                || self::count_cron_warm_pending_queue_rows() > 0
-                || self::count_cron_warm_processing_queue_rows() > 0
-                || self::is_warm_plan_active(self::get_warm_plan_state());
-            if (!$background_execution_enabled && $page_work_waiting) {
-                $state['active'] = false;
-                $state['completed'] = false;
-                $state['stopped'] = true;
-                $state['stopReason'] = 'paused';
-                $state['updatedAt'] = time();
-                $state['finishedAt'] = time();
-                $state['pagesPerMinute'] = 0;
-                $state['lastMessage'] = self::maybe_translate('Page warming remains paused because Background warm pages per minute is 0.');
-                self::save_cron_warm_state($state);
-                $message .= ' ' . $state['lastMessage'];
-            } elseif (!empty($state['active'])) {
-                $message .= ' ' . self::maybe_translate('Page warming will continue after invalidation finishes.');
-            }
-            return array(
-                'success' => true,
-                'message' => $message,
-                'warmedThisRun' => 0,
-                'varnishQueue' => $varnish_queue_run,
-                'varnishRefreshAhead' => $varnish_refresh_ahead_run,
-                'state' => self::get_cron_warm_status(),
-            );
-        }
+        // Pending invalidations do not own unrelated page work. Selected refill
+        // stages resolve their actual URL/tag dependency after local HTML/CSS.
 
         if (!$background_execution_enabled) {
             self::sync_warm_rate_limit($configured_background_limit, time());
@@ -4211,7 +4366,6 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                     'message' => $state['lastMessage'],
                     'warmedThisRun' => 0,
                     'varnishQueue' => $varnish_queue_run,
-                    'varnishRefreshAhead' => $varnish_refresh_ahead_run,
                         'state' => self::get_cron_warm_status(),
                 );
             }
@@ -4222,7 +4376,6 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                 'message' => self::maybe_translate('No background page work is enabled or waiting.'),
                 'warmedThisRun' => 0,
                 'varnishQueue' => $varnish_queue_run,
-                'varnishRefreshAhead' => $varnish_refresh_ahead_run,
                 'state' => self::get_cron_warm_status(),
             );
         }
@@ -4247,7 +4400,6 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                         'message' => $state['lastMessage'],
                         'warmedThisRun' => 0,
                         'varnishQueue' => $varnish_queue_run,
-                        'varnishRefreshAhead' => $varnish_refresh_ahead_run,
                                 'state' => self::get_cron_warm_status(),
                     );
                 }
@@ -4261,7 +4413,6 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                         'message' => self::maybe_translate('Persistent page automation is waiting for its current owner or automatic recovery.'),
                         'warmedThisRun' => 0,
                         'varnishQueue' => $varnish_queue_run,
-                        'varnishRefreshAhead' => $varnish_refresh_ahead_run,
                                 'state' => self::get_cron_warm_status(),
                     );
                 }
@@ -4276,7 +4427,6 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                         'message' => self::maybe_translate('Persistent queue work is still processing or waiting for retry.'),
                         'warmedThisRun' => 0,
                         'varnishQueue' => $varnish_queue_run,
-                        'varnishRefreshAhead' => $varnish_refresh_ahead_run,
                                 'state' => self::get_cron_warm_status(),
                     );
                 }
@@ -4288,7 +4438,6 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                     'message' => self::maybe_translate('Cron warm up queue is idle.'),
                     'warmedThisRun' => 0,
                     'varnishQueue' => $varnish_queue_run,
-                    'varnishRefreshAhead' => $varnish_refresh_ahead_run,
                         'state' => self::get_cron_warm_status(),
                 );
             }
@@ -4416,7 +4565,6 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                     'message' => $state['lastMessage'],
                     'warmedThisRun' => 0,
                     'varnishQueue' => $varnish_queue_run,
-                    'varnishRefreshAhead' => $varnish_refresh_ahead_run,
                         'state' => self::get_cron_warm_status(),
                 );
             }
@@ -4466,7 +4614,6 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                     'message' => $state['lastMessage'],
                     'warmedThisRun' => 0,
                     'varnishQueue' => $varnish_queue_run,
-                    'varnishRefreshAhead' => $varnish_refresh_ahead_run,
                         'state' => self::get_cron_warm_status(),
                 );
             }
@@ -4486,7 +4633,6 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                     'message' => $state['lastMessage'],
                     'warmedThisRun' => 0,
                     'varnishQueue' => $varnish_queue_run,
-                    'varnishRefreshAhead' => $varnish_refresh_ahead_run,
                         'state' => self::get_cron_warm_status(),
                 );
             }
@@ -4579,7 +4725,6 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                     'message' => $state['lastMessage'],
                     'warmedThisRun' => 0,
                     'varnishQueue' => $varnish_queue_run,
-                    'varnishRefreshAhead' => $varnish_refresh_ahead_run,
                         'state' => self::get_cron_warm_status(),
                 );
             } else {
@@ -4679,13 +4824,12 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                         $is_targeted_warm = true;
                     }
                 }
-                $is_varnish_refresh_ahead = in_array('refresh-ahead', $row_source_contexts, true);
                 if ($is_affected_rebuild) {
                     $warm_context = 'affected-save';
                 } elseif (in_array('litespeed-queued-invalidation', $row_source_contexts, true)) {
                     $warm_context = 'queued-invalidation';
                 } elseif ($is_targeted_warm) {
-                    $warm_context = $is_varnish_refresh_ahead ? 'refresh-ahead' : 'targeted-purge';
+                    $warm_context = 'targeted-purge';
                 } elseif ($has_lcp_stage) {
                     $warm_context = 'lcp-refresh';
                 } elseif ($has_css_stage) {
@@ -4718,6 +4862,8 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                 $cron_generation = max(0, (int) ($cron_execution_fence['generation'] ?? 0));
                 $warm_args = array(
                     'ignore_runtime_bypass' => true,
+                    // Pass the selected pending CSS work through unchanged.
+                    'build_css_bundle' => $has_css_stage,
                     'include_varnish' => $include_varnish,
                     'include_litespeed' => $include_litespeed,
                     'warm_context' => $warm_context,
@@ -4738,60 +4884,18 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                         return $renewed;
                     },
                 );
-                if ($has_css_stage) {
-                    $warm_args['build_css_bundle'] = true;
-                }
                 if ($has_lcp_stage) {
                     $warm_args['force_refresh'] = true;
-                    if (!$has_css_stage) {
-                        $warm_args['skip_css_bundle'] = true;
-                    }
                 }
                 if ($is_affected_rebuild) {
                     $warm_args['force_refresh'] = true;
-                    $warm_args['build_css_bundle'] = $has_css_stage || !empty(self::get_settings()['homepage_css_bundle']);
                     $warm_args['requires_verified_origin'] = !empty($row['requires_verified_origin']);
                 } elseif ($is_targeted_warm) {
                     $warm_args['force_refresh'] = true;
-                    if (!$has_css_stage) {
-                        $warm_args['skip_css_bundle'] = true;
-                    }
                     $warm_args['requires_verified_origin'] = !empty($row['requires_verified_origin']);
                 }
 
-                $refresh_ahead_preparation = null;
-                if ($is_varnish_refresh_ahead && method_exists(static::class, 'prepare_varnish_refresh_ahead_page_warm')) {
-                    $refresh_ahead_preparation = self::prepare_varnish_refresh_ahead_page_warm(
-                        $url,
-                        $row,
-                        $warm_args['_queue_lease_heartbeat']
-                    );
-                }
-
-                if (is_array($refresh_ahead_preparation) && empty($refresh_ahead_preparation['proceed'])) {
-                    $preparation_message = (string) ($refresh_ahead_preparation['message'] ?? self::maybe_translate('Refresh-ahead preparation did not allow the page pipeline to continue.'));
-                    $result = array(
-                        'success' => false,
-                        'skipped' => !empty($refresh_ahead_preparation['skipped']),
-                        'retryable' => !empty($refresh_ahead_preparation['retryable']),
-                        'terminal' => empty($refresh_ahead_preparation['retryable']),
-                        'ownershipLost' => !empty($refresh_ahead_preparation['ownershipLost']),
-                        'failureClass' => !empty($refresh_ahead_preparation['ownershipLost'])
-                            ? 'ownership-lost'
-                            : (!empty($refresh_ahead_preparation['skipped']) ? 'refresh-ahead-no-longer-eligible' : 'refresh-ahead-soft-purge'),
-                        'message' => $preparation_message,
-                        'pipeline' => array(
-                            'status' => !empty($refresh_ahead_preparation['skipped']) ? 'skipped' : 'failed',
-                            'message' => $preparation_message,
-                        ),
-                        'refreshAheadPreparation' => $refresh_ahead_preparation,
-                    );
-                } else {
-                    $result = $engine->warm_page_pipeline($url, $warm_args);
-                    if (is_array($refresh_ahead_preparation)) {
-                        $result['refreshAheadPreparation'] = $refresh_ahead_preparation;
-                    }
-                }
+                $result = $engine->warm_page_pipeline($url, $warm_args);
 
                 if (!self::is_warm_execution_fence_current($cron_execution_fence)) {
                     self::release_cron_warm_queue_claim(
@@ -4921,16 +5025,6 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                     break;
                 }
 
-                if (!empty($result['coalesced'])) {
-                    $state['lastRunAt'] = time();
-                    $state['updatedAt'] = time();
-                    $state['lastUrl'] = $last_url;
-                    $state['lastMessage'] = self::maybe_translate('The current URL is already owned by another warm-up source; the shared queue will retry it on the next tick.');
-                    self::release_cron_warm_queue_claim($row, $state['lastMessage'], 15);
-                    self::save_cron_warm_state($state);
-                    break;
-                }
-
                 $completed_stages = self::normalize_cron_warm_queue_csv(
                     trim($completed_stages_csv . ',' . self::get_completed_cron_warm_queue_stages($required_stages, is_array($result) ? $result : array()), ','),
                     array('html', 'css_bundle', 'lcp_refresh', 'varnish', 'litespeed')
@@ -4974,7 +5068,13 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                 $terminal = true;
                 $result_was_success = !empty($result['success']);
                 $result_was_skipped = !$result_was_success && !empty($result['skipped']);
-                if ($result_was_success) {
+                // A busy URL is a failed attempt, not an uncounted release of the
+                // whole batch. Keep the normal retry cadence and process siblings.
+                if (!empty($result['deferred']) && empty($result['coalesced'])) {
+                    $delay = max(1, (int) ($result['nextAttemptAt'] ?? (time() + 1)) - time());
+                    $released = self::release_cron_warm_queue_claim($row, $result_message, $delay, $completed_stages);
+                    $attempt_result = array('success' => $released, 'deferred' => $released, 'leaseLost' => !$released);
+                } elseif ($result_was_success) {
                     $attempt_result = self::mark_cron_warm_queue_row_processed($row, 'done', $result_message, false, !empty($result['warning']) ? 'warning' : 'success', $completed_stages, $failed_stages, $failure_class);
                 } elseif ($result_was_skipped) {
                     $attempt_result = self::mark_cron_warm_queue_row_processed($row, 'skipped', $result_message, false, '', $completed_stages, $failed_stages, $failure_class);
@@ -4996,12 +5096,22 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                     );
                 }
 
+                if (empty($attempt_result['leaseLost']) && empty($attempt_result['requeued']) && empty($attempt_result['deferred'])
+                    && !$result_was_success && !$result_was_skipped) {
+                    ++$page_warm_run['failed'];
+                    $page_warm_run['retrying'] += !empty($attempt_result['retrying']) ? 1 : 0;
+                    $page_warm_run['partial'] = $page_warm_run['partial'] || '' !== $completed_stages;
+                    $page_warm_run['message'] = $result_message;
+                }
                 if (!empty($attempt_result['leaseLost'])) {
                     $terminal = false;
                     $state['lastMessage'] = self::maybe_translate('The queue worker lost ownership before its result could be saved; the authoritative row was left unchanged.');
                 } elseif (!empty($attempt_result['requeued'])) {
                     $terminal = false;
                     $state['lastMessage'] = self::maybe_translate('A newer request arrived while this URL was processing; the shared queue will run it again.');
+                } elseif (!empty($attempt_result['deferred'])) {
+                    $terminal = false;
+                    $state['lastMessage'] = $result_message;
                 } elseif ($result_was_success) {
                     $warmed++;
                     $state['successCount'] = (int) $state['successCount'] + 1;
@@ -5029,6 +5139,15 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                     );
                 } else {
                     $errors++;
+                    if (class_exists('Ultra_Cache_Error_History')) {
+                        Ultra_Cache_Error_History::record('warmup', 'page_failed', $result_message, array(
+                            'url' => $url,
+                            'detail' => wp_json_encode(array(
+                                'attempts' => max(1, (int) ($attempt_result['attemptCount'] ?? 1)),
+                                'failureClass' => $failure_class,
+                            )),
+                        ));
+                    }
                     $state['errorCount'] = (int) $state['errorCount'] + 1;
                     if ($is_unprocessed_full_site_row) {
                         $state['fullSiteErrorCount'] = (int) ($state['fullSiteErrorCount'] ?? 0) + 1;
@@ -5103,7 +5222,6 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                         'warmedThisRun' => $warmed,
                         'errorsThisRun' => $errors,
                         'varnishQueue' => $varnish_queue_run,
-                        'varnishRefreshAhead' => $varnish_refresh_ahead_run,
                                 'state' => self::get_cron_warm_status(),
                     );
                 }
@@ -5172,13 +5290,11 @@ trait Ultra_Cache_WP_Cron_Warm_Orchestrator_Trait
                 'warmedThisRun' => $warmed,
                 'errorsThisRun' => $errors,
                 'varnishQueue' => $varnish_queue_run,
-                'varnishRefreshAhead' => $varnish_refresh_ahead_run,
                 'state' => self::get_cron_warm_status(),
             );
         } finally {
             self::release_cron_warm_lock($lock_token);
         }
     }
-
 
 }

@@ -12,6 +12,85 @@ if (!defined('ABSPATH')) {
 trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
 {
 
+    /** A preload must not start the fetch of a script the final page delays. */
+    private function ultracache_remove_delayed_script_preloads_in_html($html, $page_url)
+    {
+        if (false === stripos($html, 'preload') || false === stripos($html, 'ultracache-delayed')) { return $html; }
+        $tags = ultracache_scan_raw_html_tags($html, array('base', 'link')); $base = $page_url;
+        foreach ($tags as $tag) {
+            if ('base' !== $tag['name'] || $tag['closing']) { continue; }
+            $parser = new WP_HTML_Tag_Processor($tag['raw']);
+            if ($parser->next_tag() && is_string($parser->get_attribute('href'))) {
+                $base = $this->absolutize_public_resource_url($parser->get_attribute('href'), $base); break;
+            }
+        }
+        $delayed = array(); $native = array();
+        foreach ($this->collect_script_dependency_records_from_html($html) as $record) {
+            if (empty($record['src'])) { continue; }
+            $source = $this->absolutize_public_resource_url($record['src'], $base);
+            if ($record['delayed']) { $delayed[$source] = true; }
+            else { $native[$source] = true; }
+        }
+        foreach (array_reverse($tags) as $tag) {
+            if ('link' !== $tag['name'] || $tag['closing']) { continue; }
+            $parser = new WP_HTML_Tag_Processor($tag['raw']); if (!$parser->next_tag()) { continue; }
+            $href = $parser->get_attribute('href'); if (!is_string($href)) { continue; }
+            $source = $this->absolutize_public_resource_url($href, $base);
+            if (!isset($delayed[$source]) || isset($native[$source])) { continue; }
+            $relations = preg_split('/[\t\n\f\r ]+/', trim((string) $parser->get_attribute('rel')));
+            $remaining = array_filter($relations, static fn($rel) => 'modulepreload' !== strtolower($rel)
+                && !('preload' === strtolower($rel) && 'script' === strtolower((string) $parser->get_attribute('as'))));
+            if ($remaining === $relations) { continue; }
+            if ($remaining) { $parser->set_attribute('rel', implode(' ', $remaining)); }
+            $html = substr_replace($html, $remaining ? $parser->get_updated_html() : '', $tag['offset'], $tag['end'] - $tag['offset']);
+        }
+        return $html;
+    }
+
+    /** Registered parser diagnostics and factory capture precede page execution. */
+    private function ultracache_place_interaction_capture_before_page_scripts($html, $preserve_shared_runtime = false)
+    {
+        $records = $this->collect_script_dependency_records_from_html($html);
+        $family = ''; $diagnostics = array();
+        foreach ($records as $record) {
+            $module = 0 === strpos((string) $record['group'], 'ultracache-')
+                ? $this->ultracache_get_frontend_runtime_module((string) $record['group']) : array();
+            if (!empty($module['diagnostic_only']) && !empty($module['parser_early_required']) && ($module['lane'] ?? '') === 'native') {
+                $diagnostics[(string) $record['group']] = true;
+            }
+            if ($preserve_shared_runtime && 'ultracache-runtime-native-js' === $this->extract_attribute_from_html_tag($record['open'], 'id')) { continue; }
+            $bundle = $this->extract_attribute_from_html_tag($record['open'], 'data-ultracache-runtime-bundle');
+            $modules = explode(',', (string) $this->extract_attribute_from_html_tag($record['open'], 'data-ultracache-modules'));
+            if ('' === $family && 'native' === $bundle && (in_array('dynamic-script-finder-bootstrap', $modules, true)
+                || in_array('delayed-js-interaction-bootstrap', $modules, true))) {
+                $family = (string) $record['group'];
+            }
+        }
+        if ('' === $family && !$diagnostics) { return $html; }
+
+        $first = null; $capture = null; $parts = array(); $diagnostic_parts = array(); $remove = array();
+        foreach ($records as $index => $record) {
+            if (!$this->ultracache_script_record_is_executable_js($record)) { continue; }
+            if ($first === null) { $first = (int) $record['offset']; }
+            $diagnostic = isset($diagnostics[(string) $record['group']]);
+            if (!$diagnostic && $family !== (string) $record['group']) { continue; }
+            if ($capture === null) { $capture = (int) $record['offset']; }
+            // Preserve the complete WordPress family in its original order:
+            // configuration/nonce/attributes/source bytes are not reconstructed.
+            if ($diagnostic) { $diagnostic_parts[] = $record['tag']; }
+            else { $parts[] = $record['tag']; }
+            $remove[$index] = '';
+        }
+        if ($first === null || $capture === null || (!$diagnostics && $capture <= $first)) { return $html; }
+        $updated = $this->ultracache_apply_script_record_replacements_by_offset($html, $records, $remove);
+        // Everything removed followed the insertion point. Page scripts retain
+        // their relative order and native policy; only our parser infrastructure
+        // moves ahead of them, before a page script caches native factories or
+        // a blocking script can lose visitor input. Timer-only Delay needs the
+        // same factory capture even when interaction capture is not selected.
+        return substr_replace($updated, implode("\n", array_merge($diagnostic_parts, $parts)) . "\n", $first, 0);
+    }
+
     private function restore_user_excluded_delayed_scripts_in_html($html, array $settings = array())
     {
         if (!is_string($html) || '' === $html || false === stripos($html, 'text/ultracache-delayed-js')) {
@@ -23,6 +102,7 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             return $html;
         }
 
+        $settings = $this->with_registered_native_dependency_snapshot($settings, true, $records);
         $protected_groups = $this->get_user_excluded_script_dependency_groups($records, $settings);
         $protected_indexes = $this->get_user_excluded_script_dependency_indexes($records, $settings);
         $force_defer_groups = $this->get_user_force_deferred_script_dependency_groups($records, $settings);
@@ -69,9 +149,7 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
 
             $restored = $this->restore_delayed_script_record_tag($record);
             if ($force_defer && !empty($record['has_src'])) {
-                $restored = $elementor_force_defer
-                    ? $this->add_defer_attribute_to_script_tag($restored, true)
-                    : $this->add_defer_or_parallel_attribute_to_script_tag($restored, isset($record['src']) ? (string) $record['src'] : '', $settings, true);
+                $restored = $this->add_defer_attribute_to_script_tag($restored, true);
             } elseif ($force_defer && $this->is_delayable_inline_script_tag($restored)) {
                 $externalized = $this->build_deferred_external_inline_script_tag($record, $settings, $elementor_force_defer);
                 if (is_string($externalized) && '' !== $externalized) {
@@ -116,12 +194,13 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             return $tag;
         }
 
-        if (!preg_match('/^<script\b[^>]*>(.*?)<\/script>$/is', $tag, $content_match) || !preg_match('/^<script\b[^>]*>/i', $tag, $open_match)) {
+        $spans = $this->ultracache_collect_script_tag_spans($tag);
+        if (!isset($spans[0])) {
             return $tag;
         }
 
-        $open = (string) $open_match[0];
-        $content = isset($content_match[1]) ? (string) $content_match[1] : '';
+        $open = $spans[0]['open'];
+        $content = $spans[0]['code'];
         $attrs = $this->extract_html_tag_attributes($open);
         $preserved = $this->decode_delayed_script_preserved_attributes($attrs);
 
@@ -149,23 +228,22 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             unset($preserved['src']);
         }
 
-        $diagnostic_dependency_metadata = '';
-        if ('1' === sanitize_text_field(ultracache_query_value('ultracache_js_inventory')) && isset($attrs['data-ultracache-deps'])) {
-            $diagnostic_dependency_metadata = preg_replace('/[^a-z0-9_,-]+/i', '', (string) $attrs['data-ultracache-deps']);
-            if (!is_string($diagnostic_dependency_metadata)) {
-                $diagnostic_dependency_metadata = '';
+        $diagnostic_metadata = array();
+        if ($this->is_runtime_js_scan_request() || '1' === sanitize_text_field(ultracache_query_value('ultracache_js_inventory'))) {
+            foreach (array('data-ultracache-handle', 'data-ultracache-deps') as $name) {
+                if (isset($attrs[$name])) { $diagnostic_metadata[$name] = (string) $attrs[$name]; }
             }
         }
 
-        unset($preserved['type'], $preserved['async'], $preserved['defer'], $preserved['data-wp-strategy']);
+        // Restore the source's actual execution mode as well as its body.
+        // Module/nomodule and authored loading semantics are not classic aliases.
+        unset($preserved['data-wp-strategy']);
         foreach (array_keys($preserved) as $name) {
             if (0 === strpos(strtolower((string) $name), 'data-ultracache-')) {
                 unset($preserved[$name]);
             }
         }
-        if ('' !== $diagnostic_dependency_metadata) {
-            $preserved['data-ultracache-deps'] = $diagnostic_dependency_metadata;
-        }
+        $preserved = array_merge($preserved, $diagnostic_metadata);
 
         $script_attributes = array();
         foreach ($preserved as $name => $value) {
@@ -179,7 +257,9 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
         // This restores a script from an UltraCache delayed-script placeholder in final rendered HTML.
         // The source tag was already printed before optimization, so core's tag APIs are used instead of manual markup.
         if ($is_inline) {
-            return rtrim(wp_get_inline_script_tag($content, $script_attributes), "\r\n");
+            $rebuilt = wp_get_inline_script_tag($content, $script_attributes);
+            $spans = $this->ultracache_collect_script_tag_spans($rebuilt);
+            return isset($spans[0]['open']) ? $spans[0]['open'] . $content . '</script>' : $tag;
         }
 
         return rtrim(wp_get_script_tag($script_attributes), "\r\n");
@@ -253,31 +333,81 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
 
 
 
+    /** Share one lexical source of script ranges across discovery and mutation. */
+    private function ultracache_collect_script_tag_spans($html)
+    {
+        if (!function_exists('ultracache_scan_raw_html_tags')) {
+            require_once dirname(__DIR__, 2) . '/core/html-tag-scanner-functions.php';
+        }
+        $spans = array();
+        $opening = null;
+        foreach (ultracache_scan_raw_html_tags($html, array('script')) as $token) {
+            if (empty($token['closing'])) {
+                $opening = $token;
+            } elseif (null !== $opening) {
+                $tag = substr($html, $opening['offset'], $token['end'] - $opening['offset']);
+                $code = substr($html, $opening['end'], $token['offset'] - $opening['end']);
+                $spans[] = array(
+                    'tag' => $tag,
+                    'open' => $opening['raw'],
+                    'offset' => $opening['offset'],
+                    'code' => $code,
+                );
+                $opening = null;
+            }
+        }
+        return $spans;
+    }
+
+    /** Resolve actual WordPress ownership without treating a filename as a handle. */
+    private function ultracache_registered_script_record_owner($open, $src, $scripts, &$resource_handles)
+    {
+        if (!($scripts instanceof WP_Scripts)) { return ''; }
+        $declared = trim((string) $this->extract_attribute_from_html_tag($open, 'data-ultracache-handle'));
+        if ('' !== $declared && isset($scripts->registered[$declared])) { return $declared; }
+        $id = trim((string) $this->extract_attribute_from_html_tag($open, 'id'));
+        if ('' === $id) { $id = trim((string) $this->extract_attribute_from_html_tag($open, 'data-ultracache-id')); }
+        if (preg_match('/^(.+)-js(?:-(?:extra|before|after|translations))?$/', $id, $match)
+            && isset($scripts->registered[$match[1]])) { return $match[1]; }
+        if ('' === $src) { return ''; }
+        if (null === $resource_handles) {
+            $resource_handles = array();
+            foreach ($scripts->registered as $handle => $registered) {
+                $registered_src = trim((string) ($registered->src ?? ''));
+                if ('' === $registered_src) { continue; }
+                $public_src = $this->absolutize_public_resource_url($registered_src, (string) ($scripts->base_url ?: home_url('/')));
+                if ('' !== $public_src) { $resource_handles[remove_query_arg('ver', $public_src)][] = (string) $handle; }
+            }
+        }
+        $owners = $resource_handles[remove_query_arg('ver', $src)] ?? array();
+        return 1 === count($owners) ? $owners[0] : '';
+    }
+
     private function collect_script_dependency_records_from_html($html)
     {
         if (!is_string($html) || '' === $html || false === stripos($html, '<script')) {
             return array();
         }
 
-        if (!preg_match_all('/<script\b[^>]*>.*?<\/script>/is', $html, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
-            return array();
-        }
-
         $records = array();
-        foreach ($matches as $index => $match) {
-            $tag = isset($match[0][0]) ? (string) $match[0][0] : '';
-            $offset = isset($match[0][1]) ? (int) $match[0][1] : -1;
-            if ('' === $tag || $offset < 0 || !preg_match('/^<script\b[^>]*>/i', $tag, $open_match)) {
-                continue;
-            }
-
-            $open = (string) $open_match[0];
+        $scripts = function_exists('wp_scripts') ? wp_scripts() : null;
+        $resource_handles = null;
+        foreach ($this->ultracache_collect_script_tag_spans($html) as $index => $span) {
+            $tag = $span['tag'];
+            $offset = $span['offset'];
+            $open = $span['open'];
             $src = html_entity_decode((string) $this->extract_attribute_from_html_tag($open, 'src'), ENT_QUOTES | ENT_HTML5, 'UTF-8');
             if ('' === $src) {
                 $src = html_entity_decode((string) $this->extract_attribute_from_html_tag($open, 'data-ultracache-src'), ENT_QUOTES | ENT_HTML5, 'UTF-8');
             }
             if ('' === $src) {
                 $src = html_entity_decode((string) $this->extract_attribute_from_html_tag($open, 'data-ultracache-original-src'), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+            }
+            if ('' === $src && false !== stripos($open, 'consent-original-src-_')
+                && 'rcb' === ($this->ultracache_application_consent_contract_from_record(array('open' => $open))['_cmp'] ?? '')) {
+                // A consent template still owns its registered external script.
+                // Recover provenance without giving it an executable src/type.
+                $src = html_entity_decode((string) $this->extract_attribute_from_html_tag($open, 'consent-original-src-_'), ENT_QUOTES | ENT_HTML5, 'UTF-8');
             }
 
             $id = (string) $this->extract_attribute_from_html_tag($open, 'id');
@@ -288,17 +418,19 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             $type = strtolower((string) $this->extract_attribute_from_html_tag($open, 'type'));
             $is_delayed = (false !== stripos($type, 'ultracache-delayed') || false !== stripos($open, 'data-ultracache-src=') || false !== stripos($open, 'data-ultracache-inline=') || false !== stripos($open, 'data-ultracache-delayed'));
 
-            $code = (string) preg_replace('/^<script\b[^>]*>|<\/script>$/is', '', $tag);
+            $code = $span['code'];
             if ('' === $id && '' !== trim($code) && preg_match('/#\s*sourceURL\s*=\s*([^\s\r\n<]+)/i', $code, $source_url_match)) {
                 $source_id = trim((string) $source_url_match[1]);
                 $source_id = preg_replace('/[?#].*$/', '', $source_id);
                 $source_id = basename((string) $source_id);
                 if (is_string($source_id) && '' !== $source_id) {
-                    $id = sanitize_text_field(substr($source_id, 0, 160));
+                    $id = sanitize_text_field($source_id);
                 }
             }
 
             $handle = $this->infer_script_handle_from_tag($open, $src);
+            $registered_handle = $this->ultracache_registered_script_record_owner($open, $src, $scripts, $resource_handles);
+            if ('' !== $registered_handle) { $handle = $registered_handle; }
             if ('' === $handle && '' !== $src) {
                 $handle = $src;
             }
@@ -307,7 +439,31 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             }
 
             $consent_original_id = $this->ultracache_consent_original_script_id_from_tag($open);
-            $group_handle = '' !== $consent_original_id ? $consent_original_id : $handle;
+            $declared_group_handle = trim((string) $this->extract_attribute_from_html_tag($open, 'data-ultracache-handle'));
+            $group_handle = $consent_original_id;
+            if ('' === $group_handle) {
+                $group_handle = $declared_group_handle;
+            }
+            if ('' === $group_handle) {
+                $dom_id = (string) $this->extract_attribute_from_html_tag($open, 'id');
+                if ('' === $dom_id) {
+                    $dom_id = (string) $this->extract_attribute_from_html_tag($open, 'data-ultracache-id');
+                }
+                if ('' !== $dom_id) {
+                    $group_handle = $dom_id;
+                }
+            }
+            // A URL basename remains useful for policy matching, but is not
+            // proof that an unrelated external script owns an inline companion.
+            if ('' !== $registered_handle) {
+                $group = $registered_handle;
+            } elseif ('' === $consent_original_id && '' !== $declared_group_handle) {
+                $group = $declared_group_handle;
+            } else {
+                // Decode a WordPress DOM companion suffix once. A literal
+                // handle such as theme-before or theme.js is already a key.
+                $group = (string) preg_replace('/-js(?:-extra|-before|-after|-translations)?$/', '', $group_handle);
+            }
 
             $records[$index] = array(
                 'tag' => $tag,
@@ -316,8 +472,9 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
                 'src' => $src,
                 'id' => $id,
                 'handle' => $handle,
+                'registered_handle' => $registered_handle,
                 'consent_original_id' => $consent_original_id,
-                'group' => $this->normalize_delayed_script_group_handle($group_handle),
+                'group' => $group,
                 'has_src' => ('' !== $src),
                 'delayed' => (bool) $is_delayed,
                 'inline_delayed' => (bool) (false !== stripos($open, 'data-ultracache-inline=') || false !== stripos($open, 'data-ultracache-inline="1"') || false !== stripos($open, "data-ultracache-inline='1'")),
@@ -337,14 +494,17 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             return $tag;
         }
 
-        if (false === stripos($tag, ' async') && false === stripos($tag, ' defer') && false === stripos($tag, 'data-wp-strategy=')) {
+        if (false === stripos($tag, ' async') && false === stripos($tag, ' defer') && false === stripos($tag, 'data-wp-strategy=')
+            && false === stripos($tag, 'data-ultracache-inline-defer-') && false === stripos($tag, 'data-ultracache-lane')) {
             return $tag;
         }
 
         $tag = $this->remove_html_tag_attribute($tag, 'async');
         $tag = $this->remove_html_tag_attribute($tag, 'defer');
         $tag = $this->remove_html_tag_attribute($tag, 'data-wp-strategy');
-        $tag = preg_replace('/\s{2,}/', ' ', $tag);
+        $tag = $this->remove_html_tag_attribute($tag, 'data-ultracache-inline-defer-candidate');
+        $tag = $this->remove_html_tag_attribute($tag, 'data-ultracache-inline-defer-hash');
+        $tag = $this->remove_html_tag_attribute($tag, 'data-ultracache-lane');
 
         return is_string($tag) ? $tag : '';
     }
@@ -356,9 +516,71 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
         if (!is_string($html) || '' === $html || false === stripos($html, '<script')) {
             return $html;
         }
+        if ($this->ultracache_all_js_optimization_disabled($settings)) { return $html; }
 
+        $html = $this->protect_mailerlite_lazy_nonce_startup_packet($html, $settings);
         $processed = $this->normalize_protected_script_loading_attributes_with_processor($html, $settings);
         return is_string($processed) ? $processed : $html;
+    }
+
+    /** The opt-in nonce helper needs the provider's load listener registered before load. */
+    private function protect_mailerlite_lazy_nonce_startup_packet($html, array $settings)
+    {
+        if (empty($settings['lazy_mailerlite_nonce']) || !defined('MAILERLITE_PLUGIN_URL')
+            || !class_exists('MailerLiteForms\\Views\\CustomForm', false)
+            || false === strpos($html, 'mailerlite-form_') || !$this->html_tag_processor_available()) {
+            return $html;
+        }
+        $forms = array();
+        $processor = new WP_HTML_Tag_Processor($html);
+        while ($processor->next_tag('DIV')) {
+            $id = (string) $processor->get_attribute('id');
+            $temporary = (string) $processor->get_attribute('data-temp-id');
+            if (preg_match('/^mailerlite-form_[0-9]+$/D', $id) && preg_match('/^[a-f0-9]{13,}$/D', $temporary)) {
+                $forms[$id . '|' . $temporary] = true;
+            }
+        }
+        if (!$forms) { return $html; }
+        $records = $this->collect_script_dependency_records_from_html($html);
+        $validation_url = rtrim((string) MAILERLITE_PLUGIN_URL, '/') . '/assets/js/localization/validation-messages.js';
+        $replacements = array();
+        foreach ($records as $index => $record) {
+            if ($index < 1 || !empty($record['has_src'])) { continue; }
+            $code = (string) ($record['code'] ?? '');
+            if (!preg_match('/document\.querySelector\(`#(mailerlite-form_[0-9]+)\[data-temp-id="([a-f0-9]{13,})"\] form`\)/', $code, $match)
+                || empty($forms[$match[1] . '|' . $match[2]])
+                || !preg_match('/window\.addEventListener\(\s*[\'"]load[\'"]\s*,/', $code)
+                || !preg_match('/[\'"]action[\'"]\s*:\s*[\'"]ml_create_nonce[\'"]/', $code)
+                || false === strpos($code, "form_container.addEventListener('submit'")
+                || false === strpos($code, "fetch('" . admin_url('admin-ajax.php') . "',")) {
+                continue;
+            }
+            $validation = $records[$index - 1];
+            if (empty($validation['has_src']) || (string) $validation['src'] !== $validation_url) { continue; }
+            $attrs = $this->extract_html_tag_attributes((string) $validation['open']);
+            $inline_attrs = $this->extract_html_tag_attributes((string) $record['open']);
+            $type = strtolower((string) ($attrs['type'] ?? ''));
+            $inline_type = strtolower((string) ($inline_attrs['type'] ?? ''));
+            if (isset($attrs['async']) || isset($attrs['defer'])
+                || ('' !== $type && !$this->is_javascript_mime_type($type))
+                || ('' !== $inline_type && !$this->is_javascript_mime_type($inline_type))) {
+                continue;
+            }
+            // Exact provider URL + matching rendered form + native initializer
+            // contract. Neither a bare action substring nor an inert CMP copy
+            // grants this route. Preserve every byte of both script bodies.
+            foreach (array($index - 1, $index) as $owned) {
+                $tag = (string) $records[$owned]['tag'];
+                $tag = $this->set_or_add_html_tag_attribute($tag, 'data-no-defer', '1');
+                $tag = $this->set_or_add_html_tag_attribute($tag, 'data-ultracache-mailerlite-bootstrap', '1');
+                $replacements[$owned] = method_exists($this, 'ultracache_add_classification_audit_attributes_to_script_tag')
+                    ? $this->ultracache_add_classification_audit_attributes_to_script_tag($tag, array(
+                        'lane' => 'native', 'reason' => 'explicit-mailerlite-startup-packet', 'rule_id' => 'explicit-integration',
+                    ), (string) ($records[$owned]['handle'] ?? ''), (string) ($records[$owned]['src'] ?? ''), 'mailerlite-startup-normalizer')
+                    : $tag;
+            }
+        }
+        return $replacements ? $this->ultracache_apply_script_record_replacements_by_offset($html, $records, $replacements) : $html;
     }
 
 
@@ -369,12 +591,22 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             return null;
         }
 
+        require_once dirname(__DIR__, 2) . '/core/class-html-current-tag-processor.php';
         try {
-            $processor = new WP_HTML_Tag_Processor((string) $html);
+            $processor = new Ultra_Cache_HTML_Current_Tag_Processor((string) $html);
             $changed = false;
             $defer_all_js = !empty($settings['defer_all_js']);
 
             while ($processor->next_tag('SCRIPT')) {
+                $modules = explode(',', (string) $processor->get_attribute('data-ultracache-modules'));
+                if (!empty($settings['_elementor_compatibility_protected_src_paths'])
+                    && (in_array('delayed-js-loader', $modules, true) || 'ultracache-delayed-js-loader-js' === $processor->get_attribute('id'))) {
+                    // The captured enqueue-time config predates per-page widget
+                    // analysis. Bind its current canonical policy to the loader.
+                    $policy_json = wp_json_encode($this->ultracache_build_unified_js_execution_policy($settings));
+                    $processor->set_attribute('data-ultracache-js-policy', rtrim(strtr(base64_encode($policy_json), '+/', '-_'), '='));
+                    $changed = true;
+                }
                 $async = $processor->get_attribute('async');
                 $defer = $processor->get_attribute('defer');
                 $strategy = $processor->get_attribute('data-wp-strategy');
@@ -386,21 +618,16 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
                 $src = $processor->get_attribute('src');
                 $handle = (null === $handle || false === $handle) ? '' : html_entity_decode((string) $handle, ENT_QUOTES, 'UTF-8');
                 $src = (null === $src || false === $src) ? '' : html_entity_decode((string) $src, ENT_QUOTES, 'UTF-8');
-                $tag = $this->get_current_html_processor_tag_markup($processor, 'script');
+                $tag = $processor->current_tag_markup();
+
+                if ($this->is_js_excluded_by_user_patterns($handle, $src, $tag, '', $settings)) {
+                    continue;
+                }
 
                 if ($this->should_protect_elementor_compatibility_script($handle, $src, $tag, $settings)) {
                     $processor->remove_attribute('async');
                     $processor->remove_attribute('data-wp-strategy');
                     $processor->set_attribute('defer', 'defer');
-                    $changed = true;
-                    continue;
-                }
-
-                if ($this->should_keep_script_blocking_for_defer_all($handle, $src, $tag, $settings)
-                    || (!$defer_all_js && $this->is_script_force_blocking($handle, $src, $tag, $settings))) {
-                    $processor->remove_attribute('async');
-                    $processor->remove_attribute('defer');
-                    $processor->remove_attribute('data-wp-strategy');
                     $changed = true;
                     continue;
                 }
@@ -446,7 +673,7 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
      */
     private function get_delayed_inline_pre_dependency_handles($handle, $content)
     {
-        $handle = sanitize_key((string) $handle);
+        $handle = (string) $handle;
         $content = (string) $content;
         if ('' === $handle || '' === trim($content) || !function_exists('wp_scripts')) {
             return array();
@@ -485,7 +712,7 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
 
         $proven = array();
         foreach ((array) ($wp_scripts->registered[$handle]->deps ?? array()) as $dependency) {
-            $dependency = sanitize_key((string) $dependency);
+            $dependency = (string) $dependency;
             if ('' === $dependency || empty($wp_scripts->registered[$dependency]) || !is_object($wp_scripts->registered[$dependency])) {
                 continue;
             }
@@ -498,11 +725,6 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             $public_src = $this->absolutize_public_resource_url($registered_src, home_url('/'));
             $local_path = $this->resolve_local_path_from_public_url($public_src);
             if ('' === $local_path || !is_readable($local_path)) {
-                continue;
-            }
-
-            $size = @filesize($local_path);
-            if (false !== $size && (int) $size > 1048576) {
                 continue;
             }
 
@@ -559,18 +781,83 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
 
 
 
+    /** Resolve real executable dependencies, including active WordPress alias groups. */
+    private function get_executable_wordpress_script_dependencies($handle, array $additional = array())
+    {
+        // These are exact WordPress registry keys, not case-insensitive policy patterns.
+        $additional = array_values(array_unique(array_filter(array_map('strval', $additional), static fn($value) => '' !== $value)));
+        $handle = (string) $handle;
+        $scripts = function_exists('wp_scripts') ? wp_scripts() : null;
+        if (!is_object($scripts) || !is_array($scripts->registered)) { return $additional; }
+        $registered = $scripts->registered;
+        $resolve = null;
+        $resolve = static function($candidate, array &$seen) use (&$resolve, $registered) {
+            $candidate = (string) $candidate;
+            if ('' === $candidate || isset($seen[$candidate])) { return array(); }
+            $seen[$candidate] = true;
+            if (empty($registered[$candidate]) || !is_object($registered[$candidate])) { return array($candidate); }
+            $sources = array();
+            foreach ((array) ($registered[$candidate]->deps ?? array()) as $dependency) {
+                $sources = array_merge($sources, $resolve($dependency, $seen));
+            }
+            // A source-less alias may still print localized data, translations
+            // or before/after inline code. Keep that executable family identity.
+            $extra = (array) ($registered[$candidate]->extra ?? array());
+            $inline = !empty($extra['before']) || !empty($extra['after']) || !empty($extra['data']) || !empty($registered[$candidate]->textdomain);
+            if (!empty($registered[$candidate]->src) || $inline) { $sources[] = $candidate; }
+            return $sources;
+        };
+        $dependencies = array();
+        $declared = array_merge((array) ($registered[$handle]->deps ?? array()), $additional);
+        foreach ($declared as $dependency) {
+            $seen = array();
+            foreach ($resolve($dependency, $seen) as $source) { if ($source !== $handle) { $dependencies[$source] = true; } }
+        }
+        $active = array();
+        foreach (array('queue', 'to_do', 'done') as $property) {
+            foreach ((array) ($scripts->$property ?? array()) as $candidate) { $active[(string) $candidate] = true; }
+        }
+        foreach (array_keys($active) as $alias) {
+            if (empty($registered[$alias]) || !empty($registered[$alias]->src)) { continue; }
+            $seen = array();
+            $members = $resolve($alias, $seen);
+            $position = array_search($handle, $members, true);
+            // An explicitly enqueued alias is one ordered WordPress dependency
+            // group. Preserve its native provider sequence, without ordering
+            // unrelated groups or inventing a vendor-specific dependency.
+            if (false !== $position && $position > 0) { $dependencies[$members[$position - 1]] = true; }
+        }
+        return array_keys($dependencies);
+    }
+
     private function build_delayed_script_tag($tag, $handle, $src, $reason = '')
     {
+        // script_loader_tag may contain inline-before + provider + inline-after.
+        // Rewrite the actual provider in that value, preserving every companion
+        // for the rendered family's normal lane/order reconciliation.
+        $spans = $this->ultracache_collect_script_tag_spans((string) $tag);
+        if (count($spans) > 1) {
+            foreach ($spans as $span) {
+                $source = (string) $this->extract_attribute_from_html_tag($span['open'], 'src');
+                if ('' === $source) { continue; }
+                $id = (string) $this->extract_attribute_from_html_tag($span['open'], 'id');
+                if (html_entity_decode($source, ENT_QUOTES | ENT_HTML5, 'UTF-8') !== html_entity_decode((string) $src, ENT_QUOTES | ENT_HTML5, 'UTF-8')
+                    && $id !== (string) $handle . '-js') { continue; }
+                $replacement = $this->build_delayed_script_tag($span['tag'], $handle, $source, $reason);
+                return substr_replace($tag, $replacement, $span['offset'], strlen($span['tag']));
+            }
+            return $tag;
+        }
         $original_attributes = $this->extract_html_tag_attributes($tag);
         $preserved_attributes = array();
 
         foreach ($original_attributes as $name => $value) {
             $name_lc = strtolower((string) $name);
-            if (in_array($name_lc, array('src', 'async', 'defer', 'data-wp-strategy'), true)) {
+            if (in_array($name_lc, array('src', 'data-wp-strategy'), true)) {
                 continue;
             }
 
-            if ('type' === $name_lc && !$this->is_javascript_mime_type((string) $value)) {
+            if ('type' === $name_lc && 'module' !== strtolower((string) $value) && !$this->is_javascript_mime_type((string) $value)) {
                 continue;
             }
 
@@ -603,28 +890,11 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
          * promotes a script out of DELAY. The browser loader uses these exact
          * edges to preserve provider -> consumer order inside the delayed lane.
          */
-        $dependency_metadata = '';
-        if (isset($original_attributes['data-ultracache-deps'])) {
-            $dependency_metadata = preg_replace('/[^a-z0-9_,-]+/i', '', (string) $original_attributes['data-ultracache-deps']);
-        }
-        if ('' === (string) $dependency_metadata && function_exists('wp_scripts')) {
-            $wp_scripts = wp_scripts();
-            $registered_handle = sanitize_key((string) $handle);
-            if (is_object($wp_scripts) && '' !== $registered_handle && !empty($wp_scripts->registered[$registered_handle]) && is_object($wp_scripts->registered[$registered_handle])) {
-                $deps = array();
-                foreach ((array) ($wp_scripts->registered[$registered_handle]->deps ?? array()) as $dependency) {
-                    $dependency = sanitize_key((string) $dependency);
-                    if ('' !== $dependency) {
-                        $deps[$dependency] = true;
-                    }
-                }
-                if (!empty($deps)) {
-                    $dependency_metadata = implode(',', array_keys($deps));
-                }
-            }
-        }
-        if ('' !== (string) $dependency_metadata) {
-            $attributes['data-ultracache-deps'] = (string) $dependency_metadata;
+        $declared = isset($original_attributes['data-ultracache-deps'])
+            ? explode(',', (string) $original_attributes['data-ultracache-deps']) : array();
+        $dependencies = $this->get_executable_wordpress_script_dependencies($handle, $declared);
+        if (!empty($dependencies)) {
+            $attributes['data-ultracache-deps'] = implode(',', $dependencies);
         }
 
         $reason = sanitize_key((string) $reason);
@@ -652,9 +922,10 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
 
 
 
+    // Human pattern variants may omit suffixes; executable family keys do not.
     private function normalize_delayed_script_group_handle($handle)
     {
-        $handle = strtolower(trim((string) $handle));
+        $handle = trim((string) $handle);
         if ('' === $handle) {
             return '';
         }
@@ -712,7 +983,11 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
 
         foreach ($explicit_opt_outs as $attribute) {
             if (array_key_exists($attribute, $attributes)) {
-                return true;
+                // A bare/empty marker opts out; an explicitly disabled marker does not.
+                $value = strtolower(trim((string) $attributes[$attribute]));
+                if (!in_array($value, array('false', '0', 'off', 'no'), true)) {
+                    return true;
+                }
             }
         }
 
@@ -740,12 +1015,12 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             return false;
         }
 
-        $type = strtolower(trim((string) $this->extract_attribute_from_html_tag($tag, 'type')));
-        if ('' !== $type && !$this->is_javascript_mime_type($type)) {
+        $type = strtolower((string) $this->extract_attribute_from_html_tag($tag, 'type'));
+        if ('' !== $type && 'module' !== $type && !$this->is_javascript_mime_type($type)) {
             return false;
         }
 
-        $code = trim((string) preg_replace('/^<script\b[^>]*>|<\/script>$/is', '', $tag));
+        $code = trim($this->get_inline_script_code_from_tag($tag));
         if ('' === $code) {
             return false;
         }
@@ -782,20 +1057,21 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
     private function build_delayed_inline_script_tag($tag, $handle, $reason = '')
     {
         $tag = (string) $tag;
-        if ('' === $tag || !preg_match('/^<script\b[^>]*>(.*?)<\/script>$/is', $tag, $content_match)) {
+        $spans = $this->ultracache_collect_script_tag_spans($tag);
+        if (!isset($spans[0])) {
             return $tag;
         }
 
-        $content = isset($content_match[1]) ? (string) $content_match[1] : '';
+        $content = $spans[0]['code'];
         $original_attributes = $this->extract_html_tag_attributes($tag);
         $preserved_attributes = array();
 
         foreach ($original_attributes as $name => $value) {
             $name_lc = strtolower((string) $name);
-            if (in_array($name_lc, array('src', 'async', 'defer', 'data-wp-strategy'), true)) {
+            if (in_array($name_lc, array('src', 'data-wp-strategy'), true)) {
                 continue;
             }
-            if ('type' === $name_lc && !$this->is_javascript_mime_type((string) $value)) {
+            if ('type' === $name_lc && 'module' !== strtolower((string) $value) && !$this->is_javascript_mime_type((string) $value)) {
                 continue;
             }
             if (0 === strpos($name_lc, 'data-ultracache-')) {
@@ -809,6 +1085,9 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             'data-ultracache-inline' => '1',
             'data-ultracache-handle' => (string) $handle,
         );
+
+        $dependencies = $this->get_executable_wordpress_script_dependencies($handle);
+        if (!empty($dependencies)) { $attributes['data-ultracache-deps'] = implode(',', $dependencies); }
 
         $pre_dependency_metadata = $this->get_delayed_inline_pre_dependency_metadata($handle, $content);
         if ('' !== $pre_dependency_metadata) {
@@ -833,9 +1112,12 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             }
         }
 
-        // This rewrites an already-rendered inline script into an UltraCache delayed placeholder after the enqueue phase.
-        // Use the WordPress inline-script tag API so core safely serializes the attributes and script body.
-        return rtrim(wp_get_inline_script_tag($content, $attributes), "\r\n");
+        // Core supplies the attribute/filter API, but its formatting adds
+        // newlines around the body. Preserve the original script bytes: even
+        // whitespace is part of an author's valid CSP source hash.
+        $rebuilt = wp_get_inline_script_tag($content, $attributes);
+        $rebuilt_spans = $this->ultracache_collect_script_tag_spans($rebuilt);
+        return isset($rebuilt_spans[0]['open']) ? $rebuilt_spans[0]['open'] . $content . '</script>' : $tag;
     }
 
 
@@ -899,14 +1181,9 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             }
 
             $attributes = array();
-            $tag_markup = $this->get_current_html_processor_tag_markup($processor, (string) $processor->get_tag());
-            if (preg_match_all('/\s+([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s"\'=<>`]+)))?/i', $tag_markup, $matches, PREG_SET_ORDER)) {
-                foreach ($matches as $match) {
-                    if (empty($match[1])) {
-                        continue;
-                    }
-
-                    $name = strtolower((string) $match[1]);
+            if (method_exists($processor, 'get_attribute_names_with_prefix')) {
+                foreach ((array) $processor->get_attribute_names_with_prefix('') as $attribute_name) {
+                    $name = strtolower((string) $attribute_name);
                     $value = $processor->get_attribute($name);
                     if (true === $value) {
                         $attributes[$name] = $name;
@@ -916,9 +1193,9 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
                         $attributes[$name] = html_entity_decode((string) $value, ENT_QUOTES, 'UTF-8');
                     }
                 }
+                return $attributes;
             }
-
-            return $attributes;
+            return null;
         } catch (\Throwable $e) {
             return null;
         }
@@ -933,35 +1210,28 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             return false;
         }
 
-        if (false !== stripos($tag, ' nomodule')) {
-            return false;
-        }
-
         $type = $this->extract_attribute_from_html_tag($tag, 'type');
         if ('' === $type) {
             return true;
         }
 
-        return $this->is_javascript_mime_type($type);
+        return 'module' === strtolower($type) || $this->is_javascript_mime_type($type);
     }
 
 
 
     private function is_javascript_mime_type($type)
     {
-        $type = strtolower(trim((string) $type));
-        if ('' === $type) {
-            return true;
-        }
-
-        $type = preg_replace('/\s*;.*$/', '', $type);
+        $type = (string) $type;
+        if ('' === $type) { return true; }
+        // HTML script type is an essence token, not a Content-Type header.
+        // Parameters denote inert data; only classic MIME tokens allow ASCII whitespace.
+        $type = strtolower(trim($type, "\x09\x0A\x0C\x0D\x20"));
         return in_array($type, array(
-            'text/javascript',
-            'application/javascript',
-            'application/ecmascript',
-            'text/ecmascript',
-            'text/jscript',
-            'application/x-javascript',
+            'application/ecmascript', 'application/javascript', 'application/x-ecmascript', 'application/x-javascript',
+            'text/ecmascript', 'text/javascript', 'text/javascript1.0', 'text/javascript1.1', 'text/javascript1.2',
+            'text/javascript1.3', 'text/javascript1.4', 'text/javascript1.5', 'text/jscript', 'text/livescript',
+            'text/x-ecmascript', 'text/x-javascript',
         ), true);
     }
 
@@ -969,138 +1239,29 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
 
     private function apply_delayed_script_replacements_with_processor($html, array $records, array $replacements)
     {
-        if (!$this->html_tag_processor_available() || !is_string($html) || '' === $html || empty($records) || empty($replacements)) {
+        if (!is_string($html) || '' === $html || empty($records) || empty($replacements)) {
             return null;
         }
-
-        try {
-            $processor = new WP_HTML_Tag_Processor((string) $html);
-            $index = 0;
-            $changed = false;
-
-            while ($processor->next_tag('SCRIPT')) {
-                if (!isset($records[$index]) || !isset($replacements[$index])) {
-                    $index++;
-                    continue;
-                }
-
-                $replacement = (string) $replacements[$index];
-                $replacement_attributes = $this->extract_html_tag_attributes($replacement);
-                if (empty($replacement_attributes)) {
-                    $index++;
-                    continue;
-                }
-
-                $record = $records[$index];
-                $open = (string) $record['open'];
-                $original_attributes = $this->extract_html_tag_attributes($open);
-                foreach (array_keys($original_attributes) as $attribute) {
-                    $attribute = strtolower(trim((string) $attribute));
-                    if ('' !== $attribute) {
-                        $processor->remove_attribute($attribute);
-                    }
-                }
-
-                foreach (array('src', 'async', 'defer', 'data-wp-strategy', 'type', 'id', 'crossorigin', 'referrerpolicy', 'integrity', 'nonce') as $attribute) {
-                    $processor->remove_attribute($attribute);
-                }
-
-                foreach ($replacement_attributes as $attribute => $value) {
-                    $attribute = strtolower(trim((string) $attribute));
-                    if ('' === $attribute) {
-                        continue;
-                    }
-
-                    $processor->set_attribute($attribute, (string) $value);
-                }
-
-                $changed = true;
-                $index++;
-            }
-
-            if (!$changed) {
-                return null;
-            }
-
-            $updated = $processor->get_updated_html();
-            return is_string($updated) && '' !== $updated ? $updated : null;
-        } catch (\Throwable $e) {
-            return null;
-        }
+        // Record indexes belong only to our own scanner. A second tokenizer's
+        // SCRIPT ordinal is not an identity (comments/templates can shift it).
+        return $this->ultracache_apply_script_record_replacements_by_offset($html, $records, $replacements);
     }
 
 
 
     private function delay_third_party_analytics_scripts_in_html($html, array $settings = array())
     {
-        if (!is_string($html) || '' === $html || false === stripos($html, '<script') || (empty($settings['delay_safe_third_party_js']) && empty($settings['delay_functional_third_party_js']) && empty($settings['delay_all_third_party_js']))) {
+        if (!is_string($html) || '' === $html || false === stripos($html, '<script') || (empty($settings['delay_js_include_list']) && empty($settings['delay_non_critical_js']) && empty($settings['delay_safe_third_party_js']) && empty($settings['delay_functional_third_party_js']) && empty($settings['delay_all_third_party_js']))) {
             return $html;
         }
 
-        if (!preg_match_all('/<script\b[^>]*>.*?<\/script>/is', $html, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
-            return $html;
-        }
-
-        $records = array();
-        foreach ($matches as $index => $match) {
-            $tag = isset($match[0][0]) ? (string) $match[0][0] : '';
-            $offset = isset($match[0][1]) ? (int) $match[0][1] : -1;
-            if ('' === $tag || $offset < 0 || !preg_match('/^<script\b[^>]*>/i', $tag, $open_match)) {
-                continue;
-            }
-
-            $open = (string) $open_match[0];
-            $src = html_entity_decode((string) $this->extract_attribute_from_html_tag($open, 'src'), ENT_QUOTES | ENT_HTML5, 'UTF-8');
-            if ('' === $src) {
-                $src = html_entity_decode((string) $this->extract_attribute_from_html_tag($open, 'data-ultracache-src'), ENT_QUOTES | ENT_HTML5, 'UTF-8');
-            }
-            if ('' === $src) {
-                $src = html_entity_decode((string) $this->extract_attribute_from_html_tag($open, 'data-ultracache-original-src'), ENT_QUOTES | ENT_HTML5, 'UTF-8');
-            }
-
-            $id = (string) $this->extract_attribute_from_html_tag($open, 'id');
-            if ('' === $id) {
-                $id = (string) $this->extract_attribute_from_html_tag($open, 'data-ultracache-id');
-            }
-            $code = (string) preg_replace('/^<script\b[^>]*>|<\/script>$/is', '', $tag);
-            if ('' === $id && '' !== trim($code) && preg_match('/#\s*sourceURL\s*=\s*([^\s\r\n<]+)/i', $code, $source_url_match)) {
-                $source_id = trim((string) $source_url_match[1]);
-                $source_id = preg_replace('/[?#].*$/', '', $source_id);
-                $source_id = basename((string) $source_id);
-                if (is_string($source_id) && '' !== $source_id) {
-                    $id = sanitize_text_field(substr($source_id, 0, 160));
-                }
-            }
-
-            $type = strtolower((string) $this->extract_attribute_from_html_tag($open, 'type'));
-            $is_delayed = (false !== stripos($type, 'ultracache-delayed') || false !== stripos($open, 'data-ultracache-src=') || false !== stripos($open, 'data-ultracache-inline=') || false !== stripos($open, 'data-ultracache-delayed'));
-            $handle = $this->infer_script_handle_from_tag($open, $src);
-            if ('' === $handle && '' !== $src) {
-                $handle = $src;
-            }
-            if ('' === $handle && '' !== $id) {
-                $handle = $id;
-            }
-
-            $records[$index] = array(
-                'tag'     => $tag,
-                'open'    => $open,
-                'offset'  => $offset,
-                'src'     => $src,
-                'id'      => $id,
-                'handle'  => $handle,
-                'group'   => $this->normalize_delayed_script_group_handle($handle),
-                'has_src' => ('' !== $src),
-                'delayed' => (bool) $is_delayed,
-                'inline_delayed' => (bool) (false !== stripos($open, 'data-ultracache-inline=') || false !== stripos($open, 'data-ultracache-inline="1"') || false !== stripos($open, "data-ultracache-inline='1'")),
-                'code'    => ('' === $src) ? $code : '',
-            );
-        }
+        $records = $this->collect_script_dependency_records_from_html($html);
 
         if (empty($records)) {
             return $html;
         }
 
+        $settings = $this->with_registered_native_dependency_snapshot($settings, true, $records);
         $protected_groups = $this->get_user_excluded_script_dependency_groups($records, $settings);
         $protected_indexes = $this->get_user_excluded_script_dependency_indexes($records, $settings);
         $force_defer_groups = $this->get_user_force_deferred_script_dependency_groups($records, $settings);
@@ -1118,6 +1279,24 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             }
         }
         $replacements = array();
+        $inline_delay_matches = array();
+        $google_queue_patterns = array();
+        // Google's SDK is a separate parser-authored tag. Find its selected
+        // public queues before routing external families and their companions.
+        // Bind each SDK to its case-sensitive l argument (default: dataLayer).
+        foreach ($records as $index => $record) {
+            if (!empty($record['has_src'])) { continue; }
+            $group = (string) ($record['group'] ?? '');
+            if (isset($protected_indexes[(int) $index])
+                || ('' !== $group && (!empty($protected_groups[$group]) || !empty($optimizer_opt_out_groups[$group]) || !empty($force_defer_groups[$group])))) {
+                continue;
+            }
+            $match = $this->get_inline_third_party_delay_match($record['handle'], $record['tag'], $settings);
+            $inline_delay_matches[$index] = $match;
+            if (empty($match['matched']) || 'google-tag' !== (string) ($match['queue_sdk'] ?? '')) { continue; }
+            $google_queue_patterns[$match['queue_name']] = (string) $match['matched_pattern'];
+            $replacements[$index] = $this->set_or_add_html_tag_attribute($record['tag'], 'data-ultracache-queue-pattern', (string) $match['matched_pattern']);
+        }
         foreach ($records as $index => $record) {
             if (empty($record['has_src']) || '' === $record['src']) {
                 continue;
@@ -1133,20 +1312,38 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             }
 
             if ($this->script_record_matches_user_force_defer($record, $settings) || ('' !== $record_group && !empty($force_defer_groups[$record_group]))) {
-                $deferred = $this->add_defer_or_parallel_attribute_to_script_tag($record['tag'], $record['src'], $settings, true);
+                $deferred = $this->add_defer_attribute_to_script_tag($record['tag'], true);
                 if (is_string($deferred) && '' !== $deferred && $deferred !== $record['tag']) {
                     $replacements[$index] = $deferred;
                 }
                 continue;
             }
 
-            $match = $this->get_third_party_delay_match($record['handle'], $record['src'], $record['open'], $settings);
+            $candidate_tag = $record['open'];
+            if (!empty($google_queue_patterns)) {
+                $sdk_url = wp_parse_url($this->absolutize_public_resource_url($record['src'], home_url('/')));
+                if (in_array(strtolower((string) ($sdk_url['host'] ?? '')), array('www.googletagmanager.com', 'googletagmanager.com'), true)
+                    && '/gtag/js' === (string) ($sdk_url['path'] ?? '')) {
+                    $sdk_args = array();
+                    parse_str((string) ($sdk_url['query'] ?? ''), $sdk_args);
+                    $sdk_queue = $sdk_args['l'] ?? 'dataLayer';
+                    if (is_string($sdk_queue) && isset($google_queue_patterns[$sdk_queue])) {
+                        $candidate_tag = $this->set_or_add_html_tag_attribute($record['tag'], 'data-ultracache-inherited-safe-pattern', $google_queue_patterns[$sdk_queue]);
+                    }
+                }
+            }
+            $match = $this->get_third_party_delay_match($record['handle'], $record['src'], $candidate_tag, $settings);
+            if (empty($match['matched']) && $this->is_delayable_external_script_tag($record['tag'])
+                && $this->should_delay_non_critical_script($record['handle'], $record['src'], $record['tag'], $settings)) {
+                $route = $this->ultracache_build_registered_script_route($record['tag'], $record['handle'], $record['src'], $settings);
+                $match = array('matched' => true, 'reason' => (string) ($route['reason'] ?? 'non-critical-first-party'));
+            }
             if (empty($match['matched'])) {
                 continue;
             }
 
             $reason = isset($match['reason']) ? (string) $match['reason'] : 'third-party';
-            $replacements[$index] = $this->build_delayed_script_tag($record['open'], $record['handle'], $record['src'], $reason);
+            $replacements[$index] = $this->build_delayed_script_tag($candidate_tag, $record['handle'], $record['src'], $reason);
 
             if ('' === $record['group']) {
                 continue;
@@ -1203,8 +1400,16 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
                 continue;
             }
 
-            $inline_match = $this->get_inline_third_party_delay_match($inline_record['handle'], $inline_record['tag'], $settings);
+            $inline_match = $inline_delay_matches[$inline_index] ?? $this->get_inline_third_party_delay_match($inline_record['handle'], $inline_record['tag'], $settings);
             if (empty($inline_match['matched'])) {
+                continue;
+            }
+            if (!empty($inline_match['queue_bootstrap'])) {
+                // Keep the public API native, while its synchronously created
+                // SDK receives this actual selection through the dynamic finder.
+                $replacements[$inline_index] = $this->set_or_add_html_tag_attribute(
+                    $inline_record['tag'], 'data-ultracache-queue-pattern', (string) $inline_match['matched_pattern']
+                );
                 continue;
             }
             $inline_reason = isset($inline_match['reason']) ? (string) $inline_match['reason'] : 'third-party';
@@ -1238,8 +1443,8 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             }
             $offset = isset($records[$index]['offset']) ? (int) $records[$index]['offset'] : -1;
             $tag = isset($records[$index]['tag']) ? (string) $records[$index]['tag'] : '';
-            if ($offset < $last || $offset < 0 || '' === $tag) {
-                continue;
+            if ($offset < $last || $offset < 0 || '' === $tag || substr($html, $offset, strlen($tag)) !== $tag) {
+                return $html;
             }
             $out .= substr($html, $last, $offset - $last) . (string) $replacement;
             $last = $offset + strlen($tag);
@@ -1262,9 +1467,14 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             return 'delay';
         }
 
-        $tag = isset($record['tag']) ? (string) $record['tag'] : '';
-        if (preg_match('/\s(?:defer|async)(?:\s|=|>)/i', $tag)
-            || preg_match('/\sdata-wp-strategy\s*=\s*(["\'])(?:defer|async)\1/i', $tag)) {
+        $attrs = $this->extract_html_tag_attributes((string) ($record['open'] ?? ''));
+        if (empty($record['has_src'])) {
+            // Browser classic inline defer/async attributes have no effect.
+            // Only an explicit UltraCache lane declaration may externalize it.
+            return 'defer' === strtolower((string) ($attrs['data-ultracache-lane'] ?? '')) ? 'defer' : 'native';
+        }
+        if (array_key_exists('defer', $attrs) || array_key_exists('async', $attrs)
+            || in_array(strtolower((string) ($attrs['data-wp-strategy'] ?? '')), array('defer', 'async'), true)) {
             return 'defer';
         }
 
@@ -1308,7 +1518,7 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             }
         }
 
-        $type = strtolower(trim((string) ($attrs['type'] ?? '')));
+        $type = strtolower((string) ($attrs['type'] ?? ''));
         if ('text/ultracache-delayed-js' === $type) {
             $type = '';
         }
@@ -1327,7 +1537,7 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
         }
 
         $open = (string) ($record['open'] ?? '');
-        $type = strtolower(trim((string) $this->extract_attribute_from_html_tag($open, 'type')));
+        $type = strtolower((string) $this->extract_attribute_from_html_tag($open, 'type'));
         if ('' === $type || 'module' === $type) {
             return true;
         }
@@ -1341,9 +1551,9 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
      * Build the generic execution-identity keys for one final script record.
      *
      * Contract mirrors delayed-js-loader.js:
-     * - duplicate id means one executable instance;
+     * - duplicate id is scoped to the executable script mode;
      * - external scripts dedupe by absolute normalized src + JS mode;
-     * - inline scripts dedupe only when they have a handle/id and identical code.
+     * - inline scripts dedupe only with the same occurrence ID and exact code.
      */
     private function ultracache_script_record_execution_identity_keys(array $record)
     {
@@ -1354,8 +1564,14 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
         $keys = array();
         $id = trim((string) ($record['id'] ?? ''));
         $mode = $this->ultracache_script_record_execution_mode($record);
-        if ('' !== $id) {
-            $keys[] = 'id:' . $id;
+        $inline_hash = (string) $this->extract_attribute_from_html_tag((string) ($record['open'] ?? ''), 'data-ultracache-inline-source-hash');
+        if ('' !== $inline_hash) {
+            // Equal inline bodies may share a download but remain separate
+            // executable occurrences. A shared src is not their identity.
+            return '' === $id ? array() : array('inline-id:' . $id . ':' . $inline_hash . '|mode:' . $mode);
+        }
+        if ('' !== $id && !empty($record['has_src'])) {
+            $keys[] = 'id:' . $id . '|mode:' . $mode;
         }
 
         if (!empty($record['has_src'])) {
@@ -1369,11 +1585,8 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
                 $keys[] = 'src:' . $normalized . '|mode:' . $mode;
             }
         } else {
-            $handle = trim((string) ($record['handle'] ?? ''));
             $code = (string) ($record['code'] ?? '');
-            if ('' !== $handle && '' !== $code) {
-                $keys[] = 'inline:' . $handle . ':' . hash('sha256', $code) . '|mode:' . $mode;
-            } elseif ('' !== $id && '' !== $code) {
+            if ('' !== $id && '' !== $code) {
                 $keys[] = 'inline-id:' . $id . ':' . hash('sha256', $code) . '|mode:' . $mode;
             }
         }
@@ -1508,7 +1721,13 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
         }
 
         $encoded_attrs = base64_encode((string) wp_json_encode($preserved_attributes));
-        $dispatcher_src = trailingslashit((string) ULTRACACHE_URL) . 'assets/js/inline-registry-dispatcher.js';
+        // Resolve at render time: bootstrap constants can predate URL/scheme filters.
+        $dispatcher_src = function_exists('ultracache_plugin_url')
+            ? ultracache_plugin_url('assets/js/inline-registry-dispatcher.js')
+            : trailingslashit((string) ULTRACACHE_URL) . 'assets/js/inline-registry-dispatcher.js';
+        if (function_exists('ultracache_normalize_public_url')) {
+            $dispatcher_src = ultracache_normalize_public_url($dispatcher_src, array('preserve_path_encoding' => true));
+        }
         if (defined('ULTRACACHE_VERSION')) {
             $dispatcher_src = add_query_arg('ver', rawurlencode((string) ULTRACACHE_VERSION), $dispatcher_src);
         }
@@ -1534,7 +1753,16 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             }
         }
 
-        return rtrim(wp_get_script_tag($attrs), "\r\n");
+        $tag = rtrim(wp_get_script_tag($attrs), "\r\n");
+        // Finalization replaces the routed inline node. Record the executable
+        // transport itself, only during the existing verified Runtime Scan.
+        return method_exists($this, 'ultracache_add_classification_audit_attributes_to_script_tag')
+            ? $this->ultracache_add_classification_audit_attributes_to_script_tag($tag, array(
+                'lane' => 'defer',
+                'reason' => 'inline-registry-dispatcher',
+                'rule_id' => 'ultracache-runtime-module',
+            ), $handle, $dispatcher_src, 'inline-registry-finalizer')
+            : $tag;
     }
 
 
@@ -1561,10 +1789,9 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
 
 
     /**
-     * Collect every non-NATIVE inline JavaScript occurrence into one inert page
-     * registry while preserving occurrence identity and execution topology.
+     * Finalize selected inline execution without changing source-unit order.
      *
-     * DEFER entries become a shared external dispatcher at the original DOM
+     * DEFER entries become native external scripts at the original DOM
      * position. DELAY entries remain delayed placeholders but carry only a
      * registry key. NATIVE and parser-sensitive/explicit-opt-out scripts remain
      * browser-owned.
@@ -1585,11 +1812,16 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
         $entries = array();
         $replacements = array();
         $ordinal = 0;
+        $public_inline_assets = null;
 
         foreach ($records as $index => $record) {
             if (!empty($record['has_src']) || !$this->ultracache_script_record_is_executable_js($record)) {
                 continue;
             }
+
+            // Runtime activations and their DOM markers belong to the original
+            // helper, rather than the generic deferred inline transport.
+            if ($this->is_ultracache_frontend_js_helper_record($record)) { continue; }
 
             $tag = (string) ($record['tag'] ?? '');
             if ('' === $tag
@@ -1608,9 +1840,27 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
                 continue;
             }
 
-            $code = (string) preg_replace('/^<script\\b[^>]*>|<\\/script>$/is', '', $source_tag);
+            $code = $this->get_inline_script_code_from_tag($source_tag);
             if ('' === trim($code)) {
                 continue;
+            }
+
+            if ('defer' === $lane) {
+                if (null === $public_inline_assets) {
+                    // Reuse the actual request/response privacy policy even
+                    // when HTML Page Cache is disabled. A worker transforms a
+                    // previously admitted anonymous public source document.
+                    $public_inline_assets = !empty($GLOBALS['ultracache_anonymous_public_cache_transform']);
+                    if (!$public_inline_assets) {
+                        $decision = $this->get_cache_eligibility_decision('', false);
+                        $public_inline_assets = !empty($decision['cacheable']) && '' === $this->get_skip_store_reason($html);
+                    }
+                }
+                if ($public_inline_assets && false === strpos($code, 'uc-esi-nonce-v1-')) {
+                    $replacement = $this->build_native_deferred_inline_script_tag($record, $code);
+                    if ($replacement !== $tag) { $replacements[(int) $index] = $replacement; }
+                    continue;
+                }
             }
 
             $ordinal++;
@@ -1628,11 +1878,11 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
                 'code' => $code,
             );
 
-            if ('defer' === $lane) {
-                $replacement = $this->ultracache_build_inline_registry_defer_dispatcher_tag($record, $key, $fingerprint);
-            } else {
-                $replacement = $this->ultracache_build_inline_registry_delay_placeholder($record, $key, $fingerprint);
-            }
+            // A private/nonshareable response keeps its source in that
+            // response's existing execution transport, never a public file.
+            $replacement = 'defer' === $lane
+                ? $this->ultracache_build_inline_registry_defer_dispatcher_tag($record, $key, $fingerprint)
+                : $this->ultracache_build_inline_registry_delay_placeholder($record, $key, $fingerprint);
 
             if (is_string($replacement) && '' !== $replacement && $replacement !== $tag) {
                 $replacements[(int) $index] = $replacement;
@@ -1642,13 +1892,11 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             }
         }
 
-        if (empty($entries) || empty($replacements)) {
+        if (empty($replacements)) {
             return $html;
         }
-
-        $html = $this->ultracache_apply_script_record_replacements_by_offset($html, $records, $replacements);
-        if (!is_string($html) || '' === $html) {
-            return $html;
+        if (empty($entries)) {
+            return $this->ultracache_apply_script_record_replacements_by_offset($html, $records, $replacements);
         }
 
         $manifest = array(
@@ -1658,7 +1906,7 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
         );
         $json = wp_json_encode($manifest, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_SLASHES);
         if (!is_string($json) || '' === $json) {
-            return $html;
+            throw new RuntimeException('Could not encode the delayed/private inline execution registry: ' . json_last_error_msg());
         }
 
         $manifest_tag = rtrim(wp_get_inline_script_tag($json, array(
@@ -1667,6 +1915,17 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             'data-ultracache-inline-registry-manifest' => '1',
             'data-ultracache-inline-registry-count' => (string) count($entries),
         )), "\r\n");
+
+        // A required transport failure is incomplete work, not a successful
+        // conversion. The caller retains the original coherent JS group.
+        if (!is_string($manifest_tag) || '' === $manifest_tag) {
+            throw new RuntimeException('Could not render the delayed/private inline execution registry.');
+        }
+        $updated = $this->ultracache_apply_script_record_replacements_by_offset($html, $records, $replacements);
+        if (!is_string($updated) || '' === $updated || $updated === $html) {
+            throw new RuntimeException('Could not finalize the selected inline JavaScript replacements.');
+        }
+        $html = $updated;
 
         $body_pos = strripos($html, '</body>');
         if (false !== $body_pos) {
@@ -1713,6 +1972,30 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
 
 
 
+    /** Reapply the selected route to known registered providers emitted raw by a later filter. */
+    private function ultracache_reconcile_registered_defer_html_routes($html, array $settings = array())
+    {
+        if (empty($settings['defer_js']) || !empty($settings['delay_all_js']) || !function_exists('wp_scripts')) { return $html; }
+        $scripts = wp_scripts();
+        if (!($scripts instanceof WP_Scripts)) { return $html; }
+        $records = $this->collect_script_dependency_records_from_html($html);
+        $replacements = array();
+        foreach ($records as $index => $record) {
+            if (empty($record['has_src']) || !empty($record['delayed']) || $this->is_ultracache_frontend_js_helper_record($record)) { continue; }
+            $handle = (string) ($record['registered_handle'] ?? '');
+            if ('' === $handle || empty($scripts->registered[$handle])) { continue; }
+            $src = (string) $record['src'];
+            // Existing explicit loading attributes remain authored decisions.
+            $attrs = $this->extract_html_tag_attributes($record['open']);
+            if (array_key_exists('async', $attrs) || array_key_exists('defer', $attrs)) { continue; }
+            $tag = (string) $record['tag'];
+            $route = $this->ultracache_build_registered_script_route($tag, $handle, $src, $settings);
+            $replacement = $this->ultracache_apply_registered_script_route($route, $tag, $handle, $src, $settings);
+            if (is_string($replacement) && $replacement !== $tag) { $replacements[$index] = $replacement; }
+        }
+        return $this->ultracache_apply_script_record_replacements_by_offset($html, $records, $replacements);
+    }
+
     /**
      * Rebuild one rendered script record in an earlier/equal execution lane.
      * Dependency normalization never pushes a script later than its selected
@@ -1726,39 +2009,53 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             return '';
         }
 
+        // An explicit exclusion keeps the site's authored loading semantics,
+        // including its real WordPress dependency closure. Family/source
+        // reconciliation must not turn that exclusion into forced blocking
+        // or externalize its inline companions on a later HTML pass.
+        if ($this->script_record_matches_user_defer_exclusion($record, $settings)) {
+            return $source_tag;
+        }
+
         $handle = isset($record['handle']) ? (string) $record['handle'] : '';
         $src = isset($record['src']) ? (string) $record['src'] : '';
 
         if ('native' === $lane) {
-            return !empty($record['has_src']) ? $this->strip_native_loading_attributes_from_script_tag($source_tag) : $source_tag;
-        }
-
-        if ('defer' === $lane) {
+            $replacement = $this->strip_native_loading_attributes_from_script_tag($source_tag);
+        } elseif ('defer' === $lane) {
             if (!empty($record['has_src'])) {
-                return $this->add_defer_attribute_to_script_tag($source_tag, true);
+                $replacement = $this->add_defer_attribute_to_script_tag($source_tag, true);
+            } else {
+                if (!$this->is_delayable_inline_script_tag($source_tag)) { return $source_tag; }
+                $defer_record = $record;
+                $defer_record['tag'] = $source_tag;
+                $defer_record['delayed'] = false;
+                $replacement = $this->build_deferred_external_inline_script_tag($defer_record, $settings, true);
+                // Preserve the caller's exact no-conversion/fallback signal.
+                if ($replacement === $source_tag) { return $replacement; }
             }
-            if (!$this->is_delayable_inline_script_tag($source_tag)) {
+        } elseif ('delay' === $lane) {
+            if (!empty($record['delayed'])) {
+                $replacement = (string) ($record['tag'] ?? '');
+            } elseif (!empty($record['has_src'])) {
+                $replacement = $this->build_delayed_script_tag($source_tag, $handle, $src, $reason);
+            } elseif ($this->is_delayable_inline_script_tag($source_tag)) {
+                $replacement = $this->build_delayed_inline_script_tag($source_tag, $handle, $reason);
+                if ($replacement === $source_tag) { return $replacement; }
+            } else {
                 return $source_tag;
             }
-            $defer_record = $record;
-            $defer_record['tag'] = $source_tag;
-            $defer_record['delayed'] = false;
-            return $this->build_deferred_external_inline_script_tag($defer_record, $settings, true);
+        } else {
+            return $source_tag;
         }
 
-        if ('delay' === $lane) {
-            if (!empty($record['delayed'])) {
-                return (string) ($record['tag'] ?? '');
-            }
-            if (!empty($record['has_src'])) {
-                return $this->build_delayed_script_tag($source_tag, $handle, $src, $reason);
-            }
-            if ($this->is_delayable_inline_script_tag($source_tag)) {
-                return $this->build_delayed_inline_script_tag($source_tag, $handle, $reason);
-            }
-        }
-
-        return $source_tag;
+        // Restoration/rebuilding drops transport metadata. Record the final
+        // family lane rather than retaining an earlier Router decision.
+        return method_exists($this, 'ultracache_add_classification_audit_attributes_to_script_tag')
+            ? $this->ultracache_add_classification_audit_attributes_to_script_tag($replacement, array(
+                'lane' => $lane, 'reason' => $reason, 'rule_id' => 'html-family-coherence',
+            ), $handle, $src, 'html-family-normalizer')
+            : $replacement;
     }
 
 
@@ -1802,6 +2099,13 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
         }
 
         $type = strtolower(trim((string) $this->extract_attribute_from_html_tag($open, 'type')));
+        if ('text/plain' === $type) {
+            $category = trim((string) $this->extract_attribute_from_html_tag($open, 'data-category'));
+            if ('' !== $category) {
+                return array('_cmp' => 'complianz', 'data-category' => $category,
+                    'data-service' => trim((string) $this->extract_attribute_from_html_tag($open, 'data-service')));
+            }
+        }
         if ('application/consent' !== $type) {
             return array();
         }
@@ -1819,10 +2123,13 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
         }
 
         return array(
+            '_cmp' => 'rcb',
             'consent-required' => $required,
             'consent-by' => $by,
             'consent-id' => $consent_id,
             'consent-original-type-_' => $original_type,
+            'consent-condition' => trim((string) $this->extract_attribute_from_html_tag($open, 'consent-condition')),
+            'consent-negate' => trim((string) $this->extract_attribute_from_html_tag($open, 'consent-negate')),
         );
     }
 
@@ -1862,8 +2169,20 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             $attributes[$name] = true === $value || $value === $name ? true : (string) $value;
         }
 
+        if ('complianz' === ($contract['_cmp'] ?? '')) {
+            $attributes['type'] = 'text/plain';
+            $attributes['data-cmplz-src'] = $src;
+            $attributes['data-category'] = (string) $contract['data-category'];
+            if (!empty($contract['data-service'])) { $attributes['data-service'] = (string) $contract['data-service']; }
+            if (!empty($source_attrs['data-waitfor'])) { $attributes['data-waitfor'] = (string) $source_attrs['data-waitfor']; }
+            return rtrim(wp_get_script_tag($attributes), "\r\n");
+        }
+        // The coherent RCB family has transferred ownership to the provider.
+        // Its native copy must retain that ownership after actual permission;
+        // the inert type and original-src remain the authorization boundary.
+        $attributes['data-no-defer'] = '1';
         $attributes['consent-original-src-_'] = $src;
-        foreach (array('consent-required', 'consent-by', 'consent-id', 'consent-original-type-_') as $name) {
+        foreach (array('consent-required', 'consent-by', 'consent-id', 'consent-original-type-_', 'consent-condition', 'consent-negate') as $name) {
             if (isset($contract[$name]) && '' !== trim((string) $contract[$name])) {
                 $attributes[$name] = (string) $contract[$name];
             }
@@ -1872,8 +2191,6 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
 
         return rtrim(wp_get_script_tag($attributes), "\r\n");
     }
-
-
 
     /**
      * Keep WordPress inline-before/after/data/translations companions in the
@@ -1901,7 +2218,25 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
         }
 
         $replacements = array();
+        if (!empty($settings['real_cookie_banner_compatibility'])) {
+            foreach ($records as $index => $record) {
+                $contract = $this->ultracache_application_consent_contract_from_record($record);
+                if ('rcb' !== ($contract['_cmp'] ?? '')) { continue; }
+                // Mark the inert template, never infer permission from metadata
+                // on an already executable third-party script. RCB preserves
+                // this optimizer attribute when it later activates the copy.
+                // WP_HTML_Tag_Processor needs the complete raw-text element.
+                $replacements[(int) $index] = $this->set_or_add_html_tag_attribute((string) $record['tag'], 'data-no-defer', '1');
+            }
+        }
         foreach ($groups as $group => $indexes) {
+            // Bundle configs are WordPress inline-before data for the executor.
+            // Preserve that order instead of externalizing them through a
+            // dispatcher that adds a request before the deferred runtime.
+            if (0 === strpos((string) $group, 'ultracache-runtime-')
+                && !empty($this->ultracache_get_frontend_runtime_bundle($group))) {
+                continue;
+            }
             $external = array();
             $inline = array();
             foreach ($indexes as $index) {
@@ -1926,27 +2261,44 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
              */
             $consent_contract = array();
             $consent_contract_conflict = false;
+            $has_consent_ownership = false;
             foreach ($inline as $index) {
                 if (!isset($records[$index])) {
                     continue;
                 }
                 $candidate = $this->ultracache_application_consent_contract_from_record($records[$index]);
+                $open = (string) ($records[$index]['open'] ?? '');
+                $type = strtolower(trim((string) $this->extract_attribute_from_html_tag($open, 'type')));
+                $owned = 'application/consent' === $type || ('text/plain' === $type
+                    && '' !== (string) $this->extract_attribute_from_html_tag($open, 'data-category'));
+                $has_consent_ownership = $has_consent_ownership || $owned;
                 if (empty($candidate)) {
+                    if ($owned) { $consent_contract_conflict = true; }
                     continue;
                 }
                 if (empty($consent_contract)) {
                     $consent_contract = $candidate;
                     continue;
                 }
-                foreach (array('consent-required', 'consent-by', 'consent-id') as $name) {
-                    if ((string) ($consent_contract[$name] ?? '') !== (string) ($candidate[$name] ?? '')) {
-                        $consent_contract_conflict = true;
-                        break 2;
-                    }
+                if ($consent_contract !== $candidate) {
+                    $consent_contract_conflict = true;
                 }
             }
 
+            if ($has_consent_ownership && ($consent_contract_conflict || empty($consent_contract))) {
+                // No single provider contract can own this whole family. Keep
+                // each authored CMP type/source and each executable member's
+                // selected lane; do not invent an inert type with no releaser.
+                continue;
+            }
+
             if (!empty($consent_contract) && !$consent_contract_conflict) {
+                $complianz_after_source = '';
+                if ('complianz' === ($consent_contract['_cmp'] ?? '')) {
+                    foreach ($external as $external_index) {
+                        $complianz_after_source = (string) ($records[$external_index]['src'] ?? '');
+                    }
+                }
                 $family_sequence = 0;
                 foreach ($indexes as $index) {
                     if (!isset($records[$index])) {
@@ -1961,9 +2313,21 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
                     if (!is_string($replacement) || '' === $replacement) {
                         continue;
                     }
-                    $replacement = $this->set_or_add_html_tag_attribute($replacement, 'data-ultracache-family', sanitize_key((string) $group));
+                    if ('rcb' === ($consent_contract['_cmp'] ?? '')) {
+                        $replacement = $this->set_or_add_html_tag_attribute($replacement, 'data-no-defer', '1');
+                    }
+                    $phase = $this->ultracache_script_family_record_phase($records[$index]);
+                    if ('' !== $complianz_after_source && 'after' === $phase
+                        && '' === trim((string) $this->extract_attribute_from_html_tag((string) $records[$index]['open'], 'data-waitfor'))) {
+                        // Complianz otherwise runs inline-after immediately
+                        // while its dynamic external is still downloading.
+                        // Use its native dependency contract, preserving any
+                        // dependency already authored on the original template.
+                        $replacement = $this->set_or_add_html_tag_attribute($replacement, 'data-waitfor', $complianz_after_source);
+                    }
+                    $replacement = $this->set_or_add_html_tag_attribute($replacement, 'data-ultracache-family', (string) $group);
                     $replacement = $this->set_or_add_html_tag_attribute($replacement, 'data-ultracache-family-sequence', (string) $family_sequence);
-                    $replacement = $this->set_or_add_html_tag_attribute($replacement, 'data-ultracache-family-phase', $this->ultracache_script_family_record_phase($records[$index]));
+                    $replacement = $this->set_or_add_html_tag_attribute($replacement, 'data-ultracache-family-phase', $phase);
                     if ($replacement !== (string) ($records[$index]['tag'] ?? '')) {
                         $replacements[(int) $index] = $replacement;
                     }
@@ -1994,7 +2358,11 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
                 }
                 $family_sequence++;
                 $replacement = $this->ultracache_build_script_record_for_lane($records[$index], $target_lane, $settings, 'inline-companion-lane-coherence');
-                if ('defer' === $target_lane && empty($records[$index]['has_src']) && $replacement === (string) ($records[$index]['tag'] ?? '')) {
+                // A second pass may return an already deferred inline record
+                // unchanged. That is success, not a reason to make the family native.
+                if ('defer' === $target_lane && empty($records[$index]['has_src'])
+                    && 'defer' !== $this->ultracache_script_record_lane($records[$index])
+                    && $replacement === (string) ($records[$index]['tag'] ?? '')) {
                     $defer_failed = true;
                     break;
                 }
@@ -2002,7 +2370,7 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
                     continue;
                 }
 
-                $replacement = $this->set_or_add_html_tag_attribute($replacement, 'data-ultracache-family', sanitize_key((string) $group));
+                $replacement = $this->set_or_add_html_tag_attribute($replacement, 'data-ultracache-family', (string) $group);
                 $replacement = $this->set_or_add_html_tag_attribute($replacement, 'data-ultracache-family-sequence', (string) $family_sequence);
                 $replacement = $this->set_or_add_html_tag_attribute($replacement, 'data-ultracache-family-phase', $this->ultracache_script_family_record_phase($records[$index]));
 
@@ -2042,7 +2410,7 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
     {
         $target_rank = array();
         foreach ($handle_rank as $handle => $rank) {
-            $handle = sanitize_key((string) $handle);
+            $handle = (string) $handle;
             if ('' === $handle) {
                 continue;
             }
@@ -2050,14 +2418,11 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
         }
 
         $changed = true;
-        $iterations = 0;
-        $max_iterations = max(1, count($target_rank) + 1);
-        while ($changed && $iterations < $max_iterations) {
+        while ($changed) {
             $changed = false;
-            $iterations++;
             foreach ($target_rank as $dependent => $dependent_rank) {
                 foreach ((array) ($dependency_map[$dependent] ?? array()) as $dependency) {
-                    $dependency = sanitize_key((string) $dependency);
+                    $dependency = (string) $dependency;
                     if ('' === $dependency || !isset($target_rank[$dependency])) {
                         continue;
                     }
@@ -2074,95 +2439,6 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
 
 
 
-    /**
-     * Enforce the generic dependency invariant on the final rendered lanes:
-     * a registered dependency must never execute later than its dependent.
-     *
-     * This replaces the old blanket "has a dependent => cannot DELAY" rule.
-     * A dependency may remain DELAY when every dependent is also DELAY. If a
-     * dependent is DEFER/NATIVE, only the required upstream dependency chain is
-     * promoted to the same earlier lane. No vendor identity participates.
-     */
-    private function ultracache_normalize_registered_dependency_lanes_in_html($html, array $settings = array())
-    {
-        if (!is_string($html) || '' === $html || false === stripos($html, '<script')) {
-            return $html;
-        }
-
-        $html = $this->ultracache_normalize_inline_companion_group_lanes_in_html($html, $settings);
-        $records = $this->collect_script_dependency_records_from_html($html);
-        if (empty($records)) {
-            return $html;
-        }
-
-        global $wp_scripts;
-        if (!($wp_scripts instanceof WP_Scripts) || empty($wp_scripts->registered) || !is_array($wp_scripts->registered)) {
-            return $html;
-        }
-
-        $handle_indexes = array();
-        $handle_rank = array();
-        foreach ($records as $index => $record) {
-            $handle = sanitize_key((string) ($record['handle'] ?? ''));
-            if ('' === $handle || empty($wp_scripts->registered[$handle]) || !is_object($wp_scripts->registered[$handle])) {
-                continue;
-            }
-            if (!isset($handle_indexes[$handle])) {
-                $handle_indexes[$handle] = array();
-                $handle_rank[$handle] = 2;
-            }
-            $handle_indexes[$handle][] = (int) $index;
-            $handle_rank[$handle] = min($handle_rank[$handle], $this->ultracache_script_lane_rank($this->ultracache_script_record_lane($record)));
-        }
-
-        if (empty($handle_indexes)) {
-            return $html;
-        }
-
-        $dependency_map = array();
-        foreach (array_keys($handle_rank) as $dependent) {
-            if (empty($wp_scripts->registered[$dependent]) || !is_object($wp_scripts->registered[$dependent])) {
-                continue;
-            }
-            $dependency_map[$dependent] = array_values(array_filter(array_map('sanitize_key', array_map('strval', (array) ($wp_scripts->registered[$dependent]->deps ?? array())))));
-        }
-        $target_rank = $this->ultracache_resolve_dependency_lane_ranks($handle_rank, $dependency_map);
-
-        $replacements = array();
-        foreach ($target_rank as $handle => $rank) {
-            if (!isset($handle_rank[$handle]) || $rank >= $handle_rank[$handle]) {
-                continue;
-            }
-            $target_lane = 0 === $rank ? 'native' : 'defer';
-            foreach ($handle_indexes[$handle] as $index) {
-                if (!isset($records[$index])) {
-                    continue;
-                }
-                $group = (string) ($records[$index]['group'] ?? '');
-                foreach ($records as $candidate_index => $candidate_record) {
-                    if ('' !== $group && (string) ($candidate_record['group'] ?? '') !== $group) {
-                        continue;
-                    }
-                    if ('' === $group && (int) $candidate_index !== (int) $index) {
-                        continue;
-                    }
-                    $replacement = $this->ultracache_build_script_record_for_lane($candidate_record, $target_lane, $settings, 'registered-dependency-lane-coherence');
-                    if (is_string($replacement) && '' !== $replacement && $replacement !== (string) ($candidate_record['tag'] ?? '')) {
-                        $replacements[(int) $candidate_index] = $replacement;
-                    }
-                }
-            }
-        }
-
-        if (!empty($replacements)) {
-            $html = $this->ultracache_apply_script_record_replacements_by_offset($html, $records, $replacements);
-        }
-
-        return $this->ultracache_normalize_inline_companion_group_lanes_in_html($html, $settings);
-    }
-
-
-
     private function get_inline_script_code_from_tag($tag)
     {
         $tag = (string) $tag;
@@ -2170,17 +2446,8 @@ trait Ultra_Cache_Engine_JS_HTML_Rewrite_Trait
             return '';
         }
 
-        $start = stripos($tag, '>');
-        if (false === $start) {
-            return '';
-        }
-
-        $end = strripos($tag, '</script>');
-        if (false === $end || $end <= $start) {
-            return '';
-        }
-
-        return substr($tag, $start + 1, $end - $start - 1);
+        $spans = $this->ultracache_collect_script_tag_spans($tag);
+        return isset($spans[0]) ? (string) $spans[0]['code'] : '';
     }
 
 

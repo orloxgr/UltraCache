@@ -8,6 +8,52 @@ trait Ultra_Cache_Rest_Routes_Trait
     private function get_route_definitions()
     {
         return array(
+            '/cookie-policy-control' => array(
+                array('methods' => WP_REST_Server::CREATABLE, 'callback' => array('Ultra_Cache_Cookie_Policy_Control', 'request'),
+                    'permission_callback' => array('Ultra_Cache_Cookie_Policy_Control', 'permission')),
+            ),
+            '/cookie-policies' => array(
+                array('methods' => WP_REST_Server::READABLE, 'callback' => array('Ultra_Cache_Cookie_Policy_Editor', 'read'),
+                    'permission_callback' => array($this, 'check_permission')),
+                array('methods' => WP_REST_Server::CREATABLE, 'callback' => array('Ultra_Cache_Cookie_Policy_Editor', 'save'),
+                    'permission_callback' => array($this, 'check_permission'),
+                    'args' => array('deliveryChoices' => array('type' => 'object',
+                        'validate_callback' => array($this, 'validate_cookie_delivery_decisions_param')),
+                        'deliveryRevision' => array('type' => 'string', 'pattern' => '^[a-f0-9]{64}$'))),
+            ),
+            '/cookie-policies/clean-history' => array(
+                array('methods' => WP_REST_Server::CREATABLE, 'callback' => array('Ultra_Cache_Cookie_Policy_Editor', 'clean_history'),
+                    'permission_callback' => array($this, 'check_permission')),
+            ),
+            '/fonts/delayed-style/(?P<identity>[a-f0-9]{64})\.css' => array(
+                array('methods' => WP_REST_Server::READABLE, 'callback' => array('Ultra_Cache_Runtime_Font_CSS', 'delayed_stylesheet'), 'permission_callback' => '__return_true'),
+            ),
+            '/fonts/runtime-css' => array(
+                array('methods' => WP_REST_Server::CREATABLE, 'callback' => array('Ultra_Cache_Runtime_Font_CSS', 'request'), 'permission_callback' => array('Ultra_Cache_Runtime_Font_CSS', 'permission')),
+                array('methods' => WP_REST_Server::READABLE, 'callback' => array('Ultra_Cache_Runtime_Font_CSS', 'stylesheet'), 'permission_callback' => array('Ultra_Cache_Runtime_Font_CSS', 'permission')),
+            ),
+            '/errors/frontend' => array(
+                array('methods' => WP_REST_Server::CREATABLE, 'callback' => array('Ultra_Cache_Frontend_Error_Reporter', 'request'), 'permission_callback' => array('Ultra_Cache_Frontend_Error_Reporter', 'permission')),
+            ),
+            '/errors' => array(
+                array('methods' => WP_REST_Server::READABLE, 'callback' => array('Ultra_Cache_Error_History', 'request'), 'permission_callback' => array($this, 'check_permission'),
+                    'args' => array('export' => array('type' => 'boolean', 'default' => false))),
+                array('methods' => WP_REST_Server::CREATABLE, 'callback' => array('Ultra_Cache_Error_History', 'request'), 'permission_callback' => array($this, 'check_permission')),
+            ),
+            '/critical-css' => array(
+                array('methods' => WP_REST_Server::READABLE, 'callback' => static function () { return Ultra_Cache_Critical_CSS::status(); }, 'permission_callback' => array($this, 'check_permission')),
+                array('methods' => WP_REST_Server::CREATABLE, 'callback' => array('Ultra_Cache_Critical_CSS', 'request'), 'permission_callback' => array($this, 'check_permission')),
+            ),
+            '/crawl-scope-summary' => array(
+                array('methods' => WP_REST_Server::READABLE, 'callback' => array($this, 'crawl_scope_summary'), 'permission_callback' => array($this, 'check_permission')),
+            ),
+            '/processing-progress' => array(
+                array('methods' => WP_REST_Server::READABLE, 'callback' => array($this, 'processing_progress'),
+                    'permission_callback' => array($this, 'check_permission'),
+                    'args' => array('page' => array('type' => 'integer', 'minimum' => 1, 'default' => 1),
+                        'export' => array('type' => 'boolean', 'default' => false),
+                        'per_page' => array('type' => 'integer', 'minimum' => 1, 'default' => 20))),
+            ),
             '/stats' => array(
                 array(
                     'methods'             => WP_REST_Server::READABLE,
@@ -121,6 +167,11 @@ trait Ultra_Cache_Rest_Routes_Trait
                             'sanitize_callback' => 'sanitize_key',
                             'enum'              => array('start', 'progress', 'fail', 'complete'),
                         ),
+                        'preparationId' => array(
+                            'type'              => 'string',
+                            'required'          => false,
+                            'sanitize_callback' => 'sanitize_text_field',
+                        ),
                         'currentStep' => array(
                             'type'              => 'string',
                             'required'          => false,
@@ -129,6 +180,26 @@ trait Ultra_Cache_Rest_Routes_Trait
                         'completedSteps' => array(
                             'type'     => 'array',
                             'required' => false,
+                        ),
+                        'configurationSteps' => array(
+                            'type' => 'object',
+                            'required' => false,
+                        ),
+                        'configurationChoices' => array(
+                            'type' => 'object',
+                            'required' => false,
+                        ),
+                        'warmScope' => array(
+                            'type' => 'string',
+                            'enum' => array('homepage', 'homepage_menu', 'full_site'),
+                        ),
+                        'javascriptStatus' => array(
+                            'type' => 'string',
+                            'enum' => array('not_run', 'verified', 'warning', 'unavailable'),
+                        ),
+                        'javascriptNotice' => array(
+                            'type' => 'string',
+                            'sanitize_callback' => 'sanitize_text_field',
                         ),
                         'lastError' => array(
                             'type'              => 'string',
@@ -151,6 +222,12 @@ trait Ultra_Cache_Rest_Routes_Trait
                     'callback'            => array($this, 'setup_apache_static_capability'),
                     'permission_callback' => array($this, 'check_file_mutation_permission'),
                 ),
+            ),
+            '/varnish/queue-failures' => array(
+                array('methods' => WP_REST_Server::READABLE, 'callback' => array($this, 'varnish_queue_failures'),
+                    'permission_callback' => array($this, 'check_permission'),
+                    'args' => array('beforeId' => array('type' => 'integer', 'minimum' => 0, 'default' => 0),
+                        'snapshotId' => array('type' => 'integer', 'minimum' => 0, 'default' => 0))),
             ),
             '/varnish/discover' => array(
                 array(
@@ -200,7 +277,7 @@ trait Ultra_Cache_Rest_Routes_Trait
                 array(
                     'methods'             => WP_REST_Server::CREATABLE,
                     'callback'            => array($this, 'varnish_flush_all'),
-                    'permission_callback' => array($this, 'check_infrastructure_permission'),
+                    'permission_callback' => array($this, 'check_varnish_flush_permission'),
                     'args'                 => array(
                         'scope' => array(
                             'required' => false,
@@ -285,13 +362,6 @@ trait Ultra_Cache_Rest_Routes_Trait
                 array(
                     'methods'             => WP_REST_Server::CREATABLE,
                     'callback'            => array($this, 'litespeed_flush'),
-                    'permission_callback' => array($this, 'check_permission'),
-                ),
-            ),
-            '/nginx/flush' => array(
-                array(
-                    'methods'             => WP_REST_Server::CREATABLE,
-                    'callback'            => array($this, 'nginx_flush'),
                     'permission_callback' => array($this, 'check_permission'),
                 ),
             ),
@@ -449,6 +519,9 @@ trait Ultra_Cache_Rest_Routes_Trait
                     'callback'            => array($this, 'get_urls'),
                     'permission_callback' => array($this, 'check_permission'),
                     'args'                => array(
+                        'warmMenuLocation' => array('type' => 'string', 'required' => false, 'sanitize_callback' => 'sanitize_key'),
+                        'warmMenuDepth' => array('type' => 'string', 'required' => false, 'sanitize_callback' => 'sanitize_text_field'),
+                        'warmFullSiteSources' => array('type' => 'string', 'required' => false, 'sanitize_callback' => 'sanitize_text_field'),
                         'offset' => array(
                             'type'              => 'integer',
                             'required'          => false,
@@ -499,6 +572,11 @@ trait Ultra_Cache_Rest_Routes_Trait
                         'buildCssBundle' => array(
                             'type'     => 'boolean',
                             'required' => false,
+                        ),
+                        'manualWarm' => array(
+                            'type'     => 'boolean',
+                            'required' => false,
+                            'default'  => false,
                         ),
                         'manualToken' => array(
                             'type'              => 'string',
@@ -569,7 +647,7 @@ trait Ultra_Cache_Rest_Routes_Trait
                         'url' => array(
                             'type'              => 'string',
                             'required'          => true,
-                            'sanitize_callback' => array($this, 'sanitize_url_param'),
+                            // Keep path input intact; the inspector owns URL normalization.
                             'validate_callback' => array($this, 'validate_non_empty_url_param'),
                         ),
                     ),
@@ -618,6 +696,31 @@ trait Ultra_Cache_Rest_Routes_Trait
                 array(
                     'methods'             => WP_REST_Server::CREATABLE,
                     'callback'            => array($this, 'optimize_id'),
+                    'permission_callback' => array($this, 'check_permission'),
+                    'args'                => array(
+                        'id' => array(
+                            'type'              => 'integer',
+                            'required'          => true,
+                            'sanitize_callback' => 'absint',
+                        ),
+                        'manual_token' => array(
+                            'type'              => 'string',
+                            'required'          => false,
+                            'sanitize_callback' => 'sanitize_text_field',
+                        ),
+                        'force_regenerate' => array(
+                            'type'              => 'boolean',
+                            'required'          => false,
+                            'default'           => false,
+                            'sanitize_callback' => 'rest_sanitize_boolean',
+                        ),
+                    ),
+                ),
+            ),
+            '/optimize-local-asset' => array(
+                array(
+                    'methods'             => WP_REST_Server::CREATABLE,
+                    'callback'            => array($this, 'optimize_local_asset'),
                     'permission_callback' => array($this, 'check_permission'),
                     'args'                => array(
                         'id' => array(
@@ -804,7 +907,7 @@ trait Ultra_Cache_Rest_Routes_Trait
                 array(
                     'methods'             => WP_REST_Server::CREATABLE,
                     'callback'            => array($this, 'media_library_replacement_do'),
-                    'permission_callback' => array($this, 'check_media_replacement_do_permission'),
+                    'permission_callback' => array($this, 'check_permission'),
                     'args'                => array(
                         'sessionToken' => array(
                             'required'          => true,
@@ -838,7 +941,7 @@ trait Ultra_Cache_Rest_Routes_Trait
                 array(
                     'methods'             => WP_REST_Server::CREATABLE,
                     'callback'            => array($this, 'media_library_replacement_rollback'),
-                    'permission_callback' => array($this, 'check_file_mutation_permission'),
+                    'permission_callback' => array($this, 'check_permission'),
                     'args'                => array(
                         'sessionToken' => array(
                             'required'          => true,
@@ -917,12 +1020,27 @@ trait Ultra_Cache_Rest_Routes_Trait
                     'args'                => $this->get_media_queue_process_args(),
                 ),
             ),
+            '/media-queue/homepage-discover' => array(
+                array(
+                    'methods' => WP_REST_Server::CREATABLE,
+                    'callback' => array($this, 'media_homepage_discover'),
+                    'permission_callback' => array($this, 'check_permission'),
+                    'args' => array(
+                        'force_regenerate' => array('type' => 'boolean', 'default' => false, 'sanitize_callback' => 'rest_sanitize_boolean'),
+                        'language' => array('type' => 'string', 'sanitize_callback' => 'sanitize_text_field'),
+                        'manual_token' => array('type' => 'string', 'required' => true, 'sanitize_callback' => 'sanitize_text_field'),
+                    ),
+                ),
+            ),
             '/media-queue/homepage-process' => array(
                 array(
                     'methods'             => WP_REST_Server::CREATABLE,
                     'callback'            => array($this, 'media_homepage_process'),
                     'permission_callback' => array($this, 'check_permission'),
                     'args'                => array(
+                        'source_keys' => array('type' => 'array', 'items' => array('type' => 'string'), 'required' => false),
+                        'work_token' => array('type' => 'string', 'required' => false, 'sanitize_callback' => 'sanitize_text_field'),
+                        'language' => array('type' => 'string', 'required' => false, 'sanitize_callback' => 'sanitize_text_field'),
                         'manual_token' => array(
                             'type'              => 'string',
                             'required'          => true,
@@ -1017,12 +1135,66 @@ trait Ultra_Cache_Rest_Routes_Trait
                     'permission_callback' => array($this, 'check_permission'),
                 ),
             ),
+            '/part-scan/work' => array(
+                array('methods' => WP_REST_Server::READABLE, 'callback' => array($this, 'part_scan_read'),
+                    'permission_callback' => array($this, 'check_permission'),
+                    'args' => array('jobId' => array('type' => 'string', 'default' => ''), 'sampleId' => array('type' => 'string', 'default' => ''))),
+                array('methods' => WP_REST_Server::CREATABLE, 'callback' => array($this, 'part_scan_work'),
+                    'permission_callback' => array($this, 'check_permission'),
+                    'args' => array('operation' => array('type' => 'string', 'enum' => array('start', 'step', 'cancel', 'measure-start', 'measure-prepare', 'measure-save', 'measure-cancel',
+                            'optimize-start', 'optimize-prepare', 'optimize-save', 'optimize-cancel', 'optimize-apply', 'optimize-rollback', 'optimize-recover'), 'required' => true),
+                        'jobId' => array('type' => 'string', 'default' => ''),
+                        'component' => array('type' => 'string', 'default' => ''),
+                        'url' => array('type' => 'string', 'default' => ''),
+                        'measurementId' => array('type' => 'string', 'default' => ''),
+                        'deliveryMode' => array('type' => 'string', 'enum' => array('native', 'ajax', 'esi')),
+                        'optimizationProfile' => array('type' => 'string', 'enum' => array('baseline', 'css-minification', 'native-css', 'critical-async', 'main-thread-relief')),
+                        'visits' => array('type' => 'array', 'maxItems' => 2, 'items' => array('type' => 'object', 'additionalProperties' => true)),
+                        'targets' => array('type' => 'array', 'items' => array('type' => 'string'), 'default' => array()),
+                        'mode' => array('type' => 'string', 'enum' => array('quick', 'extensive'), 'default' => 'quick'),
+                        'includeSession' => array('type' => 'boolean', 'default' => false),
+                        'additionalUrls' => array('type' => 'array', 'items' => array('type' => 'string'), 'maxItems' => 40, 'default' => array()))),
+            ),
+            '/cookie-scan/targets' => array(
+                array('methods' => WP_REST_Server::READABLE, 'callback' => array($this, 'cookie_scan_targets'),
+                    'permission_callback' => array($this, 'check_permission')),
+            ),
+            '/cookie-scan/work' => array(
+                array('methods' => WP_REST_Server::READABLE, 'callback' => array($this, 'cookie_scan_work_read'),
+                    'permission_callback' => array($this, 'check_permission'),
+                    'args' => array('jobId' => array('type' => 'string', 'required' => true),
+                        'sampleId' => array('type' => 'string', 'default' => ''))),
+                array('methods' => WP_REST_Server::CREATABLE, 'callback' => array($this, 'cookie_scan_work_save'),
+                    'permission_callback' => array($this, 'check_permission'),
+                    'args' => array('operation' => array('type' => 'string', 'enum' => array('start', 'grant', 'capture', 'observe', 'fail', 'analyse', 'finish', 'cancel'), 'required' => true),
+                        'jobId' => array('type' => 'string', 'default' => ''), 'url' => array('type' => 'string', 'default' => ''),
+                        'sampleKey' => array('type' => 'string', 'default' => ''),
+                        'html' => array('type' => 'string', 'default' => ''),
+                        'stage' => array('type' => 'string', 'enum' => array('source', 'browser-dom', 'delivered-html'), 'default' => 'browser-dom'),
+                        'processingState' => array('type' => 'string', 'default' => ''),
+                        'observationNote' => array('type' => 'string', 'default' => ''),
+                        'deliveryEvidence' => array('type' => 'object', 'additionalProperties' => true),
+                        'context' => array('type' => 'string', 'enum' => array('anonymous', 'logged-in'), 'default' => 'anonymous'),
+                        'cookies' => array('type' => 'object', 'additionalProperties' => array('type' => 'string')))),
+            ),
+            '/cookie-scan/browser' => array(
+                array('methods' => WP_REST_Server::CREATABLE, 'callback' => array($this, 'cookie_scan_browser_capture'),
+                    'permission_callback' => array($this, 'cookie_scan_browser_permission'),
+                    'args' => array('jobId' => array('type' => 'string', 'required' => true),
+                        'token' => array('type' => 'string', 'required' => true), 'url' => array('type' => 'string', 'required' => true),
+                        'sampleKey' => array('type' => 'string', 'required' => true),
+                        'context' => array('type' => 'string', 'enum' => array('anonymous', 'logged-in'), 'required' => true))),
+            ),
             '/runtime-js-scan/targets' => array(
                 array(
                     'methods'             => WP_REST_Server::READABLE,
                     'callback'            => array($this, 'runtime_js_scan_targets'),
                     'permission_callback' => array($this, 'check_permission'),
                 ),
+            ),
+            '/runtime-js-scan/work' => array(
+                array('methods'=>WP_REST_Server::READABLE,'callback'=>array($this,'runtime_js_site_scan_work_read'),'permission_callback'=>array($this,'check_permission')),
+                array('methods'=>WP_REST_Server::CREATABLE,'callback'=>array($this,'runtime_js_site_scan_work_save'),'permission_callback'=>array($this,'check_permission')),
             ),
             '/runtime-js-scan/strategy-state' => array(
                 array(
@@ -1106,6 +1278,9 @@ trait Ultra_Cache_Rest_Routes_Trait
                     'permission_callback' => array($this, 'check_permission'),
                 ),
             ),
+            '/runtime-js-diagnostic-queue/run' => array(
+                array('methods' => WP_REST_Server::CREATABLE, 'callback' => array($this, 'runtime_js_diagnostic_queue_run'), 'permission_callback' => array($this, 'check_permission')),
+            ),
             '/runtime-js-diagnostic-queue/status' => array(
                 array(
                     'methods'             => WP_REST_Server::READABLE,
@@ -1134,12 +1309,20 @@ trait Ultra_Cache_Rest_Routes_Trait
                     'permission_callback' => array($this, 'check_permission'),
                 ),
             ),
+            '/action-queue-history' => array(
+                array(
+                    'methods'             => WP_REST_Server::CREATABLE,
+                    'callback'            => array($this, 'clear_action_job_history'),
+                    'permission_callback' => array($this, 'check_permission'),
+                ),
+            ),
             '/action-queue' => array(
                 array(
                     'methods'             => WP_REST_Server::CREATABLE,
                     'callback'            => array($this, 'enqueue_action_job'),
                     'permission_callback' => array($this, 'check_permission'),
                     'args'                => array(
+                        'prepareOnly' => array('type' => 'boolean', 'required' => false),
                         'action' => array(
                             'type'              => 'string',
                             'required'          => true,
@@ -1185,7 +1368,7 @@ trait Ultra_Cache_Rest_Routes_Trait
 
     private function add_query_string_candidate(&$items, &$sources, $key, $source)
     {
-        $key = sanitize_key((string) $key);
+        $key = trim((string) $key);
         if ('' === $key) {
             return;
         }
@@ -1193,23 +1376,6 @@ trait Ultra_Cache_Rest_Routes_Trait
             $items[$key] = true;
             $sources[$key] = $source;
         }
-    }
-
-    private function taxonomy_has_query_string_terms($taxonomy)
-    {
-        $taxonomy = sanitize_key((string) $taxonomy);
-        if ('' === $taxonomy || !taxonomy_exists($taxonomy)) {
-            return false;
-        }
-
-        $terms = get_terms(array(
-            'taxonomy'   => $taxonomy,
-            'hide_empty' => false,
-            'fields'     => 'ids',
-            'number'     => 1,
-        ));
-
-        return !is_wp_error($terms) && !empty($terms);
     }
 
     private function add_taxonomy_query_string_candidates(&$items, &$sources, $taxonomy, $taxonomy_object, $source)
@@ -1221,10 +1387,6 @@ trait Ultra_Cache_Rest_Routes_Trait
 
         $has_query_var = isset($taxonomy_object->query_var) && false !== $taxonomy_object->query_var;
         if (!$has_query_var) {
-            return;
-        }
-
-        if (!$this->taxonomy_has_query_string_terms($taxonomy)) {
             return;
         }
 
@@ -1273,7 +1435,7 @@ trait Ultra_Cache_Rest_Routes_Trait
                     }
 
                     $taxonomy = function_exists('wc_attribute_taxonomy_name') ? wc_attribute_taxonomy_name($attribute_name) : ('pa_' . $attribute_name);
-                    if (!taxonomy_exists($taxonomy) || !$this->taxonomy_has_query_string_terms($taxonomy)) {
+                    if (!taxonomy_exists($taxonomy)) {
                         continue;
                     }
 
@@ -1305,11 +1467,7 @@ trait Ultra_Cache_Rest_Routes_Trait
 
         $lower = strtolower($value);
         $generic = array('serif', 'sans-serif', 'monospace', 'cursive', 'fantasy', 'system-ui', '-apple-system', 'blinkmacsystemfont', 'inherit', 'initial', 'unset', 'var');
-        if (in_array($lower, $generic, true) || 1 === strlen($lower)) {
-            return;
-        }
-
-        if (strlen($value) > 120 || $this->ultracache_font_scan_is_suspicious_family_candidate($value)) {
+        if (in_array($lower, $generic, true)) {
             return;
         }
 
@@ -1319,33 +1477,6 @@ trait Ultra_Cache_Rest_Routes_Trait
         );
     }
 
-
-    private function ultracache_font_scan_is_suspicious_family_candidate($value)
-    {
-        $value = trim((string) $value);
-        if ('' === $value) {
-            return true;
-        }
-
-        if (preg_match('/[{};()<>]/', $value)) {
-            return true;
-        }
-
-        if (false !== stripos($value, 'url(') || false !== stripos($value, 'data:')) {
-            return true;
-        }
-
-        $compact = preg_replace('/[\s_\-]+/', '', $value);
-        if (is_string($compact) && strlen($compact) >= 48 && preg_match('/^[A-Za-z0-9+\/=]+$/', $compact)) {
-            return true;
-        }
-
-        if (strlen($value) >= 32 && preg_match('/^[A-Za-z0-9+\/=]{32,}$/', $value)) {
-            return true;
-        }
-
-        return false;
-    }
 
     private function ultracache_font_scan_add_font_family_list(&$items, $value, $source = '')
     {
@@ -1433,7 +1564,7 @@ trait Ultra_Cache_Rest_Routes_Trait
             return '';
         }
 
-        $absolute = wp_http_validate_url($url) ? $url : home_url('/' . ltrim($url, '/'));
+        $absolute = WP_Http::make_absolute_url($url, home_url('/'));
         $url_host = strtolower((string) wp_parse_url($absolute, PHP_URL_HOST));
         if ('' === $url_host) {
             return '';
@@ -1523,10 +1654,7 @@ trait Ultra_Cache_Rest_Routes_Trait
                         continue;
                     }
 
-                    $absolute = wp_http_validate_url($href) ? $href : wp_make_link_relative($href);
-                    if (!wp_http_validate_url($absolute)) {
-                        $absolute = rtrim((string) $base_url, '/') . '/' . ltrim($href, '/');
-                    }
+                    $absolute = WP_Http::make_absolute_url($href, $base_url);
                     $stylesheet_urls[] = $absolute;
                     $this->ultracache_font_scan_parse_google_fonts_url($absolute, $never_delay);
                 }
@@ -1536,18 +1664,6 @@ trait Ultra_Cache_Rest_Routes_Trait
         }
 
         $stylesheet_urls = array_values(array_unique(array_filter(array_map('strval', $stylesheet_urls))));
-        foreach (array_slice($stylesheet_urls, 0, 80) as $url) {
-            $path = $this->ultracache_font_scan_resolve_local_stylesheet_path($url);
-            if ('' === $path) {
-                continue;
-            }
-            $css = function_exists('ultracache_guarded_asset_file_get_contents') ? ultracache_guarded_asset_file_get_contents($path, 'font-css', 'font_pattern_frontpage_scan', true) : '';
-            if (!is_string($css) || '' === trim($css)) {
-                continue;
-            }
-            $css_blocks[] = array('css' => $css, 'source' => $url);
-        }
-
         return $css_blocks;
     }
 
@@ -1661,6 +1777,12 @@ trait Ultra_Cache_Rest_Routes_Trait
             ), 500);
         }
 
+        $status = (int) wp_remote_retrieve_response_code($response);
+        if ($status < 200 || $status >= 300) {
+            return new WP_REST_Response(array('success' => false,
+                'message' => sprintf(__('Front page font scan returned HTTP %d.', 'ultracache'), $status),
+                'delayIconFontsList' => array(), 'delayIconFontsExcludeList' => array()), 500);
+        }
         $html = (string) wp_remote_retrieve_body($response);
         if ('' === trim($html)) {
             return new WP_REST_Response(array(
@@ -1680,19 +1802,78 @@ trait Ultra_Cache_Rest_Routes_Trait
             $this->ultracache_font_scan_analyze_css((string) ($entry['css'] ?? ''), (string) ($entry['source'] ?? 'frontpage'), $delay_icons, $never_delay);
         }
 
+        // Analyze linked sources one at a time; transport/request budgets must
+        // not permanently discard later sources or accumulated findings.
+        $stylesheets_scanned = 0;
+        $unread_stylesheets = array();
+        $css_blocks_scanned = count($css_blocks);
+        unset($css_blocks);
+        foreach ($stylesheet_urls as $stylesheet_url) {
+            $local = function_exists('ultracache_is_local_site_url') && ultracache_is_local_site_url($stylesheet_url);
+            $path = $this->ultracache_font_scan_resolve_local_stylesheet_path($stylesheet_url);
+            $css = '' !== $path && function_exists('ultracache_guarded_asset_file_get_contents')
+                ? ultracache_guarded_asset_file_get_contents($path, 'font-css', 'font_pattern_frontpage_scan', true)
+                : false;
+            if (!is_string($css)) {
+                // A stylesheet may be served by a CDN or a dynamic local endpoint;
+                // lack of a physical local file does not make its CSS unavailable.
+                $args = array('timeout' => $request_timeout, 'redirection' => 3,
+                    'headers' => array('User-Agent' => 'UltraCache-FontPatternScanner/' . ULTRACACHE_VERSION,
+                        'Accept' => 'text/css,*/*;q=0.1'));
+                $fetched = $local
+                    ? ultracache_safe_loopback_remote_request($stylesheet_url, $args, 'frontpage-font-pattern-stylesheet')
+                    : wp_safe_remote_get($stylesheet_url, $args);
+                $status = is_wp_error($fetched) ? 0 : (int) wp_remote_retrieve_response_code($fetched);
+                if (!is_wp_error($fetched) && $status >= 200 && $status < 300) {
+                    $css = (string) wp_remote_retrieve_body($fetched);
+                } else {
+                    $detail = is_wp_error($fetched)
+                        ? implode(', ', $fetched->get_error_codes()) . ': ' . implode('; ', $fetched->get_error_messages())
+                        : 'HTTP ' . $status;
+                    $reason = is_wp_error($fetched) ? 'request-failed' : 'http-error';
+                    $unread_stylesheets[] = array('url' => $stylesheet_url, 'reason' => $reason, 'detail' => $detail);
+                    if (class_exists('Ultra_Cache_Error_History')) {
+                        Ultra_Cache_Error_History::record('font_scan', 'stylesheet_read_failed',
+                            __('A stylesheet could not be read during font Populate.', 'ultracache') . ' ' . $detail,
+                            array('url' => $stylesheet_url, 'stage' => 'font-patterns', 'detail' => $detail));
+                    }
+                    continue;
+                }
+            }
+            // Soft404/login/error pages can return200 and even a CSS content type.
+            // Recognize an actual HTML document; do not require a particular CSS
+            // MIME type, since valid dynamic stylesheets may use text/plain.
+            if (preg_match('~^\s*(?:\xEF\xBB\xBF)?\s*(?:<!--[\s\S]*?-->\s*)*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)~i', $css)) {
+                $detail = __('The stylesheet URL returned an HTML document instead of CSS.', 'ultracache');
+                $unread_stylesheets[] = array('url' => $stylesheet_url, 'reason' => 'html-response', 'detail' => $detail);
+                if (class_exists('Ultra_Cache_Error_History')) {
+                    Ultra_Cache_Error_History::record('font_scan', 'stylesheet_read_failed', $detail,
+                        array('url' => $stylesheet_url, 'stage' => 'font-patterns', 'detail' => $detail));
+                }
+                continue;
+            }
+            ++$stylesheets_scanned;
+            ++$css_blocks_scanned;
+            $this->ultracache_font_scan_analyze_css($css, $stylesheet_url, $delay_icons, $never_delay);
+        }
+        unset($css);
+
         $delay_values = array_values(array_map(static function ($item) { return $item['value']; }, $delay_icons));
         $never_values = array_values(array_map(static function ($item) { return $item['value']; }, $never_delay));
 
         sort($delay_values, SORT_NATURAL | SORT_FLAG_CASE);
         sort($never_values, SORT_NATURAL | SORT_FLAG_CASE);
-        $delay_values = array_slice(array_values(array_unique($delay_values)), 0, 80);
-        $never_values = array_slice(array_values(array_unique($never_values)), 0, 80);
+        $delay_values = array_values(array_unique($delay_values));
+        $never_values = array_values(array_unique($never_values));
 
         return new WP_REST_Response(array(
             'success' => true,
             'url' => $url,
-            'stylesheetsScanned' => count($stylesheet_urls),
-            'cssBlocksScanned' => count($css_blocks),
+            'stylesheetsDiscovered' => count($stylesheet_urls),
+            'stylesheetsScanned' => $stylesheets_scanned,
+            'cssBlocksScanned' => $css_blocks_scanned,
+            'complete' => empty($unread_stylesheets),
+            'unreadStylesheets' => $unread_stylesheets,
             'delayIconFontsList' => $delay_values,
             'delayIconFontsExcludeList' => $never_values,
             'iconCount' => count($delay_values),
@@ -1702,7 +1883,11 @@ trait Ultra_Cache_Rest_Routes_Trait
                 __('Detected %1$d likely icon font pattern(s) and %2$d non-icon font pattern(s) on the front page.', 'ultracache'),
                 count($delay_values),
                 count($never_values)
-            ),
+            ) . (empty($unread_stylesheets) ? '' : ' ' . sprintf(
+                /* translators: %d: unavailable local or external stylesheet count. */
+                __('CSS bodies for %d stylesheet(s) could not be read. Available findings are retained. Read failures are listed in Error History.', 'ultracache'),
+                count($unread_stylesheets)
+            )),
         ), 200);
     }
 
@@ -1754,6 +1939,18 @@ trait Ultra_Cache_Rest_Routes_Trait
         return $this->current_user_can_manage_infrastructure();
     }
 
+    public function check_varnish_flush_permission($request = null)
+    {
+        $scope = $request instanceof WP_REST_Request
+            ? $this->sanitize_varnish_flush_action_scope_param($request->get_param('scope'))
+            : 'configured';
+
+        // Executing the saved cache policy is the same ordinary cache action
+        // as Flush All. An explicit broader override retains its own permission.
+        return $this->check_permission()
+            && ('configured' === $scope || $this->check_infrastructure_permission());
+    }
+
     private function resolve_requested_object_cache_backend($request = null)
     {
         $backend = $request instanceof WP_REST_Request
@@ -1795,45 +1992,11 @@ trait Ultra_Cache_Rest_Routes_Trait
     public function check_purge_all_permission($request = null)
     {
         unset($request);
-
-        if (!current_user_can('manage_options')) {
-            return false;
+        if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'current_user_can_purge_all_cache')) {
+            return Ultra_Cache_WP::current_user_can_purge_all_cache();
         }
 
-        $settings = defined('ULTRACACHE_SETTINGS_KEY') ? get_option(ULTRACACHE_SETTINGS_KEY, array()) : array();
-        $settings = is_array($settings) ? $settings : array();
-        $varnish_runtime_enabled = class_exists('Ultra_Cache_WP')
-            && method_exists('Ultra_Cache_WP', 'is_varnish_runtime_enabled')
-            && Ultra_Cache_WP::is_varnish_runtime_enabled($settings);
-        $includes_varnish = !empty($settings['flushAllIncludeVarnish'])
-            && $varnish_runtime_enabled;
-
-        return !$includes_varnish || $this->current_user_can_manage_infrastructure();
-    }
-
-    public function check_media_replacement_do_permission($request = null)
-    {
-        unset($request);
-
-        if (!current_user_can('manage_options')) {
-            return false;
-        }
-
-        $media = $this->get_media();
-        if (!$media || !method_exists($media, 'get_media_library_replacement_do_status')) {
-            return true;
-        }
-
-        $status = $media->get_media_library_replacement_do_status();
-        if (empty($status['fileMutationPermissionRequired']) || !empty($status['fileMutationPermissionAllowed'])) {
-            return true;
-        }
-
-        return new WP_Error(
-            'ultracache_media_replacement_file_mutation_forbidden',
-            __('Applying prepared Theme CSS replacements requires manage_options and activate_plugins permissions.', 'ultracache'),
-            array('status' => 403)
-        );
+        return current_user_can('manage_options');
     }
 
 

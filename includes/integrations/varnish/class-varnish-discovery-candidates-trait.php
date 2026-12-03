@@ -1,6 +1,6 @@
 <?php
 /**
- * Bounded Varnish discovery host, port, and endpoint candidates.
+ * Varnish discovery host, port, and endpoint candidates.
  *
  * @package UltraCache
  */
@@ -33,7 +33,7 @@ trait Ultra_Cache_WP_Varnish_Discovery_Candidates_Trait
     }
 
     /**
-     * Add one bounded host candidate while preserving source priority.
+     * Add one host candidate while preserving source priority.
      *
      * @param array  $hosts    Candidate map.
      * @param mixed  $host     Candidate host.
@@ -155,7 +155,7 @@ trait Ultra_Cache_WP_Varnish_Discovery_Candidates_Trait
         $server_address = function_exists('ultracache_server_value') ? ultracache_server_value('SERVER_ADDR') : '';
         $server_address = self::normalize_varnish_discovery_host($server_address);
         if ('' !== $server_address && filter_var($server_address, FILTER_VALIDATE_IP) && function_exists('gethostbyaddr')) {
-            $reverse = @gethostbyaddr($server_address); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Reverse DNS failure is expected during bounded infrastructure discovery.
+            $reverse = @gethostbyaddr($server_address); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Reverse DNS failure is expected during infrastructure discovery.
             if (is_string($reverse) && $reverse !== $server_address) {
                 self::add_varnish_discovery_host($hosts, $reverse, 'reverse-dns', 100);
             }
@@ -165,11 +165,11 @@ trait Ultra_Cache_WP_Varnish_Discovery_Candidates_Trait
             return (int) ($right['priority'] ?? 0) <=> (int) ($left['priority'] ?? 0);
         });
 
-        return array_slice(array_values($hosts), 0, 10);
+        return array_values($hosts);
     }
 
     /**
-     * Return bounded candidate ports, preferring configured values.
+     * Return candidate ports, preferring configured values.
      *
      * @param array $settings Current Varnish settings.
      * @return array
@@ -191,39 +191,11 @@ trait Ultra_Cache_WP_Varnish_Discovery_Candidates_Trait
             return $port > 0 && $port <= 65535;
         })));
 
-        return array_slice($ports, 0, 10);
+        return $ports;
     }
 
     /**
-     * Open and immediately close one candidate socket.
-     *
-     * @param string $host    Host.
-     * @param int    $port    Port.
-     * @param float  $timeout Timeout seconds.
-     * @return bool
-     */
-    private static function varnish_discovery_socket_is_open($host, $port, $timeout = 0.35)
-    {
-        $errno = 0;
-        $errstr = '';
-        $socket = ultracache_safe_fsockopen(
-            (string) $host,
-            (int) $port,
-            $errno,
-            $errstr,
-            max(0.1, min(1.0, (float) $timeout)),
-            'configured_varnish_discovery'
-        );
-        if (!is_resource($socket)) {
-            return false;
-        }
-
-        fclose($socket); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- The bounded discovery socket is opened only through UltraCache's guarded socket wrapper.
-        return true;
-    }
-
-    /**
-     * Remove duplicate listener aliases while keeping the highest-priority one.
+     * Remove repeated endpoint names while retaining explicit endpoint order.
      *
      * @param array $candidates Candidate list.
      * @return array
@@ -233,22 +205,13 @@ trait Ultra_Cache_WP_Varnish_Discovery_Candidates_Trait
         $deduplicated = array();
         foreach ($candidates as $candidate) {
             $host = (string) ($candidate['host'] ?? '');
-            $resolved = $host;
-            if (!filter_var($host, FILTER_VALIDATE_IP) && function_exists('gethostbyname')) {
-                $candidate_ip = @gethostbyname($host); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- DNS failure is expected during bounded infrastructure discovery.
-                if (is_string($candidate_ip) && '' !== $candidate_ip) {
-                    $resolved = $candidate_ip;
-                }
-            }
-            $key = strtolower((string) ($candidate['scheme'] ?? 'http')) . '|' . strtolower($resolved) . '|' . (int) ($candidate['port'] ?? 0);
-            if (!isset($deduplicated[$key]) || (int) ($candidate['priority'] ?? 0) > (int) ($deduplicated[$key]['priority'] ?? 0)) {
+            // Hostnames remain distinct HTTP/TLS authorities even if DNS maps
+            // them to one address. Configured endpoints precede derived ones.
+            $key = strtolower((string) ($candidate['scheme'] ?? 'http')) . '|' . strtolower($host) . '|' . (int) ($candidate['port'] ?? 0);
+            if (!isset($deduplicated[$key])) {
                 $deduplicated[$key] = $candidate;
             }
         }
-
-        uasort($deduplicated, static function ($left, $right) {
-            return (int) ($right['priority'] ?? 0) <=> (int) ($left['priority'] ?? 0);
-        });
 
         return array_values($deduplicated);
     }

@@ -16,7 +16,23 @@ trait Ultra_Cache_Rest_Media_Trait
         }
 
         if (method_exists($media, 'get_media_queue_batch')) {
-            return new WP_REST_Response($media->get_media_queue_batch($offset, $limit, 'best', true), 200);
+            $manual_discovery = rest_sanitize_boolean($request->get_param('discover_outputs'));
+            $discovery_state = $request->get_param('discovery_state');
+            if (is_string($discovery_state)) { $discovery_state = json_decode($discovery_state, true); }
+            $discovery = $manual_discovery && !rest_sanitize_boolean($request->get_param('discovery_complete'))
+                ? $media->discover_manual_media_outputs(absint($request->get_param('discovery_cursor')), $limit, is_array($discovery_state) ? $discovery_state : array())
+                : array();
+            // Explicit discovery supplies the inventory itself; it does not
+            // need the separate generation/builder approval state as well.
+            $batch = $media->get_media_queue_batch($offset, $limit, 'best', !$manual_discovery);
+            if ($discovery) {
+                $batch = array_merge($batch, $discovery);
+                if (empty($discovery['outputDiscoveryComplete'])) { $batch['hasMore'] = true; }
+                $progress = $discovery['outputDiscoveryState'] ?? array();
+                $batch['queueProgressToken'] = (string) ($batch['queueProgressToken'] ?? '') . ':' . $discovery['outputDiscoveryCursor']
+                    . ':' . (int) ($progress['localCursor'] ?? 0) . ':' . (int) !empty($progress['attachmentsDone']) . ':' . (int) !empty($progress['localsDone']);
+            }
+            return new WP_REST_Response($batch, isset($batch['success']) && !$batch['success'] ? 500 : 200);
         }
 
         if (method_exists($media, 'get_media_ids_batch')) {
@@ -58,6 +74,15 @@ trait Ultra_Cache_Rest_Media_Trait
         return new WP_REST_Response(array('success' => true, 'converted' => $converted), 200);
     }
 
+    public function optimize_local_asset(WP_REST_Request $request)
+    {
+        $media = $this->get_media();
+        if (!$media) { return new WP_REST_Response(array('success' => false, 'message' => __('Media converter not available.', 'ultracache')), 503); }
+        $result = $media->process_queued_local_asset_by_id(absint($request->get_param('id')),
+            sanitize_text_field((string) $request->get_param('manual_token')), rest_sanitize_boolean($request->get_param('force_regenerate')));
+        return new WP_REST_Response($result, 'queue' === ($result['failureScope'] ?? '') ? 500 : $this->get_media_queue_result_http_status($result));
+    }
+
     public function optimize_media()
     {
         $media = $this->get_media();
@@ -97,6 +122,7 @@ trait Ultra_Cache_Rest_Media_Trait
             (string) $request->get_param('signature')
         );
 
+        if (is_wp_error($allowed)) { return $allowed; }
         if ($allowed) {
             return true;
         }
@@ -121,13 +147,29 @@ trait Ultra_Cache_Rest_Media_Trait
             );
         }
 
-        $result = $media->handle_background_generation_worker((string) $request->get_param('token'));
-        $status = !empty($result['success']) ? 200 : 409;
-        if ('disabled' === (string) ($result['reason'] ?? '')) {
-            $status = 503;
-        }
-
-        return new WP_REST_Response($result, $status);
+        $token = (string) $request->get_param('token');
+        // A signed worker acknowledges transport before processing. Its
+        // durable queue records carry the result, independently of the
+        // dispatcher's socket lifetime or the number of pending files.
+        add_filter('rest_pre_serve_request', static function ($served, $response, $worker_request, $server) use ($request, $media, $token) {
+            if ($worker_request !== $request || $served) { return $served; }
+            ignore_user_abort(true);
+            $body = wp_json_encode($server->response_to_data($response, false));
+            if (!headers_sent()) {
+                header('Content-Length: ' . strlen($body));
+                header('Connection: close');
+            }
+            echo $body; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- REST JSON response.
+            if (function_exists('fastcgi_finish_request')) { fastcgi_finish_request(); }
+            elseif (function_exists('litespeed_finish_request')) { litespeed_finish_request(); }
+            else {
+                while (ob_get_level() > 0) { if (!ob_end_flush()) { break; } }
+                flush();
+            }
+            $media->handle_background_generation_worker($token);
+            return true;
+        }, 10, 4);
+        return new WP_REST_Response(array('success' => true, 'accepted' => true, 'complete' => false), 202);
     }
 
     private function get_media_queue_result_http_status(array $result)
@@ -198,7 +240,7 @@ trait Ultra_Cache_Rest_Media_Trait
         );
 
         $status = 200;
-        if (!empty($result['locked']) || !empty($result['staleGeneration'])) {
+        if (!empty($result['locked'])) {
             $status = 409;
         } elseif (empty($result['success'])) {
             $status = 500;
@@ -225,16 +267,48 @@ trait Ultra_Cache_Rest_Media_Trait
         return new WP_REST_Response($result, $this->get_media_queue_result_http_status($result));
     }
 
+    private function get_media_homepage_url(WP_REST_Request $request)
+    {
+        $language = function_exists('ultracache_multilingual_normalize_language_code')
+            ? ultracache_multilingual_normalize_language_code($request->get_param('language'))
+            : trim((string) $request->get_param('language'));
+        $page_url = home_url('/');
+        if ('' !== $language) {
+            $homes = function_exists('ultracache_multilingual_get_language_home_urls') ? ultracache_multilingual_get_language_home_urls() : array();
+            $page_url = (string) ($homes[$language] ?? '');
+            if ('' === $page_url) {
+                return new WP_Error('media_homepage_unavailable', sprintf(__('No homepage URL is available for language %s.', 'ultracache'), $language), array('status' => 400));
+            }
+        }
+        return $page_url;
+    }
+
+    public function media_homepage_discover(WP_REST_Request $request)
+    {
+        $page_url = $this->get_media_homepage_url($request);
+        if (is_wp_error($page_url)) { return $page_url; }
+        $result = Ultra_Cache_Engine::get_instance()->discover_frontpage_media($page_url, sanitize_text_field((string) $request->get_param('manual_token')),
+            rest_sanitize_boolean($request->get_param('force_regenerate')));
+        if (empty($result['success'])) {
+            Ultra_Cache_Error_History::record('media_homepage', 'discovery_failed', (string) ($result['message'] ?? __('Homepage media discovery failed.', 'ultracache')), array('url' => $page_url, 'stage' => 'discovery'));
+        }
+        return new WP_REST_Response($result, !empty($result['success']) ? 200 : 409);
+    }
+
     public function media_homepage_process(WP_REST_Request $request)
     {
         $media = $this->get_media();
-        if (!$media || !method_exists($media, 'process_homepage_affected_media_batch')) {
+        if (!$media || !method_exists($media, 'request_homepage_media_work')) {
             return new WP_REST_Response(array('success' => false, 'message' => __('Homepage media processing is not available.', 'ultracache')), 500);
         }
 
-        $result = $media->process_homepage_affected_media_batch(
-            home_url('/'),
-            sanitize_text_field((string) $request->get_param('manual_token'))
+        $page_url = $this->get_media_homepage_url($request);
+        if (is_wp_error($page_url)) { return $page_url; }
+        $result = $media->request_homepage_media_work(
+            $page_url,
+            sanitize_text_field((string) $request->get_param('manual_token')),
+            sanitize_text_field((string) $request->get_param('work_token')),
+            $request->get_param('source_keys')
         );
         return new WP_REST_Response($result, !empty($result['success']) ? 200 : 409);
     }
@@ -249,7 +323,7 @@ trait Ultra_Cache_Rest_Media_Trait
         $action = sanitize_key((string) $request->get_param('session_action'));
         $token = sanitize_text_field((string) $request->get_param('token'));
         if ('start' === $action) {
-            $result = $media->begin_manual_media_conversion_session($token);
+            $result = $media->begin_manual_media_conversion_session($token, sanitize_text_field((string) $request->get_param('work_id')));
         } elseif ('renew' === $action) {
             $result = $media->renew_manual_media_conversion_session($token);
         } elseif ('stop' === $action) {
@@ -266,7 +340,7 @@ trait Ultra_Cache_Rest_Media_Trait
             );
         }
 
-        $status = !empty($result['success']) ? 200 : 409;
+        $status = !empty($result['success']) ? (!empty($result['handoffPending']) ? 202 : 200) : 409;
         if ('stop' === $action && 'manual_session_lost' === (string) ($result['reason'] ?? '')) {
             $status = 200;
         }
@@ -294,7 +368,8 @@ trait Ultra_Cache_Rest_Media_Trait
             );
         }
 
-        return new WP_REST_Response($result, 200);
+        $status = !empty($result['success']) ? 200 : (in_array($result['reason'] ?? '', array('lease_lost', 'busy', 'manual_session_lost'), true) ? 409 : 500);
+        return new WP_REST_Response($result, $status);
     }
 
 
@@ -320,7 +395,8 @@ trait Ultra_Cache_Rest_Media_Trait
         }
 
         $result = $media->run_media_library_conversion_test();
-        return new WP_REST_Response($result, !empty($result['success']) ? 200 : 404);
+        return new WP_REST_Response($result, !empty($result['success']) || !empty($result['skipped']) ? 200 :
+            (in_array($result['stage'] ?? '', array('sample_discovery', 'source_copy', 'report_store'), true) ? 500 : 404));
     }
 
     public function media_library_replacement_status(WP_REST_Request $request)
@@ -349,7 +425,7 @@ trait Ultra_Cache_Rest_Media_Trait
             (string) $request->get_param('token'),
             (string) $request->get_param('activeStep')
         );
-        $status = !empty($result['success']) ? 200 : (!empty($result['blocked']) ? 409 : 410);
+        $status = !empty($result['success']) ? 200 : (!empty($result['storageError']) ? 500 : (!empty($result['blocked']) ? 409 : 410));
         return new WP_REST_Response($result, $status);
     }
 
@@ -388,9 +464,6 @@ trait Ultra_Cache_Rest_Media_Trait
         }
 
         $result = $media->get_media_library_replacement_readiness_status();
-        if (method_exists($media, 'get_media_library_replacement_start_guard')) {
-            $result['startGuard'] = $media->get_media_library_replacement_start_guard();
-        }
         return new WP_REST_Response($result, 200);
     }
 
@@ -406,9 +479,6 @@ trait Ultra_Cache_Rest_Media_Trait
             'limit'       => absint($request->get_param('limit')),
         ));
 
-        if (method_exists($media, 'get_media_library_replacement_start_guard')) {
-            $result['startGuard'] = $media->get_media_library_replacement_start_guard();
-        }
         $status = !empty($result['success']) ? 200 : (!empty($result['blocked']) ? 409 : 500);
         return new WP_REST_Response($result, $status);
     }
@@ -424,7 +494,7 @@ trait Ultra_Cache_Rest_Media_Trait
             'limit' => absint($request->get_param('limit')),
             'offset' => absint($request->get_param('offset')),
         ));
-        return new WP_REST_Response($result, !empty($result['success']) ? 200 : 404);
+        return new WP_REST_Response($result, !empty($result['success']) ? 200 : (!empty($result['storageError']) ? 500 : 404));
     }
 
     public function media_library_replacement_blocker_decisions(WP_REST_Request $request)
@@ -438,6 +508,7 @@ trait Ultra_Cache_Rest_Media_Trait
         $result = $media->save_media_library_replacement_blocker_decisions(array(
             'decisions' => isset($payload['decisions']) && is_array($payload['decisions']) ? $payload['decisions'] : array(),
             'item_decisions' => isset($payload['itemDecisions']) && is_array($payload['itemDecisions']) ? $payload['itemDecisions'] : array(),
+            'legacy_resolutions' => isset($payload['legacyResolutions']) && is_array($payload['legacyResolutions']) ? $payload['legacyResolutions'] : array(),
         ));
         $status = !empty($result['success']) ? 200 : (!empty($result['blocked']) ? 409 : 500);
         return new WP_REST_Response($result, $status);
@@ -624,7 +695,7 @@ trait Ultra_Cache_Rest_Media_Trait
             'offset' => absint($request->get_param('offset')),
         ));
 
-        return new WP_REST_Response($result, !empty($result['success']) ? 200 : 404);
+        return new WP_REST_Response($result, !empty($result['success']) ? 200 : (!empty($result['storageError']) ? 500 : 404));
     }
 
 
@@ -636,7 +707,8 @@ trait Ultra_Cache_Rest_Media_Trait
             return new WP_REST_Response(array('success' => false, 'message' => __('Media queue retry is not available.', 'ultracache')), 500);
         }
 
-        return new WP_REST_Response($media->retry_failed_media_queue_items($this->get_media_queue_format_from_request($request)), 200);
+        $result = $media->retry_failed_media_queue_items($this->get_media_queue_format_from_request($request));
+        return new WP_REST_Response($result, !empty($result['success']) ? 200 : (!empty($result['busy']) ? 409 : 500));
     }
 
     public function media_queue_requeue_completed_for_regeneration(WP_REST_Request $request)
@@ -646,7 +718,8 @@ trait Ultra_Cache_Rest_Media_Trait
             return new WP_REST_Response(array('success' => false, 'message' => __('Media queue maintenance is not available.', 'ultracache')), 500);
         }
 
-        return new WP_REST_Response($media->requeue_completed_media_queue_items_for_regeneration($this->get_media_queue_format_from_request($request)), 200);
+        $result = $media->requeue_completed_media_queue_items_for_regeneration($this->get_media_queue_format_from_request($request));
+        return new WP_REST_Response($result, !empty($result['success']) ? 200 : 500);
     }
 
     public function media_queue_clear_completed(WP_REST_Request $request)

@@ -3,13 +3,17 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
+require_once dirname(__DIR__) . '/core/class-js-source-block-trait.php';
+
 trait Ultra_Cache_Runtime_JS_Rules_Trait
 {
+    use Ultra_Cache_JS_Source_Block_Trait;
+    /** Pure source/method results, reused only within this PHP request. */
+    private $runtime_js_scan_jquery_provider_results = array();
     /** @var array<int,array<string,mixed>> */
     private $runtime_js_scan_current_scripts = array();
 
     /** @var array<int,array{method:string,sources:array<int,string>}> */
-    private $runtime_js_scan_resolved_jquery_plugin_contexts = array();
 
     private function runtime_js_scan_normalize_safeguard_lists(array $safeguards)
     {
@@ -109,7 +113,9 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         foreach (array(
             'delayed-js-interaction-bootstrap.js',
             'delayed-js-loader.js',
+            'module-evaluation-fence.js',
             'runtime-js-scan-collector.js',
+            'runtime-js-functional-checks.js',
             'runtime-font-css-map.js',
             'font-display-cssom-patch.js',
             'mailerlite-lazy-nonce.js',
@@ -117,6 +123,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             'lcp-observer.js',
             'ultracache-delayed-js-loader',
             'ultracache-runtime-js-scan-collector',
+            'ultracache-runtime-js-functional-checks',
             '/ultracache/js-bundles/runtime-',
             '/uploads/ultracache/js-bundles/runtime-',
             'ultracache-runtime-native',
@@ -149,15 +156,15 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
 
     private function runtime_js_scan_unique_loaded_script_identity(array $script)
     {
-        $src = $this->runtime_js_scan_clean_console_candidate((string) ($script['src'] ?? ''));
+        $src = $this->runtime_js_scan_network_source_identity((string) ($script['src'] ?? ''));
         if ('' !== $src) {
-            return 'src:' . strtolower($src);
+            return 'src:' . $src;
         }
-        $handle = sanitize_key((string) ($script['handle'] ?? ''));
+        $handle = (string) ($script['handle'] ?? '');
         if ('' !== $handle) {
             return 'handle:' . $handle;
         }
-        $id = strtolower(trim((string) ($script['id'] ?? '')));
+        $id = trim((string) ($script['id'] ?? ''));
         return '' !== $id ? 'id:' . $id : '';
     }
 
@@ -170,18 +177,18 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
      */
     private function runtime_js_scan_execution_identity(array $script)
     {
-        $id = strtolower(trim((string) ($script['id'] ?? '')));
+        $id = trim((string) ($script['id'] ?? ''));
         if ('' !== $id && preg_match('/-js-(?:before|after|extra|translations)$/i', $id)) {
             return 'inline-id:' . $id;
         }
-        $src = $this->runtime_js_scan_clean_console_candidate((string) ($script['src'] ?? ''));
+        $src = $this->runtime_js_scan_network_source_identity((string) ($script['src'] ?? ''));
         if ('' !== $src) {
-            return 'src:' . strtolower($src);
+            return 'src:' . $src;
         }
         if ('' !== $id) {
             return 'id:' . $id;
         }
-        $handle = sanitize_key((string) ($script['handle'] ?? ''));
+        $handle = (string) ($script['handle'] ?? '');
         return '' !== $handle ? 'handle:' . $handle : '';
     }
 
@@ -278,12 +285,12 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
 
     private function runtime_js_scan_find_inventory_script_by_handle($handle, array $scripts)
     {
-        $handle = sanitize_key((string) $handle);
+        $handle = (string) $handle;
         if ('' === $handle) {
             return array();
         }
         foreach ($scripts as $index => $script) {
-            if (!is_array($script) || $handle !== sanitize_key((string) ($script['handle'] ?? ''))) {
+            if (!is_array($script) || $handle !== (string) ($script['handle'] ?? '')) {
                 continue;
             }
             $script['_inventoryIndex'] = (int) $index;
@@ -301,7 +308,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                 return $fragment;
             }
         }
-        $handle = sanitize_key((string) ($script['handle'] ?? ''));
+        $handle = (string) ($script['handle'] ?? '');
         if ('' !== $handle) {
             return $handle;
         }
@@ -310,7 +317,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
 
     private function runtime_js_scan_strong_suggestion_for_script(array $script)
     {
-        $handle = sanitize_key((string) ($script['handle'] ?? ''));
+        $handle = (string) ($script['handle'] ?? '');
         if ('' !== $handle && !$this->runtime_js_scan_is_generic_token($handle)) {
             return $handle;
         }
@@ -478,9 +485,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                     $delay_suggestion
                 );
                 $added = true;
-                if (count($suggestions) >= 80) {
-                    return true;
-                }
             }
         }
         return $added;
@@ -654,177 +658,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             }
         }
         return '';
-    }
-
-    /**
-     * Additive lexical fallback for large/minified JavaScript blocks.
-     *
-     * The original brace extractor intentionally remains unchanged because
-     * existing fixers already depend on its conservative behavior. This
-     * fallback is used only by the jQuery alias/IIFE proof path when the
-     * original extractor cannot close the block. It skips strings, comments,
-     * and regex literals so regex quantifiers such as /x{1,3}/ cannot corrupt
-     * brace depth.
-     */
-    private function runtime_js_scan_extract_js_brace_block_lexical($content, $open_brace_offset, $max_chars = 6000)
-    {
-        $content = (string) $content;
-        $length = strlen($content);
-        $open_brace_offset = (int) $open_brace_offset;
-        if ($open_brace_offset < 0 || $open_brace_offset >= $length || '{' !== $content[$open_brace_offset]) {
-            return '';
-        }
-
-        $limit = min($length, $open_brace_offset + max(128, (int) $max_chars));
-        $depth = 1;
-        $quote = '';
-        $escape = false;
-        $line_comment = false;
-        $block_comment = false;
-        $regex = false;
-        $regex_class = false;
-
-        for ($i = $open_brace_offset + 1; $i < $limit; $i++) {
-            $char = $content[$i];
-            $next = ($i + 1 < $limit) ? $content[$i + 1] : '';
-
-            if ($line_comment) {
-                if ("\n" === $char || "\r" === $char) {
-                    $line_comment = false;
-                }
-                continue;
-            }
-
-            if ($block_comment) {
-                if ('*' === $char && '/' === $next) {
-                    $block_comment = false;
-                    $i++;
-                }
-                continue;
-            }
-
-            if ('' !== $quote) {
-                if ($escape) {
-                    $escape = false;
-                    continue;
-                }
-                if ('\\' === $char) {
-                    $escape = true;
-                    continue;
-                }
-                if ($char === $quote) {
-                    $quote = '';
-                }
-                continue;
-            }
-
-            if ($regex) {
-                if ($escape) {
-                    $escape = false;
-                    continue;
-                }
-                if ('\\' === $char) {
-                    $escape = true;
-                    continue;
-                }
-                if ('[' === $char) {
-                    $regex_class = true;
-                    continue;
-                }
-                if (']' === $char && $regex_class) {
-                    $regex_class = false;
-                    continue;
-                }
-                if ('/' === $char && !$regex_class) {
-                    $regex = false;
-                    while ($i + 1 < $limit && preg_match('/[A-Za-z]/', $content[$i + 1])) {
-                        $i++;
-                    }
-                }
-                continue;
-            }
-
-            if (in_array($char, array("'", '"', '`'), true)) {
-                $quote = $char;
-                continue;
-            }
-
-            if ('/' === $char && '/' === $next) {
-                $line_comment = true;
-                $i++;
-                continue;
-            }
-
-            if ('/' === $char && '*' === $next) {
-                $block_comment = true;
-                $i++;
-                continue;
-            }
-
-            if ('/' === $char && $this->runtime_js_scan_js_slash_starts_regex($content, $i, $open_brace_offset)) {
-                $regex = true;
-                $regex_class = false;
-                $escape = false;
-                continue;
-            }
-
-            if ('{' === $char) {
-                $depth++;
-                continue;
-            }
-
-            if ('}' === $char) {
-                $depth--;
-                if (0 === $depth) {
-                    return substr($content, $open_brace_offset, ($i - $open_brace_offset) + 1);
-                }
-            }
-        }
-
-        return '';
-    }
-
-    /**
-     * Conservative JavaScript regex-literal discriminator for the additive
-     * lexical brace fallback. Division remains the default when the preceding
-     * token can end an expression.
-     */
-    private function runtime_js_scan_js_slash_starts_regex($content, $slash_offset, $floor_offset = 0)
-    {
-        $content = (string) $content;
-        $slash_offset = (int) $slash_offset;
-        $floor_offset = max(0, (int) $floor_offset);
-        if ($slash_offset <= $floor_offset || '/' !== ($content[$slash_offset] ?? '')) {
-            return true;
-        }
-
-        $i = $slash_offset - 1;
-        while ($i >= $floor_offset && ctype_space($content[$i])) {
-            $i--;
-        }
-        if ($i < $floor_offset) {
-            return true;
-        }
-
-        $previous = $content[$i];
-        if (false !== strpos('([{:;,=!?&|+-*%^~<>', $previous)) {
-            return true;
-        }
-        if (')' === $previous || ']' === $previous || '}' === $previous
-            || '"' === $previous || "'" === $previous || '`' === $previous
-            || preg_match('/[A-Za-z0-9_$]/', $previous)) {
-            $word_end = $i;
-            while ($i >= $floor_offset && preg_match('/[A-Za-z_$]/', $content[$i])) {
-                $i--;
-            }
-            $word = strtolower(substr($content, $i + 1, $word_end - $i));
-            return in_array($word, array(
-                'return', 'throw', 'case', 'delete', 'typeof', 'void', 'new',
-                'in', 'of', 'instanceof', 'yield', 'await', 'else', 'do',
-            ), true);
-        }
-
-        return false;
     }
 
     private function runtime_js_scan_extract_literal_js_string($value)
@@ -1354,19 +1187,14 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
 
     private function runtime_js_scan_same_inventory_script(array $left, array $right)
     {
-        $left_handle = sanitize_key((string) ($left['handle'] ?? ''));
-        $right_handle = sanitize_key((string) ($right['handle'] ?? ''));
+        $left_handle = (string) ($left['handle'] ?? '');
+        $right_handle = (string) ($right['handle'] ?? '');
         if ('' !== $left_handle && '' !== $right_handle && $left_handle === $right_handle) {
             return true;
         }
 
-        $left_src = strtolower($this->runtime_js_scan_clean_console_candidate((string) ($left['src'] ?? '')));
-        $right_src = strtolower($this->runtime_js_scan_clean_console_candidate((string) ($right['src'] ?? '')));
-        if ('' === $left_src || '' === $right_src) {
-            return false;
-        }
-        $left_src = preg_replace('/[?#].*$/', '', $left_src);
-        $right_src = preg_replace('/[?#].*$/', '', $right_src);
+        $left_src = $this->runtime_js_scan_network_source_identity((string) ($left['src'] ?? ''));
+        $right_src = $this->runtime_js_scan_network_source_identity((string) ($right['src'] ?? ''));
         return '' !== $left_src && $left_src === $right_src;
     }
 
@@ -1420,9 +1248,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                     $added = true;
                     break;
                 }
-                if (count($suggestions) >= 80) {
-                    return true;
-                }
             }
         }
         return $added;
@@ -1433,7 +1258,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         $listeners = array();
         $emitters = array();
         $emitter_timings = array();
-        $scanned = 0;
         foreach ($scripts as $index => $script) {
             if (!is_array($script) || empty($script['src']) || $this->runtime_js_scan_is_ultracache_runtime_helper_source((string) $script['src'])) {
                 continue;
@@ -1442,7 +1266,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             if ('' === $content) {
                 continue;
             }
-            $scanned++;
             foreach ($this->runtime_js_scan_extract_lifecycle_events($content, 'listen') as $event) {
                 $listeners[$event][] = (int) $index;
             }
@@ -1450,9 +1273,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             foreach (array_keys($script_emitter_timings) as $event) {
                 $emitters[$event][] = (int) $index;
                 $emitter_timings[$event][(int) $index] = (string) ($script_emitter_timings[$event] ?? 'unknown');
-            }
-            if ($scanned >= 80) {
-                break;
             }
         }
 
@@ -1545,11 +1365,16 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         $still_failing_while_listed = $already_excluded && $direct_runtime_failure;
         $listed_but_ineffective = $still_failing_while_listed && !empty($runtime_state['matched'])
             && (!empty($runtime_state['delayed']) || !empty($runtime_state['deferred']) || !empty($runtime_state['async']));
-        $appendable = !$ignored && !$not_fixable && !$already_excluded;
+        // Recommendation capability is independent of the lists captured at scan time.
+        $appendable = !$ignored && !$not_fixable;
         if (null !== $appendable_override) {
-            $appendable = (bool) $appendable_override && !$ignored && !$not_fixable && !$already_excluded;
+            $appendable = (bool) $appendable_override && !$ignored && !$not_fixable;
         }
-        $key = strtolower($suggested_exclusion . '|' . (string) $source . '|' . (string) $symbol);
+        $key = strtolower($suggested_exclusion . '|' . (string) $source . '|' . (string) $symbol)
+            . '|' . $this->runtime_js_scan_suggestion_action_signature(array(
+                'appendable' => $appendable, 'preferredTarget' => $preferred_target,
+                'delaySuggestion' => $delay_suggestion, 'symbol' => $symbol,
+            ));
         if (isset($seen[$key])) {
             return;
         }
@@ -2168,6 +1993,14 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         return sanitize_text_field(implode('/', array_slice($segments, -1 * min(5, count($segments)))));
     }
 
+    private function runtime_js_scan_symbol_definition_evidence($content, $identity, $symbol)
+    {
+        if ($this->runtime_js_scan_file_defines_window_symbol((string) $content, $symbol)) {
+            return 'source-definition';
+        }
+        return $this->runtime_js_scan_provider_identity_matches_symbol($identity, $symbol) ? 'identity-candidate' : '';
+    }
+
     private function runtime_js_scan_find_scripts_defining_symbol_text($symbol, array $scripts)
     {
         $symbol = trim((string) $symbol);
@@ -2176,6 +2009,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         }
 
         $matches = array();
+        $identity_candidates = array();
         $seen = array();
         foreach ($scripts as $script) {
             if (!is_array($script)) {
@@ -2186,22 +2020,26 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             $id = isset($script['id']) ? (string) $script['id'] : '';
             $handle = isset($script['handle']) ? (string) $script['handle'] : '';
             $content = $this->runtime_js_scan_script_content($script);
-            $identity_match = $this->runtime_js_scan_provider_identity_matches_symbol($src . ' ' . $id . ' ' . $handle, $symbol);
-            if (!$identity_match && ('' === $content || !$this->runtime_js_scan_file_defines_symbol($content, $symbol))) {
+            $evidence = $this->runtime_js_scan_symbol_definition_evidence($content, $src . ' ' . $id . ' ' . $handle, $symbol);
+            if ('' === $evidence) {
                 continue;
             }
 
-            $key = strtolower($src . '|' . $id . '|' . $handle . '|' . $symbol);
+            $key = $this->runtime_js_scan_network_source_identity($src) . '|' . $id . '|' . $handle . '|' . $symbol;
             if (isset($seen[$key])) {
                 continue;
             }
             $seen[$key] = true;
-            $matches[] = $script;
-            if (count($matches) >= 8) {
-                break;
+            $script['runtimeSymbolEvidence'] = $evidence;
+            if ('source-definition' === $evidence) {
+                $matches[] = $script;
+            } else {
+                $identity_candidates[] = $script;
             }
         }
-        return $matches;
+        // A filename can still identify a candidate for an unrecognized export
+        // form. It must not manufacture ambiguity when actual definitions exist.
+        return !empty($matches) ? $matches : $identity_candidates;
     }
 
     private function runtime_js_scan_add_inventory_symbol_provider_suggestions(&$suggestions, &$seen, $symbol, $source, $message, $detail, array $scripts, array $exclusions)
@@ -2235,6 +2073,9 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         }
         $provider_name = sanitize_text_field((string) ($provider['handle'] ?? $provider['id'] ?? $suggestion));
         $consumer_name = sanitize_text_field((string) ($consumer['handle'] ?? $consumer['id'] ?? $consumer['src'] ?? 'runtime error source'));
+        $provider_evidence = 'source-definition' === ($provider['runtimeSymbolEvidence'] ?? '')
+            ? 'Exactly one loaded script defines that symbol in the available source.'
+            : 'One loaded script identity matches the symbol, but its source definition has not been established. Treat this as a candidate and check the actual browser trial result.';
         $delay_suggestion = $this->runtime_js_scan_delay_consumer_suggestion($provider_strategy, $consumer_strategy, $consumer);
         $this->runtime_js_scan_add_suggestion(
             $suggestions,
@@ -2243,7 +2084,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             'runtime symbol provider ' . sanitize_text_field($symbol),
             (string) ($provider['src'] ?? ''),
             trim((string) $message . "\n" . (string) $detail),
-            'The browser error names "' . sanitize_text_field($symbol) . '". Exactly one loaded script defines that symbol, and the failing consumer "' . $consumer_name . '" executes as ' . $consumer_strategy . ' while the provider executes as ' . $provider_strategy . '. When that provider is delayed and the consumer is deferred, first keep the proven consumer in the delayed execution class; if the error persists, promote only the proven provider. Unrelated scripts that merely contain similar method names are ignored.',
+            'The browser error names "' . sanitize_text_field($symbol) . '". ' . $provider_evidence . ' The failing consumer "' . $consumer_name . '" executes as ' . $consumer_strategy . ' while this script executes as ' . $provider_strategy . '. When it is delayed and the consumer is deferred, first keep the consumer in the delayed execution class; if the error persists, test promoting this provider candidate.',
             $exclusions,
             'recommended',
             $preferred_target,
@@ -2264,19 +2105,21 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         $collections = array();
         $patterns = array(
             // jQuery.each(collection, function (key, func) { eval(func + '()'); })
-            '/(?:jQuery|\$)\s*\.\s*each\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*,\s*function\s*\(([^)]{1,160})\)\s*\{(.{0,2400}?)\}\s*\)/is',
+            '/(?:jQuery|\$)\s*\.\s*each\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*,\s*function\s*\(([^)]*)\)\s*\{/is',
             // collection.forEach(function (func) { eval(func + '()'); })
-            '/\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*forEach\s*\(\s*function\s*\(([^)]{1,160})\)\s*\{(.{0,2400}?)\}\s*\)/is',
+            '/\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*forEach\s*\(\s*function\s*\(([^)]*)\)\s*\{/is',
         );
 
         foreach ($patterns as $pattern) {
-            if (!preg_match_all($pattern, $content, $matches, PREG_SET_ORDER)) {
+            if (!preg_match_all($pattern, $content, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
                 continue;
             }
             foreach ($matches as $match) {
-                $collection = trim((string) ($match[1] ?? ''));
-                $params_text = (string) ($match[2] ?? '');
-                $body = (string) ($match[3] ?? '');
+                $collection = trim((string) ($match[1][0] ?? ''));
+                $params_text = (string) ($match[2][0] ?? '');
+                $open = (int) $match[0][1] + strlen($match[0][0]) - 1;
+                $block = $this->runtime_js_scan_extract_js_brace_block_lexical($content, $open, strlen($content) - $open);
+                $body = '' !== $block ? substr($block, 1, -1) : '';
                 if ('' === $collection || '' === $params_text || '' === $body) {
                     continue;
                 }
@@ -2327,21 +2170,33 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                 continue;
             }
 
-            // Runtime config is commonly printed as a literal object/array. Keep
-            // this intentionally conservative: only inspect the literal RHS of an
-            // assignment to the exact collection, never arbitrary same-owner code.
-            $assignment_pattern = '/(?:^|[^A-Za-z0-9_$])(?:var\s+|let\s+|const\s+)?' . $quoted_collection . '\s*=\s*([^;]{1,20000})[;]/is';
-            if (preg_match_all($assignment_pattern, $content, $assignments, PREG_SET_ORDER)) {
+            // Read the exact assignment through its actual statement boundary.
+            // Comments, quoted semicolons and nested expressions are not ends,
+            // and a larger config is not permission to omit the collection.
+            $assignment_pattern = '/(?:^|[^A-Za-z0-9_$])(?:var\s+|let\s+|const\s+)?' . $quoted_collection . '\s*=\s*(?!=|>)/s';
+            if (preg_match_all($assignment_pattern, $content, $assignments, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
                 foreach ($assignments as $assignment) {
-                    $rhs = (string) ($assignment[1] ?? '');
-                    if ('' === $rhs) {
-                        continue;
-                    }
-                    if (preg_match_all('/([\'\"])([A-Za-z_$][A-Za-z0-9_$]*)\1/', $rhs, $literal_matches)) {
-                        foreach ((array) ($literal_matches[2] ?? array()) as $literal_name) {
-                            $push_name($literal_name);
+                    $start = (int) $assignment[0][1] + strlen($assignment[0][0]);
+                    $expression = '{' . substr($content, $start) . '}';
+                    $parentheses = 0;
+                    $brackets = 0;
+                    $finished = false;
+                    $literal_names = array();
+                    $on_code = static function ($offset, $depth) use ($expression, &$parentheses, &$brackets, &$finished, &$literal_names) {
+                        if ($finished) { return; }
+                        $char = $expression[$offset];
+                        if (';' === $char && 1 === $depth && 0 === $parentheses && 0 === $brackets) {
+                            $finished = true;
+                        } elseif ('(' === $char) { $parentheses++; }
+                        elseif (')' === $char) { $parentheses--; }
+                        elseif ('[' === $char) { $brackets++; }
+                        elseif (']' === $char) { $brackets--; }
+                        elseif (("'" === $char || '"' === $char) && preg_match('/\G([\'\"])([A-Za-z_$][A-Za-z0-9_$]*)\1/', $expression, $literal, 0, $offset)) {
+                            $literal_names[] = $literal[2];
                         }
-                    }
+                    };
+                    $this->runtime_js_scan_extract_js_brace_block_lexical($expression, 0, strlen($expression), $on_code);
+                    if ($finished) { foreach ($literal_names as $literal_name) { $push_name($literal_name); } }
                 }
             }
 
@@ -2349,7 +2204,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             // evaluate JavaScript: collection.push('fn'), collection[key]='fn'.
             $incremental_patterns = array(
                 '/\b' . $quoted_collection . '\s*\.\s*push\s*\(\s*([\'\"])([A-Za-z_$][A-Za-z0-9_$]*)\1\s*\)/i',
-                '/\b' . $quoted_collection . '\s*\[[^\]]{1,120}\]\s*=\s*([\'\"])([A-Za-z_$][A-Za-z0-9_$]*)\1/i',
+                '/\b' . $quoted_collection . '\s*\[[^\]]+\]\s*=\s*([\'\"])([A-Za-z_$][A-Za-z0-9_$]*)\1/i',
                 '/\b' . $quoted_collection . '\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*\s*=\s*([\'\"])([A-Za-z_$][A-Za-z0-9_$]*)\1/i',
             );
             foreach ($incremental_patterns as $pattern) {
@@ -2362,7 +2217,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             }
         }
 
-        return array_slice(array_keys($names), 0, 64);
+        return array_keys($names);
     }
 
     private function runtime_js_scan_add_dynamic_dispatch_missing_global_closure(&$suggestions, &$seen, $symbol, $source, $message, $detail, array $scripts, array $exclusions)
@@ -2377,6 +2232,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             return false;
         }
 
+        $added = false;
         foreach ($consumers as $consumer) {
             if (!is_array($consumer)) {
                 continue;
@@ -2401,7 +2257,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
 
                 $consumer_strategy = $this->runtime_js_scan_script_effective_strategy($consumer);
                 $consumer_name = sanitize_text_field((string) ($consumer['handle'] ?? $consumer['id'] ?? $consumer['src'] ?? 'dynamic dispatcher'));
-                $added = false;
 
                 foreach ($dispatch_names as $dispatch_symbol) {
                     if (!$this->runtime_js_scan_is_actionable_missing_symbol($dispatch_symbol)) {
@@ -2427,6 +2282,9 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                     }
 
                     $provider_name = sanitize_text_field((string) ($provider['handle'] ?? $provider['id'] ?? $suggestion));
+                    $provider_evidence = 'source-definition' === ($provider['runtimeSymbolEvidence'] ?? '')
+                        ? 'Its available source defines the dispatched symbol.'
+                        : 'Its identity matches the dispatched symbol; a source definition has not been established, so check this candidate in the actual browser trial.';
                     $delay_suggestion = $this->runtime_js_scan_delay_consumer_suggestion($provider_strategy, $consumer_strategy, $consumer);
                     $this->runtime_js_scan_add_suggestion(
                         $suggestions,
@@ -2435,7 +2293,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                         'dynamic dispatch provider ' . sanitize_text_field($dispatch_symbol),
                         (string) ($provider['src'] ?? ''),
                         trim((string) $message . "\n" . (string) $detail),
-                        'The ReferenceError names "' . sanitize_text_field($symbol) . '", and the exact failing loaded consumer "' . $consumer_name . '" dynamically dispatches literal function names from runtime collection "' . sanitize_text_field($collection) . '". The same collection also dispatches "' . sanitize_text_field($dispatch_symbol) . '", which has exactly one loaded provider "' . $provider_name . '". The provider executes as ' . $provider_strategy . ' while the dispatcher executes as ' . $consumer_strategy . ', proving an execution-order conflict. When the provider is delayed and the dispatcher is deferred, first keep the proven dispatcher in the delayed execution class; if that fails, promote only the provider. No same-owner or filename expansion is used.',
+                        'The ReferenceError names "' . sanitize_text_field($symbol) . '", and the exact failing loaded consumer "' . $consumer_name . '" dynamically dispatches literal function names from runtime collection "' . sanitize_text_field($collection) . '". The same collection also dispatches "' . sanitize_text_field($dispatch_symbol) . '", with one loaded provider candidate "' . $provider_name . '". ' . $provider_evidence . ' The provider executes as ' . $provider_strategy . ' while the dispatcher executes as ' . $consumer_strategy . '. When the provider is delayed and the dispatcher is deferred, first keep the dispatcher in the delayed execution class; if that fails, test promoting the provider.',
                         $exclusions,
                         'recommended',
                         $preferred_target,
@@ -2445,14 +2303,10 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                     );
                     $added = true;
                 }
-
-                if ($added) {
-                    return true;
-                }
             }
         }
 
-        return false;
+        return $added;
     }
 
     private function runtime_js_scan_add_missing_global_consumer_suggestions(&$suggestions, &$seen, $symbol, $source, $message, $detail, array $scripts, array $exclusions)
@@ -2549,14 +2403,14 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
     private function runtime_js_scan_normalize_member_expression($expression)
     {
         $expression = trim((string) $expression);
-        if ('' === $expression || strlen($expression) > 240) {
+        if ('' === $expression) {
             return '';
         }
 
         $expression = preg_replace('/\[\s*[\'\"]([A-Za-z_$][A-Za-z0-9_$-]*)[\'\"]\s*\]/', '.$1', $expression);
         $expression = preg_replace('/\s*\.\s*/', '.', (string) $expression);
         $expression = preg_replace('/\s+/', '', (string) $expression);
-        if (!preg_match('/^(?:jQuery|\$|window|globalThis|this|[A-Za-z_$][A-Za-z0-9_$]*)(?:\.[A-Za-z_$][A-Za-z0-9_$-]*){0,8}$/', (string) $expression)) {
+        if (!preg_match('/^(?:jQuery|\$|window|globalThis|this|[A-Za-z_$][A-Za-z0-9_$]*)(?:\.[A-Za-z_$][A-Za-z0-9_$-]*)*$/', (string) $expression)) {
             return '';
         }
 
@@ -2586,7 +2440,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         $property_regex = preg_quote($property, '/');
         $root = '(?:jQuery|\\$|window|globalThis|this|[A-Za-z_$][A-Za-z0-9_$]*)';
         $member = '(?:\\s*\\.\\s*[A-Za-z_$][A-Za-z0-9_$-]*|\\s*\\[\\s*[\'\"][A-Za-z_$][A-Za-z0-9_$-]*[\'\"]\\s*\\])';
-        $receiver_pattern = '(' . $root . '(?:' . $member . '){0,8})';
+        $receiver_pattern = '(' . $root . '(?:' . $member . ')*)';
         $patterns = array(
             '/' . $receiver_pattern . '\\s*\\.\\s*' . $property_regex . '\\b/',
             '/' . $receiver_pattern . '\\s*\\[\\s*[\'\"]' . $property_regex . '[\'\"]\\s*\\]/',
@@ -2603,11 +2457,9 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                     if ('' === $receiver) {
                         continue;
                     }
-                    $key = strtolower($receiver);
-                    $receivers[$key] = $receiver;
-                    if (count($receivers) >= 8) {
-                        break 3;
-                    }
+                    // JavaScript member names are case-sensitive. Retain every
+                    // distinct candidate in the selected source scope.
+                    $receivers[$receiver] = $receiver;
                 }
             }
             if (!empty($receivers)) {
@@ -2713,9 +2565,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                 }
                 $seen[$key] = true;
                 $providers[] = $script;
-                if (count($providers) >= 8) {
-                    break;
-                }
             }
             return $providers;
         }
@@ -2738,9 +2587,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             }
             $seen[$key] = true;
             $providers[] = $script;
-            if (count($providers) >= 8) {
-                break;
-            }
         }
 
         return $providers;
@@ -2928,9 +2774,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         $resolved = array();
         $seen = array();
         foreach ($files as $file) {
-            $content = function_exists('ultracache_guarded_asset_file_get_contents')
-                ? ultracache_guarded_asset_file_get_contents($file, 'js', 'runtime_js_window_provider_fallback', true)
-                : false;
+            $content = $this->runtime_js_scan_discovery_read($file);
             if (!is_string($content) || !$this->runtime_js_scan_file_defines_window_symbol($content, $symbol)) {
                 continue;
             }
@@ -3529,12 +3373,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         return $added;
     }
 
-    private function runtime_js_scan_is_inline_extra_handle_suggestion($suggestion)
-    {
-        $suggestion = strtolower(trim((string) $suggestion));
-        return '' !== $suggestion && (bool) preg_match('/-js-(?:extra|before|after)$/', $suggestion);
-    }
-
     private function runtime_js_scan_suggestion_base_token($suggestion)
     {
         $suggestion = strtolower(trim((string) $suggestion));
@@ -3559,6 +3397,17 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         return $suggestion;
     }
 
+    /** Distinct review findings or execution actions must not shadow each other. */
+    private function runtime_js_scan_suggestion_action_signature(array $item)
+    {
+        return (string) wp_json_encode(array(
+            !empty($item['appendable']),
+            (string) ($item['preferredTarget'] ?? ''),
+            strtolower(html_entity_decode(trim((string) ($item['delaySuggestion'] ?? '')), ENT_QUOTES, 'UTF-8')),
+            empty($item['appendable']) ? (string) ($item['symbol'] ?? '') : '',
+        ));
+    }
+
     private function runtime_js_scan_finalize_suggestions(array $suggestions)
     {
         $path_items = array();
@@ -3575,6 +3424,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                 'line'   => $line,
                 'source' => $source,
                 'base'   => $this->runtime_js_scan_suggestion_base_token(basename($line)),
+                'action' => $this->runtime_js_scan_suggestion_action_signature($item),
             );
         }
 
@@ -3591,9 +3441,11 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
 
             $source = isset($item['definingScriptUrl']) ? strtolower(trim((string) $item['definingScriptUrl'])) : '';
             $is_handle_like = false === strpos($line, '/') && !preg_match('/^https?:/i', $line);
+            $action_signature = $this->runtime_js_scan_suggestion_action_signature($item);
             if ($is_handle_like && empty($item['stillFailingWhileListed'])) {
                 $token = $this->runtime_js_scan_suggestion_base_token($line);
                 foreach ($path_items as $path_item) {
+                    if ($path_item['action'] !== $action_signature) { continue; }
                     $path_line = isset($path_item['line']) ? (string) $path_item['line'] : '';
                     $path_source = isset($path_item['source']) ? (string) $path_item['source'] : '';
                     $path_base = isset($path_item['base']) ? (string) $path_item['base'] : '';
@@ -3607,15 +3459,13 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                         continue 2;
                     }
                 }
-                if ($this->runtime_js_scan_is_inline_extra_handle_suggestion($line) && !empty($path_items)) {
-                    continue;
-                }
             }
 
             $key = $this->runtime_js_scan_canonical_suggestion_identity((string) ($item['suggestedExclusion'] ?? ''));
             if ('' === $key) {
                 continue;
             }
+            $key .= '|' . $action_signature;
             if (isset($seen_final[$key])) {
                 $existing_index = (int) $seen_final[$key];
                 $existing = isset($out[$existing_index]) && is_array($out[$existing_index]) ? $out[$existing_index] : array();
@@ -3738,9 +3588,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             }
             $seen[$key] = true;
             $matches[] = array('src' => $src, 'id' => $id);
-            if (count($matches) >= 12) {
-                break;
-            }
         }
         return $matches;
     }
@@ -3788,9 +3635,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                 'id'     => $id,
                 'handle' => $handle,
             );
-            if (count($matches) >= 12) {
-                break;
-            }
         }
 
         return $matches;
@@ -4184,18 +4028,19 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
     {
         $content = (string) $content;
         $alias = trim((string) $alias);
-        $required_pattern = (string) $required_pattern;
         if ('' === $content || '' === $alias || '' === $required_pattern || !preg_match('/^[A-Za-z_$][A-Za-z0-9_$]*$/', $alias)) {
             return false;
         }
+        $matches_required = is_callable($required_pattern) ? $required_pattern
+            : static fn($scope) => (bool) preg_match((string) $required_pattern, $scope);
 
         if (in_array($alias, array('$', 'jQuery'), true)) {
-            return (bool) preg_match($required_pattern, $content);
+            return $matches_required($content);
         }
 
         $alias_regex = preg_quote($alias, '/');
         if (preg_match('/(?:^|[;,({])\s*(?:(?:var|let|const)\s+)?' . $alias_regex . '\s*=\s*(?:(?:window|globalThis)\s*\.\s*)?jQuery\b/i', $content)
-            && preg_match($required_pattern, $content)) {
+            && $matches_required($content)) {
             return true;
         }
 
@@ -4237,7 +4082,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                     max(6000, $content_length - $brace_offset + 1)
                 );
             }
-            if ('' === $block || !preg_match($required_pattern, $block)) {
+            if ('' === $block || !$matches_required($block)) {
                 continue;
             }
 
@@ -4249,7 +4094,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                 continue;
             }
 
-            $args = $this->runtime_js_scan_extract_js_call_arguments($content, $cursor, 4000);
+            $args = $this->runtime_js_scan_extract_js_call_arguments($content, $cursor, $content_length - $cursor);
             if (!isset($args[$alias_index])) {
                 continue;
             }
@@ -4314,16 +4159,18 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                 continue;
             }
             $brace_offset = $match_offset + $relative_brace;
+            // Parse the actual scope, including large bundled factories. A
+            // character budget cannot establish that a provider is absent.
             $wrapper_block = $this->runtime_js_scan_extract_js_brace_block(
                 $content,
                 $brace_offset,
-                max(6000, min(131072, $content_length - $brace_offset + 1))
+                $content_length - $brace_offset
             );
             if ('' === $wrapper_block) {
                 $wrapper_block = $this->runtime_js_scan_extract_js_brace_block_lexical(
                     $content,
                     $brace_offset,
-                    max(6000, min(131072, $content_length - $brace_offset + 1))
+                    $content_length - $brace_offset
                 );
             }
             if ('' === $wrapper_block) {
@@ -4341,8 +4188,14 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             $args = $this->runtime_js_scan_extract_js_call_arguments(
                 $content,
                 $cursor,
-                max(8000, min(262144, $content_length - $cursor + 1))
+                $content_length - $cursor
             );
+            if (empty($args)) {
+                // A factory can contain regex literals with quotes/brackets.
+                // Reuse the lexical reader when the original argument reader
+                // cannot close that call, retaining its existing successful paths.
+                $args = $this->runtime_js_scan_factory_call_arguments_lexical($content, $cursor);
+            }
             if (empty($args)) {
                 continue;
             }
@@ -4369,7 +4222,21 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                         $wrapper_block
                     );
                 }
+                $injects_browser_global = false;
                 if (!$injects_jquery) {
+                    // Some factories receive window, then obtain jQuery from it
+                    // (e.g. imagesLoaded). Prove that actual wrapper argument
+                    // and its forwarding into this factory, not a library name.
+                    foreach ($params as $global_index => $global_alias) {
+                        $global_argument = preg_replace('/\s+/', '', (string) ($args[$global_index] ?? ''));
+                        if (!preg_match('/^(?:window|globalThis|(?:["\']undefined["\']!==?typeofwindow|typeofwindow!==?["\']undefined["\'])\?window:this)$/', $global_argument)
+                            || !preg_match('/^[A-Za-z_$][A-Za-z0-9_$]*$/', $global_alias)) { continue; }
+                        if (preg_match('/\b' . $factory_regex . '\s*\(\s*' . preg_quote($global_alias, '/') . '\s*(?:,|\))/', $wrapper_block)) {
+                            $injects_browser_global = true; break;
+                        }
+                    }
+                }
+                if (!$injects_jquery && !$injects_browser_global) {
                     continue;
                 }
 
@@ -4391,37 +4258,63 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                 $factory_block = $this->runtime_js_scan_extract_js_brace_block(
                     $factory_argument,
                     $factory_open,
-                    max(6000, min(262144, strlen($factory_argument) - $factory_open + 1))
+                    strlen($factory_argument) - $factory_open
                 );
                 if ('' === $factory_block) {
                     $factory_block = $this->runtime_js_scan_extract_js_brace_block_lexical(
                         $factory_argument,
                         $factory_open,
-                        max(6000, min(262144, strlen($factory_argument) - $factory_open + 1))
+                        strlen($factory_argument) - $factory_open
                     );
                 }
                 if ('' === $factory_block) {
                     continue;
                 }
 
-                $jquery_alias_regex = preg_quote($jquery_alias, '/');
-                $assignment_pattern = '/(?:^|[^A-Za-z0-9_$])' . $jquery_alias_regex
-                    . '\\s*\\.\\s*fn\\s*(?:\\.\\s*' . $method_regex
-                    . '|\\[\\s*["\\\']' . $method_regex . '["\\\']\\s*\\])\\s*=/i';
-                if (preg_match($assignment_pattern, $factory_block)) {
-                    return true;
+                $jquery_aliases = array($jquery_alias);
+                if ($injects_browser_global) {
+                    $jquery_aliases = array();
+                    if (preg_match_all('/\b(?:var|let|const)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*' . preg_quote($jquery_alias, '/') . '\s*\.\s*jQuery\b/', $factory_block, $aliases)) {
+                        $jquery_aliases = $aliases[1];
+                    }
                 }
+                foreach ($jquery_aliases as $jquery_alias) {
+                    $jquery_alias_regex = preg_quote($jquery_alias, '/');
+                    $assignment_pattern = '/(?:^|[^A-Za-z0-9_$])' . $jquery_alias_regex
+                        . '\\s*\\.\\s*fn\\s*(?:\\.\\s*' . $method_regex
+                        . '|\\[\\s*["\\\']' . $method_regex . '["\\\']\\s*\\])\\s*=/i';
+                    if (preg_match($assignment_pattern, $factory_block)) {
+                        return true;
+                    }
 
-                $extend_pattern = '/(?:^|[^A-Za-z0-9_$])' . $jquery_alias_regex
-                    . '\\s*\\.\\s*fn\\s*\\.\\s*extend\\s*\\(\\s*\\{[\\s\\S]{0,12000}?(?:^|[,{}])\\s*["\\\']?'
-                    . $method_regex . '["\\\']?\\s*:/i';
-                if (preg_match($extend_pattern, $factory_block)) {
-                    return true;
+                    if ($this->runtime_js_scan_jquery_extend_defines_method($factory_block, $jquery_alias, $method)) {
+                        return true;
+                    }
                 }
             }
         }
 
         return false;
+    }
+
+    private function runtime_js_scan_factory_call_arguments_lexical($content, $open)
+    {
+        $separators = array($open); $braces = 0; $brackets = 0;
+        $visit = static function ($offset, $depth) use ($content, &$separators, &$braces, &$brackets) {
+            $char = $content[$offset];
+            if ('{' === $char) { ++$braces; }
+            elseif ('}' === $char) { --$braces; }
+            elseif ('[' === $char) { ++$brackets; }
+            elseif (']' === $char) { --$brackets; }
+            elseif (',' === $char && 1 === $depth && 0 === $braces && 0 === $brackets) { $separators[] = $offset; }
+        };
+        $block = $this->runtime_js_scan_extract_js_brace_block_lexical($content, $open, strlen($content) - $open, $visit);
+        if ('' === $block) { return array(); }
+        $separators[] = $open + strlen($block) - 1; $args = array();
+        for ($i = 1; $i < count($separators); ++$i) {
+            $args[] = trim(substr($content, $separators[$i - 1] + 1, $separators[$i] - $separators[$i - 1] - 1));
+        }
+        return $args;
     }
 
     private function runtime_js_scan_jquery_alias_consumer_is_proven($content, $alias, $method)
@@ -4442,6 +4335,52 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         return $this->runtime_js_scan_jquery_alias_scope_proves_pattern($content, $alias, $call_pattern);
     }
 
+    private function runtime_js_scan_jquery_extend_defines_method($content, $alias, $method)
+    {
+        $pattern = '/(?:^|[^A-Za-z0-9_$])' . preg_quote((string) $alias, '/')
+            . '\s*\.\s*fn\s*\.\s*extend\s*\(\s*\{/i';
+        if (!preg_match_all($pattern, $content, $matches, PREG_OFFSET_CAPTURE)) { return false; }
+        foreach ($matches[0] as $match) {
+            $offset = $match[1] + strrpos($match[0], '{');
+            if ($this->runtime_js_scan_js_object_defines_own_member($content, $offset, $method)) { return true; }
+        }
+        return false;
+    }
+
+    private function runtime_js_scan_js_object_defines_own_member($content, $offset, $method)
+    {
+        $member = preg_quote((string) $method, '/');
+        $literal_key = '(?:"' . $member . '"|\'' . $member . '\')';
+        $trivia = '(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*(?:\r?\n|$))*';
+        $member_pattern = '/\G(?:' . $member . '|' . $literal_key . '|\[\s*' . $literal_key . '\s*\])' . $trivia . '(?::|\()/';
+        $found = false;
+        $property_start = true;
+        $parens = 0;
+        $brackets = 0;
+        // Only a property of the object passed to fn.extend registers a
+        // jQuery method. Nested metadata, literals and comments are not
+        // registrations even when they contain the same spelling.
+        $on_code = function ($position, $depth) use ($content, $method, $member_pattern, &$found, &$property_start, &$parens, &$brackets) {
+            if ($found || 1 !== $depth) { return; }
+            $char = $content[$position];
+            if ($property_start && 0 === $parens && 0 === $brackets && !ctype_space($char)) {
+                if (preg_match($member_pattern, $content, $unused, 0, $position)) { $found = true; return; }
+                if (preg_match('/\G\.\.\.\s*\(*\s*\{/', $content, $spread, 0, $position)) {
+                    $spread_offset = $position + strrpos($spread[0], '{');
+                    if ($this->runtime_js_scan_js_object_defines_own_member($content, $spread_offset, $method)) { $found = true; return; }
+                }
+                $property_start = false;
+            }
+            if ('(' === $char) { $parens++; }
+            elseif (')' === $char) { $parens--; }
+            elseif ('[' === $char) { $brackets++; }
+            elseif (']' === $char) { $brackets--; }
+            elseif (',' === $char && 0 === $parens && 0 === $brackets) { $property_start = true; }
+        };
+        $object = $this->runtime_js_scan_extract_js_brace_block_lexical($content, $offset, strlen($content) - $offset, $on_code);
+        return '' !== $object && $found;
+    }
+
     private function runtime_js_scan_jquery_alias_provider_is_proven($content, $alias, $method)
     {
         $content = (string) $content;
@@ -4460,10 +4399,8 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             return true;
         }
 
-        $extend_pattern = '/(?:^|[^A-Za-z0-9_$])' . $alias_regex
-            . '\s*\.\s*fn\s*\.\s*extend\s*\(\s*\{[\s\S]{0,5000}?(?:^|[,{}])\s*["\']?'
-            . $method_regex . '["\']?\s*:/i';
-        return $this->runtime_js_scan_jquery_alias_scope_proves_pattern($content, $alias, $extend_pattern);
+        return $this->runtime_js_scan_jquery_alias_scope_proves_pattern($content, $alias,
+            fn($scope) => $this->runtime_js_scan_jquery_extend_defines_method($scope, $alias, $method));
     }
 
     private function runtime_js_scan_jquery_file_defines_method($content, $method, $identity = '')
@@ -4481,6 +4418,19 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             return $this->runtime_js_scan_jquery_provider_identity_matches_method((string) $identity, $method);
         }
 
+        // Provider inventory and filesystem reconciliation can ask about the
+        // same source more than once. Reuse its exact-input parse, including a
+        // negative result, rather than walking every wrapper again. A changed
+        // body/method is still analyzed; no path/mtime receipt or coverage gate.
+        $key = hash('sha256', $content) . '|' . $method;
+        if (!array_key_exists($key, $this->runtime_js_scan_jquery_provider_results)) {
+            $this->runtime_js_scan_jquery_provider_results[$key] = $this->runtime_js_scan_jquery_source_defines_method($content, $method);
+        }
+        return $this->runtime_js_scan_jquery_provider_results[$key];
+    }
+
+    private function runtime_js_scan_jquery_source_defines_method($content, $method)
+    {
         $method_regex = preg_quote($method, '/');
         foreach (array('jQuery', '$') as $explicit_alias) {
             if ($this->runtime_js_scan_jquery_alias_provider_is_proven($content, $explicit_alias, $method)) {
@@ -4621,9 +4571,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                 'origin' => 'page-inventory',
                 'script' => $script,
             );
-            if (count($providers) >= 8) {
-                break;
-            }
         }
 
         return $providers;
@@ -4671,9 +4618,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             }
             $seen[$identity] = true;
             $consumers[] = $script;
-            if (count($consumers) >= 8) {
-                break;
-            }
         }
 
         return $consumers;
@@ -4720,8 +4664,8 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             }
         }
 
-        // The direct consumer owner is searched first. If its provider is not
-        // there, continue through the bounded active-plugin/theme inventory.
+        // Search the direct consumer owner first, then the complete selected
+        // active-plugin/theme inventory. Root order does not limit coverage.
         foreach ($this->runtime_js_scan_plugin_stage_roots('', '', '') as $root) {
             $push('plugin', $root);
         }
@@ -4749,38 +4693,26 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         $context = array('providers' => array(), 'consumers' => array());
         $seen = array('providers' => array(), 'consumers' => array());
         $roots = $this->runtime_js_scan_jquery_filesystem_roots($source, $message, $detail);
-        $has_targeted_roots = false;
-        foreach ($roots as $candidate_root) {
-            if (!empty($candidate_root['targeted'])) {
-                $has_targeted_roots = true;
-                break;
-            }
-        }
         foreach ($roots as $root) {
             $kind = isset($root['kind']) ? (string) $root['kind'] : '';
             $root_dir = isset($root['dir']) ? (string) $root['dir'] : '';
             $root_uri = isset($root['uri']) ? (string) $root['uri'] : '';
-            $max_files = isset($root['max_files']) ? (int) $root['max_files'] : ('plugin' === $kind ? 35 : 80);
-            $max_depth = isset($root['max_depth']) ? (int) $root['max_depth'] : ('plugin' === $kind ? 4 : 6);
             if ('' === $kind || '' === $root_dir || '' === $root_uri) {
                 continue;
             }
 
             $files = 'plugin' === $kind
-                ? $this->runtime_js_scan_plugin_stage_files($root_dir, $max_files, $max_depth)
-                : $this->runtime_js_scan_theme_stage_files($root_dir, $max_files, $max_depth);
+                ? $this->runtime_js_scan_plugin_stage_files($root_dir)
+                : $this->runtime_js_scan_theme_stage_files($root_dir);
 
             foreach ($files as $file) {
-                $content = function_exists('ultracache_guarded_asset_file_get_contents')
-                    ? ultracache_guarded_asset_file_get_contents($file, 'js', 'runtime_js_jquery_dependency_scan', true)
-                    : false;
+                $content = $this->runtime_js_scan_discovery_read($file);
                 if (!is_string($content) || '' === $content) {
                     continue;
                 }
 
                 $is_provider = empty($provider_already_found) && $this->runtime_js_scan_jquery_file_defines_method($content, $method, $file);
-                $scan_consumers_here = !$has_targeted_roots || !empty($root['targeted']);
-                $is_consumer = $scan_consumers_here && $this->runtime_js_scan_jquery_file_uses_method($content, $method);
+                $is_consumer = $this->runtime_js_scan_jquery_file_uses_method($content, $method);
                 if (!$is_provider && !$is_consumer) {
                     continue;
                 }
@@ -4816,73 +4748,16 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                     }
                 }
 
-                if (count($context['providers']) >= 12 && count($context['consumers']) >= 12) {
-                    break 2;
-                }
-            }
-            if ((!empty($provider_already_found) && !empty($context['consumers'])) || (!empty($context['providers']) && !empty($context['consumers']))) {
-                break;
             }
         }
 
-        $context['providers'] = array_slice($context['providers'], 0, 12);
-        $context['consumers'] = array_slice($context['consumers'], 0, 12);
         $cache[$cache_key] = $context;
         return $context;
     }
 
     private function runtime_js_scan_find_symbol_provider_scripts($symbol, array $scripts)
     {
-        $symbol = trim((string) $symbol);
-        if ('' === $symbol || $this->runtime_js_scan_is_generic_token($symbol) || empty($scripts)) {
-            return array();
-        }
-
-        $providers = array();
-        $seen = array();
-        $symbol_regex = preg_quote($symbol, '/');
-        foreach ($scripts as $script) {
-            if (!is_array($script)) {
-                continue;
-            }
-            $src = isset($script['src']) ? (string) $script['src'] : '';
-            $id = isset($script['id']) ? (string) $script['id'] : '';
-            $content = $this->runtime_js_scan_script_content($script);
-            if ('' === $content) {
-                continue;
-            }
-
-            $matched = false;
-            if (preg_match('/(?:function|class|var|let|const)\\s+' . $symbol_regex . '\\b/i', $content)) {
-                $matched = true;
-            } elseif (preg_match('/(?:window|globalThis)\\s*\\.\\s*' . $symbol_regex . '\\b\\s*=/i', $content)) {
-                $matched = true;
-            } elseif (preg_match('/\\b' . $symbol_regex . '\\s*=\\s*(?:function|\\(|\\{|new\\s+|class\\b)/i', $content)) {
-                $matched = true;
-            } elseif (false !== stripos($content, $symbol) && false !== stripos((string) $src . ' ' . (string) $id, strtolower($symbol))) {
-                $matched = true;
-            }
-
-            if (!$matched) {
-                continue;
-            }
-
-            $key = strtolower($src . '|' . $id);
-            if (isset($seen[$key])) {
-                continue;
-            }
-            $seen[$key] = true;
-            $providers[] = array(
-                'src' => $src,
-                'id'  => $id,
-            );
-
-            if (count($providers) >= 8) {
-                break;
-            }
-        }
-
-        return $providers;
+        return $this->runtime_js_scan_find_scripts_defining_symbol_text($symbol, $scripts);
     }
 
     private function runtime_js_scan_find_scripts_by_source_hint($source, array $scripts)
@@ -4959,7 +4834,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             return ($a_score > $b_score) ? -1 : 1;
         });
 
-        return array_slice($matches, 0, 12);
+        return $matches;
     }
 
     private function runtime_js_scan_find_script_by_id(array $scripts, $id)
@@ -5181,6 +5056,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         $tokens = $this->runtime_js_scan_split_symbol_tokens($function_name);
         $consumers = array();
         $providers = array();
+        $definition_providers = array();
 
         foreach ($scripts as $script) {
             if (!is_array($script)) {
@@ -5192,15 +5068,19 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             $text = isset($script['text']) ? (string) $script['text'] : '';
             $content = $this->runtime_js_scan_script_content($script);
             $provider_text = '' !== $content ? $content : $text;
-            $haystack = strtolower($src . ' ' . $id . ' ' . $text . ' ' . substr($content, 0, 24000));
+            $haystack = strtolower($src . ' ' . $id . ' ' . $text . ' ' . $content);
 
             $is_consumer = false;
             if ('' !== $src) {
                 $decoded_src = html_entity_decode($src, ENT_QUOTES, 'UTF-8');
-                if (preg_match('/(?:[?&]|&amp;)(?:callback|cb|jsonp)=' . preg_quote($function_name, '/') . '(?:[&#]|$)/i', $decoded_src)) {
-                    $is_consumer = true;
-                } elseif (false !== strpos(strtolower($decoded_src), 'callback=' . $function_lc)) {
-                    $is_consumer = true;
+                foreach (explode('&', (string) wp_parse_url($decoded_src, PHP_URL_QUERY)) as $argument) {
+                    $parts = explode('=', $argument, 2);
+                    if (count($parts) === 2
+                        && in_array(strtolower(urldecode($parts[0])), array('callback', 'cb', 'jsonp'), true)
+                        && urldecode($parts[1]) === $function_name) {
+                        $is_consumer = true;
+                        break;
+                    }
                 }
             }
 
@@ -5208,14 +5088,16 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                 $consumers[] = $script;
             }
 
-            $is_provider = false;
-            if ('' !== $provider_text && preg_match('/(?:function\s+' . preg_quote($function_name, '/') . '\b|window\s*\.\s*' . preg_quote($function_name, '/') . '\b|' . preg_quote($function_name, '/') . '\s*=)/i', $provider_text)) {
-                $is_provider = true;
+            // Read the whole source and keep definitions separate from mere
+            // mentions. Candidate text must not manufacture ambiguity when a
+            // loaded script actually defines the requested callback.
+            $is_definition = $this->runtime_js_scan_file_defines_window_symbol($provider_text, $function_name);
+            if ($is_definition && !$is_consumer) {
+                $script['runtimeSymbolEvidence'] = 'source-definition';
+                $definition_providers[] = $script;
+                continue;
             }
-
-            if (!$is_provider && false !== strpos($haystack, $function_lc)) {
-                $is_provider = true;
-            }
+            $is_provider = false !== strpos($haystack, $function_lc);
 
             if (!$is_provider) {
                 foreach ($tokens as $token) {
@@ -5235,8 +5117,8 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         }
 
         return array(
-            'consumers' => array_slice($consumers, 0, 8),
-            'providers' => array_slice($providers, 0, 12),
+            'consumers' => $consumers,
+            'providers' => !empty($definition_providers) ? $definition_providers : $providers,
         );
     }
 
@@ -5307,7 +5189,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         }
     }
 
-    private function runtime_js_scan_remove_redundant_persistent_source_suggestions(&$suggestions, array $sources)
+    private function runtime_js_scan_remove_redundant_persistent_source_suggestions(&$suggestions, array $sources, $message, $detail)
     {
         $targets = array();
         foreach ($sources as $source) {
@@ -5320,231 +5202,160 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             return;
         }
 
-        $suggestions = array_values(array_filter($suggestions, function ($item) use ($targets) {
+        // Replace only this exact reported error, never another failure in the file.
+        $sample = trim((string) $message . "\n" . (string) $detail);
+        $suggestions = array_values(array_filter($suggestions, function ($item) use ($targets, $sample) {
             if (!is_array($item) || 'persistent exact runtime source' !== (string) ($item['symbol'] ?? '')) {
                 return true;
             }
+            if ((string) ($item['sample'] ?? '') !== $sample) { return true; }
             $item_source = strtolower($this->runtime_js_scan_clean_console_candidate((string) ($item['definingScriptUrl'] ?? '')));
             return '' === $item_source || !isset($targets[$item_source]);
         }));
     }
 
-    private function runtime_js_scan_remove_resolved_jquery_plugin_generic_fallbacks(&$suggestions, $method, $source, $message, $detail, array $consumer = array())
+    /** Read template data and its executable interpolation expressions. */
+    private function runtime_js_scan_template_literal_structure($source, $offset)
     {
-        $method = strtolower(trim((string) $method));
-        if ('' === $method || empty($suggestions)) {
-            return;
-        }
-
-        $error_sources = array();
-        $source_seen = array();
-        $push_source = function ($candidate) use (&$error_sources, &$source_seen) {
-            $candidate = $this->runtime_js_scan_clean_console_candidate((string) $candidate);
-            if ('' === $candidate) {
-                return;
+        $length = strlen($source);
+        if ('`' !== ($source[$offset] ?? '')) { return array(); }
+        $expressions = array();
+        $nested_template = function ($position) use ($source) {
+            if ('`' === $source[$position]) {
+                $nested = $this->runtime_js_scan_template_literal_structure($source, $position);
+                return $nested['end'] ?? null;
             }
-            $key = strtolower($candidate);
-            if (isset($source_seen[$key])) {
-                return;
-            }
-            $source_seen[$key] = true;
-            $error_sources[] = $candidate;
+            return null;
         };
-
-        $push_source($source);
-        if (!empty($consumer['src'])) {
-            $push_source((string) $consumer['src']);
+        for ($i = $offset + 1; $i < $length; $i++) {
+            if ('\\' === $source[$i]) { $i++; continue; }
+            if ('`' === $source[$i]) { return array('end' => $i, 'expressions' => $expressions); }
+            if ('$' !== $source[$i] || '{' !== ($source[$i + 1] ?? '')) { continue; }
+            $expression = $this->runtime_js_scan_extract_js_brace_block_lexical($source, $i + 1, $length - $i - 1, $nested_template);
+            if ('' === $expression) { return array(); }
+            $expressions[] = array('offset' => $i + 2, 'source' => substr($expression, 1, -1));
+            $i += strlen($expression);
         }
-        foreach ($this->runtime_js_scan_source_candidates_from_error($source, $message, $detail) as $candidate) {
-            $push_source($candidate);
-        }
-        foreach ($this->runtime_js_scan_console_sources_from_text((string) $message . "\n" . (string) $detail) as $candidate) {
-            $push_source($candidate);
-        }
-
-        if (empty($error_sources)) {
-            return;
-        }
-
-        // Additive cleanup only: once the jQuery resolver has proven one exact
-        // loaded provider and one exact loaded consumer with an actionable order
-        // conflict, discard only the older generic source fallbacks generated for
-        // this same missing jQuery method and this same error stack. Other fixer
-        // classes, other methods, and unrelated runtime errors remain untouched.
-        $suggestions = array_values(array_filter($suggestions, function ($item) use ($method, $error_sources) {
-            if (!is_array($item)) {
-                return true;
-            }
-
-            $symbol = (string) ($item['symbol'] ?? '');
-            if (!in_array($symbol, array('runtime error stack source', 'persistent exact runtime source'), true)) {
-                return true;
-            }
-
-            $sample = (string) ($item['sample'] ?? '');
-            $same_method = false;
-            foreach ($this->runtime_js_scan_extract_jquery_plugin_calls_from_error($sample, '') as $call) {
-                if ($method === strtolower((string) ($call['method'] ?? ''))) {
-                    $same_method = true;
-                    break;
-                }
-            }
-            if (!$same_method) {
-                return true;
-            }
-
-            $candidate = (string) ($item['suggestedExclusion'] ?? '');
-            $item_source = (string) ($item['definingScriptUrl'] ?? '');
-            foreach ($error_sources as $error_source) {
-                if ('' !== $candidate && $this->runtime_js_scan_candidate_matches_error_source($candidate, $error_source)) {
-                    return false;
-                }
-                if ('' !== $item_source && $this->runtime_js_scan_script_matches_candidate(array('src' => $item_source), $error_source)) {
-                    return false;
-                }
-            }
-
-            return true;
-        }));
-    }
-
-    private function runtime_js_scan_register_resolved_jquery_plugin_context($method, $source, $message, $detail, array $consumer = array())
-    {
-        $method = strtolower(trim((string) $method));
-        if ('' === $method) {
-            return;
-        }
-
-        $sources = array();
-        $seen = array();
-        $push = function ($candidate) use (&$sources, &$seen) {
-            $candidate = $this->runtime_js_scan_clean_console_candidate((string) $candidate);
-            if ('' === $candidate) {
-                return;
-            }
-            $key = strtolower($candidate);
-            if (isset($seen[$key])) {
-                return;
-            }
-            $seen[$key] = true;
-            $sources[] = $candidate;
-        };
-
-        $push($source);
-        if (!empty($consumer['src'])) {
-            $push((string) $consumer['src']);
-        }
-        foreach ($this->runtime_js_scan_source_candidates_from_error($source, $message, $detail) as $candidate) {
-            $push($candidate);
-        }
-        foreach ($this->runtime_js_scan_console_sources_from_text((string) $message . "\n" . (string) $detail) as $candidate) {
-            $push($candidate);
-        }
-
-        if (empty($sources)) {
-            return;
-        }
-
-        $this->runtime_js_scan_resolved_jquery_plugin_contexts[] = array(
-            'method' => $method,
-            'sources' => $sources,
-        );
-    }
-
-    private function runtime_js_scan_remove_late_resolved_jquery_plugin_fallbacks(array $suggestions)
-    {
-        if (empty($suggestions) || empty($this->runtime_js_scan_resolved_jquery_plugin_contexts)) {
-            return $suggestions;
-        }
-
-        return array_values(array_filter($suggestions, function ($item) {
-            if (!is_array($item)) {
-                return true;
-            }
-
-            $symbol = (string) ($item['symbol'] ?? '');
-            if (!in_array($symbol, array('runtime error stack source', 'persistent exact runtime source'), true)) {
-                return true;
-            }
-
-            $sample = (string) ($item['sample'] ?? '');
-            $methods = array();
-            foreach ($this->runtime_js_scan_extract_jquery_plugin_calls_from_error($sample, '') as $call) {
-                $method = strtolower((string) ($call['method'] ?? ''));
-                if ('' !== $method) {
-                    $methods[$method] = true;
-                }
-            }
-            if (empty($methods)) {
-                return true;
-            }
-
-            $candidate = (string) ($item['suggestedExclusion'] ?? '');
-            $item_source = (string) ($item['definingScriptUrl'] ?? '');
-
-            foreach ($this->runtime_js_scan_resolved_jquery_plugin_contexts as $context) {
-                if (!is_array($context)) {
-                    continue;
-                }
-                $method = strtolower((string) ($context['method'] ?? ''));
-                if ('' === $method || empty($methods[$method])) {
-                    continue;
-                }
-
-                foreach ((array) ($context['sources'] ?? array()) as $error_source) {
-                    $error_source = (string) $error_source;
-                    if ('' !== $candidate && $this->runtime_js_scan_candidate_matches_error_source($candidate, $error_source)) {
-                        return false;
-                    }
-                    if ('' !== $item_source && $this->runtime_js_scan_script_matches_candidate(array('src' => $item_source), $error_source)) {
-                        return false;
-                    }
-                }
-            }
-
-            return true;
-        }));
+        return array();
     }
 
     private function runtime_js_scan_explicit_jquery_consumer_methods($content)
     {
         $content = (string) $content;
-        if ('' === $content) {
-            return array();
-        }
+        if ('' === $content) { return array(); }
 
+        // The existing lexical reader skips literal/comment contents. Feed its
+        // executable tokens through balanced call frames instead of treating a
+        // byte window (or a semicolon inside an argument) as the call boundary.
+        $source = '{' . $content . '}';
+        $length = strlen($source);
         $methods = array();
-        if (!preg_match_all('/(?:jQuery|\$)\s*\(/', $content, $matches, PREG_OFFSET_CAPTURE)) {
-            return array();
-        }
-
-        foreach ((array) ($matches[0] ?? array()) as $match) {
-            $offset = (int) ($match[1] ?? -1);
-            if ($offset < 0) {
-                continue;
-            }
-            $limit = min(strlen($content), $offset + 1800);
-            $semicolon = strpos($content, ';', $offset);
-            if (false !== $semicolon && $semicolon < $limit) {
-                $limit = $semicolon + 1;
-            }
-            $scope = substr($content, $offset, max(0, $limit - $offset));
-            if (!preg_match_all('/\.\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/', $scope, $method_matches)) {
-                continue;
-            }
-            foreach ((array) ($method_matches[1] ?? array()) as $method) {
-                $method = trim((string) $method);
-                if ('' === $method) {
-                    continue;
-                }
-                $methods[strtolower($method)] = $method;
-                if (count($methods) >= 48) {
-                    break 2;
+        $frames = array();
+        $state = '';
+        $pending_method = '';
+        $last_type = '';
+        $last_value = '';
+        $skip_until = 0;
+        $token = static function ($type, $value, $offset) use (&$methods, &$frames, &$state, &$pending_method, &$last_type, &$last_value) {
+            $top = count($frames) - 1;
+            if ($top >= 0 && 'computed-member' === $frames[$top]['role'] && ']' !== $value) {
+                $frames[$top]['tokens']++;
+                if (1 === $frames[$top]['tokens'] && 'literal' === $type) {
+                    $frames[$top]['name'] = $value;
                 }
             }
-        }
 
-        return array_values($methods);
+            if ('(' === $value && 'punctuation' === $type) {
+                $role = 'jquery-name' === $state ? 'jquery-call' : ('jquery-method' === $state ? 'jquery-method-call' : 'other');
+                $group = 'other' === $role && !in_array($last_value, array(')', ']'), true)
+                    && ('word' !== $last_type || in_array($last_value, array('return', 'throw', 'yield', 'await', 'typeof', 'void', 'delete'), true));
+                $frames[] = array('end' => ')', 'role' => $role, 'group' => $group, 'name' => $pending_method, 'offset' => $offset);
+                $state = '';
+            } elseif ('[' === $value && 'punctuation' === $type) {
+                $computed = in_array($state, array('jquery-value', 'jquery-dot'), true);
+                $frames[] = array('end' => ']', 'role' => $computed ? 'computed-member' : 'other', 'group' => false, 'name' => '', 'tokens' => 0);
+                $state = '';
+            } elseif ('{' === $value && 'punctuation' === $type) {
+                $frames[] = array('end' => '}', 'role' => 'other', 'group' => false);
+                $state = '';
+            } elseif ('punctuation' === $type && in_array($value, array(')', ']', '}'), true)) {
+                $inner_value = 'jquery-value' === $state;
+                $frame = array_pop($frames);
+                $state = '';
+                if (is_array($frame) && $frame['end'] === $value) {
+                    if ('jquery-call' === $frame['role']) {
+                        $state = 'jquery-value';
+                    } elseif ('jquery-method-call' === $frame['role']) {
+                        $key = strtolower($frame['name']);
+                        $methods[$key] = array('name' => $frame['name'], 'offset' => $methods[$key]['offset'] ?? $frame['offset']);
+                        $state = 'jquery-value';
+                    } elseif ('computed-member' === $frame['role'] && 1 === $frame['tokens'] && '' !== $frame['name']) {
+                        $pending_method = $frame['name'];
+                        $state = 'jquery-method';
+                    } elseif (!empty($frame['group']) && $inner_value) {
+                        $state = 'jquery-value';
+                    }
+                }
+            } elseif ('punctuation' === $type && '.' === $value) {
+                $state = 'jquery-value' === $state ? 'jquery-dot' : ('window-name' === $state ? 'window-dot' : 'other-dot');
+            } elseif ('punctuation' === $type && '?.' === $value) {
+                if ('jquery-method' !== $state) {
+                    $state = 'jquery-value' === $state ? 'jquery-dot' : ('window-name' === $state ? 'window-dot' : 'other-dot');
+                }
+            } elseif ('word' === $type) {
+                if ('jquery-dot' === $state) {
+                    $pending_method = $value;
+                    $state = 'jquery-method';
+                } elseif (in_array($value, array('jQuery', '$'), true) && 'other-dot' !== $state && 'function' !== $last_value) {
+                    $state = 'jquery-name';
+                } elseif ('window' === $value && 'other-dot' !== $state) {
+                    $state = 'window-name';
+                } else {
+                    $state = '';
+                }
+            } else {
+                $state = '';
+            }
+            $last_type = $type;
+            $last_value = $value;
+        };
+        $on_code = function ($offset) use ($source, $length, &$skip_until, &$methods, $token) {
+            if ($offset < $skip_until || ctype_space($source[$offset])) { return; }
+            $char = $source[$offset];
+            if (preg_match('/[A-Za-z_$]/', $char) && preg_match('/\G[A-Za-z_$][A-Za-z0-9_$]*/', $source, $match, 0, $offset)) {
+                $skip_until = $offset + strlen($match[0]);
+                $token('word', $match[0], $offset);
+            } elseif ('"' === $char || "'" === $char || '`' === $char) {
+                // Only an actual literal member name can select a computed
+                // method; executable calls never come from a string's contents.
+                $name = '';
+                if ('`' !== $char && preg_match('/\G(["\'])([A-Za-z_$][A-Za-z0-9_$]*)\1/', $source, $match, 0, $offset)) {
+                    $name = $match[2];
+                }
+                $token('literal', $name, $offset);
+                if ('`' === $char) {
+                    // Raw template text is data, while ${...} expressions can
+                    // execute their own calls. Analyze those actual expressions
+                    // separately without mixing their tokens with the outer call.
+                    $template = $this->runtime_js_scan_template_literal_structure($source, $offset);
+                    foreach ($template['expressions'] ?? array() as $expression) {
+                        foreach ($this->runtime_js_scan_explicit_jquery_consumer_methods($expression['source']) as $method) {
+                            $key = strtolower($method);
+                            $methods[$key] = array('name' => $method, 'offset' => $methods[$key]['offset'] ?? $expression['offset']);
+                        }
+                    }
+                    return $template['end'] ?? null;
+                }
+            } elseif ('?' === $char && $offset + 1 < $length && '.' === $source[$offset + 1]) {
+                $skip_until = $offset + 2;
+                $token('punctuation', '?.', $offset);
+            } else {
+                $token('punctuation', $char, $offset);
+            }
+        };
+        $this->runtime_js_scan_extract_js_brace_block_lexical($source, 0, $length, $on_code);
+        uasort($methods, static fn($a, $b) => $a['offset'] <=> $b['offset']);
+        return array_values(array_column($methods, 'name'));
     }
 
     private function runtime_js_scan_direct_jquery_methods_defined_in_content($content)
@@ -5562,9 +5373,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                     continue;
                 }
                 $methods[strtolower($method)] = $method;
-                if (count($methods) >= 64) {
-                    break;
-                }
             }
         }
 
@@ -5656,9 +5464,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             $seen_scripts[$identity] = true;
             $provider['strategy'] = $strategy;
             $companions[] = $provider;
-            if (count($companions) >= 8) {
-                break;
-            }
         }
 
         return $companions;
@@ -5838,9 +5643,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         if (empty($consumers)) {
             foreach ((array) ($filesystem_context['consumers'] ?? array()) as $consumer) {
                 $add_consumer($consumer, 'filesystem');
-                if (!empty($consumers)) {
-                    break;
-                }
             }
         }
 
@@ -6028,17 +5830,10 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
 
         $this->runtime_js_scan_remove_redundant_persistent_source_suggestions(
             $suggestions,
-            array($source, (string) ($consumer['src'] ?? ''))
-        );
-        $this->runtime_js_scan_remove_resolved_jquery_plugin_generic_fallbacks(
-            $suggestions,
-            $method,
-            $source,
+            array($source, (string) ($consumer['src'] ?? '')),
             $message,
-            $detail,
-            $consumer
+            $detail
         );
-
         $delay_suggestion = $this->runtime_js_scan_delay_consumer_suggestion($provider_strategy, $consumer_strategy, $consumer_script);
         $this->runtime_js_scan_add_suggestion(
             $suggestions,
@@ -6109,18 +5904,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             );
         }
 
-        // Keep the existing per-error cleanup above, and additionally remember
-        // this proven provider/consumer relation so a duplicate representation
-        // of the same runtime error cannot re-add a generic fallback later in
-        // the same diagnostic batch.
-        $this->runtime_js_scan_register_resolved_jquery_plugin_context(
-            $method,
-            $source,
-            $message,
-            $detail,
-            $consumer
-        );
-
         return true;
     }
 
@@ -6171,7 +5954,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             }
         }
 
-        return array_slice(array_values($tokens), 0, 8);
+        return array_values($tokens);
     }
 
     private function runtime_js_scan_theme_file_uses_token($content, $token)
@@ -6216,7 +5999,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             }
 
             foreach ($this->runtime_js_scan_theme_stage_files($root_dir) as $file) {
-                $content = function_exists('ultracache_guarded_asset_file_get_contents') ? ultracache_guarded_asset_file_get_contents($file, 'js', 'runtime_js_theme_stage_scan', true) : false;
+                $content = $this->runtime_js_scan_discovery_read($file);
                 if (!is_string($content) || '' === $content) {
                     continue;
                 }
@@ -6253,10 +6036,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                     $exclusions,
                     'recommended'
                 );
-
-                if (count($matched_tokens) > 0 && count($suggestions) >= 80) {
-                    return true;
-                }
             }
 
             if ($matched) {
@@ -6286,7 +6065,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             }
 
             foreach ($this->runtime_js_scan_plugin_stage_files($root_dir, $max_files, $max_depth) as $file) {
-                $content = function_exists('ultracache_guarded_asset_file_get_contents') ? ultracache_guarded_asset_file_get_contents($file, 'js', 'runtime_js_plugin_stage_scan', true) : false;
+                $content = $this->runtime_js_scan_discovery_read($file);
                 if (!is_string($content) || '' === $content) {
                     continue;
                 }
@@ -6323,10 +6102,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                     $exclusions,
                     'recommended'
                 );
-
-                if (count($suggestions) >= 80) {
-                    return true;
-                }
             }
 
             if ($matched) {
@@ -6426,42 +6201,48 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         return array(sanitize_text_field((string) reset($nearest)));
     }
 
-    private function runtime_js_scan_declared_dependency_closure_scripts(array $consumer, array $scripts, $max_depth = 3)
+    /** Walk every reachable declared handle once, including references with no loaded record. */
+    private function runtime_js_scan_declared_dependency_graph(array $consumer, array $scripts)
     {
-        $max_depth = max(1, min(4, (int) $max_depth));
+        $inventory = array();
+        foreach ($scripts as $index => $script) {
+            if (!is_array($script)) { continue; }
+            $handle = (string) ($script['handle'] ?? '');
+            if ('' === $handle || isset($inventory[$handle])) { continue; }
+            $script['_inventoryIndex'] = (int) $index;
+            $inventory[$handle] = $script;
+        }
+
         $queue = array();
+        $seen = array();
         foreach ((array) ($consumer['deps'] ?? array()) as $dependency) {
-            $dependency = sanitize_key((string) $dependency);
-            if ('' !== $dependency) {
-                $queue[] = array($dependency, 1);
+            $handle = sanitize_key((string) $dependency);
+            if ('' !== $handle && !isset($seen[$handle])) {
+                $seen[$handle] = true;
+                $queue[] = $handle;
             }
         }
         $out = array();
-        $seen = array();
-        while (!empty($queue) && count($out) < 32) {
-            $item = array_shift($queue);
-            $handle = sanitize_key((string) ($item[0] ?? ''));
-            $depth = (int) ($item[1] ?? 1);
-            if ('' === $handle || isset($seen[$handle]) || $depth > $max_depth) {
-                continue;
-            }
-            $seen[$handle] = true;
-            $script = $this->runtime_js_scan_find_inventory_script_by_handle($handle, $scripts);
-            if (empty($script)) {
-                continue;
-            }
+        // The visited handles terminate cycles; graph size/depth are not limits.
+        for ($cursor = 0; $cursor < count($queue); $cursor++) {
+            $handle = $queue[$cursor];
+            if (!isset($inventory[$handle])) { continue; }
+            $script = $inventory[$handle];
             $out[] = $script;
-            if ($depth >= $max_depth) {
-                continue;
-            }
             foreach ((array) ($script['deps'] ?? array()) as $dependency) {
-                $dependency = sanitize_key((string) $dependency);
-                if ('' !== $dependency && !isset($seen[$dependency])) {
-                    $queue[] = array($dependency, $depth + 1);
+                $nested_handle = sanitize_key((string) $dependency);
+                if ('' !== $nested_handle && !isset($seen[$nested_handle])) {
+                    $seen[$nested_handle] = true;
+                    $queue[] = $nested_handle;
                 }
             }
         }
-        return $out;
+        return array('scripts' => $out, 'handles' => $seen);
+    }
+
+    private function runtime_js_scan_declared_dependency_closure_scripts(array $consumer, array $scripts)
+    {
+        return $this->runtime_js_scan_declared_dependency_graph($consumer, $scripts)['scripts'];
     }
 
     private function runtime_js_scan_guard_symbol_tail_token($symbol)
@@ -6520,7 +6301,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         // failing consumer has a WordPress dependency graph, scope fallback
         // identity matching strictly to that graph and require one unique match.
         $matches = array();
-        foreach ($this->runtime_js_scan_declared_dependency_closure_scripts($consumer, $scripts, 3) as $candidate) {
+        foreach ($this->runtime_js_scan_declared_dependency_closure_scripts($consumer, $scripts) as $candidate) {
             if (!$this->runtime_js_scan_declared_dependency_identity_matches_guard_symbol((array) $candidate, $symbol)) {
                 continue;
             }
@@ -6539,6 +6320,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         // loaded-script inventory and require one unique identity match for the
         // guarded symbol (for example a symbol tail matching one unique core.js).
         // Multiple matches remain ambiguous and are never auto-fixed.
+        // Owner disambiguation below needs the complete candidate population.
         $loaded_matches = array();
         $loaded_seen = array();
         foreach ($scripts as $candidate) {
@@ -6562,9 +6344,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             }
             $loaded_seen[$identity] = true;
             $loaded_matches[] = $candidate;
-            if (count($loaded_matches) >= 8) {
-                break;
-            }
         }
 
         if (1 === count($loaded_matches)) {
@@ -6987,12 +6766,9 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             foreach ($this->runtime_js_scan_exact_error_source_inventory_scripts($candidate, $scripts) as $script) {
                 $push($script);
             }
-            if (count($matches) >= 10) {
-                break;
-            }
         }
 
-        return array_slice($matches, 0, 10);
+        return $matches;
     }
 
     private function runtime_js_scan_find_proven_jquery_alias_consumer($receiver, $method, $source, $message, $detail, array $scripts)
@@ -7730,9 +7506,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
 
         $strong = $this->runtime_js_scan_aggregate_strong_suggestions($strong);
         $strong = $this->runtime_js_scan_finalize_suggestions($strong);
-        if (count($strong) > 8) {
-            $strong = array_slice($strong, 0, 8);
-        }
 
         $missing = 0;
         $already_safeguarded = 0;
@@ -7844,7 +7617,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
 
     private function runtime_js_scan_lifecycle_analysis_cache_parser_version()
     {
-        return '2';
+        return '3';
     }
 
     private function runtime_js_scan_lifecycle_analysis_cache_descriptor(array $script)
@@ -7891,7 +7664,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
     private function runtime_js_scan_normalize_cached_lifecycle_events($events)
     {
         $normalized = array();
-        foreach (array_slice((array) $events, 0, 96) as $event) {
+        foreach ((array) $events as $event) {
             $event = trim(sanitize_text_field((string) $event));
             if ('' === $event || isset($normalized[$event])) {
                 continue;
@@ -8081,7 +7854,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
     {
         $scripts = $this->runtime_js_scan_normalize_script_inventory($scripts);
         $this->runtime_js_scan_current_scripts = $scripts;
-        $this->runtime_js_scan_resolved_jquery_plugin_contexts = array();
         $exclusions = $this->get_runtime_js_scan_current_exclusions();
         $suggestions = array();
         $seen = array();
@@ -8240,7 +8012,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             }
         }
         if (!empty($inline_parents)) {
-            return array_slice($matches, 0, 6);
+            return $matches;
         }
 
         // When the browser gives us a concrete external script URL, resolve that
@@ -8249,7 +8021,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         // making a known consumer look ambiguous.
         $exact_source_matches = $this->runtime_js_scan_exact_error_source_inventory_scripts($source, $scripts);
         if (!empty($exact_source_matches)) {
-            return array_slice($exact_source_matches, 0, 6);
+            return $exact_source_matches;
         }
 
         $candidates = $this->runtime_js_scan_source_candidates_from_error($source, $message, $detail);
@@ -8285,7 +8057,7 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             }
         }
 
-        return array_slice($matches, 0, 6);
+        return $matches;
     }
 
     private function runtime_js_scan_add_inline_after_parent_order_suggestion(&$suggestions, &$seen, $source, $message, $detail, array $scripts, array $exclusions)
@@ -8461,12 +8233,12 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
 
     private function runtime_js_scan_script_batch_identity(array $script)
     {
-        $handle = sanitize_key((string) ($script['handle'] ?? ''));
+        $handle = (string) ($script['handle'] ?? '');
         if ('' !== $handle) {
             return 'handle:' . $handle;
         }
 
-        $id = strtolower(trim((string) ($script['id'] ?? '')));
+        $id = trim((string) ($script['id'] ?? ''));
         if ('' !== $id) {
             $id = preg_replace('/-js-(?:before|after|extra|translations)$/', '-js', $id);
             return 'id:' . $id;
@@ -8479,128 +8251,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         }
 
         return '';
-    }
-
-    private function runtime_js_scan_scripts_are_same_batch_identity(array $left, array $right)
-    {
-        $left_identity = $this->runtime_js_scan_script_batch_identity($left);
-        $right_identity = $this->runtime_js_scan_script_batch_identity($right);
-        return '' !== $left_identity && $left_identity === $right_identity;
-    }
-
-    private function runtime_js_scan_dependency_ancestry_contains_script(array $consumer, array $candidate, array $scripts, $max_depth = 5)
-    {
-        $candidate_handle = sanitize_key((string) ($candidate['handle'] ?? ''));
-        if ('' === $candidate_handle) {
-            return false;
-        }
-
-        $queue = array();
-        $visited = array();
-        foreach ((array) ($consumer['deps'] ?? array()) as $dependency_handle) {
-            $dependency_handle = sanitize_key((string) $dependency_handle);
-            if ('' !== $dependency_handle) {
-                $queue[] = array($dependency_handle, 1);
-            }
-        }
-
-        while (!empty($queue)) {
-            $entry = array_shift($queue);
-            $handle = sanitize_key((string) ($entry[0] ?? ''));
-            $depth = (int) ($entry[1] ?? 0);
-            if ('' === $handle || isset($visited[$handle]) || $depth > max(1, (int) $max_depth)) {
-                continue;
-            }
-            $visited[$handle] = true;
-            if ($handle === $candidate_handle) {
-                return true;
-            }
-
-            $dependency = $this->runtime_js_scan_find_inventory_script_by_handle($handle, $scripts);
-            if (empty($dependency)) {
-                continue;
-            }
-            foreach ((array) ($dependency['deps'] ?? array()) as $nested_handle) {
-                $nested_handle = sanitize_key((string) $nested_handle);
-                if ('' !== $nested_handle && !isset($visited[$nested_handle])) {
-                    $queue[] = array($nested_handle, $depth + 1);
-                }
-            }
-        }
-
-        return false;
-    }
-
-    private function runtime_js_scan_error_is_downstream_of_resolved_failure($source, $message, $detail, array $symbols, array $scripts, array $resolved_failures)
-    {
-        if (empty($resolved_failures)) {
-            return false;
-        }
-
-        $current_consumers = $this->runtime_js_scan_error_consumer_inventory_scripts($source, $message, $detail, $scripts);
-        if (empty($current_consumers)) {
-            return false;
-        }
-
-        foreach ($resolved_failures as $failure) {
-            if (empty($failure['consumers']) || !is_array($failure['consumers'])) {
-                continue;
-            }
-            foreach ($failure['consumers'] as $prior_consumer) {
-                if (!is_array($prior_consumer)) {
-                    continue;
-                }
-                foreach ($current_consumers as $current_consumer) {
-                    if ($this->runtime_js_scan_scripts_are_same_batch_identity($current_consumer, $prior_consumer)) {
-                        return true;
-                    }
-                    if ($this->runtime_js_scan_dependency_ancestry_contains_script($current_consumer, $prior_consumer, $scripts)) {
-                        return true;
-                    }
-                }
-
-                if (!empty($symbols)) {
-                    $prior_content = $this->runtime_js_scan_script_content($prior_consumer);
-                    if ('' === $prior_content) {
-                        continue;
-                    }
-                    foreach ($symbols as $symbol) {
-                        if ($this->runtime_js_scan_file_defines_symbol($prior_content, $symbol)) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-
-        return false;
-    }
-
-    private function runtime_js_scan_register_resolved_failure(array &$resolved_failures, $source, $message, $detail, array $scripts)
-    {
-        $consumers = $this->runtime_js_scan_error_consumer_inventory_scripts($source, $message, $detail, $scripts);
-        if (empty($consumers)) {
-            return;
-        }
-
-        $identities = array();
-        foreach ($consumers as $consumer) {
-            $identity = $this->runtime_js_scan_script_batch_identity((array) $consumer);
-            if ('' !== $identity) {
-                $identities[$identity] = true;
-            }
-        }
-        if (empty($identities)) {
-            return;
-        }
-
-        $resolved_failures[] = array(
-            'consumers' => $consumers,
-            'identities' => array_keys($identities),
-        );
-        if (count($resolved_failures) > 24) {
-            $resolved_failures = array_slice($resolved_failures, -24);
-        }
     }
 
     /**
@@ -8699,13 +8349,15 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
         $exclusions = $this->get_runtime_js_scan_current_exclusions();
         $suggestions = array();
         $seen = array();
-        $resolved_failures = array();
 
         foreach ($errors as $error) {
             if (!is_array($error)) {
                 continue;
             }
 
+            // Candidate dedup belongs to one actual error. Final action dedup
+            // merges equivalent proposals across the full batch after analysis.
+            $seen = array();
             $message = isset($error['message']) ? sanitize_text_field((string) $error['message']) : '';
             $source = isset($error['source']) ? $this->runtime_js_scan_sanitize_source((string) $error['source']) : '';
             $detail = isset($error['detail']) ? sanitize_textarea_field((string) $error['detail']) : '';
@@ -8731,12 +8383,10 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             }
 
             if ($this->runtime_js_scan_add_interrupted_navigation_suggestions($suggestions, $seen, $error, $scripts, $exclusions)) {
-                $this->runtime_js_scan_register_resolved_failure($resolved_failures, $source, $message, $detail, $scripts);
                 continue;
             }
 
             if ($this->runtime_js_scan_add_navigation_loop_suggestions($suggestions, $seen, $error, $scripts, $exclusions)) {
-                $this->runtime_js_scan_register_resolved_failure($resolved_failures, $source, $message, $detail, $scripts);
                 continue;
             }
 
@@ -8745,12 +8395,10 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             $symbols = $this->runtime_js_scan_extract_missing_symbols_from_error($message, $detail);
 
             if ($this->runtime_js_scan_add_duplicate_execution_warning($suggestions, $seen, $source, $message, $detail, $exclusions)) {
-                $this->runtime_js_scan_register_resolved_failure($resolved_failures, $source, $message, $detail, $scripts);
                 continue;
             }
 
             if ($this->runtime_js_scan_add_jquery_migrate_dependency_suggestions($suggestions, $seen, $source, $message, $detail, $scripts, $exclusions)) {
-                $this->runtime_js_scan_register_resolved_failure($resolved_failures, $source, $message, $detail, $scripts);
                 continue;
             }
 
@@ -8763,7 +8411,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                 $scripts,
                 $exclusions
             )) {
-                $this->runtime_js_scan_register_resolved_failure($resolved_failures, $source, $message, $detail, $scripts);
                 continue;
             }
 
@@ -8789,7 +8436,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                 $scripts,
                 $exclusions
             )) {
-                $this->runtime_js_scan_register_resolved_failure($resolved_failures, $source, $message, $detail, $scripts);
                 continue;
             }
 
@@ -8806,7 +8452,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                 $scripts,
                 $exclusions
             )) {
-                $this->runtime_js_scan_register_resolved_failure($resolved_failures, $source, $message, $detail, $scripts);
                 continue;
             }
 
@@ -8820,7 +8465,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                 $symbols,
                 $exclusions
             )) {
-                $this->runtime_js_scan_register_resolved_failure($resolved_failures, $source, $message, $detail, $scripts);
                 continue;
             }
 
@@ -8833,7 +8477,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                 $scripts,
                 $exclusions
             )) {
-                $this->runtime_js_scan_register_resolved_failure($resolved_failures, $source, $message, $detail, $scripts);
                 continue;
             }
 
@@ -8853,7 +8496,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                 $scripts,
                 $exclusions
             )) {
-                $this->runtime_js_scan_register_resolved_failure($resolved_failures, $source, $message, $detail, $scripts);
                 continue;
             }
 
@@ -8867,7 +8509,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                 $scripts,
                 $exclusions
             )) {
-                $this->runtime_js_scan_register_resolved_failure($resolved_failures, $source, $message, $detail, $scripts);
                 continue;
             }
 
@@ -8885,7 +8526,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                 $scripts,
                 $exclusions
             )) {
-                $this->runtime_js_scan_register_resolved_failure($resolved_failures, $source, $message, $detail, $scripts);
                 continue;
             }
 
@@ -8902,7 +8542,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                 $scripts,
                 $exclusions
             )) {
-                $this->runtime_js_scan_register_resolved_failure($resolved_failures, $source, $message, $detail, $scripts);
                 continue;
             }
 
@@ -8923,7 +8562,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                 }
             }
             if ($dynamic_dispatch_closure_added) {
-                $this->runtime_js_scan_register_resolved_failure($resolved_failures, $source, $message, $detail, $scripts);
                 continue;
             }
 
@@ -8935,25 +8573,11 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             }
 
             if ($inventory_provider_added) {
-                $this->runtime_js_scan_register_resolved_failure($resolved_failures, $source, $message, $detail, $scripts);
                 continue;
             }
 
-            // Before falling back to the failing consumer or scanning its owner,
-            // consolidate errors from this same pasted batch. Suppress a later
-            // fallback only when a previously resolved failure is causally linked
-            // by the actual page graph or by concrete provider code evidence.
-            if ($this->runtime_js_scan_error_is_downstream_of_resolved_failure(
-                $source,
-                $message,
-                $detail,
-                $symbols,
-                $scripts,
-                $resolved_failures
-            )) {
-                continue;
-            }
-
+            // A suggestion is not a verified repair. Analyze each reported error;
+            // identical source/target/symbol actions are deduplicated by add_suggestion.
             if (empty($direct_sources)) {
                 $reason = 'Runtime Scan did not find an external plugin/theme stack source, so it inspected scanned inline handles/sourceURL markers and final HTML adjacency for the same error in this same pass.';
                 $this->runtime_js_scan_add_inline_stack_frame_suggestions($suggestions, $seen, $scripts, (string) $detail . "\n" . (string) $message, $message, $reason, $exclusions, 'recommended');
@@ -8997,6 +8621,9 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                             ? $this->runtime_js_scan_find_scripts_by_source_hint($definition_source, $scripts)
                             : array();
                         $provider_is_loaded = !empty($loaded_provider_matches);
+                        $definition_evidence = 'source-definition' === ($definition['evidence'] ?? '')
+                            ? 'Code discovery found a source definition of the missing symbol'
+                            : 'Code discovery found a matching file identity without establishing a source definition; it remains a candidate';
 
                         $this->runtime_js_scan_add_suggestion(
                             $suggestions,
@@ -9006,8 +8633,8 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
                             $definition_source,
                             $message,
                             $provider_is_loaded
-                                ? 'The error stack identifies this plugin/theme owner, and code discovery found an exact symbol provider that is also present in the scanned page inventory. Keep the loaded provider available before the direct consumer.'
-                                : 'The error stack identifies this plugin/theme owner, and code discovery found a file that defines the missing symbol, but that file is not present in the scanned page inventory. Treat it as provider evidence only; do not append an execution-strategy fix for a script that is not loaded on this page.',
+                                ? 'The error stack identifies this plugin/theme owner. ' . $definition_evidence . ', and the file is present in the scanned page inventory. Check its execution order with the direct consumer in the browser trial.'
+                                : 'The error stack identifies this plugin/theme owner. ' . $definition_evidence . ', but the file is not present in the scanned page inventory. Keep it as discovery evidence; do not append an execution-strategy fix for an unloaded script.',
                             $exclusions,
                             $provider_is_loaded ? 'recommended' : 'review',
                             '',
@@ -9025,7 +8652,6 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             }
 
             if ($discovered_provider_added) {
-                $this->runtime_js_scan_register_resolved_failure($resolved_failures, $source, $message, $detail, $scripts);
                 continue;
             }
 
@@ -9042,14 +8668,8 @@ trait Ultra_Cache_Runtime_JS_Rules_Trait
             }
         }
 
-        // A later duplicate form of an error can be processed after an exact
-        // jQuery provider fix has already been proven. Run one final, narrowly
-        // scoped cleanup after the complete batch so those late generic source
-        // fallbacks do not survive beside the exact provider fix. Existing
-        // fixer logic remains unchanged; only redundant fallbacks for a proven
-        // method/source context are removed.
-        $suggestions = $this->runtime_js_scan_remove_late_resolved_jquery_plugin_fallbacks($suggestions);
-        $this->runtime_js_scan_resolved_jquery_plugin_contexts = array();
+        // A provider proposal is not a repaired error. Preserve independent
+        // findings; the finalizer deduplicates only equivalent proposed actions.
         $suggestions = $this->runtime_js_scan_finalize_suggestions($suggestions);
 
         $missing = 0;

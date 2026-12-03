@@ -11,7 +11,7 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
 {
     // phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- UltraCache uses private custom Media Library replacement registry tables with validated table identifiers.
 
-    private function get_media_replacement_copy_rows($limit = 50)
+    private function get_media_replacement_copy_rows($limit = 50, array $write_failures = array())
     {
         global $wpdb;
 
@@ -22,9 +22,12 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
             return array();
         }
 
+        // A genuine failed row-status write must not select that same row on
+        // every chunk. Retry clears these actual failed attempts for another try.
+        $deferred = empty($write_failures) ? '' : ' AND id NOT IN (' . implode(',', array_map('absint', array_keys($write_failures))) . ')';
         $rows = $wpdb->get_results(
             $wpdb->prepare(
-                'SELECT id, attachment_id, item_scope, size_name, source_format, target_format, fallback_format, old_relative_path, generated_file_path, new_relative_path, new_url, new_file_path, old_size, new_size, destination_existed, destination_overwritten, destination_previous_size, destination_previous_hash, destination_backup_path, destination_backup_size, destination_backup_hash, destination_published_size, destination_published_hash, decision, status FROM %i WHERE status = %s ORDER BY id ASC LIMIT %d',
+                'SELECT id, attachment_id, item_scope, size_name, source_format, target_format, fallback_format, old_relative_path, generated_file_path, new_relative_path, new_url, new_file_path, old_size, new_size, destination_existed, destination_overwritten, destination_previous_size, destination_previous_hash, destination_backup_path, destination_backup_size, destination_backup_hash, destination_published_size, destination_published_hash, decision, status FROM %i WHERE status = %s' . $deferred . ' ORDER BY id ASC LIMIT %d',
                 $items_table,
                 'matched',
                 $limit
@@ -32,7 +35,25 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
             ARRAY_A
         );
 
-        return is_array($rows) ? $rows : array();
+        return $this->require_media_replacement_work_rows($rows, 'copy');
+    }
+
+    private function require_media_replacement_work_rows($rows, $action)
+    {
+        global $wpdb;
+        if (!is_array($rows) || '' !== (string) $wpdb->last_error) {
+            $message = __('Actual replacement work could not be read.', 'ultracache') . ' ' . (string) $wpdb->last_error;
+            $this->record_media_replacement_resource_failure($action, 'replacement_work_read_failed', array(), array('code' => 'replacement_work_read_failed', 'message' => $message));
+            throw new Ultra_Cache_Media_Replacement_Storage_Exception($message);
+        }
+        return $rows;
+    }
+
+    private function get_media_replacement_failed_copy_work()
+    {
+        global $wpdb;
+        $rows = $wpdb->get_results($wpdb->prepare('SELECT id, error_message FROM %i WHERE status = %s ORDER BY id ASC LIMIT 1', $this->get_media_replacement_items_table_name(), 'failed'), ARRAY_A);
+        return $this->require_media_replacement_work_rows($rows, 'copy-failure');
     }
 
     private function get_media_replacement_copy_summary()
@@ -44,13 +65,17 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
             return array();
         }
 
-        $rows = $wpdb->get_results(
-            $wpdb->prepare(
-                'SELECT status, COUNT(*) AS item_count, SUM(new_size) AS new_total, SUM(destination_overwritten) AS overwritten_total FROM %i GROUP BY status',
-                $items_table
-            ),
-            ARRAY_A
-        );
+        $rows = null; $read_error = '';
+        try {
+            $rows = $wpdb->get_results(
+                $wpdb->prepare(
+                    'SELECT status, COUNT(*) AS item_count, SUM(new_size) AS new_total, SUM(destination_overwritten) AS overwritten_total FROM %i GROUP BY status',
+                    $items_table
+                ),
+                ARRAY_A
+            );
+            $read_error = (string) $wpdb->last_error;
+        } catch (Throwable $error) { $read_error = $error->getMessage(); }
 
         $summary = array(
             'total'             => 0,
@@ -74,6 +99,13 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
             'copyProgressItems' => 0,
             'copyProgressTotal' => 0,
         );
+
+        if (!is_array($rows) || '' !== $read_error) {
+            $message = __('Replacement copy statistics could not be read.', 'ultracache') . ' ' . $read_error;
+            $this->record_media_replacement_resource_failure('copy-statistics', 'copy_statistics_read_failed', array(), array('code' => 'copy_statistics_read_failed', 'message' => $message));
+            return array_merge(array_fill_keys(array_keys($summary), null), array('statisticsAvailable' => false));
+        }
+        $summary['statisticsAvailable'] = true;
 
         foreach ((array) $rows as $row) {
             $status = isset($row['status']) ? sanitize_key((string) $row['status']) : '';
@@ -112,6 +144,7 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
         );
         $formats = array('%s');
         $string_fields = array(
+            'generated_file_path',
             'new_relative_path',
             'new_url',
             'new_file_path',
@@ -124,6 +157,7 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
             'error_message',
         );
         $integer_fields = array(
+            'new_size',
             'destination_existed',
             'destination_overwritten',
             'destination_previous_size',
@@ -145,7 +179,7 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
         }
 
         if (isset($row['status'])) {
-            $row['status'] = in_array((string) $row['status'], array('matched', 'copied', 'metadata_ready', 'metadata_updated', 'metadata_failed', 'skipped', 'failed'), true) ? (string) $row['status'] : 'failed';
+            $row['status'] = in_array((string) $row['status'], array('matched', 'copied', 'metadata_ready', 'metadata_updated', 'metadata_failed', 'metadata_restored', 'backup_restore_failed', 'skipped', 'failed'), true) ? (string) $row['status'] : 'failed';
         }
 
         if (array_key_exists('error_message', $row) && null === $row['error_message']) {
@@ -211,14 +245,27 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
     private function get_media_replacement_file_fingerprint($path)
     {
         $path = wp_normalize_path((string) $path);
-        if ('' === $path || !$this->optimized_storage_path_exists($path, true) || !is_readable($path) || !function_exists('hash_file')) {
+        if ('' === $path) {
             return array('size' => 0, 'hash' => '');
         }
-
-        $size = function_exists('ultracache_safe_filesize')
-            ? (int) ultracache_safe_filesize($path, 'media_replacement_file_fingerprint')
-            : (int) filesize($path);
-        $hash = hash_file('sha256', $path);
+        $filesystem = $this->optimized_storage_filesystem();
+        $read = $this->media_replacement_rollback_io($path, static function () use ($filesystem, $path) {
+            if (!$filesystem) { throw new RuntimeException('The selected filesystem is unavailable.'); }
+            if (get_class($filesystem) === 'WP_Filesystem_Direct') {
+                $hash = hash_file('sha256', $path);
+                $size = filesize($path);
+                return is_string($hash) && $size !== false ? array('hash' => $hash, 'size' => $size) : false;
+            }
+            $bytes = $filesystem->get_contents(ultracache_filesystem_provider_path($filesystem, $path));
+            return is_string($bytes) ? array('hash' => hash('sha256', $bytes), 'size' => strlen($bytes)) : false;
+        });
+        if (!is_array($read['value'])) {
+            ultracache_filesystem_failure('media replacement fingerprint read failed', array('path' => $path,
+                'context' => 'media_replacement_fingerprint', 'native_error' => $read['cause']));
+            return array('size' => 0, 'hash' => '');
+        }
+        $size = $read['value']['size'];
+        $hash = $read['value']['hash'];
 
         return array(
             'size' => max(0, $size),
@@ -357,6 +404,16 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
             return array('restored' => false, 'message' => __('The overwritten destination registry row is invalid.', 'ultracache'));
         }
 
+        $restored_fields = array(
+            'destination_overwritten' => 0, 'destination_previous_size' => 0, 'destination_previous_hash' => '',
+            'destination_backup_path' => '', 'destination_backup_size' => 0, 'destination_backup_hash' => '',
+            'destination_published_size' => 0, 'destination_published_hash' => '',
+        );
+        if ('backup_restore_failed' === (string) ($row['status'] ?? '')) {
+            $restored_fields['status'] = 'metadata_restored';
+            $restored_fields['error_message'] = null;
+        }
+
         if ($this->optimized_storage_path_exists($target_file, true)
             && $this->media_replacement_previous_destination_matches_row($row, $target_file)
         ) {
@@ -366,23 +423,20 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
                 return array('restored' => false, 'message' => __('The original destination is already restored, but its UltraCache backup could not be removed.', 'ultracache'));
             }
 
-            if (!$this->update_media_replacement_item_copy_result($item_id, array(
-                'destination_overwritten'   => 0,
-                'destination_previous_size' => 0,
-                'destination_previous_hash' => '',
-                'destination_backup_path'   => '',
-                'destination_backup_size'   => 0,
-                'destination_backup_hash'   => '',
-                'destination_published_size'=> 0,
-                'destination_published_hash'=> '',
-            ))) {
-                return array('restored' => false, 'message' => __('The original destination is restored, but the replacement registry could not be updated.', 'ultracache'));
+            if (!$this->update_media_replacement_item_copy_result($item_id, $restored_fields)) {
+                global $wpdb;
+                return array('restored' => false, 'message' => __('The original destination is restored, but the replacement registry could not be updated.', 'ultracache') . ' ' . $target_file . ' ' . (string) $wpdb->last_error);
             }
             return array('restored' => true, 'message' => '');
         }
 
+        $publication_use = $this->get_media_replacement_rollback_publication_use($row);
+        if ('' !== $publication_use) { return array('restored' => false, 'code' => 'rollback_publication_still_used', 'message' => $publication_use); }
+
         if (!$this->media_replacement_backup_matches_row($row)) {
-            return array('restored' => false, 'message' => __('The overwritten destination backup is missing or no longer matches the replacement registry.', 'ultracache'));
+            return array('restored' => false, 'message' => (!$this->optimized_storage_path_exists($backup_file, true)
+                ? __('The overwritten destination backup is missing:', 'ultracache')
+                : __('The overwritten destination backup no longer matches its recorded bytes:', 'ultracache')) . ' ' . $backup_file);
         }
 
         if (!$authoritative && $this->optimized_storage_path_exists($target_file, true)) {
@@ -393,7 +447,7 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
             }
 
             if (!$published_owned) {
-                return array('restored' => false, 'message' => __('The overwritten destination changed after UltraCache publication, so its backup was not restored over the newer file.', 'ultracache'));
+                return array('restored' => false, 'message' => __('The overwritten destination changed after UltraCache publication, so its backup was not restored over the newer file.', 'ultracache') . ' ' . $target_file);
             }
         }
 
@@ -402,7 +456,7 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
         if ('' === $temp_file || !$filesystem || !method_exists($filesystem, 'copy')) {
             return array('restored' => false, 'message' => __('The overwritten destination backup could not be staged for restoration.', 'ultracache'));
         }
-        if (!$filesystem->copy($backup_file, $temp_file, true, defined('FS_CHMOD_FILE') ? FS_CHMOD_FILE : 0644)) {
+        if (!$filesystem->copy(ultracache_filesystem_provider_path($filesystem, $backup_file), ultracache_filesystem_provider_path($filesystem, $temp_file), true, defined('FS_CHMOD_FILE') ? FS_CHMOD_FILE : 0644)) {
             $this->cleanup_media_replacement_atomic_temp($temp_file);
             return array('restored' => false, 'message' => __('The overwritten destination backup could not be staged for restoration.', 'ultracache'));
         }
@@ -433,17 +487,9 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
             return array('restored' => false, 'message' => __('The destination was restored, but its UltraCache backup could not be removed.', 'ultracache'));
         }
 
-        if (!$this->update_media_replacement_item_copy_result($item_id, array(
-            'destination_overwritten'   => 0,
-            'destination_previous_size' => 0,
-            'destination_previous_hash' => '',
-            'destination_backup_path'   => '',
-            'destination_backup_size'   => 0,
-            'destination_backup_hash'   => '',
-            'destination_published_size'=> 0,
-            'destination_published_hash'=> '',
-        ))) {
-            return array('restored' => false, 'message' => __('The destination was restored, but the replacement registry could not be updated.', 'ultracache'));
+        if (!$this->update_media_replacement_item_copy_result($item_id, $restored_fields)) {
+            global $wpdb;
+            return array('restored' => false, 'message' => __('The destination was restored, but the replacement registry could not be updated.', 'ultracache') . ' ' . $target_file . ' ' . (string) $wpdb->last_error);
         }
 
         return array('restored' => true, 'message' => '');
@@ -451,28 +497,23 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
 
     private function finalize_media_replacement_destination_backup_cleanup(array $row)
     {
-        $item_id = absint($row['id'] ?? 0);
         $backup_file = wp_normalize_path((string) ($row['destination_backup_path'] ?? ''));
         if ('' === $backup_file) {
             return array('cleaned' => true, 'message' => '');
         }
 
-        if (function_exists('ultracache_safe_unlink')
-            && !ultracache_safe_unlink($backup_file, 'media_replacement_backup_cleanup')
-        ) {
-            return array('cleaned' => false, 'message' => __('The overwritten destination backup could not be removed.', 'ultracache'));
+        if ($this->optimized_storage_path_exists($backup_file, true)
+            && !ultracache_is_allowed_destructive_path($backup_file, 'media_replacement_backup_cleanup')) {
+            return array('cleaned' => false, 'message' => __('Overwrite backup is outside managed storage.', 'ultracache') . ' ' . $backup_file);
+        }
+        $removed = $this->remove_media_replacement_file($backup_file);
+        if (empty($removed['cleaned'])) {
+            return $removed;
         }
 
-        if ($item_id > 0 && !$this->update_media_replacement_item_copy_result($item_id, array(
-            'destination_previous_size' => 0,
-            'destination_previous_hash' => '',
-            'destination_backup_path'   => '',
-            'destination_backup_size'   => 0,
-            'destination_backup_hash'   => '',
-        ))) {
-            return array('cleaned' => false, 'message' => __('The overwritten destination backup was removed, but the replacement registry could not be updated.', 'ultracache'));
-        }
-
+        // Removal is the actual outcome. Retain its historical location/data so
+        // Rollback can name a missing backup and accept a real external repair.
+        // Erasing these fields neither deletes bytes nor completes a restore.
         return array('cleaned' => true, 'message' => '');
     }
 
@@ -547,7 +588,7 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
             return array('copied' => false, 'bytes' => 0, 'message' => __('WordPress filesystem is not available for Media Library replacement publication.', 'ultracache'));
         }
 
-        $target_exists = $filesystem->exists($target_file);
+        $target_exists = $filesystem->exists(ultracache_filesystem_provider_path($filesystem, $target_file));
         $has_persisted_backup = '' !== wp_normalize_path((string) ($row['destination_backup_path'] ?? ''))
             || !empty($row['destination_overwritten']);
         if ($has_persisted_backup && !$this->media_replacement_backup_matches_row($row)) {
@@ -577,8 +618,10 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
                     'copied'   => false,
                     'blocked'  => true,
                     'collision'=> true,
+                    'requiresDecision' => true,
+                    'destinationFingerprint' => $this->get_media_replacement_file_fingerprint($target_file),
                     'bytes'    => 0,
-                    'message'  => __('A different AVIF/WebP file already exists at the planned Media Library destination. Select overwrite with backup and restart Prepare, or resolve the collision manually.', 'ultracache'),
+                    'message'  => __('A different AVIF/WebP file exists at this destination. Choose Keep or overwrite with backup in Decide Blockers.', 'ultracache'),
                 );
             }
         }
@@ -600,7 +643,7 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
                 if ('' === $backup_file || !$this->optimized_storage_ensure_directory(dirname($backup_file))) {
                     return array('copied' => false, 'bytes' => 0, 'message' => __('The existing destination could not be backed up before overwrite.', 'ultracache'));
                 }
-                if (!$filesystem->copy($target_file, $backup_file, true, defined('FS_CHMOD_FILE') ? FS_CHMOD_FILE : 0644)) {
+                if (!$filesystem->copy(ultracache_filesystem_provider_path($filesystem, $target_file), ultracache_filesystem_provider_path($filesystem, $backup_file), true, defined('FS_CHMOD_FILE') ? FS_CHMOD_FILE : 0644)) {
                     if (function_exists('ultracache_safe_unlink')) {
                         ultracache_safe_unlink($backup_file, 'media_replacement_backup_cleanup');
                     }
@@ -649,7 +692,7 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
         if ('' === $temp_file) {
             return array('copied' => false, 'bytes' => 0, 'message' => __('Generated image could not be staged beside the planned Media Library destination.', 'ultracache'));
         }
-        if (!$filesystem->copy($generated, $temp_file, true, defined('FS_CHMOD_FILE') ? FS_CHMOD_FILE : 0644)) {
+        if (!$filesystem->copy(ultracache_filesystem_provider_path($filesystem, $generated), ultracache_filesystem_provider_path($filesystem, $temp_file), true, defined('FS_CHMOD_FILE') ? FS_CHMOD_FILE : 0644)) {
             $this->cleanup_media_replacement_atomic_temp($temp_file);
             return array('copied' => false, 'bytes' => 0, 'message' => __('Generated image could not be staged beside the planned Media Library destination.', 'ultracache'));
         }
@@ -663,7 +706,7 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
             return array('copied' => false, 'bytes' => 0, 'message' => __('The staged replacement file failed validation.', 'ultracache'));
         }
 
-        $target_exists_now = $filesystem->exists($target_file);
+        $target_exists_now = $filesystem->exists(ultracache_filesystem_provider_path($filesystem, $target_file));
         if ($target_exists_now) {
             if ($this->media_replacement_files_are_identical($generated, $target_file)) {
                 $this->cleanup_media_replacement_atomic_temp($temp_file);
@@ -806,41 +849,110 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
 
         $rows = $wpdb->get_results(
             $wpdb->prepare(
-                "SELECT id, target_format, generated_file_path, new_file_path, destination_existed, destination_overwritten, destination_previous_size, destination_previous_hash, destination_backup_path, destination_backup_size, destination_backup_hash, destination_published_size, destination_published_hash, status FROM %i WHERE (new_file_path <> '' OR destination_backup_path <> '') ORDER BY id DESC",
+                "SELECT id, attachment_id, target_format, generated_file_path, new_file_path, destination_existed, destination_overwritten, destination_previous_size, destination_previous_hash, destination_backup_path, destination_backup_size, destination_backup_hash, destination_published_size, destination_published_hash, status FROM %i WHERE (new_file_path <> '' OR destination_backup_path <> '') ORDER BY id DESC",
                 $items_table
             ),
             ARRAY_A
         );
 
+        if ('' !== (string) $wpdb->last_error) {
+            throw new Ultra_Cache_Media_Replacement_Storage_Exception('Restart publication inventory read failed. ' . $wpdb->last_error);
+        }
         return is_array($rows) ? $rows : array();
+    }
+
+    private function media_replacement_restart_cleanup_failure($stage, array $row, $detail)
+    {
+        $message = __('Media replacement Restart cleanup failed.', 'ultracache') . ' ' . $detail;
+        try {
+            Ultra_Cache_Error_History::record('media_replacement', 'restart_cleanup_failed', $message, array(
+                'stage' => $stage, 'attachment_id' => absint($row['attachment_id'] ?? 0),
+                'source_identity' => 'restart/item:' . absint($row['id'] ?? 0),
+                'file' => wp_basename((string) ($row['new_file_path'] ?? '')), 'detail' => $detail,
+            ));
+        } catch (Throwable $ignored) {
+            // Diagnostic delivery cannot replace the actual cleanup result.
+        }
+        return array('stage' => $stage, 'itemId' => absint($row['id'] ?? 0), 'message' => $message);
+    }
+
+    /** Remove this selected resource at the actual provider boundary, preserving its cause. */
+    private function remove_media_replacement_file($target_file)
+    {
+        try {
+            $filesystem = $this->optimized_storage_filesystem();
+            if (!$filesystem) {
+                return array('cleaned' => false, 'message' => __('WordPress filesystem is unavailable for media replacement cleanup.', 'ultracache') . ' ' . $target_file);
+            }
+            $provider_path = ultracache_filesystem_provider_path($filesystem, $target_file);
+        } catch (Throwable $error) {
+            return array('cleaned' => false, 'message' => $error->getMessage() . ' ' . $target_file);
+        }
+        $native_error = '';
+        // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_set_error_handler -- Capture only this actual provider delete's native reason.
+        set_error_handler(static function ($severity, $message) use (&$native_error) {
+            unset($severity);
+            $native_error = (string) $message;
+            return true;
+        });
+        try {
+            $filesystem->delete($provider_path, false, 'f');
+        } catch (Throwable $error) {
+            $native_error = $error->getMessage();
+        } finally {
+            restore_error_handler();
+        }
+        clearstatcache(true, $target_file);
+        try {
+            $remaining = $filesystem->exists($provider_path);
+        } catch (Throwable $error) {
+            return array('cleaned' => false, 'message' => $error->getMessage() . ' ' . $target_file);
+        }
+        if ($remaining) {
+            return array('cleaned' => false, 'message' => __('Media replacement file could not be removed.', 'ultracache') . ' ' . $target_file
+                . ('' !== $native_error ? ' ' . $native_error : ''));
+        }
+        $this->optimized_storage_forget_path($target_file);
+        return array('cleaned' => true, 'message' => '');
     }
 
     private function reset_media_replacement_prepare_publications_for_restart()
     {
-        foreach ($this->get_media_replacement_restart_publication_rows() as $row) {
+        $failures = array();
+        try {
+            $rows = $this->get_media_replacement_restart_publication_rows();
+        } catch (Throwable $error) {
+            $failures[] = $this->media_replacement_restart_cleanup_failure('publication_inventory', array(), $error->getMessage());
+            return array('success' => false, 'cleanupFailed' => true, 'message' => $failures[0]['message'], 'failures' => $failures);
+        }
+        foreach ($rows as $row) {
             $target_file = wp_normalize_path((string) ($row['new_file_path'] ?? ''));
             $has_backup = '' !== wp_normalize_path((string) ($row['destination_backup_path'] ?? '')) || !empty($row['destination_overwritten']);
 
             if ($has_backup) {
                 $restored = $this->restore_media_replacement_destination_backup($row, true);
                 if (empty($restored['restored'])) {
-                    return array(
-                        'success' => false,
-                        'message' => (string) ($restored['message'] ?? __('An overwritten destination could not be restored before restarting Prepare.', 'ultracache')),
-                    );
+                    $failures[] = $this->media_replacement_restart_cleanup_failure('destination_restore', $row,
+                        $restored['message'] ?? __('An overwritten destination could not be restored before restarting Prepare.', 'ultracache'));
                 }
                 continue;
             }
 
-            if ('' === $target_file || !$this->optimized_storage_path_exists($target_file, true) || !empty($row['destination_existed'])) {
+            if ('' === $target_file || !empty($row['destination_existed'])) {
                 continue;
             }
 
-            if (function_exists('ultracache_safe_unlink')) {
-                ultracache_safe_unlink($target_file, 'media_replacement_restart_current_destination_cleanup');
+            // This registry operation already selects its created publications;
+            // a generic cleanup-context approval must not veto the actual delete.
+            $removed = $this->remove_media_replacement_file($target_file);
+            if (empty($removed['cleaned'])) {
+                $failures[] = $this->media_replacement_restart_cleanup_failure('created_destination_delete', $row, $removed['message']);
             }
         }
 
+        if (!empty($failures)) {
+            return array('success' => false, 'cleanupFailed' => true, 'message' => $failures[0]['message'], 'failures' => $failures);
+        }
         return array('success' => true, 'message' => '');
     }
 
@@ -853,47 +965,68 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
             );
         }
 
-        if (!$this->media_replacement_has_registry_rows()) {
-            return $this->build_media_replacement_empty_registry_response(__('No replacement registry rows are available to copy.', 'ultracache'));
-        }
 
         $args = is_array($args) ? $args : array();
         $limit = isset($args['limit']) ? absint($args['limit']) : 50;
         $limit = max(1, min(250, $limit));
-        $rows = $this->get_media_replacement_copy_rows($limit);
         $state = $this->normalize_media_replacement_workflow_state($this->get_media_replacement_workflow_state());
+        if (!empty($args['retry_failed'])) {
+            global $wpdb;
+            $queued = $wpdb->query($wpdb->prepare('UPDATE %i SET status=%s, error_message=NULL WHERE status=%s',
+                $this->get_media_replacement_items_table_name(), 'matched', 'failed'));
+            if (false === $queued) {
+                throw new Ultra_Cache_Media_Replacement_Storage_Exception(__('Failed publication work could not be queued for retry.', 'ultracache') . ' ' . (string) $wpdb->last_error);
+            }
+            $state['prepare_copy_write_failures'] = array();
+        }
+        $rows = $this->get_media_replacement_copy_rows($limit, $state['prepare_copy_write_failures']);
         $collision_policy = $state['collision_policy'];
 
         $copied = 0;
         $failed = 0;
         $blocked_collision = false;
         $blocked_message = '';
+        $failure_messages = array();
         $bytes = 0;
         foreach ($rows as $row) {
             $item_id = isset($row['id']) ? absint($row['id']) : 0;
-            $result = $this->copy_media_replacement_item_to_library($row, $collision_policy);
+            try { $result = $this->copy_media_replacement_item_to_library($row, $collision_policy); }
+            catch (Throwable $error) { $result = array('copied' => false, 'message' => $error->getMessage()); }
+            if (!empty($result['requiresDecision'])) {
+                try {
+                    $this->record_media_replacement_publication_blocker($row, (array) $result['destinationFingerprint'], $result['message']);
+                    continue;
+                } catch (Throwable $error) {
+                    $result = array('copied' => false, 'message' => $error->getMessage());
+                }
+            }
             if (!empty($result['copied'])) {
                 $copied++;
                 $bytes += isset($result['bytes']) ? max(0, (int) $result['bytes']) : 0;
-            } elseif (!empty($result['blocked']) && !empty($result['collision'])) {
-                $blocked_collision = true;
-                $blocked_message = isset($result['message']) ? wp_strip_all_tags((string) $result['message']) : __('A destination filename collision blocked Prepare.', 'ultracache');
-                $this->update_media_replacement_item_copy_result($item_id, array(
-                    'status'        => 'matched',
-                    'error_message' => $blocked_message,
-                ));
-                break;
             } else {
                 $failed++;
-                $this->update_media_replacement_item_copy_result($item_id, array(
-                    'status'        => 'failed',
-                    'error_message' => isset($result['message']) ? wp_strip_all_tags((string) $result['message']) : __('Copy failed.', 'ultracache'),
-                ));
+                $message = wp_strip_all_tags((string) ($result['message'] ?? __('Copy failed.', 'ultracache')));
+                global $wpdb;
+                try {
+                    $written = $this->update_media_replacement_item_copy_result($item_id, array('status' => 'failed', 'error_message' => $message));
+                    $write_error = (string) $wpdb->last_error;
+                } catch (Throwable $error) { $written = false; $write_error = $error->getMessage(); }
+                if (!$written) {
+                    $message .= ' ' . __('Publication failure state could not be saved.', 'ultracache') . ' ' . $write_error;
+                    $state['prepare_copy_write_failures'][$item_id] = $message;
+                }
+                $failure_messages[] = $message;
+                if (!empty($result['blocked']) && !empty($result['collision'])) {
+                    $blocked_collision = true; $blocked_message = $message;
+                }
+                $this->record_media_replacement_resource_failure('copy', 'publication_copy_failed', $row, array('message' => $message));
             }
         }
 
         $summary = $this->get_media_replacement_copy_summary();
-        $has_more = !empty($summary['remainingToCopy']);
+        $statistics_available = !empty($summary['statisticsAvailable']);
+        $has_more = !empty($this->get_media_replacement_copy_rows(1, $state['prepare_copy_write_failures']));
+        $failed_work = $this->get_media_replacement_failed_copy_work();
         $state['heartbeat_at'] = current_time('mysql', true);
         $state['updated_at'] = current_time('mysql', true);
 
@@ -902,38 +1035,35 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
             $state['run_status'] = 'failed';
             $state['active_step'] = 'prepare_failed';
             $state['last_error'] = $blocked_message;
-        } elseif ((int) $summary['failed'] > 0) {
+        } elseif ($failed > 0 || !empty($failed_work) || !empty($state['prepare_copy_write_failures'])) {
             $state['status'] = 'failed';
             $state['run_status'] = 'failed';
             $state['active_step'] = 'prepare_failed';
-            $state['last_error'] = __('Prepare stopped because one or more destination replacement files could not be copied or validated.', 'ultracache');
+            $state['last_error'] = (string) ($failure_messages[0] ?? $failed_work[0]['error_message'] ?? reset($state['prepare_copy_write_failures']));
         } elseif ($has_more) {
             $state['status'] = 'copying';
             $state['run_status'] = 'running';
             $state['active_step'] = 'copy';
         } else {
-            $state['status'] = 'validating';
+            $state['status'] = 'planning_metadata';
             $state['run_status'] = 'running';
-            $state['active_step'] = 'validate';
-            $state['validation_cursor_item_id'] = 0;
-            $state['validated_items'] = 0;
-            $state['validation_failed'] = 0;
+            $state['active_step'] = 'metadata_plan';
         }
         $state = $this->update_media_replacement_workflow_state($state);
 
-        $total = max(0, (int) $summary['copyProgressTotal']);
-        $progress = $total > 0 ? min(100, round(((int) $summary['copyProgressItems'] / $total) * 100, 1)) : 100;
+        $total = $statistics_available ? max(0, (int) $summary['copyProgressTotal']) : null;
+        $progress = !$statistics_available ? null : ($total > 0 ? min(100, round(((int) $summary['copyProgressItems'] / $total) * 100, 1)) : 100);
         $success = 'failed' !== $state['run_status'];
 
         return array(
             'success'         => $success,
             'message'         => !$success
                 ? $state['last_error']
-                : ($has_more
+                : (!$statistics_available ? __('Copy work continues from the actual selected files. Copy statistics are unavailable; see Error History.', 'ultracache') : ($has_more
                     /* translators: %1$d: copied file count; %2$d: total replacement file count. */
                     ? sprintf(__('Prepare copied %1$d of %2$d replacement files.', 'ultracache'), (int) $summary['copied'], $total)
                     /* translators: %1$d: total copied or reused replacement file count. */
-                    : sprintf(__('Prepare copied or reused all %1$d replacement files. Destination validation is next.', 'ultracache'), (int) $summary['copied'])),
+                    : sprintf(__('Prepare copied or reused all %1$d replacement files. Metadata planning is next.', 'ultracache'), (int) $summary['copied']))),
             'status'          => $state['status'],
             'activeStep'      => $state['active_step'],
             'hasMore'         => $has_more,
@@ -942,153 +1072,118 @@ trait Ultra_Cache_Media_Replacement_Files_Trait
             'batchFailed'     => $failed,
             'collisionBlocked'=> $blocked_collision,
             'collisionPolicy' => $collision_policy,
-            'overwritten'     => (int) $summary['overwritten'],
+            'overwritten'     => $statistics_available ? (int) $summary['overwritten'] : null,
             'batchBytes'      => $bytes,
-            'copied'          => (int) $summary['copied'],
-            'remainingToCopy' => (int) $summary['remainingToCopy'],
-            'failed'          => (int) $summary['failed'],
-            'copiedBytes'     => (int) $summary['copiedBytes'],
+            'copied'          => $statistics_available ? (int) $summary['copied'] : null,
+            'remainingToCopy' => $statistics_available ? (int) $summary['remainingToCopy'] : null,
+            'failed'          => $statistics_available ? (int) $summary['failed'] : null,
+            'copiedBytes'     => $statistics_available ? (int) $summary['copiedBytes'] : null,
+            'statisticsAvailable' => $statistics_available,
             'progressPercent' => $progress,
             'filesCopiedOnly' => true,
             'metadataUpdated' => false,
             'databaseReplaced'=> false,
-            'nextStep'        => $has_more ? __('Continue copying replacement files.', 'ultracache') : __('Validate every copied/reused destination file before Prepare completes.', 'ultracache'),
+            'nextStep'        => $has_more ? __('Continue copying replacement files.', 'ultracache') : __('Continue metadata and reference planning. Published files are checked when copied and when used.', 'ultracache'),
         );
     }
 
-    private function get_media_replacement_prepare_validation_rows($after_item_id = 0, $limit = 50)
+    private function get_media_replacement_reference_resource(array $row)
     {
         global $wpdb;
-
-        $items_table = $this->get_media_replacement_items_table_name();
-        $after_item_id = max(0, absint($after_item_id));
-        $limit = max(1, min(250, absint($limit)));
-        if ('' === $items_table || !($wpdb instanceof wpdb)) {
-            return array();
+        if (!array_key_exists('new_file_path', $row) || !array_key_exists('target_format', $row)) {
+            $item_id = absint($row['item_id'] ?? $row['id'] ?? 0);
+            $row = $wpdb->get_row($wpdb->prepare('SELECT * FROM %i WHERE id=%d', $this->get_media_replacement_items_table_name(), $item_id), ARRAY_A);
+            if ('' !== (string) $wpdb->last_error || !is_array($row)) {
+                return array('available' => false, 'code' => 'replacement_resource_read_failed', 'message' => __('Replacement resource could not be read.', 'ultracache') . ' ' . (string) $wpdb->last_error);
+            }
         }
-
-        $rows = $wpdb->get_results($wpdb->prepare(
-            'SELECT id, target_format, generated_file_path, new_relative_path, new_file_path FROM %i WHERE status = %s AND id > %d ORDER BY id ASC LIMIT %d',
-            $items_table,
-            'copied',
-            $after_item_id,
-            $limit
-        ), ARRAY_A);
-
-        return is_array($rows) ? $rows : array();
+        $path = wp_normalize_path((string) ($row['new_file_path'] ?? ''));
+        $this->optimized_storage_forget_path($path);
+        $validation = $this->validate_media_replacement_destination_row($row);
+        if (!empty($validation['valid'])) { return array('available' => true, 'row' => $row, 'path' => $path); }
+        if (!in_array($validation['code'] ?? '', array('replacement_missing', 'replacement_invalid'), true)) {
+            return array_merge($validation, array('available' => false, 'row' => $row));
+        }
+        $format = (string) $row['target_format'];
+        $generated = wp_normalize_path((string) ($row['generated_file_path'] ?? ''));
+        $this->optimized_storage_forget_path($generated);
+        if ('' === $generated || !$this->optimized_storage_path_exists($generated, true) || !$this->is_valid_generated_media_file($generated, $format, 'media_replacement_repair_source')) {
+            $source = wp_normalize_path((string) ($row['old_file_path'] ?? ''));
+            $encoded = $this->media_replacement_rollback_io($source, fn() => ($this->dependencies['generate_replacement_source'])($source, $format));
+            if (!is_array($encoded['value']) || empty($encoded['value']['success'])) {
+                $cause = trim((string) ($encoded['value']['message'] ?? '') . ' ' . $encoded['cause']);
+                return array('available' => false, 'row' => $row, 'code' => 'replacement_republication_failed', 'message' => $validation['message'] . ' ' . __('Replacement could not be regenerated from:', 'ultracache') . ' ' . $source . ' ' . $cause);
+            }
+            $generated = wp_normalize_path((string) $encoded['value']['path']);
+        }
+        $filesystem = $this->optimized_storage_filesystem();
+        $temp = $this->build_media_replacement_atomic_temp_path($path);
+        if (!$filesystem || '' === $temp || !$this->optimized_storage_ensure_directory(dirname($path))) {
+            return array('available' => false, 'row' => $row, 'code' => 'replacement_republication_failed', 'message' => __('Replacement staging directory is unavailable:', 'ultracache') . ' ' . dirname($path));
+        }
+        try {
+            $copy = $this->media_replacement_rollback_io($temp, static fn() => $filesystem->copy(ultracache_filesystem_provider_path($filesystem, $generated), ultracache_filesystem_provider_path($filesystem, $temp), true, defined('FS_CHMOD_FILE') ? FS_CHMOD_FILE : 0644));
+            $this->optimized_storage_forget_path($temp);
+            if (!$copy['value'] || !$this->is_valid_generated_media_file($temp, $format, 'media_replacement_repair_staged')) {
+                return array('available' => false, 'row' => $row, 'code' => 'replacement_republication_failed', 'message' => __('Replacement could not be staged:', 'ultracache') . ' ' . $path . ' ' . $copy['cause']);
+            }
+            $publish_error = '';
+            $publication_failure = static function ($stage, $cause = '') use (&$publish_error, $temp, $path) {
+                $publish_error = $stage . ': ' . $cause;
+                return ultracache_filesystem_failure('replacement republication failed', array('from' => $temp, 'to' => $path, 'context' => 'media_replacement_atomic_commit', 'stage' => $stage, 'native_error' => $cause));
+            };
+            $commit = $this->media_replacement_rollback_io($path, static fn() => ultracache_publish_prepared_file($filesystem, $temp, $path, null, $publication_failure));
+            $this->optimized_storage_forget_path($path);
+            $validation = $this->validate_media_replacement_destination_row($row);
+            if (!$commit['value'] || empty($validation['valid'])) {
+                return array('available' => false, 'row' => $row, 'code' => 'replacement_republication_failed', 'message' => __('Replacement could not be published:', 'ultracache') . ' ' . $path . ' ' . trim($commit['cause'] . ' ' . $publish_error) . ' ' . (string) ($validation['message'] ?? ''));
+            }
+            // Describe the bytes just written in the existing registry. This is
+            // not an approval receipt and cannot undo successful publication.
+            try {
+                $published = $this->get_media_replacement_file_fingerprint($path);
+                if ($published['size'] <= 0 || '' === $published['hash']) {
+                    throw new RuntimeException(__('Republished image size/hash could not be read.', 'ultracache'));
+                }
+                $publication = array('generated_file_path' => $generated, 'destination_published_size' => $published['size'], 'destination_published_hash' => $published['hash'], 'new_size' => $published['size']);
+                $row = array_merge($row, $publication);
+                if (!$this->update_media_replacement_item_copy_result(absint($row['id']), $publication)) {
+                    throw new RuntimeException(__('Republished image bookkeeping could not be saved.', 'ultracache') . ' ' . (string) $wpdb->last_error);
+                }
+                $row = $this->refresh_media_replacement_republished_metadata($row, $path, $published['size']);
+            } catch (Throwable $error) {
+                $this->record_media_replacement_resource_failure('metadata-apply', 'replacement_publication_record_failed', $row, array('message' => $path . ' ' . $error->getMessage()));
+            }
+            return array('available' => true, 'row' => $row, 'path' => $path, 'republished' => true);
+        } finally {
+            try { $this->cleanup_media_replacement_atomic_temp($temp); }
+            catch (Throwable $error) {
+                $this->record_media_replacement_resource_failure('metadata-apply', 'replacement_stage_cleanup_failed', $row, array('message' => __('Replacement staging cleanup failed:', 'ultracache') . ' ' . $temp . ' ' . $error->getMessage()));
+            }
+        }
     }
 
     private function validate_media_replacement_destination_row(array $row)
     {
         $target_format = sanitize_key((string) ($row['target_format'] ?? ''));
         $relative_path = ltrim(str_replace('\\', '/', (string) ($row['new_relative_path'] ?? '')), '/');
-        $generated_path = wp_normalize_path((string) ($row['generated_file_path'] ?? ''));
         $stored_path = wp_normalize_path((string) ($row['new_file_path'] ?? ''));
         $expected_path = wp_normalize_path($this->build_media_replacement_destination_file_path($relative_path));
 
-        if (!in_array($target_format, array('avif', 'webp'), true) || '' === $relative_path || '' === $generated_path || '' === $stored_path || '' === $expected_path || $stored_path !== $expected_path) {
-            return array('valid' => false, 'message' => __('The copied replacement destination path is inconsistent.', 'ultracache'));
+        if (!in_array($target_format, array('avif', 'webp'), true) || '' === $relative_path || '' === $stored_path || '' === $expected_path || $stored_path !== $expected_path) {
+            return array('valid' => false, 'code' => 'replacement_path_inconsistent', 'message' => sprintf(__('Published replacement path is inconsistent: %s.', 'ultracache'), $stored_path));
         }
 
-        if (!$this->optimized_storage_path_exists($generated_path, true)
-            || !$this->is_valid_generated_media_file($generated_path, $target_format, 'media_replacement_prepare_source_revalidate')
-            || !$this->optimized_storage_path_exists($stored_path, true)
-            || !$this->is_valid_generated_media_file($stored_path, $target_format, 'media_replacement_prepare_destination_validate')
-            || !$this->media_replacement_files_are_identical($generated_path, $stored_path)
-        ) {
-            return array('valid' => false, 'message' => __('The destination replacement file is missing, invalid, or no longer matches the current UltraCache rewrite output.', 'ultracache'));
+        // After publication, validate the resource the Media Library uses. A
+        // disposable generated-cache file cannot approve or veto it.
+        if (!$this->optimized_storage_path_exists($stored_path, true)) {
+            return array('valid' => false, 'code' => 'replacement_missing', 'message' => sprintf(__('Published replacement is missing: %s.', 'ultracache'), $stored_path));
+        }
+        if (!$this->is_valid_generated_media_file($stored_path, $target_format, 'media_replacement_prepare_destination_validate')) {
+            return array('valid' => false, 'code' => 'replacement_invalid', 'message' => sprintf(__('Published replacement is invalid or unreadable: %s.', 'ultracache'), $stored_path));
         }
 
         return array('valid' => true, 'message' => '');
     }
-
-    private function validate_media_library_replacement_destination_files($args = array())
-    {
-        $args = is_array($args) ? $args : array();
-        $state = $this->normalize_media_replacement_workflow_state($this->get_media_replacement_workflow_state());
-        if (!$this->media_replacement_has_registry_rows()) {
-            return array('success' => false, 'message' => __('The active Prepare workflow has no registry rows.', 'ultracache'));
-        }
-
-        $limit = isset($args['limit']) ? absint($args['limit']) : 50;
-        $limit = max(1, min(250, $limit));
-        $rows = $this->get_media_replacement_prepare_validation_rows($state['validation_cursor_item_id'], $limit);
-        $validated = 0;
-        $failed = 0;
-        $last_id = $state['validation_cursor_item_id'];
-
-        foreach ($rows as $row) {
-            $item_id = absint($row['id'] ?? 0);
-            $result = $this->validate_media_replacement_destination_row($row);
-            if (empty($result['valid'])) {
-                $failed++;
-                $this->update_media_replacement_item_copy_result($item_id, array(
-                    'status'        => 'failed',
-                    'error_message' => wp_strip_all_tags((string) ($result['message'] ?? __('Destination validation failed.', 'ultracache'))),
-                ));
-            } else {
-                $validated++;
-            }
-            $last_id = max($last_id, $item_id);
-        }
-
-        $state['validation_cursor_item_id'] = $last_id;
-        $state['validated_items'] += $validated;
-        $state['validation_failed'] += $failed;
-        $state['heartbeat_at'] = current_time('mysql', true);
-        $state['updated_at'] = current_time('mysql', true);
-        $has_more = !empty($this->get_media_replacement_prepare_validation_rows($last_id, 1));
-        $summary = $this->get_media_replacement_copy_summary();
-
-        $final_guard = !$has_more ? $this->get_media_library_replacement_start_guard() : array('allowed' => true);
-        $validation_count_mismatch = !$has_more && (int) $state['validated_items'] !== (int) $summary['copied'];
-        if ($state['validation_failed'] > 0 || (int) $summary['failed'] > 0 || $validation_count_mismatch || empty($final_guard['allowed'])) {
-            $state['status'] = 'failed';
-            $state['run_status'] = 'failed';
-            $state['active_step'] = 'prepare_failed';
-            $state['last_error'] = empty($final_guard['allowed'])
-                ? __('Prepare stopped because the readiness guard changed before destination validation completed.', 'ultracache')
-                : __('Prepare stopped because destination validation failed or did not cover every copied replacement file.', 'ultracache');
-            $has_more = false;
-        } elseif ($has_more) {
-            $state['status'] = 'validating';
-            $state['run_status'] = 'running';
-            $state['active_step'] = 'validate';
-        } else {
-            $state['status'] = 'planning_metadata';
-            $state['run_status'] = 'running';
-            $state['active_step'] = 'metadata_plan';
-            $state['completed_at'] = '';
-            $state['workflow_stage'] = 'prepare';
-            $state['workflow_message'] = __('Destination replacement files are validated. Prepare is building attachment metadata plans.', 'ultracache');
-            $state['workflow_updated_at'] = current_time('mysql', true);
-        }
-        $state = $this->update_media_replacement_workflow_state($state);
-
-        $total = max(0, (int) $summary['copied']);
-        return array(
-            'success'        => 'failed' !== $state['run_status'],
-            'message'        => 'failed' === $state['run_status']
-                ? $state['last_error']
-                : ($has_more
-                    /* translators: %1$d: validated destination count; %2$d: total destination count. */
-                    ? sprintf(__('Prepare validated %1$d of %2$d destination files.', 'ultracache'), (int) $state['validated_items'], $total)
-                    /* translators: %1$d: total validated destination replacement file count. */
-                    : sprintf(__('Prepare completed. All %1$d destination replacement files were copied/reused and validated.', 'ultracache'), $total)),
-            'status'         => $state['status'],
-            'activeStep'     => $state['active_step'],
-            'hasMore'        => $has_more,
-            'batchValidated' => $validated,
-            'batchFailed'    => $failed,
-            'validated'      => (int) $state['validated_items'],
-            'validationFailed' => (int) $state['validation_failed'],
-            'totalToValidate'=> $total,
-            'prepareComplete'=> false,
-            'nextStep'       => $has_more ? __('Continue destination validation.', 'ultracache') : __('Continue Prepare to build metadata, database, and Theme CSS plans.', 'ultracache'),
-        );
-    }
-
-
-
 
 }

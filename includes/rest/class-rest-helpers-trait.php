@@ -78,7 +78,7 @@ trait Ultra_Cache_Rest_Helpers_Trait
         );
     }
 
-    private function resolve_engine_stats($full_object_count = false)
+    private function resolve_engine_stats($full_object_count = false, $object_stats_override = null)
     {
         $stats = array();
         $engine = $this->get_engine();
@@ -88,7 +88,7 @@ trait Ultra_Cache_Rest_Helpers_Trait
         }
 
         if (class_exists('Ultra_Cache_Object_Cache_Manager') && method_exists('Ultra_Cache_Object_Cache_Manager', 'get_stats')) {
-            $object_stats = Ultra_Cache_Object_Cache_Manager::get_stats((bool) $full_object_count);
+            $object_stats = is_array($object_stats_override) ? $object_stats_override : Ultra_Cache_Object_Cache_Manager::get_stats((bool) $full_object_count);
             if (is_array($object_stats)) {
                 $stats = array_merge($stats, $object_stats);
                 $stats['cacheSizeBytes'] = (int) ($stats['cacheSizeBytes'] ?? 0) + (int) ($object_stats['objectCacheSizeBytes'] ?? 0);

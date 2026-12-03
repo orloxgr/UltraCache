@@ -17,6 +17,10 @@ trait Ultra_Cache_WP_LiteSpeed_Metrics_Trait
     /** @var array|null */
     private static $litespeed_metrics_state_cache = null;
 
+    /** Request-local additive changes are merged at flush, not on each event. */
+    private static $litespeed_metrics_baseline = null;
+    private static $litespeed_metrics_pending_history = array();
+
     /** @var bool */
     private static $litespeed_metrics_state_dirty = false;
 
@@ -135,12 +139,14 @@ trait Ultra_Cache_WP_LiteSpeed_Metrics_Trait
         self::$litespeed_metrics_state_cache = self::sanitize_litespeed_metrics_state(
             get_option(self::get_litespeed_metrics_option_name(), array())
         );
+        self::$litespeed_metrics_baseline = self::$litespeed_metrics_state_cache;
 
         return self::$litespeed_metrics_state_cache;
     }
 
     private static function set_litespeed_metrics_state(array $state)
     {
+        if (!is_array(self::$litespeed_metrics_baseline)) { self::get_litespeed_metrics_state(); }
         self::$litespeed_metrics_state_cache = self::sanitize_litespeed_metrics_state($state);
         self::$litespeed_metrics_state_cache['updatedAt'] = time();
         self::$litespeed_metrics_state_dirty = true;
@@ -153,16 +159,42 @@ trait Ultra_Cache_WP_LiteSpeed_Metrics_Trait
 
     public static function flush_litespeed_metrics_state()
     {
+        global $wpdb;
         if (!self::$litespeed_metrics_state_dirty || !is_array(self::$litespeed_metrics_state_cache)) {
-            return;
+            return true;
         }
 
-        update_option(
-            self::get_litespeed_metrics_option_name(),
-            self::sanitize_litespeed_metrics_state(self::$litespeed_metrics_state_cache),
-            false
-        );
-        self::$litespeed_metrics_state_dirty = false;
+        $name = self::get_litespeed_metrics_option_name();
+        $baseline = self::$litespeed_metrics_baseline ?? self::get_default_litespeed_metrics_state();
+        // Bounded optimistic merge of this request's deltas, using the existing option.
+        // No new table, lock protocol or per-event database writes are required.
+        for ($attempt = 0; $attempt < 3; ++$attempt) {
+            $stored = $wpdb->get_var($wpdb->prepare('SELECT option_value FROM %i WHERE option_name=%s', $wpdb->options, $name));
+            if ('' !== (string) $wpdb->last_error) { return false; }
+            $merged = self::sanitize_litespeed_metrics_state(maybe_unserialize($stored));
+            foreach ($merged['operations'] as $key => $value) {
+                $merged['operations'][$key] += max(0, (int) self::$litespeed_metrics_state_cache['operations'][$key] - (int) ($baseline['operations'][$key] ?? 0));
+            }
+            $merged['history'] = array_slice(array_merge($merged['history'], self::$litespeed_metrics_pending_history), -30);
+            $merged['updatedAt'] = max($merged['updatedAt'], self::$litespeed_metrics_state_cache['updatedAt']);
+            $encoded = maybe_serialize($merged);
+            if (null === $stored) {
+                $saved = add_option($name, $merged, '', false) ? 1 : 0;
+                if ('' !== (string) $wpdb->last_error) { return false; }
+            } else {
+                $saved = $encoded === $stored ? 1 : $wpdb->query($wpdb->prepare('UPDATE %i SET option_value=%s WHERE option_name=%s AND BINARY option_value=BINARY %s', $wpdb->options, $encoded, $name, $stored));
+                if (false === $saved) { return false; }
+            }
+            if (1 === (int) $saved) {
+                wp_cache_delete($name, 'options'); wp_cache_delete('alloptions', 'options'); wp_cache_delete('notoptions', 'options');
+                self::$litespeed_metrics_state_cache = $merged;
+                self::$litespeed_metrics_baseline = $merged;
+                self::$litespeed_metrics_pending_history = array();
+                self::$litespeed_metrics_state_dirty = false;
+                return true;
+            }
+        }
+        return false;
     }
 
     private static function litespeed_metrics_may_record()
@@ -178,6 +210,8 @@ trait Ultra_Cache_WP_LiteSpeed_Metrics_Trait
         }
 
         $state['history'][] = $entry;
+        self::$litespeed_metrics_pending_history[] = $entry;
+        self::$litespeed_metrics_pending_history = array_slice(self::$litespeed_metrics_pending_history, -30);
         if (count($state['history']) > 30) {
             $state['history'] = array_slice($state['history'], -30);
         }
@@ -213,6 +247,17 @@ trait Ultra_Cache_WP_LiteSpeed_Metrics_Trait
         if (!in_array($operation, array('site', 'urls', 'tags'), true)) {
             return;
         }
+
+        if ('site' !== $operation && empty($result['success'])) {
+            self::record_cache_purge_error('litespeed', 'purge_failed', (string) ($result['message'] ?? ''), array(
+                'action' => 'litespeed_purge',
+                'stage' => sanitize_key((string) $context),
+                'source_kind' => $operation,
+                'detail' => self::maybe_translate_sprintf('Targets: %1$d; processed: %2$d.', max(0, (int) $target_count), max(0, (int) ($result['processedCount'] ?? 0))),
+            ));
+        }
+
+        if (!ultracache_debug_enabled()) { return; }
 
         $state = self::get_litespeed_metrics_state();
         $operations = $state['operations'];
@@ -271,6 +316,15 @@ trait Ultra_Cache_WP_LiteSpeed_Metrics_Trait
         if (!self::litespeed_metrics_may_record()) {
             return;
         }
+        if (empty($summary['success']) && class_exists('Ultra_Cache_Error_History')) {
+            $message = (string) ($summary['detail'] ?? '');
+            if ('' === trim($message)) {
+                $message = self::maybe_translate('A LiteSpeed HTML variant refill failed.');
+            }
+            Ultra_Cache_Error_History::record('litespeed', 'refill_variant_failed', $message, array('url' => $url, 'format' => $bucket, 'stage' => $context));
+        }
+
+        if (!ultracache_debug_enabled()) { return; }
 
         $state = self::get_litespeed_metrics_state();
         $operations = $state['operations'];

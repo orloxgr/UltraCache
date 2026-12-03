@@ -10,6 +10,44 @@ if (!defined('ABSPATH')) {
 }
 
 require_once __DIR__ . '/class-varnish-esi-registry.php';
+require_once dirname(__DIR__, 3) . '/core/esi-parent-functions.php';
+
+/** Retention and delivery are independent; neither changes cookie classification. */
+function ultracache_fragment_caching_enabled()
+{
+    return !class_exists('Ultra_Cache_WP') || (bool) (Ultra_Cache_WP::get_settings()['fragment_cache_enabled'] ?? true);
+}
+
+function ultracache_fragment_delivery_mode(array $definition)
+{
+    if (class_exists('Ultra_Cache_Part_Observations', false) && Ultra_Cache_Part_Observations::source_request()) { return 'native'; }
+    if (preg_match('/\A[a-f0-9]{32}\z/', (string) ultracache_server_value('HTTP_X_ULTRACACHE_COOKIE_SCAN'))
+        && class_exists('Ultra_Cache_Engine') && Ultra_Cache_Engine::get_instance()->is_cookie_scan_source_request()) { return 'native'; }
+    if ('native-images-v1' === ultracache_server_value('HTTP_X_ULTRACACHE_MEDIA_DISCOVERY')
+        && class_exists('Ultra_Cache_Engine') && Ultra_Cache_Engine::get_instance()->is_native_media_discovery_source()) { return 'native'; }
+    $settings = class_exists('Ultra_Cache_WP') ? Ultra_Cache_WP::get_settings() : array();
+    $modes = $settings['fragment_delivery_modes'] ?? array();
+    $mode = $modes[$definition['id']] ?? (!empty($definition['delivery_selectable'])
+        ? ($settings['fragment_delivery_default'] ?? ($definition['default_delivery'] ?? 'esi')) : ($definition['default_delivery'] ?? 'esi'));
+    return in_array($mode, $definition['delivery_modes'] ?? array('native', 'esi', 'ajax'), true) ? $mode : 'native';
+}
+
+function ultracache_fragment_ajax_is_selected()
+{
+    if (!class_exists('Ultra_Cache_WP')) { return false; }
+    $settings = Ultra_Cache_WP::get_settings();
+    return ($settings['fragment_delivery_default'] ?? '') === 'ajax' || in_array('ajax', $settings['fragment_delivery_modes'] ?? array(), true);
+}
+
+/** Availability is distinct from proxy-side composition; Ajax has its own actual operation. */
+function ultracache_fragment_definition_is_enabled(array $definition)
+{
+    $mode = ultracache_fragment_delivery_mode($definition);
+    if ('native' === $mode) { return false; }
+    if ('ajax' === $mode) { return in_array('ajax', $definition['delivery_modes'] ?? array(), true); }
+    return 'private' === ($definition['scope'] ?? '')
+        ? ultracache_varnish_esi_private_definition_is_enabled($definition) : ultracache_varnish_esi_is_enabled();
+}
 
 /**
  * Whether a Varnish connection is available for automatic ESI activation.
@@ -55,26 +93,24 @@ function ultracache_varnish_esi_is_enabled()
 
 
 /**
- * Return the maximum number of live ESI includes emitted into one parent page.
+ * Return an explicitly configured maximum number of live ESI includes; zero means unlimited.
  *
  * @return int
  */
 function ultracache_varnish_esi_get_max_parent_fragments()
 {
-    $limit = (int) apply_filters('ultracache_esi_max_parent_fragments', 32);
-    return max(1, min(64, $limit));
+    return max(0, (int) apply_filters('ultracache_esi_max_parent_fragments', 0));
 }
 
 /**
  * Return the maximum aggregate bytes used by generated ESI directives in one
- * parent document. Inline fallback HTML is not counted by this limit.
+ * parent document. Inline fallback HTML is not counted by this limit. Zero means unlimited.
  *
  * @return int
  */
 function ultracache_varnish_esi_get_max_parent_directive_bytes()
 {
-    $limit = (int) apply_filters('ultracache_esi_max_parent_directive_bytes', 65536);
-    return max(4096, min(262144, $limit));
+    return max(0, (int) apply_filters('ultracache_esi_max_parent_directive_bytes', 0));
 }
 
 /**
@@ -102,10 +138,10 @@ function ultracache_varnish_esi_get_current_locale()
 
 
 /**
- * Return the active WPML language code carried by deterministic ESI tokens.
+ * Return the active translated-object language carried by deterministic ESI tokens.
  *
- * Empty means that WPML is unavailable or no active language can be proven.
- * The value is intentionally separate from WordPress locale: WPML language
+ * Empty means no supported runtime language can be proven.
+ * The value is intentionally separate from WordPress locale: provider language
  * state controls translated content/permalinks, while locale controls native
  * translation functions during fragment rendering.
  *
@@ -113,20 +149,21 @@ function ultracache_varnish_esi_get_current_locale()
  */
 function ultracache_varnish_esi_get_current_language()
 {
-    $language = function_exists('ultracache_wpml_get_current_language')
-        ? ultracache_wpml_get_current_language()
+    if (!in_array(ultracache_multilingual_get_provider(), array('wpml', 'polylang'), true)) { return ''; }
+    $language = function_exists('ultracache_multilingual_get_current_language')
+        ? ultracache_multilingual_get_current_language()
         : '';
     $language = apply_filters('ultracache_esi_fragment_language', $language);
-    $language = function_exists('ultracache_wpml_normalize_language_code')
-        ? ultracache_wpml_normalize_language_code($language)
+    $language = function_exists('ultracache_multilingual_normalize_language_code')
+        ? ultracache_multilingual_normalize_language_code($language)
         : strtolower(trim((string) $language));
 
     if ('' === $language) {
         return '';
     }
 
-    if (function_exists('ultracache_wpml_get_active_languages')) {
-        $active = ultracache_wpml_get_active_languages();
+    if (function_exists('ultracache_multilingual_get_active_languages')) {
+        $active = ultracache_multilingual_get_active_languages();
         if (!isset($active[$language])) {
             return '';
         }
@@ -149,6 +186,27 @@ function ultracache_varnish_esi_private_is_enabled()
         && Ultra_Cache_WP::is_varnish_private_esi_capability_verified();
 
     return (bool) apply_filters('ultracache_esi_private_enabled', $verified, $configured);
+}
+
+/**
+ * The observed VCL v2 carrier declares native WordPress login and Recently Viewed.
+ * This is a transport declaration, never cookie classification or an ESI switch.
+ * The ordinary private proof still controls whether a definition can execute.
+ */
+function ultracache_varnish_esi_extended_cookie_transport_is_declared()
+{
+    if (!class_exists('Ultra_Cache_WP')) { return false; }
+    $capability = Ultra_Cache_WP::get_varnish_esi_capability_status();
+    return !empty($capability['effective']) && !empty($capability['extendedCookieTransportDeclared']);
+}
+
+/** Identity-adaptive nonces require their own VCL declaration, not just carrier v2. */
+function ultracache_varnish_esi_adaptive_nonce_identity_is_declared()
+{
+    if (!class_exists('Ultra_Cache_WP')) { return false; }
+    $capability = Ultra_Cache_WP::get_varnish_esi_capability_status();
+    return !empty($capability['effective']) && !empty($capability['extendedCookieTransportDeclared'])
+        && !empty($capability['adaptiveNonceIdentityDeclared']);
 }
 
 /**
@@ -182,23 +240,19 @@ function ultracache_varnish_esi_private_definition_transport_is_declared(array $
         return false;
     }
 
-    $normalize = static function (array $values) {
-        $normalized = array();
-        foreach ($values as $value) {
-            $value = trim((string) $value);
-            if ('' === $value || strlen($value) > 128 || 1 !== preg_match("/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/", $value)) {
-                continue;
-            }
-            $normalized[$value] = $value;
-            if (count($normalized) >= 64) {
-                break;
-            }
-        }
-        return array_values($normalized);
-    };
+    // The verified continuation runs the original WordPress route with its
+    // complete request cookies before any browser headers. It does not use
+    // the older child-cookie carrier's per-name extraction. Classification
+    // still belongs exclusively to Cookie Database.
+    if (class_exists('Ultra_Cache_Varnish_Delivery') && Ultra_Cache_Varnish_Delivery::is_declared()) {
+        $declared = !empty($definition['cookie_names']) || !empty($definition['cookie_prefixes']);
+        return (bool) apply_filters('ultracache_esi_private_definition_transport_declared', $declared, $definition);
+    }
 
-    $transport_names = $normalize((array) apply_filters('ultracache_esi_private_transport_cookie_names', array()));
-    $transport_prefixes = $normalize((array) apply_filters('ultracache_esi_private_transport_cookie_prefixes', array()));
+    if (!empty($definition['requires_full_request_context'])) { return false; }
+
+    $transport_names = ultracache_esi_normalize_cookie_identifiers((array) apply_filters('ultracache_esi_private_transport_cookie_names', array(), $definition));
+    $transport_prefixes = ultracache_esi_normalize_cookie_identifiers((array) apply_filters('ultracache_esi_private_transport_cookie_prefixes', array(), $definition));
     $name_lookup = array_fill_keys($transport_names, true);
 
     $name_is_covered = static function ($name) use ($name_lookup, $transport_prefixes) {
@@ -244,7 +298,7 @@ function ultracache_varnish_esi_private_definition_transport_is_declared(array $
  */
 function ultracache_varnish_esi_private_definition_is_enabled(array $definition)
 {
-    return ultracache_varnish_esi_private_is_enabled()
+    return 'esi' === ultracache_fragment_delivery_mode($definition) && ultracache_varnish_esi_private_is_enabled()
         && ultracache_varnish_esi_private_definition_transport_is_declared($definition);
 }
 
@@ -265,7 +319,7 @@ function ultracache_render_varnish_esi_fragment_fallback_safely($registry, array
 
     $saved_cookies = isset($_COOKIE) && is_array($_COOKIE) ? $_COOKIE : array();
     $cookie_header_present = isset($_SERVER['HTTP_COOKIE']);
-    $saved_cookie_header = $cookie_header_present ? ultracache_server_value('HTTP_COOKIE') : '';
+    $saved_cookie_header = $cookie_header_present ? $_SERVER['HTTP_COOKIE'] : '';
     $saved_user_id = function_exists('get_current_user_id') ? (int) get_current_user_id() : 0;
     $_COOKIE = array();
     $_SERVER['HTTP_COOKIE'] = '';
@@ -322,13 +376,14 @@ function ultracache_get_varnish_esi_fragment_url($fragment_id, array $context = 
         $args['esi_scope'] = 'private';
     }
 
-    return add_query_arg($args, home_url('/'));
+    $url = add_query_arg($args, home_url('/'));
+    return class_exists('Ultra_Cache_Part_Delivery_Preview', false) ? Ultra_Cache_Part_Delivery_Preview::append($url) : $url;
 }
 
 /**
  * Return ESI placeholder markup with an inline server-rendered fallback.
  *
- * When ESI is disabled, only the fallback HTML is returned.
+ * Explicit Native uses the registered renderer inline; unavailable separation uses the fallback.
  *
  * @param string $fragment_id Fragment ID.
  * @param array  $context     Fragment context.
@@ -348,6 +403,10 @@ function ultracache_get_varnish_esi_fragment_markup($fragment_id, array $context
         return '';
     }
 
+    if (Ultra_Cache_Varnish_Delivery::renders_private_document() || 'native' === ultracache_fragment_delivery_mode($definition)) {
+        return Ultra_Cache_WP::instance()->render_varnish_private_document_definition($definition, $normalized_context);
+    }
+
     $fallback = ultracache_render_varnish_esi_fragment_fallback_safely($registry, $definition, $normalized_context);
     if (is_wp_error($fallback)) {
         do_action('ultracache_esi_fragment_markup_error', $fragment_id, $fallback);
@@ -355,9 +414,7 @@ function ultracache_get_varnish_esi_fragment_markup($fragment_id, array $context
     }
 
     $scope = (string) ($definition['scope'] ?? 'public');
-    $scope_enabled = 'private' === $scope
-        ? ultracache_varnish_esi_private_definition_is_enabled($definition)
-        : ultracache_varnish_esi_is_enabled();
+    $scope_enabled = ultracache_fragment_definition_is_enabled($definition);
     if (!$scope_enabled) {
         return $fallback;
     }
@@ -428,9 +485,9 @@ function ultracache_get_varnish_esi_fragment_context_hash($fragment_id, array $c
 }
 
 /**
- * Invalidate one exact public fragment context in Varnish.
+ * Invalidate one exact fragment context in the application cache and configured Varnish.
  *
- * This invalidates only the deterministic signed fragment URL. Parent page
+ * This invalidates only the deterministic signed fragment context. Parent page
  * objects remain cached and refetch the fragment on their next delivery.
  *
  * @param string $fragment_id Registered public fragment ID.
@@ -440,10 +497,11 @@ function ultracache_get_varnish_esi_fragment_context_hash($fragment_id, array $c
 function ultracache_purge_varnish_esi_fragment($fragment_id, array $context = array())
 {
     $definition = Ultra_Cache_Varnish_ESI_Registry::instance()->get($fragment_id);
-    if (is_array($definition) && 'private' === (string) ($definition['scope'] ?? '')) {
+    if (is_array($definition) && 'private' === (string) ($definition['scope'] ?? '')
+        && ((int) ($definition['ttl'] ?? 0) < 1 || !is_callable($definition['cache_claim'] ?? null))) {
         return new WP_Error(
             'ultracache_esi_private_fragment_not_cacheable',
-            __('Private ESI fragments are never stored in shared cache and do not require invalidation.', 'ultracache')
+            __('TTL 0 private ESI fragments are not stored and do not require invalidation.', 'ultracache')
         );
     }
 

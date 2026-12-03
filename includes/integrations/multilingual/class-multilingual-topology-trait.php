@@ -34,6 +34,7 @@ trait Ultra_Cache_WP_Multilingual_Topology_Trait
     {
         unset($old_active_languages);
         self::mark_multilingual_topology_reconciliation_pending('wpml-active-languages');
+        self::invalidate_multilingual_cache('wpml-active-languages');
     }
 
     /**
@@ -41,9 +42,8 @@ trait Ultra_Cache_WP_Multilingual_Topology_Trait
      *
      * The TranslatePress settings component can retain its pre-save in-memory
      * value for the rest of the writer request. We therefore mark the request
-     * and compare late, while the unconditional next-request wp_loaded compare
-     * remains the authoritative fallback if the component cache is still old at
-     * shutdown.
+     * and compare late, while the next-request wp_loaded observation refreshes
+     * URL discovery and invalidates cache if the public topology changed.
      *
      * @param mixed  $old_value Previous option value.
      * @param mixed  $value     New option value.
@@ -101,7 +101,8 @@ trait Ultra_Cache_WP_Multilingual_Topology_Trait
      */
     public static function maybe_reconcile_multilingual_topology_on_shutdown()
     {
-        if (self::$multilingual_topology_reconciliation_running) {
+        // Bootstrap already observes topology; only real mutations need a late comparison.
+        if (self::$multilingual_topology_reconciliation_running || !self::$multilingual_topology_reconciliation_pending) {
             return;
         }
 
@@ -117,31 +118,10 @@ trait Ultra_Cache_WP_Multilingual_Topology_Trait
             ultracache_multilingual_reconcile_warm_policy_repository();
         }
 
-        $should_compare = self::$multilingual_topology_reconciliation_pending;
-        if (!$should_compare && function_exists('is_admin') && is_admin()) {
-            $should_compare = true;
-        }
-        if (!$should_compare && function_exists('wp_doing_ajax') && wp_doing_ajax()) {
-            $should_compare = true;
-        }
-        if (!$should_compare && function_exists('wp_doing_cron') && wp_doing_cron()) {
-            $should_compare = true;
-        }
-        if (!$should_compare && defined('REST_REQUEST') && REST_REQUEST) {
-            $should_compare = true;
-        }
-        if (!$should_compare && defined('WP_CLI') && WP_CLI) {
-            $should_compare = true;
-        }
-
-        if (!$should_compare) {
-            return;
-        }
-
         $source = '' !== self::$multilingual_topology_reconciliation_source
             ? self::$multilingual_topology_reconciliation_source
             : 'late-runtime';
-        self::maybe_reconcile_multilingual_topology($source);
+        self::reconcile_multilingual_topology_snapshot($source, false);
     }
 
     /**
@@ -157,6 +137,35 @@ trait Ultra_Cache_WP_Multilingual_Topology_Trait
      * @return bool
      */
     public static function maybe_reconcile_multilingual_topology($source = 'runtime')
+    {
+        return self::reconcile_multilingual_topology_snapshot($source);
+    }
+
+    private static function read_multilingual_topology_option($key)
+    {
+        global $wpdb;
+        if (is_object($wpdb) && isset($wpdb->options) && method_exists($wpdb, 'get_var')) {
+            $raw = $wpdb->get_var($wpdb->prepare('SELECT option_value FROM %i WHERE option_name=%s', $wpdb->options, $key));
+            if (!empty($wpdb->last_error)) { return false; }
+            $value = is_string($raw) ? maybe_unserialize($raw) : array();
+            return is_array($value) ? $value : array();
+        }
+        $value = get_option($key, array());
+        return is_array($value) ? $value : array();
+    }
+
+    private static function write_multilingual_topology_option_verified($key, array $state)
+    {
+        update_option($key, $state, false);
+        if (function_exists('wp_cache_delete')) {
+            wp_cache_delete($key, 'options');
+            wp_cache_delete('alloptions', 'options');
+            wp_cache_delete('notoptions', 'options');
+        }
+        return self::read_multilingual_topology_option($key) === $state;
+    }
+
+    private static function reconcile_multilingual_topology_snapshot($source = 'runtime', $initialize_baseline = true)
     {
         if (self::$multilingual_topology_reconciliation_running
             || !function_exists('ultracache_multilingual_get_topology_snapshot')
@@ -174,8 +183,8 @@ trait Ultra_Cache_WP_Multilingual_Topology_Trait
             $option_key = function_exists('ultracache_multilingual_topology_option_key')
                 ? ultracache_multilingual_topology_option_key()
                 : 'ultracache_multilingual_topology_v1';
-            $stored = get_option($option_key, array());
-            $stored = is_array($stored) ? $stored : array();
+            $stored = self::read_multilingual_topology_option($option_key);
+            if (!is_array($stored)) { return false; }
 
             $fingerprint = (string) $snapshot['fingerprint'];
             $observed_fingerprint = (string) ($stored['observedFingerprint'] ?? '');
@@ -187,12 +196,15 @@ trait Ultra_Cache_WP_Multilingual_Topology_Trait
             }
 
             if ('' === $observed_fingerprint && '' === $applied_fingerprint) {
+                // Bootstrap creates the baseline. A late comparison must not
+                // reinstall state removed by Delete everything in another request.
+                if (!$initialize_baseline) { return false; }
                 $legacy_wpml_state = get_option('ultracache_wpml_topology_v1', array());
                 $migration_source = is_array($legacy_wpml_state) && !empty($legacy_wpml_state)
                     ? 'wpml-v1-baseline'
                     : 'baseline';
 
-                update_option($option_key, array(
+                $baseline = array(
                     'schemaVersion'       => 1,
                     'observedFingerprint' => $fingerprint,
                     'observedSnapshot'    => $snapshot,
@@ -202,7 +214,8 @@ trait Ultra_Cache_WP_Multilingual_Topology_Trait
                     'appliedAt'           => $now,
                     'lastChangeAt'        => 0,
                     'lastChangeSource'    => $migration_source,
-                ), false);
+                );
+                if (!self::write_multilingual_topology_option_verified($option_key, $baseline)) { return false; }
                 self::$multilingual_topology_reconciliation_pending = false;
                 self::$multilingual_topology_reconciliation_source = '';
                 return true;
@@ -224,7 +237,7 @@ trait Ultra_Cache_WP_Multilingual_Topology_Trait
                 $stored['observedFingerprint'] = $fingerprint;
                 $stored['observedSnapshot'] = $snapshot;
                 $stored['observedAt'] = $now;
-                update_option($option_key, $stored, false);
+                if (!self::write_multilingual_topology_option_verified($option_key, $stored)) { return false; }
                 self::$multilingual_topology_reconciliation_pending = false;
                 self::$multilingual_topology_reconciliation_source = '';
                 return true;
@@ -240,7 +253,7 @@ trait Ultra_Cache_WP_Multilingual_Topology_Trait
             if (!isset($staged['appliedFingerprint'])) {
                 $staged['appliedFingerprint'] = $applied_fingerprint;
             }
-            update_option($option_key, $staged, false);
+            if (!self::write_multilingual_topology_option_verified($option_key, $staged)) { return false; }
 
             $engine = method_exists(static::class, 'get_engine_instance') ? self::get_engine_instance() : null;
             if (!$engine || !method_exists($engine, 'purge_all')) {
@@ -291,7 +304,7 @@ trait Ultra_Cache_WP_Multilingual_Topology_Trait
             $applied['appliedFingerprint'] = $fingerprint;
             $applied['appliedSnapshot'] = $snapshot;
             $applied['appliedAt'] = time();
-            update_option($option_key, $applied, false);
+            if (!self::write_multilingual_topology_option_verified($option_key, $applied)) { return false; }
 
             self::$multilingual_topology_reconciliation_pending = false;
             self::$multilingual_topology_reconciliation_source = '';

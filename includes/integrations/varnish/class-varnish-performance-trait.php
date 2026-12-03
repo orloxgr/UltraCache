@@ -115,7 +115,6 @@ trait Ultra_Cache_WP_Varnish_Performance_Trait
             'publicPath' => array(
                 'publicEsi' => !empty($registry['effective']['publicEsi']),
                 'privateEsi' => !empty($registry['effective']['privateEsi']),
-                'htmlVariants' => !empty($registry['effective']['htmlVariants']),
             ),
         );
 
@@ -168,10 +167,9 @@ trait Ultra_Cache_WP_Varnish_Performance_Trait
      * @param string $bucket HTML variant bucket.
      * @return array<string,mixed>
      */
-    private static function send_varnish_performance_probe_request($url, $bucket)
+    private static function send_varnish_performance_probe_request($url)
     {
         $url = esc_url_raw((string) $url);
-        $bucket = in_array((string) $bucket, array('orig', 'webp', 'avif'), true) ? (string) $bucket : 'orig';
         if ('' === $url
             || !function_exists('ultracache_is_strict_frontend_loopback_url')
             || !ultracache_is_strict_frontend_loopback_url($url)) {
@@ -187,11 +185,11 @@ trait Ultra_Cache_WP_Varnish_Performance_Trait
             );
         }
 
-        $accept = function_exists('ultracache_get_accept_header_for_html_bucket')
-            ? ultracache_get_accept_header_for_html_bucket($bucket)
+        $accept = function_exists('ultracache_get_html_request_accept')
+            ? ultracache_get_html_request_accept()
             : 'text/html,application/xhtml+xml';
-        $request_timeout = (int) apply_filters('ultracache_varnish_performance_request_timeout', 5);
-        $request_timeout = max(2, min(10, $request_timeout));
+        $settings = self::get_varnish_cli_settings();
+        $request_timeout = max(1, (int) apply_filters('ultracache_varnish_performance_request_timeout', (int) ($settings['timeout'] ?? 5)));
         $args = array(
             'method' => 'GET',
             'timeout' => $request_timeout,
@@ -213,23 +211,6 @@ trait Ultra_Cache_WP_Varnish_Performance_Trait
         $summary = self::summarize_varnish_refill_response($response);
         $status = strtoupper((string) ($summary['status'] ?? 'INCONCLUSIVE'));
         $headers = is_array($summary['headers'] ?? null) ? $summary['headers'] : array();
-        $x_cache = strtoupper(trim((string) ($headers['xCache'] ?? '')));
-
-        if ('INCONCLUSIVE' === $status) {
-            if (preg_match('/\b(STALE|GRACE|UPDATING)\b/', $x_cache)) {
-                $status = 'STALE';
-                $summary['evidence'] = 'visible-x-cache';
-            } elseif (preg_match('/\bHIT\b/', $x_cache)) {
-                $status = 'HIT';
-                $summary['evidence'] = 'visible-x-cache';
-            } elseif (preg_match('/\bMISS\b/', $x_cache)) {
-                $status = 'MISS';
-                $summary['evidence'] = 'visible-x-cache';
-            } elseif (preg_match('/\b(PASS|BYPASS)\b/', $x_cache)) {
-                $status = 'BYPASS';
-                $summary['evidence'] = 'visible-x-cache';
-            }
-        }
 
         return array(
             'success' => !empty($summary['success']),
@@ -237,7 +218,7 @@ trait Ultra_Cache_WP_Varnish_Performance_Trait
             'status' => $status,
             'durationMs' => $duration_ms,
             'evidence' => sanitize_key((string) ($summary['evidence'] ?? 'none')),
-            'variant' => sanitize_key((string) ($headers['ultraCacheVariant'] ?? '')),
+            'variant' => 'html',
             'esiParent' => !empty($summary['esiParent']),
             'esiFragmentCount' => max(0, (int) ($summary['esiFragmentCount'] ?? 0)),
             'esiUniqueFragmentCount' => max(0, (int) ($summary['esiUniqueFragmentCount'] ?? 0)),
@@ -261,12 +242,6 @@ trait Ultra_Cache_WP_Varnish_Performance_Trait
             $recommendations[] = self::maybe_translate_sprintf('%d sampled URL/variant request(s) bypassed shared caching. Review cookies, query strings, authorization, and response cache-control before tuning object lifetime.', absint($status_counts['BYPASS']));
         }
 
-        $expected_variants = absint($snapshot['expectedVariantCount'] ?? 0);
-        $observed_variants = absint($snapshot['observedVariantCount'] ?? 0);
-        if ($expected_variants > 1 && $observed_variants > 0 && $observed_variants < $expected_variants) {
-            $recommendations[] = self::maybe_translate('Not every active HTML variant was observed in the sampled responses. Verify the origin variant header and Varnish Accept bucketing before increasing warm-up work.');
-        }
-
         $esi = is_array($metrics['esi']['last24Hours'] ?? null) ? $metrics['esi']['last24Hours'] : array();
         $woo = is_array($esi['woocommerceMiniCart'] ?? null) ? $esi['woocommerceMiniCart'] : array();
         if (absint($woo['estimatedRequests'] ?? 0) >= 20 && (float) ($woo['averageRenderMs'] ?? 0) >= 100.0) {
@@ -278,7 +253,7 @@ trait Ultra_Cache_WP_Varnish_Performance_Trait
 
         $outcomes = is_array($metrics['runtimeOutcomes'] ?? null) ? $metrics['runtimeOutcomes'] : array();
         if (absint($outcomes['failed'] ?? 0) > 0 || absint($outcomes['partial'] ?? 0) > 0) {
-            $recommendations[] = self::maybe_translate('Recorded Varnish operations include failed or partial outcomes. Stabilize invalidation health before tuning grace, keep, or refresh-ahead thresholds.');
+            $recommendations[] = self::maybe_translate('Recorded Varnish operations include failed or partial outcomes. Stabilize invalidation health before tuning grace or keep.');
         }
 
         if (empty($recommendations)) {
@@ -308,12 +283,12 @@ trait Ultra_Cache_WP_Varnish_Performance_Trait
             );
         }
 
-        $policy = function_exists('ultracache_get_html_variant_policy')
-            ? ultracache_get_html_variant_policy($settings)
-            : array('buckets' => array('orig'));
-        $buckets = array_values(array_intersect(array('orig', 'webp', 'avif'), (array) ($policy['buckets'] ?? array('orig'))));
+        $policy = function_exists('ultracache_get_html_cache_policy')
+            ? ultracache_get_html_cache_policy()
+            : array('buckets' => array('html'));
+        $buckets = array_values(array_intersect(array('html'), (array) ($policy['buckets'] ?? array('html'))));
         if (empty($buckets)) {
-            $buckets = array('orig');
+            $buckets = array('html');
         }
 
         $max_urls = (int) apply_filters('ultracache_varnish_performance_sample_url_limit', 3);
@@ -353,8 +328,8 @@ trait Ultra_Cache_WP_Varnish_Performance_Trait
                     $budget_exhausted = true;
                     break 2;
                 }
-                $first = self::send_varnish_performance_probe_request($url, $bucket);
-                $second = self::send_varnish_performance_probe_request($url, $bucket);
+                $first = self::send_varnish_performance_probe_request($url);
+                $second = self::send_varnish_performance_probe_request($url);
                 $first_duration_total += absint($first['durationMs'] ?? 0);
                 $second_duration_total += absint($second['durationMs'] ?? 0);
                 if (!empty($second['success'])) {
@@ -368,7 +343,7 @@ trait Ultra_Cache_WP_Varnish_Performance_Trait
                 ++$status_counts[$status];
 
                 $variant = sanitize_key((string) ($second['variant'] ?? ''));
-                if (in_array($variant, array('orig', 'webp', 'avif'), true)) {
+                if (in_array($variant, array('html'), true)) {
                     $observed_variants[$variant] = true;
                 }
                 if (!empty($second['esiParent'])) {
@@ -403,9 +378,11 @@ trait Ultra_Cache_WP_Varnish_Performance_Trait
         $visible_count = $cache_denominator + $status_counts['BYPASS'];
         $bypass_rate = $visible_count > 0 ? round(($status_counts['BYPASS'] / $visible_count) * 100, 1) : 0.0;
         $sample_count = count($details);
+        $planned_count = count($urls) * count($buckets);
+        $complete_coverage = !$budget_exhausted && $second_successes === $planned_count && $visible_count === $planned_count;
         $status = !$signals_visible
             ? 'signals-hidden'
-            : ($hit_rate >= 80.0 ? 'healthy' : ($hit_rate >= 50.0 ? 'mixed' : 'low-hit-rate'));
+            : (!$complete_coverage ? 'degraded' : ($hit_rate >= 80.0 && $bypass_rate <= 20.0 ? 'healthy' : ($hit_rate >= 50.0 ? 'mixed' : 'low-hit-rate')));
 
         $snapshot = array(
             'success' => $second_successes > 0,
@@ -420,6 +397,10 @@ trait Ultra_Cache_WP_Varnish_Performance_Trait
             'sampleCount' => $sample_count,
             'plannedSampleCount' => count($urls) * count($buckets),
             'successfulSecondPassCount' => $second_successes,
+            'failedSecondPassCount' => max(0, $sample_count - $second_successes),
+            'responseCoveragePercent' => $planned_count > 0 ? round(100 * $second_successes / $planned_count, 1) : 0.0,
+            'signalCoveragePercent' => $planned_count > 0 ? round(100 * $visible_count / $planned_count, 1) : 0.0,
+            'completeCoverage' => $complete_coverage,
             'timeBudgetSeconds' => $time_budget,
             'budgetExhausted' => $budget_exhausted,
             'signalsVisible' => $signals_visible,
@@ -437,14 +418,22 @@ trait Ultra_Cache_WP_Varnish_Performance_Trait
                 ? self::maybe_translate_sprintf('Varnish performance snapshot reached its time budget after %1$d of %2$d planned URL/variant sample(s).', $sample_count, count($urls) * count($buckets))
                 : (!$signals_visible
                     ? self::maybe_translate('The bounded requests completed, but public cache-status signals were hidden. No parent HIT rate was inferred.')
-                    : self::maybe_translate_sprintf('Varnish performance snapshot completed: %1$s%% second-pass HIT rate across %2$d URL/variant sample(s).', number_format_i18n($hit_rate, 1), $sample_count)),
+                    : (!$complete_coverage
+                        ? self::maybe_translate_sprintf('Successful responses: %1$d of %2$d planned; visible Varnish cache status: %3$d. Coverage is incomplete.', $second_successes, $planned_count, $visible_count)
+                        : self::maybe_translate_sprintf('Varnish performance snapshot completed: %1$s%% second-pass HIT rate across %2$d URL/variant sample(s).', number_format_i18n($hit_rate, 1), $sample_count))),
         );
         $snapshot['recommendations'] = self::get_varnish_performance_snapshot_recommendations(
             $snapshot,
             self::get_varnish_metrics_status()
         );
 
-        self::persist_varnish_performance_snapshot($snapshot);
+        if (!self::persist_varnish_performance_snapshot($snapshot)) {
+            $snapshot['measuredStatus'] = $snapshot['status'];
+            $snapshot['success'] = false;
+            $snapshot['persistenceFailed'] = true;
+            $snapshot['status'] = 'storage-unavailable';
+            $snapshot['message'] = self::maybe_translate('Measurement completed, but the snapshot could not be stored. Retry after storage recovers.');
+        }
 
         return $snapshot;
     }
@@ -462,12 +451,12 @@ trait Ultra_Cache_WP_Varnish_Performance_Trait
         }
 
         $settings = self::get_dashboard_settings();
-        $policy = function_exists('ultracache_get_html_variant_policy')
-            ? ultracache_get_html_variant_policy($settings)
-            : array('buckets' => array('orig'));
-        $buckets = array_values(array_intersect(array('orig', 'webp', 'avif'), (array) ($policy['buckets'] ?? array('orig'))));
+        $policy = function_exists('ultracache_get_html_cache_policy')
+            ? ultracache_get_html_cache_policy()
+            : array('buckets' => array('html'));
+        $buckets = array_values(array_intersect(array('html'), (array) ($policy['buckets'] ?? array('html'))));
         if (empty($buckets)) {
-            $buckets = array('orig');
+            $buckets = array('html');
         }
         $current_fingerprint = self::get_varnish_performance_snapshot_fingerprint($buckets);
         $configuration_changed = !hash_equals((string) ($value['fingerprint'] ?? ''), $current_fingerprint);

@@ -14,7 +14,6 @@
 	const ultracacheI18n = (window.wp && window.wp.i18n) ? window.wp.i18n : {};
 	const __ = typeof ultracacheI18n.__ === 'function' ? ultracacheI18n.__ : function (value) { return value; };
 	const sprintf = typeof ultracacheI18n.sprintf === 'function' ? ultracacheI18n.sprintf : function (value) { return value; };
-	const ADMIN_ERROR_HISTORY_LIMIT = 50;
 	const ADMIN_ERROR_DEDUPE_WINDOW_MS = 5000;
 	const nonFatalAdminErrorHistory = [];
 
@@ -64,9 +63,9 @@
 		const config = options && typeof options === 'object' ? options : {};
 		const normalized = normalizeAdminError(error);
 		const now = Date.now();
-		const normalizedContext = String(context || 'admin.unknown').slice(0, 160);
+		const normalizedContext = String(context || 'admin.unknown');
 		const severity = ['debug', 'info', 'warning', 'error'].indexOf(config.severity) !== -1 ? config.severity : 'warning';
-		const dedupeKey = String(config.dedupeKey || (normalizedContext + '|' + normalized.name + '|' + normalized.message)).slice(0, 320);
+		const dedupeKey = String(config.dedupeKey || (normalizedContext + '|' + normalized.name + '|' + normalized.message));
 		const dedupeWindowMs = Math.max(0, Number(typeof config.dedupeWindowMs === 'undefined' ? ADMIN_ERROR_DEDUPE_WINDOW_MS : config.dedupeWindowMs));
 		let entry = null;
 		for (let index = nonFatalAdminErrorHistory.length - 1; index >= 0; index -= 1) {
@@ -82,19 +81,20 @@
 			entry.count = Math.max(1, Number(entry.count || 1)) + 1;
 		} else {
 			entry = {
+				eventId: 'admin-' + now + '-' + Math.random().toString(36).slice(2),
 				context: normalizedContext,
-				name: normalized.name.slice(0, 80),
-				message: normalized.message.slice(0, 500),
+				name: normalized.name,
+				message: normalized.message,
 				severity,
 				firstAt: now,
 				lastAt: now,
 				count: 1,
 				dedupeKey,
 			};
-			nonFatalAdminErrorHistory.push(entry);
-			if (nonFatalAdminErrorHistory.length > ADMIN_ERROR_HISTORY_LIMIT) {
-				nonFatalAdminErrorHistory.splice(0, nonFatalAdminErrorHistory.length - ADMIN_ERROR_HISTORY_LIMIT);
-			}
+			if ((((window.ultracacheData || {}).settings || {}).dashboardMessagesRetention) !== 'disabled') { nonFatalAdminErrorHistory.push(entry); }
+		}
+		if ((((window.ultracacheData || {}).settings || {}).dashboardMessagesRetention) !== 'disabled' && (entry.severity === 'warning' || entry.severity === 'error')) {
+			try { window.dispatchEvent(new window.CustomEvent('ultracache-admin-error', { detail: Object.assign({}, entry) })); } catch (ignored) { /* The retained entry can be delivered when the history module loads. */ }
 		}
 
 		if ((config.console === true || isAdminDebugLoggingEnabled()) && window.console && typeof window.console.warn === 'function') {
@@ -103,6 +103,7 @@
 
 		if (config.userVisible && typeof config.pushToast === 'function') {
 			config.pushToast({
+				historyEventId: entry.eventId,
 				type: config.toastType || ('error' === severity ? 'error' : 'warning'),
 				text: String(config.toastText || normalized.message),
 			});
@@ -230,6 +231,15 @@
 		return size.toFixed(fixed) + ' ' + units[index];
 	}
 
+	// Display refreshes observe already-completed work; they do not acknowledge it.
+	function refreshAfterCompletedWork(context, refreshes) {
+		Object.keys(refreshes).forEach((name) => {
+			Promise.resolve().then(refreshes[name]).catch((error) => {
+				reportNonFatalAdminError(context + '.' + name, error, { severity: 'warning' });
+			});
+		});
+	}
+
 	function sleep(ms) {
 		return new Promise((resolve) => setTimeout(resolve, ms));
 	}
@@ -252,6 +262,7 @@
 		getLocalStorageSafe,
 		ignoreExpectedAdminFailure,
 		reportNonFatalAdminError,
+		refreshAfterCompletedWork,
 		getNonFatalAdminErrorHistory,
 		clearNonFatalAdminErrorHistory,
 		isMobileViewport,

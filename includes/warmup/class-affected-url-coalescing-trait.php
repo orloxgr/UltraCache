@@ -14,17 +14,67 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
     /** @var array<string,mixed> */
     private $affected_url_request_batch = array();
 
+    /** Flush generation owning the changes collected by this request. */
+    private $affected_url_request_generation = null;
+
     /** @var string */
     private $affected_url_batch_lock_token = '';
 
-    private function get_affected_url_batch_option_key()
+    private $affected_url_batch_read_failed = false;
+
+    private $affected_url_batch_renewed_at = 0.0;
+
+    private $affected_url_batch_lock_ttl = 60;
+
+    private function get_affected_url_batch_state_name()
     {
-        return 'ultracache_affected_url_batch_v1';
+        return 'ultracache_state:affected_url_batch';
     }
 
     private function get_affected_url_batch_cron_hook()
     {
         return 'ultracache_flush_affected_url_batch';
+    }
+
+    private function content_change_automation_enabled()
+    {
+        $settings = $this->get_settings();
+        return !empty($settings['purge_after_save']) || 'off' !== ($settings['warm_after_save'] ?? 'off');
+    }
+
+    private function content_change_warm_requested()
+    {
+        return 'off' !== ($this->get_settings()['warm_after_save'] ?? 'off');
+    }
+
+    private function bind_affected_request_generation()
+    {
+        $generation = Ultra_Cache_WP::get_warmup_generation();
+        if ($this->affected_url_request_generation !== $generation) {
+            $this->affected_url_request_batch = $this->get_empty_affected_url_batch();
+            $this->affected_url_request_generation = $generation;
+        }
+    }
+
+    private function affected_request_generation_is_current()
+    {
+        return null === $this->affected_url_request_generation
+            || $this->affected_url_request_generation === Ultra_Cache_WP::get_warmup_generation();
+    }
+
+    /** Caller holds the affected-batch owner across the Flush All boundary. */
+    private function reset_affected_url_batch_after_cache_flush()
+    {
+        if ('' === $this->affected_url_batch_lock_token || !$this->renew_affected_url_batch_lock(true)) {
+            return false;
+        }
+        if (!$this->save_persisted_affected_url_batch($this->get_empty_affected_url_batch())) {
+            return false;
+        }
+        $this->affected_url_request_batch = $this->get_empty_affected_url_batch();
+        $this->affected_url_request_generation = Ultra_Cache_WP::get_warmup_generation();
+        $cleared = wp_clear_scheduled_hook($this->get_affected_url_batch_cron_hook(), array(), true);
+        return false !== $cleared && !is_wp_error($cleared);
     }
 
     /** Normalize persisted object-language metadata only for translated-object providers. */
@@ -33,11 +83,43 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
         $provider = function_exists('ultracache_multilingual_get_provider')
             ? ultracache_multilingual_get_provider()
             : 'none';
-        if ('wpml' !== $provider || !function_exists('ultracache_wpml_normalize_language_code')) {
+        if (!in_array($provider, array('wpml', 'polylang'), true) || !function_exists('ultracache_multilingual_normalize_language_code')) {
             return '';
         }
 
-        return ultracache_wpml_normalize_language_code($language_code);
+        return ultracache_multilingual_normalize_language_code($language_code);
+    }
+
+    /** Deletions resolve native URLs before the object disappears; no HTML dependency graph. */
+    private function normalize_recorded_affected_plan($plan)
+    {
+        if (!is_array($plan)) { return null; }
+        $purge = $this->build_affected_url_plan((array) ($plan['purgeUrls'] ?? array()));
+        $warm = $this->build_affected_url_plan((array) ($plan['warmUrls'] ?? array()));
+        $sources = array();
+        $allowed = array_fill_keys($this->get_allowed_full_site_warm_source_keys(), true);
+        foreach ($purge['purgeUrls'] as $url) {
+            $sources[$url] = array_intersect_key((array) ($plan['sourceKeys'][$url] ?? array()), $allowed);
+        }
+        return array('purgeUrls' => $purge['purgeUrls'], 'warmUrls' => array_values(array_intersect($warm['warmUrls'], $purge['purgeUrls'])),
+            'sourceKeys' => $sources, 'semanticTags' => array_values(array_filter((array) ($plan['semanticTags'] ?? array()),
+                static fn($tag) => is_string($tag) && 1 === preg_match('/\A[A-Za-z0-9_.:-]+\z/D', $tag))));
+    }
+
+    private function resolved_affected_plan(array $plan, array $semantic_tags = array())
+    {
+        $plan['sourceKeys'] = array_intersect_key($this->affected_url_source_memberships,
+            array_fill_keys((array) ($plan['purgeUrls'] ?? array()), true));
+        $plan['semanticTags'] = $semantic_tags;
+        return $this->normalize_recorded_affected_plan($plan);
+    }
+
+    private function recorded_affected_warm_plan(array $plan, $language)
+    {
+        foreach ($plan['sourceKeys'] as $url => $sources) {
+            $this->affected_url_source_memberships[$url] = array_merge($this->affected_url_source_memberships[$url] ?? array(), $sources);
+        }
+        return $this->run_warm_language_context($language, fn() => $this->filter_automatic_warm_plan_sources($plan));
     }
 
     private function get_empty_affected_url_batch()
@@ -67,9 +149,11 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
             $entry = is_array($entry) ? $entry : array();
             $language = $this->normalize_affected_url_object_language($entry['language'] ?? '');
             $normalized['posts'][(string) $post_id] = array(
-                'seenAt' => max(0, (int) ($entry['seenAt'] ?? 0)),
+                'eventId' => is_string($entry['eventId'] ?? null) ? substr($entry['eventId'], 0, 64) : '',
+                'seenAt' => max(0, (float) ($entry['seenAt'] ?? 0)),
                 'warm' => !empty($entry['warm']),
                 'language' => $language,
+                'resolvedPlan' => $this->normalize_recorded_affected_plan($entry['resolvedPlan'] ?? null),
             );
         }
 
@@ -85,9 +169,11 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
             $normalized['terms'][$term_key] = array(
                 'taxonomy' => $taxonomy,
                 'termId' => $term_id,
-                'seenAt' => max(0, (int) ($entry['seenAt'] ?? 0)),
+                'eventId' => is_string($entry['eventId'] ?? null) ? substr($entry['eventId'], 0, 64) : '',
+                'seenAt' => max(0, (float) ($entry['seenAt'] ?? 0)),
                 'warm' => !empty($entry['warm']),
                 'language' => $language,
+                'resolvedPlan' => $this->normalize_recorded_affected_plan($entry['resolvedPlan'] ?? null),
             );
         }
 
@@ -127,8 +213,10 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
                 ? $base['posts'][$post_id]
                 : array();
             $base['posts'][$post_id] = array(
-                'seenAt' => max((int) ($existing['seenAt'] ?? 0), (int) ($entry['seenAt'] ?? 0)),
+                'eventId' => !empty($entry['eventId']) ? $entry['eventId'] : (string) ($existing['eventId'] ?? ''),
+                'seenAt' => max((float) ($existing['seenAt'] ?? 0), (float) ($entry['seenAt'] ?? 0)),
                 'warm' => !empty($existing['warm']) || !empty($entry['warm']),
+                'resolvedPlan' => $entry['resolvedPlan'] ?? null,
                 'language' => '' !== (string) ($entry['language'] ?? '')
                     ? (string) $entry['language']
                     : (string) ($existing['language'] ?? ''),
@@ -142,8 +230,10 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
             $base['terms'][$term_key] = array(
                 'taxonomy' => (string) $entry['taxonomy'],
                 'termId' => (int) $entry['termId'],
-                'seenAt' => max((int) ($existing['seenAt'] ?? 0), (int) ($entry['seenAt'] ?? 0)),
+                'eventId' => !empty($entry['eventId']) ? $entry['eventId'] : (string) ($existing['eventId'] ?? ''),
+                'seenAt' => max((float) ($existing['seenAt'] ?? 0), (float) ($entry['seenAt'] ?? 0)),
                 'warm' => !empty($existing['warm']) || !empty($entry['warm']),
+                'resolvedPlan' => $entry['resolvedPlan'] ?? null,
                 'language' => '' !== (string) ($entry['language'] ?? '')
                     ? (string) $entry['language']
                     : (string) ($existing['language'] ?? ''),
@@ -190,16 +280,20 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
 
     private function record_affected_post_change($post_id, $reason, $warm = true, $language_code = '')
     {
+        if (!$this->content_change_automation_enabled()
+            || (empty($this->get_settings()['purge_after_save']) && (!$warm || !$this->content_change_warm_requested()))) { return false; }
         $post_id = absint($post_id);
         if ($post_id < 1) {
             return false;
         }
 
+        $this->bind_affected_request_generation();
+
         $language_code = $this->normalize_affected_url_object_language($language_code);
         if (
             '' === $language_code
             && function_exists('ultracache_multilingual_get_provider')
-            && 'wpml' === ultracache_multilingual_get_provider()
+            && in_array(ultracache_multilingual_get_provider(), array('wpml', 'polylang'), true)
             && method_exists($this, 'get_wpml_post_language_code')
         ) {
             $language_code = $this->get_wpml_post_language_code($post_id);
@@ -212,8 +306,10 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
             ? $batch['posts'][$key]
             : array();
         $batch['posts'][$key] = array(
-            'seenAt' => $now,
+            'eventId' => wp_generate_uuid4(),
+            'seenAt' => microtime(true),
             'warm' => !empty($existing['warm']) || (bool) $warm,
+            'resolvedPlan' => $existing['resolvedPlan'] ?? null,
             'language' => '' !== $language_code ? $language_code : (string) ($existing['language'] ?? ''),
         );
         $this->record_affected_batch_reason($batch, $reason);
@@ -226,17 +322,21 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
 
     private function record_affected_term_change($term_id, $taxonomy, $reason, $warm = true, $language_code = '')
     {
+        if (!$this->content_change_automation_enabled()
+            || (empty($this->get_settings()['purge_after_save']) && (!$warm || !$this->content_change_warm_requested()))) { return false; }
         $term_id = absint($term_id);
         $taxonomy = sanitize_key((string) $taxonomy);
         if ($term_id < 1 || '' === $taxonomy) {
             return false;
         }
 
+        $this->bind_affected_request_generation();
+
         $language_code = $this->normalize_affected_url_object_language($language_code);
         if (
             '' === $language_code
             && function_exists('ultracache_multilingual_get_provider')
-            && 'wpml' === ultracache_multilingual_get_provider()
+            && in_array(ultracache_multilingual_get_provider(), array('wpml', 'polylang'), true)
             && method_exists($this, 'get_wpml_term_language_code')
         ) {
             $language_code = $this->get_wpml_term_language_code($term_id, $taxonomy);
@@ -251,8 +351,10 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
         $batch['terms'][$key] = array(
             'taxonomy' => $taxonomy,
             'termId' => $term_id,
-            'seenAt' => $now,
+            'eventId' => wp_generate_uuid4(),
+            'seenAt' => microtime(true),
             'warm' => !empty($existing['warm']) || (bool) $warm,
+            'resolvedPlan' => $existing['resolvedPlan'] ?? null,
             'language' => '' !== $language_code ? $language_code : (string) ($existing['language'] ?? ''),
         );
         $this->record_affected_batch_reason($batch, $reason);
@@ -365,7 +467,7 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
 
         $tags = apply_filters('ultracache_litespeed_post_invalidation_tags', $tags, $post_id, $post);
         return function_exists('ultracache_normalize_litespeed_cache_tags')
-            ? ultracache_normalize_litespeed_cache_tags((array) $tags, 64)
+            ? ultracache_normalize_litespeed_cache_tags((array) $tags, 0)
             : array_values(array_unique(array_filter(array_map('strval', (array) $tags))));
     }
 
@@ -386,7 +488,7 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
         }
         $tags = apply_filters('ultracache_litespeed_term_invalidation_tags', $tags, $term_id, $taxonomy);
         return function_exists('ultracache_normalize_litespeed_cache_tags')
-            ? ultracache_normalize_litespeed_cache_tags((array) $tags, 64)
+            ? ultracache_normalize_litespeed_cache_tags((array) $tags, 0)
             : array_values(array_unique(array_filter(array_map('strval', (array) $tags))));
     }
 
@@ -416,16 +518,28 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
         $token = function_exists('wp_generate_uuid4')
             ? wp_generate_uuid4()
             : hash('sha256', uniqid('ultracache-affected-', true));
+        $ttl = max(10, (int) $ttl);
         if (!ultracache_acquire_lock(
             $this->get_affected_url_batch_lock_name(),
             $token,
-            max(10, (int) $ttl),
+            $ttl,
             array('component' => 'affected-url-coalescing')
         )) {
             return false;
         }
         $this->affected_url_batch_lock_token = $token;
+        $this->affected_url_batch_lock_ttl = $ttl;
+        $this->affected_url_batch_renewed_at = microtime(true);
         return true;
+    }
+
+    private function renew_affected_url_batch_lock($force = false)
+    {
+        if ('' === $this->affected_url_batch_lock_token) { return false; }
+        if (!$force && microtime(true) - $this->affected_url_batch_renewed_at < 15) { return true; }
+        $owned = ultracache_renew_lock($this->get_affected_url_batch_lock_name(), $this->affected_url_batch_lock_token, $this->affected_url_batch_lock_ttl);
+        if ($owned) { $this->affected_url_batch_renewed_at = microtime(true); }
+        return $owned;
     }
 
     private function release_affected_url_batch_lock()
@@ -439,39 +553,90 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
 
     private function read_persisted_affected_url_batch()
     {
-        return $this->normalize_affected_url_batch(
-            get_option($this->get_affected_url_batch_option_key(), array())
-        );
+        $read = ultracache_get_state_record_checked($this->get_affected_url_batch_state_name(), false);
+        $this->affected_url_batch_read_failed = empty($read['success']);
+        if ($this->affected_url_batch_read_failed) {
+            $this->record_affected_batch_failure('batch_state_read_failed',
+                __('Stored affected-page work could not be read. Existing stored work was left unchanged.', 'ultracache'),
+                array('stage' => 'affected-batch-storage', 'detail' => $read['error'] ?? $read['reason'] ?? ''));
+        }
+        return $this->normalize_affected_url_batch($read['state']['payload'] ?? array());
     }
 
     private function save_persisted_affected_url_batch(array $batch)
     {
         $batch = $this->normalize_affected_url_batch($batch);
+        $name = $this->get_affected_url_batch_state_name();
         if (!$this->affected_url_batch_has_changes($batch) && empty($batch['activeImports'])) {
-            delete_option($this->get_affected_url_batch_option_key());
-            return true;
+            $committed = ultracache_delete_state_record($name);
+        } else {
+            $write = ultracache_mutate_state_record($name, static fn() => $batch, 3, $batch);
+            $committed = !empty($write['success']) && ($write['state']['payload'] ?? null) === $batch;
         }
-
-        return (bool) update_option($this->get_affected_url_batch_option_key(), $batch, false);
+        if (!$committed) {
+            $this->record_affected_batch_failure('batch_state_write_failed',
+                __('Affected-page progress could not be saved.', 'ultracache'),
+                array('stage' => 'affected-batch-storage', 'detail' => $write['error'] ?? $write['reason'] ?? 'state-delete-failed'));
+        }
+        return $committed;
     }
 
-    private function schedule_affected_url_batch_flush($delay = 30, $replace = true)
+    /** Normal schema retirement preserves pending work; frontend reads use only owned SQL. */
+    public function upgrade_affected_url_batch_storage()
+    {
+        global $wpdb;
+        if (!$this->acquire_affected_url_batch_lock(60)) {
+            return new WP_Error('affected_batch_upgrade_busy', 'Affected-page storage upgrade is waiting for its existing owner.');
+        }
+        try {
+            $key = 'ultracache_affected_url_batch_v1';
+            $raw = $wpdb->get_var($wpdb->prepare('SELECT option_value FROM %i WHERE option_name=%s', $wpdb->options, $key));
+            if ('' !== (string) $wpdb->last_error) { return new WP_Error('affected_batch_upgrade_read', $wpdb->last_error); }
+            if (null === $raw) { return true; }
+            $legacy = maybe_unserialize($raw);
+            if (!is_array($legacy)) { return new WP_Error('affected_batch_upgrade_payload', 'The pending affected-page work is unreadable.'); }
+            $current = $this->read_persisted_affected_url_batch();
+            if ($this->affected_url_batch_read_failed || !$this->save_persisted_affected_url_batch($this->merge_affected_url_batches($current, $legacy))) {
+                return new WP_Error('affected_batch_upgrade_write', 'Pending affected-page work could not be retained in owned SQL.');
+            }
+            // Do not delete a concurrent replacement of the old request's work.
+            $deleted = $wpdb->query($wpdb->prepare('DELETE FROM %i WHERE option_name=%s AND option_value=%s', $wpdb->options, $key, $raw));
+            foreach (array($key, 'alloptions', 'notoptions') as $cache_key) { wp_cache_delete($cache_key, 'options'); }
+            if (1 !== $deleted) { return new WP_Error('affected_batch_upgrade_changed', 'Affected-page work changed during its storage upgrade; retry the normal upgrade.'); }
+            return true;
+        } finally { $this->release_affected_url_batch_lock(); }
+    }
+
+    private function record_affected_batch_failure($code, $message, array $context)
+    {
+        if (!class_exists('Ultra_Cache_Error_History')) { return; }
+        try { Ultra_Cache_Error_History::record('affected_pages', $code, $message, $context); }
+        catch (Throwable $ignored) { /* Diagnostic delivery cannot cancel known request work. */ }
+    }
+
+    private function schedule_affected_url_batch_flush($delay = 30)
     {
         $hook = $this->get_affected_url_batch_cron_hook();
         $delay = max(1, (int) $delay);
-        $next = wp_next_scheduled($hook);
-        if ($replace) {
-            while ($next) {
-                wp_unschedule_event($next, $hook);
-                $next = wp_next_scheduled($hook);
-            }
+        // Keep an accepted run. Replacing it on every import heartbeat both
+        // postpones known work and loses the only event if the new write fails.
+        try {
+            if (wp_next_scheduled($hook)) { return true; }
+            $scheduled = wp_schedule_single_event(time() + $delay, $hook, array(), true);
+        } catch (Throwable $error) {
+            $scheduled = new WP_Error('affected_batch_schedule_exception', $error->getMessage());
         }
-        if (!$next) {
-            wp_schedule_single_event(time() + $delay, $hook);
+        if (false === $scheduled || is_wp_error($scheduled)) {
+            $this->record_affected_batch_failure('batch_schedule_failed',
+                __('The next affected-page cron run could not be scheduled. Check pending work and retry after scheduling recovers. ', 'ultracache')
+                    . (is_wp_error($scheduled) ? implode('; ', $scheduled->get_error_messages()) : __('WordPress rejected the cron update.', 'ultracache')),
+                array('action' => $hook, 'stage' => 'schedule'));
+            return false;
         }
+        return true;
     }
 
-    private function merge_request_batch_into_persistent_state($schedule_delay = 60)
+    private function merge_request_batch_into_persistent_state($schedule_delay = 300)
     {
         $request_batch = $this->normalize_affected_url_batch($this->affected_url_request_batch);
         if (!$this->affected_url_batch_has_changes($request_batch)) {
@@ -479,30 +644,44 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
         }
 
         if (!$this->acquire_affected_url_batch_lock(30)) {
-            $this->schedule_affected_url_batch_flush(5, false);
+            $this->schedule_affected_url_batch_flush(5);
             return false;
         }
 
         try {
+            // A request that captured changes before Flush All must not recreate
+            // the work that Flush All just retired. Check under the batch owner.
+            if (!$this->affected_request_generation_is_current()) {
+                $this->affected_url_request_batch = $this->get_empty_affected_url_batch();
+                return true;
+            }
             $state = $this->read_persisted_affected_url_batch();
+            if ($this->affected_url_batch_read_failed) {
+                $this->schedule_affected_url_batch_flush(10);
+                return false;
+            }
             $state = $this->merge_affected_url_batches($state, $request_batch);
             $now = time();
             foreach ($state['activeImports'] as $import_id => $entry) {
                 $state['activeImports'][$import_id]['updatedAt'] = $now;
             }
             $state['updatedAt'] = $now;
-            $this->save_persisted_affected_url_batch($state);
-            $this->affected_url_request_batch = $this->get_empty_affected_url_batch();
+            if (!$this->save_persisted_affected_url_batch($state)) {
+                return false;
+            }
         } finally {
             $this->release_affected_url_batch_lock();
         }
 
-        $this->schedule_affected_url_batch_flush($schedule_delay, true);
+        if (!$this->schedule_affected_url_batch_flush($schedule_delay)) { return false; }
+        $this->affected_url_request_batch = $this->remove_processed_affected_url_batch_entries(
+            $this->normalize_affected_url_batch($this->affected_url_request_batch), $request_batch);
         return true;
     }
 
     public function handle_wp_all_import_start($import_id)
     {
+        if (!$this->content_change_automation_enabled()) { return; }
         $import_id = absint($import_id);
         if ($import_id < 1) {
             return;
@@ -514,6 +693,10 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
 
         try {
             $state = $this->read_persisted_affected_url_batch();
+            if ($this->affected_url_batch_read_failed) {
+                $this->schedule_affected_url_batch_flush(10);
+                return;
+            }
             $now = time();
             $key = (string) $import_id;
             $existing = isset($state['activeImports'][$key]) && is_array($state['activeImports'][$key])
@@ -530,16 +713,17 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
             $this->release_affected_url_batch_lock();
         }
 
-        $this->schedule_affected_url_batch_flush(60, true);
+        $this->schedule_affected_url_batch_flush(300);
     }
 
     public function handle_wp_all_import_record_saved($post_id = 0, $xml_node = null, $is_update = false)
     {
+        if (!$this->content_change_automation_enabled()) { return; }
         unset($post_id, $xml_node, $is_update);
         $batch = $this->normalize_affected_url_batch($this->affected_url_request_batch);
         $change_count = count($batch['posts']) + count($batch['terms']);
         if ($change_count >= 100) {
-            $this->merge_request_batch_into_persistent_state(60);
+            $this->merge_request_batch_into_persistent_state(300);
             return;
         }
 
@@ -555,6 +739,10 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
         }
         try {
             $state = $this->read_persisted_affected_url_batch();
+            if ($this->affected_url_batch_read_failed) {
+                $this->schedule_affected_url_batch_flush(10);
+                return;
+            }
             if (empty($state['activeImports'])) {
                 return;
             }
@@ -566,84 +754,66 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
         } finally {
             $this->release_affected_url_batch_lock();
         }
-        $this->schedule_affected_url_batch_flush(60, true);
+        $this->schedule_affected_url_batch_flush(300);
     }
 
     public function handle_wp_all_import_complete($import_id, $import = null)
     {
+        if (!$this->content_change_automation_enabled()) { return; }
         unset($import);
         $import_id = absint($import_id);
         $request_batch = $this->normalize_affected_url_batch($this->affected_url_request_batch);
         if (!$this->acquire_affected_url_batch_lock(60)) {
-            $this->schedule_affected_url_batch_flush(5, false);
+            $this->schedule_affected_url_batch_flush(5);
             return;
         }
 
         try {
+            if (!$this->affected_request_generation_is_current()) {
+                $request_batch = $this->get_empty_affected_url_batch();
+                $this->affected_url_request_batch = $request_batch;
+            }
             $state = $this->read_persisted_affected_url_batch();
+            if ($this->affected_url_batch_read_failed) {
+                $this->schedule_affected_url_batch_flush(10);
+                return;
+            }
             if ($this->affected_url_batch_has_changes($request_batch)) {
                 $state = $this->merge_affected_url_batches($state, $request_batch);
-                $this->affected_url_request_batch = $this->get_empty_affected_url_batch();
             }
             if ($import_id > 0) {
                 unset($state['activeImports'][(string) $import_id]);
             }
             $state['updatedAt'] = time();
-            $this->save_persisted_affected_url_batch($state);
+            if (!$this->save_persisted_affected_url_batch($state)) {
+                $this->schedule_affected_url_batch_flush(5);
+                return;
+            }
         } finally {
             $this->release_affected_url_batch_lock();
         }
 
-        $this->schedule_affected_url_batch_flush(1, true);
-    }
-
-    private function is_recent_active_import_batch(array $state)
-    {
-        if (empty($state['activeImports'])) {
-            return false;
+        if ($this->schedule_affected_url_batch_flush(300)) {
+            $this->affected_url_request_batch = $this->remove_processed_affected_url_batch_entries(
+                $this->normalize_affected_url_batch($this->affected_url_request_batch), $request_batch);
         }
-
-        $now = time();
-        $latest = 0;
-        foreach ($state['activeImports'] as $entry) {
-            $latest = max($latest, (int) ($entry['updatedAt'] ?? 0));
-        }
-
-        return $latest > 0 && ($now - $latest) < 900;
+        // Without a scheduled run, shutdown still owns these known changes
+        // and can queue them directly through flush_request_affected_url_batch.
     }
 
     public function flush_request_affected_url_batch()
     {
-        $batch = $this->normalize_affected_url_batch($this->affected_url_request_batch);
-        if (!$this->affected_url_batch_has_changes($batch)) {
+        if (!$this->affected_url_batch_has_changes($this->normalize_affected_url_batch($this->affected_url_request_batch))) {
             return;
         }
-
-        $persisted = $this->read_persisted_affected_url_batch();
-        $change_count = count($batch['posts']) + count($batch['terms']);
-        if (!empty($persisted['activeImports'])) {
-            $this->merge_request_batch_into_persistent_state(60);
-            return;
-        }
-        if ($change_count > 250) {
-            $this->merge_request_batch_into_persistent_state(1);
-            return;
-        }
-
-        $this->affected_url_request_batch = $this->get_empty_affected_url_batch();
+        // Every automatic content change uses the existing five-minute batch.
+        // Saving a small post must not execute discovery/purge/refill at shutdown.
         try {
-            $result = $this->apply_affected_url_batch($batch, 'request-burst');
-        } catch (Throwable $throwable) {
-            $result = array('success' => false);
-            if (function_exists('ultracache_debug_log')) {
-                ultracache_debug_log('request affected URL batch failed', array(
-                    'message' => $throwable->getMessage(),
-                ));
-            }
-        }
-        if (empty($result['success'])) {
-            $this->affected_url_request_batch = $batch;
-            $this->merge_request_batch_into_persistent_state(30);
+            $this->merge_request_batch_into_persistent_state(300);
+        } catch (Throwable $error) {
+            $this->record_affected_batch_failure('batch_coalescing_failed',
+                __('Content changes could not be queued for their automatic batch.', 'ultracache'),
+                array('stage' => 'coalescing', 'detail' => $error->getMessage()));
         }
     }
 
@@ -663,7 +833,7 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
         foreach ($processed['posts'] as $post_id => $entry) {
             if (
                 isset($state['posts'][$post_id])
-                && (int) ($state['posts'][$post_id]['seenAt'] ?? 0) <= (int) ($entry['seenAt'] ?? 0)
+                && $state['posts'][$post_id] === $entry
             ) {
                 unset($state['posts'][$post_id]);
             }
@@ -671,7 +841,7 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
         foreach ($processed['terms'] as $term_key => $entry) {
             if (
                 isset($state['terms'][$term_key])
-                && (int) ($state['terms'][$term_key]['seenAt'] ?? 0) <= (int) ($entry['seenAt'] ?? 0)
+                && $state['terms'][$term_key] === $entry
             ) {
                 unset($state['terms'][$term_key]);
             }
@@ -684,90 +854,129 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
         return $state;
     }
 
+    /** Retain failed work after untouched entries, without overwriting newer saves. */
+    private function rotate_failed_affected_url_batch_entries(array $state, array $failed)
+    {
+        foreach (array('posts', 'terms') as $kind) {
+            foreach ($failed[$kind] as $key => $entry) {
+                if (isset($state[$kind][$key]) && $state[$kind][$key] === $entry) {
+                    unset($state[$kind][$key]);
+                    $state[$kind][$key] = $entry;
+                }
+            }
+        }
+        $state['updatedAt'] = time();
+        return $state;
+    }
+
     public function process_persisted_affected_url_batch()
     {
         if (!$this->acquire_affected_url_batch_lock(60)) {
-            $this->schedule_affected_url_batch_flush(10, false);
-            return;
+            $this->schedule_affected_url_batch_flush(10);
+            return array('success' => false, 'busy' => true, 'remaining' => null);
         }
-
+        // The same owner must cover selection, actual invalidation and ACK. An
+        // old selected slice may not wake after a newer manual Warm has finished.
         try {
             $state = $this->read_persisted_affected_url_batch();
-            if ($this->is_recent_active_import_batch($state)) {
-                $this->schedule_affected_url_batch_flush(60, true);
-                return;
-            }
-            if (!empty($state['activeImports'])) {
-                $state['activeImports'] = array();
-                $this->save_persisted_affected_url_batch($state);
+            if ($this->affected_url_batch_read_failed) {
+                $this->schedule_affected_url_batch_flush(10);
+                return array('success' => false, 'remaining' => null);
             }
             $slice = $this->slice_affected_url_batch($state);
-        } finally {
-            $this->release_affected_url_batch_lock();
-        }
-
-        if (!$this->affected_url_batch_has_changes($slice)) {
-            return;
-        }
-
-        $applied = false;
-        try {
-            $batch_reason = !empty($slice['reasons']['wp-all-import']) ? 'import-burst' : 'update-burst';
-            $result = $this->apply_affected_url_batch($slice, $batch_reason);
-            $applied = !empty($result['success']);
-        } catch (Throwable $throwable) {
-            if (function_exists('ultracache_debug_log')) {
-                ultracache_debug_log('affected URL batch processing failed', array(
-                    'message' => $throwable->getMessage(),
-                ));
+            if (!$this->affected_url_batch_has_changes($slice)) {
+                return array('success' => true, 'processed' => 0, 'before' => 0, 'remaining' => 0);
             }
-        }
-
-        if (!$applied) {
-            $this->schedule_affected_url_batch_flush(30, true);
-            return;
-        }
-
-        if (!$this->acquire_affected_url_batch_lock(60)) {
-            $this->schedule_affected_url_batch_flush(10, false);
-            return;
-        }
-
-        try {
+            $before = count($state['posts']) + count($state['terms']);
+            $batch_reason = !empty($slice['reasons']['wp-all-import']) ? 'import-burst' : 'update-burst';
+            $applied = false; $failure_detail = '';
+            try {
+                $result = $this->apply_affected_url_batch($slice, $batch_reason, function ($phase) {
+                    if (!$this->renew_affected_url_batch_lock('plan' !== $phase)) {
+                        throw new RuntimeException('Affected-page processing no longer owns its selected batch.');
+                    }
+                });
+                $applied = !empty($result['success']);
+            } catch (Throwable $error) { $failure_detail = $error->getMessage(); }
+            if (!$this->renew_affected_url_batch_lock(true)) {
+                $this->schedule_affected_url_batch_flush(10);
+                return array('success' => false, 'ownershipLost' => true, 'remaining' => null);
+            }
             $state = $this->read_persisted_affected_url_batch();
-            $state = $this->remove_processed_affected_url_batch_entries($state, $slice);
-            $has_more = $this->affected_url_batch_has_changes($state);
-            $this->save_persisted_affected_url_batch($state);
-        } finally {
-            $this->release_affected_url_batch_lock();
-        }
-
-        if ($has_more) {
-            $this->schedule_affected_url_batch_flush(5, true);
-        }
+            if ($this->affected_url_batch_read_failed) { return array('success' => false, 'remaining' => null); }
+            $state = $applied ? $this->remove_processed_affected_url_batch_entries($state, $slice)
+                : $this->rotate_failed_affected_url_batch_entries($state, $slice);
+            if (!$this->save_persisted_affected_url_batch($state)) {
+                $this->schedule_affected_url_batch_flush(5);
+                return array('success' => false, 'remaining' => null);
+            }
+            $remaining = count($state['posts']) + count($state['terms']);
+            if (!$applied) {
+                $this->record_affected_batch_failure('batch_retry_pending', trim(sprintf(
+                    __('Affected-page work for %1$d post(s) and %2$d term(s) did not complete. It is retained for retry after other pending entries. %3$s', 'ultracache'),
+                    count($slice['posts']), count($slice['terms']), $failure_detail)), array('stage' => $batch_reason));
+            }
+            if ($remaining) { $this->schedule_affected_url_batch_flush($applied ? 5 : 30); }
+            return array('success' => $applied, 'processed' => $applied ? count($slice['posts']) + count($slice['terms']) : 0,
+                'before' => $before, 'remaining' => $remaining);
+        } finally { $this->release_affected_url_batch_lock(); }
     }
 
-    private function apply_affected_url_batch(array $batch, $reason)
+    private function apply_affected_url_batch(array $batch, $reason, $heartbeat = null)
     {
         $batch = $this->normalize_affected_url_batch($batch);
+        $settings = $this->get_settings();
+        $purge_enabled = !empty($settings['purge_after_save']);
+        $warm_mode = (string) ($settings['warm_after_save'] ?? 'off');
+        if (!$purge_enabled && 'off' === $warm_mode) {
+            return array('success' => true, 'purged' => false, 'postCount' => 0, 'termCount' => 0,
+                'purgeUrlCount' => 0, 'warmUrlCount' => 0);
+        }
+        $this->affected_url_source_memberships = array();
+        $this->affected_menu_source_urls = array();
         $purge_plans = array();
         $warm_plans = array();
         $semantic_tags = array();
+        $change_times = array();
+        $record_change_times = function (array $plan, array $entry) use (&$change_times) {
+            foreach (array_merge($plan['purgeUrls'], $plan['warmUrls']) as $url) {
+                $url = $this->normalize_url($url);
+                $change_times[$url] = max($change_times[$url] ?? 0, (float) ($entry['seenAt'] ?? 0));
+            }
+        };
         $post_count = 0;
         $term_count = 0;
 
         foreach ($batch['posts'] as $post_id => $entry) {
+            if (is_callable($heartbeat)) { $heartbeat('plan'); }
             $post_id = absint($post_id);
+            if (is_array($entry['resolvedPlan'] ?? null)) {
+                $plan = $entry['resolvedPlan'];
+                $record_change_times($plan, $entry);
+                if ($purge_enabled) {
+                    $purge_plans[] = $plan;
+                    foreach ($plan['semanticTags'] as $tag) { $semantic_tags[$tag] = $tag; }
+                }
+                if (!empty($entry['warm']) && 'related' === $warm_mode) {
+                    $warm_plans[] = $this->recorded_affected_warm_plan($plan, (string) ($entry['language'] ?? ''));
+                }
+                ++$post_count;
+                continue;
+            }
             $post = $post_id > 0 ? get_post($post_id) : null;
             if (!$post || 'revision' === $post->post_type || 'auto-draft' === $post->post_status) {
                 continue;
             }
-            $plan = $this->get_affected_url_plan_for_post($post_id, (string) ($entry['language'] ?? ''));
-            $purge_plans[] = $plan;
-            foreach ($this->get_litespeed_semantic_invalidation_tags_for_post($post_id) as $semantic_tag) {
+            $plan = ($purge_enabled || 'related' === $warm_mode)
+                ? $this->get_affected_url_plan_for_post($post_id, (string) ($entry['language'] ?? ''), 'related' === $warm_mode)
+                : $this->get_saved_object_warm_plan($post_id, '', (string) ($entry['language'] ?? ''));
+            $record_change_times($plan, $entry);
+            if ($purge_enabled) { $purge_plans[] = $plan; }
+            foreach ($purge_enabled ? $this->get_litespeed_semantic_invalidation_tags_for_post($post_id) : array() as $semantic_tag) {
                 $semantic_tags[$semantic_tag] = $semantic_tag;
             }
-            if (!empty($entry['warm'])) {
+            if (!empty($entry['warm']) && 'off' !== $warm_mode) {
+                if ('saved' === $warm_mode) { $plan = $this->get_saved_object_warm_plan($post_id, '', (string) ($entry['language'] ?? '')); }
                 $warm_plans[] = 'publish' === $post->post_status
                     ? $plan
                     : $this->exclude_post_permalink_from_affected_url_plan(
@@ -780,43 +989,69 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
         }
 
         foreach ($batch['terms'] as $entry) {
+            if (is_callable($heartbeat)) { $heartbeat('plan'); }
             $term_id = absint($entry['termId'] ?? 0);
             $taxonomy = sanitize_key((string) ($entry['taxonomy'] ?? ''));
             if ($term_id < 1 || '' === $taxonomy) {
                 continue;
             }
-            $plan = $this->get_affected_url_plan_for_term($term_id, $taxonomy, (string) ($entry['language'] ?? ''));
-            $purge_plans[] = $plan;
-            foreach ($this->get_litespeed_semantic_invalidation_tags_for_term($term_id, $taxonomy) as $semantic_tag) {
+            if (is_array($entry['resolvedPlan'] ?? null)) {
+                $plan = $entry['resolvedPlan'];
+                $record_change_times($plan, $entry);
+                if ($purge_enabled) {
+                    $purge_plans[] = $plan;
+                    foreach ($plan['semanticTags'] as $tag) { $semantic_tags[$tag] = $tag; }
+                }
+                if (!empty($entry['warm']) && 'related' === $warm_mode) {
+                    $warm_plans[] = $this->recorded_affected_warm_plan($plan, (string) ($entry['language'] ?? ''));
+                }
+                ++$term_count;
+                continue;
+            }
+            $plan = ($purge_enabled || 'related' === $warm_mode)
+                ? $this->get_affected_url_plan_for_term($term_id, $taxonomy, (string) ($entry['language'] ?? ''), 'related' === $warm_mode)
+                : $this->get_saved_object_warm_plan($term_id, $taxonomy, (string) ($entry['language'] ?? ''));
+            $record_change_times($plan, $entry);
+            if ($purge_enabled) { $purge_plans[] = $plan; }
+            foreach ($purge_enabled ? $this->get_litespeed_semantic_invalidation_tags_for_term($term_id, $taxonomy) : array() as $semantic_tag) {
                 $semantic_tags[$semantic_tag] = $semantic_tag;
             }
-            if (!empty($entry['warm'])) {
-                $warm_plans[] = $plan;
+            if (!empty($entry['warm']) && 'off' !== $warm_mode) {
+                $warm_plans[] = 'saved' === $warm_mode
+                    ? $this->get_saved_object_warm_plan($term_id, $taxonomy, (string) ($entry['language'] ?? '')) : $plan;
             }
             ++$term_count;
         }
 
         $purge_plan = $this->merge_affected_url_plans($purge_plans);
         $warm_plan = $this->merge_affected_url_plans($warm_plans);
+        $warm_plan['warmUrls'] = array_values(array_filter($warm_plan['warmUrls'],
+            fn($url) => !$this->completed_warm_covers_change($url, $change_times[$this->normalize_url($url)] ?? 0)));
         $settings = $this->get_settings();
         $shared_warm_owns_litespeed_refill = !empty($warm_plan['warmUrls'])
-            && !empty($settings['preload_on_save'])
+            && 'off' !== $warm_mode
             && class_exists('Ultra_Cache_WP')
             && method_exists('Ultra_Cache_WP', 'enqueue_targeted_warm_pipeline_urls');
+        if (is_callable($heartbeat)) { $heartbeat('purge'); }
         $purged = empty($purge_plan['purgeUrls'])
             ? false
             : $this->purge_urls(
                 $purge_plan['purgeUrls'],
                 'related-burst',
                 array(
+                    '_content_change_times' => $change_times,
                     'post_count' => $post_count,
                     'term_count' => $term_count,
                     'reason' => sanitize_key((string) $reason),
                     'warm_url_count' => count($warm_plan['warmUrls']),
+                    // The shared rebuild below owns selected HTML/Varnish refill.
+                    // Keep native invalidation independent of the page-warm rate.
+                    'varnish_refill' => false,
                     'litespeed_refill_managed_by_shared_warm' => $shared_warm_owns_litespeed_refill,
                 )
             );
 
+        if (is_callable($heartbeat)) { $heartbeat('purge-complete'); }
         $queue_result = $this->queue_affected_url_plan_rebuild(
             array(
                 'purgeUrls' => $purge_plan['purgeUrls'],
@@ -843,7 +1078,8 @@ trait Ultra_Cache_Engine_Affected_URL_Coalescing_Trait
         }
 
         $semantic_queue = $this->queue_litespeed_semantic_invalidation_tags(array_values($semantic_tags), 'semantic-' . sanitize_key((string) $reason));
-        $queue_success = (empty($warm_plan['warmUrls']) || !empty($queue_result['success']))
+        $queue_success = (empty($purge_plan['purgeUrls']) || $purged)
+            && (empty($warm_plan['warmUrls']) || !empty($queue_result['success']))
             && (empty($semantic_tags) || !empty($semantic_queue['success']));
 
         return array(

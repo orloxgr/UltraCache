@@ -148,18 +148,17 @@ trait Ultra_Cache_WP_Varnish_Diagnostics_Trait
         }
 
         $status['httpCode'] = absint(wp_remote_retrieve_response_code($response));
-        $headers = wp_remote_retrieve_headers($response);
-        $status['via'] = trim((string) ($headers['via'] ?? ''));
-        $status['x_varnish'] = trim((string) ($headers['x-varnish'] ?? ''));
-        $status['x_cache'] = trim((string) ($headers['x-cache'] ?? ''));
-        $status['x_cache_status'] = trim((string) ($headers['x-cache-status'] ?? ''));
-        $status['x_proxy_cache'] = trim((string) ($headers['x-proxy-cache'] ?? ''));
-        $status['x_fastcgi_cache'] = trim((string) ($headers['x-fastcgi-cache'] ?? ''));
-        $status['x_litespeed_cache'] = trim((string) ($headers['x-litespeed-cache'] ?? ''));
-        $status['x_qc_cache'] = trim((string) ($headers['x-qc-cache'] ?? ''));
-        $status['cf_cache_status'] = trim((string) ($headers['cf-cache-status'] ?? ''));
-        $status['age'] = trim((string) ($headers['age'] ?? ''));
-        $status['server'] = trim((string) ($headers['server'] ?? ''));
+        $status['via'] = self::get_varnish_response_header($response, 'via');
+        $status['x_varnish'] = self::get_varnish_response_header($response, 'x-varnish');
+        $status['x_cache'] = self::get_varnish_response_header($response, 'x-cache');
+        $status['x_cache_status'] = self::get_varnish_response_header($response, 'x-cache-status');
+        $status['x_proxy_cache'] = self::get_varnish_response_header($response, 'x-proxy-cache');
+        $status['x_fastcgi_cache'] = self::get_varnish_response_header($response, 'x-fastcgi-cache');
+        $status['x_litespeed_cache'] = self::get_varnish_response_header($response, 'x-litespeed-cache');
+        $status['x_qc_cache'] = self::get_varnish_response_header($response, 'x-qc-cache');
+        $status['cf_cache_status'] = self::get_varnish_response_header($response, 'cf-cache-status');
+        $status['age'] = self::get_varnish_response_header($response, 'age');
+        $status['server'] = self::get_varnish_response_header($response, 'server');
 
         $via_lower = strtolower($status['via']);
         $server_lower = strtolower($status['server']);

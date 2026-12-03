@@ -17,9 +17,6 @@
 	let defaultBatchSize = 100;
 	let getNextEtaCheckpoint = function () { return 10; };
 
-	const DEFAULT_NO_PROGRESS_MAX_COUNT = 15;
-	const DEFAULT_NO_PROGRESS_MAX_ELAPSED_MS = 60000;
-	const DEFAULT_MAX_BATCH_ITERATIONS = 10000;
 	const DEFAULT_RETRY_DELAY_MS = 250;
 	const MAX_RETRY_DELAY_MS = 4000;
 
@@ -112,7 +109,11 @@
 			nextCursor: forceRestart ? '' : (typeof source.nextCursor === 'string' ? source.nextCursor : ''),
 			processed: forceRestart ? 0 : Number(source.processed || 0),
 			total: Number(source.total || 0),
-			pendingItems: forceRestart ? [] : (Array.isArray(source.pendingItems) ? source.pendingItems.slice(0, Math.max(1, Number(config.defaultBatchSize || defaultBatchSize))) : []),
+			failedItems: forceRestart ? [] : (Array.isArray(source.failedItems) ? source.failedItems.slice() : []),
+			completedItems: forceRestart ? [] : (Array.isArray(source.completedItems) ? source.completedItems.slice() : []),
+			discoverySources: forceRestart ? [] : (Array.isArray(source.discoverySources) ? source.discoverySources.slice() : []),
+			retrySources: forceRestart ? null : source.retrySources,
+			pendingItems: forceRestart ? [] : (Array.isArray(source.pendingItems) ? source.pendingItems.slice() : []),
 			hasMore: forceRestart ? true : (typeof source.hasMore === 'boolean' ? source.hasMore : true),
 			logs: Array.isArray(source.logs) ? source.logs.filter(function (line) { return line !== 'Paused by user.'; }).slice(-50) : [],
 			unitCount: forceRestart ? 0 : Math.max(0, Number(source.unitCount || 0)),
@@ -126,6 +127,7 @@
 			successCount: forceRestart ? 0 : Math.max(0, Number(source.successCount || 0)),
 			skippedCount: forceRestart ? 0 : Math.max(0, Number(source.skippedCount || 0)),
 			failedCount: forceRestart ? 0 : Math.max(0, Number(source.failedCount || 0)),
+			discoveryErrorCount: forceRestart ? 0 : Math.max(0, Number(source.discoveryErrorCount || 0)),
 			varnishWarmedCount: forceRestart ? 0 : Math.max(0, Number(source.varnishWarmedCount || 0)),
 			liteSpeedWarmedCount: forceRestart ? 0 : Math.max(0, Number(source.liteSpeedWarmedCount || 0)),
 			etaMeasuredMs: forceRestart ? 0 : Math.max(0, Number(source.etaMeasuredMs || 0)),
@@ -133,6 +135,7 @@
 			etaPerItemMs: forceRestart ? 0 : Math.max(0, Number(source.etaPerItemMs || 0)),
 			etaNextCheckpoint: forceRestart ? 10 : Math.max(10, Number(source.etaNextCheckpoint || getNextEtaCheckpoint(sampleCount))),
 			warmupGeneration: isWarmJobType(source.type) ? warmupGeneration : source.warmupGeneration,
+			currentWarmOperation: forceRestart ? null : (source.currentWarmOperation || null),
 			currentItem: forceRestart ? '' : String(source.currentItem || ''),
 			currentStageLabel: forceRestart ? '' : String(source.currentStageLabel || ''),
 			currentPipeline: forceRestart ? null : (source.currentPipeline && typeof source.currentPipeline === 'object' ? source.currentPipeline : null),
@@ -145,6 +148,7 @@
 		const current = total > 0 ? Math.min(Number(source.processed || 0), total) : Number(source.processed || 0);
 		return Object.assign({
 			type: source.type || '',
+			statisticsAvailable: source.statisticsAvailable !== false,
 			active: !!source.active,
 			label: source.label || '',
 			current,
@@ -154,6 +158,7 @@
 			successCount: Math.max(0, Number(source.successCount || 0)),
 			skippedCount: Math.max(0, Number(source.skippedCount || 0)),
 			failedCount: Math.max(0, Number(source.failedCount || 0)),
+			discoveryErrorCount: Math.max(0, Number(source.discoveryErrorCount || 0)),
 			avifCount: Math.max(0, Number(source.avifCount || 0)),
 			webpCount: Math.max(0, Number(source.webpCount || 0)),
 			varnishWarmedCount: Math.max(0, Number(source.varnishWarmedCount || 0)),
@@ -270,10 +275,6 @@
 		const onReleaseFailure = hasReleaseFailureHandler ? cb.onReleaseFailure : function () {};
 		const onPaused = typeof cb.onPaused === 'function' ? cb.onPaused : function () {};
 		const waitForRetry = typeof cb.waitForRetry === 'function' ? cb.waitForRetry : waitForJobRetry;
-		const getNow = typeof cb.getNow === 'function' ? cb.getNow : function () { return Date.now(); };
-		const noProgressMaxCount = Math.max(1, Number(cb.noProgressMaxCount || DEFAULT_NO_PROGRESS_MAX_COUNT));
-		const noProgressMaxElapsedMs = Math.max(1000, Number(cb.noProgressMaxElapsedMs || DEFAULT_NO_PROGRESS_MAX_ELAPSED_MS));
-		const maxBatchIterations = Math.max(1, Number(cb.maxBatchIterations || DEFAULT_MAX_BATCH_ITERATIONS));
 
 		function reportExclusiveSessionFailure(context, error, message) {
 			reportNonFatalAdminError(context, error, {
@@ -291,38 +292,33 @@
 				warmupGeneration: getWarmupGeneration(),
 				defaultBatchSize,
 			});
+			const completedItems = new Set(state.completedItems || []);
 			let exclusiveToken = '';
 			let completed = false;
 			let outcome = { completed: false, paused: false, failed: false, state: null };
-			let batchIterationCount = 0;
 			let noProgressCount = 0;
-			let noProgressStartedAt = null;
 			let lastQueueProgressToken = '';
 			resetCancel();
 			setBusy(true);
 			updateProcessState(state);
-			persistJobState(state);
+			await persistJobState(state);
 
 			try {
 				if (shouldAcquireExclusiveSession(state.type)) {
 					exclusiveToken = await beginExclusiveSession(state, existingExclusiveToken || state.manualSessionToken || (job && job.manualSessionToken) || '');
 					state = Object.assign({}, state, { manualSessionToken: exclusiveToken });
 					updateProcessState(state);
-					persistJobState(state);
+					await persistJobState(state);
 				}
 
 				while (true) {
-					batchIterationCount += 1;
-					if (batchIterationCount > maxBatchIterations) {
-						throw new Error('Job batch iteration limit reached without completion. The job was paused and can be resumed.');
-					}
 					if (isCancelled()) {
 						state = Object.assign({}, state, {
 							active: false,
 							cancelRequested: true,
 							logs: state.logs.concat(['Paused by user.']).slice(-50),
 						});
-						persistJobState(state);
+						await persistJobState(state);
 						updateProcessState(state, { active: false, cancellable: false });
 						if (exclusiveToken) {
 							try {
@@ -331,6 +327,7 @@
 								reportExclusiveSessionFailure('jobs.session.pause', sessionError, 'The job paused locally, but its server lease could not be paused. Check the current job status before resuming.');
 							}
 						}
+						outcome = { completed: false, paused: true, failed: false, state };
 						onPaused(state, exclusiveToken);
 						break;
 					}
@@ -352,6 +349,10 @@
 						batchRetryAfterMs = Math.max(0, Number(batch.retryAfterMs || 0));
 						batchProgressToken = String(batch.queueProgressToken || '');
 						state = Object.assign({}, state, getBatchStatePatch(state, batch), {
+							discoveryErrorCount: Math.max(Number(state.discoveryErrorCount || 0), Number(batch.discoveryErrorCount || 0)),
+							discoverySources: Array.from(new Map((state.discoverySources || []).concat((batch.discoveryErrors || []).map(error => error.retry).filter(Boolean)).map(retry => [JSON.stringify(retry), retry])).values()),
+							logs: state.logs.concat((batch.discoveryErrors || []).map((error) => 'Discovery error: ' + String(error.message || error)))
+								.concat((batch.diagnosticErrors || []).map((error) => 'Diagnostic: ' + String(error.message || error))).slice(-50),
 							hasMore: batchHasMore,
 							nextCursor: batchNextCursor,
 							pendingItems: batchItems.slice(),
@@ -360,7 +361,7 @@
 							queueProgressToken: batchProgressToken,
 						});
 						updateProcessState(state);
-						persistJobState(state);
+						await persistJobState(state);
 					}
 
 					if (!batchItems.length) {
@@ -370,12 +371,8 @@
 							const progressTokenAdvanced = !!batchProgressToken && batchProgressToken !== lastQueueProgressToken;
 							if (cursorAdvanced || progressTokenAdvanced) {
 								noProgressCount = 0;
-								noProgressStartedAt = null;
 							} else {
 								noProgressCount += 1;
-								if (null === noProgressStartedAt) {
-									noProgressStartedAt = getNow();
-								}
 							}
 							if (batchProgressToken) {
 								lastQueueProgressToken = batchProgressToken;
@@ -385,14 +382,8 @@
 								nextCursor: '',
 								hasMore: batchHasMore,
 							});
-							persistJobState(state);
-							const noProgressElapsedMs = null !== noProgressStartedAt ? Math.max(0, getNow() - noProgressStartedAt) : 0;
-							if (noProgressCount >= noProgressMaxCount || noProgressElapsedMs >= noProgressMaxElapsedMs) {
-								const message = state.type === 'media'
-									? 'Media queue build is not making progress. The job was paused and can be resumed after the active queue builder advances.'
-									: 'Job batching is not making progress. The job was paused and can be resumed.';
-								throw new Error(message);
-							}
+							await persistJobState(state);
+							// Empty pending batches remain server-owned work; back off without a client deadline.
 							const shouldWait = batchWaitingForQueueBuild || noProgressCount > 0;
 							if (shouldWait) {
 								const baseDelay = Math.max(DEFAULT_RETRY_DELAY_MS, batchRetryAfterMs || DEFAULT_RETRY_DELAY_MS);
@@ -407,7 +398,6 @@
 					}
 
 					noProgressCount = 0;
-					noProgressStartedAt = null;
 					if (batchProgressToken) {
 						lastQueueProgressToken = batchProgressToken;
 					}
@@ -422,19 +412,22 @@
 						const checkpointItem = (patch) => {
 							state = Object.assign({}, state, patch && typeof patch === 'object' ? patch : {});
 							updateProcessState(state);
-							persistJobState(state);
+							return persistJobState(state);
 						};
-						const itemResult = await processItem(state.type, item, isCancelled, exclusiveToken, state, checkpointItem);
+						const itemResult = state.retainCompletedItems && completedItems.has(item)
+							? {line: 'Already completed in this Wizard warm-up: ' + item, progressIncrement: 1, skippedIncrement: 1}
+							: await processItem(state.type, item, isCancelled, exclusiveToken, state, checkpointItem);
 						if (itemResult && itemResult.pauseItem) {
+							const cancelledByUser = isCancelled();
 							state = Object.assign({}, state, {
 								active: false,
-								cancelRequested: true,
+								cancelRequested: cancelledByUser,
 								pendingItems: batchItems.slice(index),
 								nextCursor: batchNextCursor,
 								hasMore: batchHasMore,
-								logs: state.logs.concat([itemResult.line || 'Paused by user.']).slice(-50),
+								logs: state.logs.concat([itemResult.line || (cancelledByUser ? 'Paused by user.' : 'Job paused.')]).slice(-50),
 							});
-							persistJobState(state);
+							await persistJobState(state);
 							updateProcessState(state, { active: false, cancellable: false });
 							if (exclusiveToken) {
 								try {
@@ -451,8 +444,12 @@
 							shouldMeasureEta,
 							decorateState: decorateStateAfterItem,
 						});
+						const completedItemAdded = state.retainCompletedItems && applied.result.failedIncrement === 0 && !completedItems.has(item);
+						if (completedItemAdded) { completedItems.add(item); }
 						state = Object.assign({}, applied.state, {
 							logs: state.logs.concat([applied.result.line]).slice(-50),
+							failedItems: isWarmJobType(state.type) && applied.result.failedIncrement > 0 ? (state.failedItems || []).concat([item]) : (state.failedItems || []),
+							completedItems: completedItemAdded ? Array.from(completedItems) : (state.completedItems || []),
 							pendingItems: batchItems.slice(index + 1),
 							nextCursor: batchNextCursor,
 							hasMore: batchHasMore,
@@ -462,7 +459,7 @@
 							currentPipeline: null,
 						});
 						updateProcessState(state);
-						persistJobState(state);
+						await persistJobState(state);
 					}
 
 					if (isCancelled()) {
@@ -476,7 +473,7 @@
 						hasMore: batchHasMore,
 					});
 					updateProcessState(state);
-					persistJobState(state);
+					await persistJobState(state);
 
 					if (!batchHasMore && !state.pendingItems.length) {
 						completed = true;
@@ -490,7 +487,7 @@
 					await onCompleted(state, finalNotice);
 					pushToast(finalNotice);
 					markProcessComplete(state);
-					persistJobState(null);
+					await persistJobState(null);
 					outcome = { completed: true, paused: false, failed: false, state };
 				}
 			} catch (error) {
@@ -500,7 +497,7 @@
 					cancelRequested: false,
 					logs: state.logs.concat([failureText]).slice(-50),
 				});
-				persistJobState(state);
+				await persistJobState(state);
 				updateProcessState(state, { active: false, cancellable: false, cancelRequested: false });
 				if (exclusiveToken) {
 					try {

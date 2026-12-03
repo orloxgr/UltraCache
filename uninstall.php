@@ -2,9 +2,10 @@
 /**
  * UltraCache uninstall cleanup.
  *
- * Conservative policy: remove the UltraCache-managed wp-config.php block, plugin settings,
+ * Remove the UltraCache-managed wp-config.php secrets and flags, plugin settings,
  * runtime/cache files, generated cache files, scheduled events, UltraCache-managed
  * drop-ins, and UltraCache queue tables.
+ * Keep native WP_CACHE=false only while an owned drop-in could not be removed.
  * Do not delete public optimized image derivatives from uploads automatically.
  */
 
@@ -15,6 +16,7 @@ if (!defined('WP_UNINSTALL_PLUGIN')) {
 if (!defined('ULTRACACHE_UNINSTALL_IN_PROGRESS')) {
     define('ULTRACACHE_UNINSTALL_IN_PROGRESS', true);
 }
+require_once __DIR__ . '/includes/core/lifecycle-contract.php';
 
 function ultracache_uninstall_normalize_path($path)
 {
@@ -85,18 +87,13 @@ function ultracache_uninstall_wordpress_admin_include_path($filename)
 }
 
 /**
- * Resolve the active WordPress content directory through WP_Filesystem.
+ * Keep the native identity of the content directory WordPress actually loads.
  *
  * @return string Normalized, trailing-slashed path or an empty string.
  */
 function ultracache_uninstall_wordpress_content_dir()
 {
-    $filesystem = ultracache_uninstall_get_wp_filesystem();
-    if (!$filesystem || !method_exists($filesystem, 'wp_content_dir')) {
-        return '';
-    }
-
-    $content_dir = $filesystem->wp_content_dir();
+    $content_dir = defined('WP_CONTENT_DIR') ? WP_CONTENT_DIR : '';
     if (!is_string($content_dir) || '' === trim($content_dir)) {
         return '';
     }
@@ -129,44 +126,37 @@ function ultracache_uninstall_dropin_path($basename)
 
 function ultracache_uninstall_get_wp_filesystem()
 {
-    static $initialized = null;
+    static $initializing = false;
     global $wp_filesystem;
+    if ($initializing) { return false; }
+    if (is_object($wp_filesystem)) { return $wp_filesystem; }
+    $initializing = true;
+    try {
+        if (!function_exists('WP_Filesystem')) {
+            $file_api = ultracache_uninstall_wordpress_admin_include_path('file.php');
+            if ('' === $file_api) {
+                return false;
+            }
+            require_once $file_api;
+        }
 
-    if (true === $initialized && is_object($wp_filesystem)) {
-        return $wp_filesystem;
-    }
-
-    if (false === $initialized) {
-        return false;
-    }
-
-    $initialized = false;
-
-    if (!function_exists('WP_Filesystem')) {
-        $file_api = ultracache_uninstall_wordpress_admin_include_path('file.php');
-        if ('' === $file_api) {
+        if (!function_exists('WP_Filesystem') || !WP_Filesystem(ultracache_configured_filesystem_credentials()) || !is_object($wp_filesystem)) {
+            $wp_filesystem = null;
             return false;
         }
-        require_once $file_api;
-    }
-
-    if (!function_exists('WP_Filesystem') || !WP_Filesystem() || !is_object($wp_filesystem)) {
-        return false;
-    }
-
-    $initialized = true;
-    return $wp_filesystem;
+        return $wp_filesystem;
+    } finally { $initializing = false; }
 }
 
 function ultracache_uninstall_get_contents($path)
 {
     $path = (string) $path;
     $filesystem = ultracache_uninstall_get_wp_filesystem();
-    if ('' === $path || !$filesystem || !$filesystem->exists($path) || !$filesystem->is_file($path)) {
+    if ('' === $path || !$filesystem) {
         return false;
     }
 
-    return $filesystem->get_contents($path);
+    return $filesystem->get_contents(ultracache_filesystem_provider_path($filesystem, $path));
 }
 
 /**
@@ -211,7 +201,7 @@ function ultracache_uninstall_loaded_wp_config_path()
  * @param string $contents Existing wp-config.php contents.
  * @return string|false Updated contents, or false for malformed markers.
  */
-function ultracache_uninstall_strip_managed_constants_block($contents)
+function ultracache_uninstall_strip_managed_constants_block($contents, $retain_disabled_cache_flag = false)
 {
     $contents = (string) $contents;
     $start = '/* UltraCache managed constants start */';
@@ -230,7 +220,10 @@ function ultracache_uninstall_strip_managed_constants_block($contents)
     // Remove the managed block and adjacent blank lines. Keep a single newline
     // so surrounding PHP statements cannot be joined after uninstall cleanup.
     $pattern = '#(?:[ \t]*\R)*/\* UltraCache managed constants start \*/\R.*?/\* UltraCache managed constants end \*/(?:[ \t]*\R)*#s';
-    $updated = preg_replace($pattern, "\n", $contents, 1, $replacements);
+    $replacement = $retain_disabled_cache_flag
+        ? "\n/* UltraCache managed constants start */\nif ( ! defined( 'WP_CACHE' ) ) {\n\tdefine( 'WP_CACHE', false );\n}\n/* UltraCache managed constants end */\n"
+        : "\n";
+    $updated = preg_replace($pattern, $replacement, $contents, 1, $replacements);
 
     return is_string($updated) && 1 === $replacements ? $updated : false;
 }
@@ -269,75 +262,59 @@ function ultracache_uninstall_validate_php_contents($contents)
  * @param string $config_path      Exact loaded wp-config.php path.
  * @param string $updated_contents Updated contents.
  * @param string $original_contents Original contents.
+ * @param WP_Error|null $failure Receives the actual write/rollback failure.
  * @return bool
  */
-function ultracache_uninstall_write_wp_config($config_path, $updated_contents, $original_contents)
+function ultracache_uninstall_write_wp_config($config_path, $updated_contents, $original_contents, &$failure = null)
 {
-    $filesystem = ultracache_uninstall_get_wp_filesystem();
-    if (
-        '' === (string) $config_path
-        || !$filesystem
-        || !method_exists($filesystem, 'put_contents')
-        || !method_exists($filesystem, 'get_contents')
-    ) {
+    $failure = null;
+    if ('' === (string) $config_path) {
+        $failure = new WP_Error('ultracache_wp_config_not_found', __('wp-config.php could not be located.', 'ultracache'));
         return false;
     }
-
-    if (method_exists($filesystem, 'is_writable') && !$filesystem->is_writable($config_path)) {
-        return false;
-    }
-
-    $mode = defined('FS_CHMOD_FILE') ? FS_CHMOD_FILE : 0644;
-    $written = $filesystem->put_contents($config_path, (string) $updated_contents, $mode);
-    $read_back = false !== $written ? $filesystem->get_contents($config_path) : false;
-    $verified = is_string($read_back)
-        && hash_equals(hash('sha256', (string) $updated_contents), hash('sha256', $read_back));
-
-    if ($verified) {
-        return true;
-    }
-
-    $restored = $filesystem->put_contents($config_path, (string) $original_contents, $mode);
-    $restored_contents = false !== $restored ? $filesystem->get_contents($config_path) : false;
-
-    $rollback_verified = is_string($restored_contents)
-        && hash_equals(hash('sha256', (string) $original_contents), hash('sha256', $restored_contents));
-
-    if (!$rollback_verified) {
-        return false;
-    }
-
-    return false;
+    $result = ultracache_write_wp_config_with_verification(ultracache_uninstall_get_wp_filesystem(),
+        $config_path, $updated_contents, $original_contents);
+    if (is_wp_error($result)) { $failure = $result; return false; }
+    return true;
 }
 
 /**
- * Remove UltraCache's managed constants block from the loaded wp-config.php.
+ * Remove managed secrets/flags after drop-in cleanup. A retained owned file
+ * must stay disabled through WordPress's native flag, including when an
+ * application-config include would otherwise define WP_CACHE=true again.
  *
- * @return bool True when absent or removed and verified; false on failure.
+ * @return bool True when managed cleanup is verified; false on failure.
  */
-function ultracache_uninstall_remove_managed_constants_block()
+function ultracache_uninstall_remove_managed_constants_block(&$failure = null)
 {
+    $failure = null;
     $config_path = ultracache_uninstall_loaded_wp_config_path();
     if ('' === $config_path) {
+        $failure = new WP_Error('ultracache_wp_config_not_found', __('wp-config.php could not be located.', 'ultracache'));
         return false;
     }
 
     $filesystem = ultracache_uninstall_get_wp_filesystem();
     if (
         !$filesystem
-        || !$filesystem->exists($config_path)
-        || !$filesystem->is_file($config_path)
+        || !method_exists($filesystem, 'get_contents')
     ) {
+        $failure = new WP_Error('ultracache_wp_filesystem_unavailable', __('The WordPress Filesystem API is unavailable for reading wp-config.php.', 'ultracache'));
         return false;
     }
 
-    $original_contents = $filesystem->get_contents($config_path);
+    $original_contents = $filesystem->get_contents(ultracache_filesystem_provider_path($filesystem, $config_path));
     if (!is_string($original_contents)) {
+        $failure = new WP_Error('ultracache_wp_config_read_failed', __('Failed to read wp-config.php through the WordPress Filesystem API.', 'ultracache'));
         return false;
     }
 
-    $updated_contents = ultracache_uninstall_strip_managed_constants_block($original_contents);
+    $dropin = ultracache_uninstall_dropin_path('advanced-cache.php');
+    $retain_disabled = '' !== $dropin
+        && ultracache_is_owned_dropin_contents('advanced-cache.php', ultracache_uninstall_get_contents($dropin));
+    $updated_contents = ultracache_uninstall_strip_managed_constants_block($original_contents, $retain_disabled);
     if (false === $updated_contents) {
+        $failure = new WP_Error('ultracache_wp_config_managed_block_invalid', __('The UltraCache managed constants block in wp-config.php has malformed markers.', 'ultracache'));
         return false;
     }
 
@@ -346,14 +323,37 @@ function ultracache_uninstall_remove_managed_constants_block()
     }
 
     if (!ultracache_uninstall_validate_php_contents($updated_contents)) {
+        $failure = new WP_Error('ultracache_wp_config_invalid_php', __('The generated wp-config.php content is not valid PHP.', 'ultracache'));
         return false;
     }
 
     return ultracache_uninstall_write_wp_config(
         $config_path,
         $updated_contents,
-        $original_contents
+        $original_contents,
+        $failure
     );
+}
+
+/** Report actual incomplete cleanup without turning diagnostics into permission. */
+function ultracache_uninstall_report_cleanup_failure(WP_Error $failure, $keep_history, $code, $file, $stage)
+{
+    $message = implode('; ', $failure->get_error_messages());
+    if ($keep_history) {
+        try {
+            // Standalone uninstall does not load the main plugin/bootstrap.
+            // Load only the diagnostic writer and its core-path resolver on error.
+            if (!function_exists('ultracache_require_wordpress_admin_include')) { require_once __DIR__ . '/includes/core/paths.php'; }
+            if (!class_exists('Ultra_Cache_Error_History', false)) { require_once __DIR__ . '/includes/class-error-history.php'; }
+            if (Ultra_Cache_Error_History::record('uninstall', $code, $message,
+                array('action' => 'uninstall', 'file' => $file, 'stage' => $stage, 'detail' => implode(', ', $failure->get_error_codes())))) { return true; }
+        } catch (\Throwable $error) { /* Independent cleanup already ran; native diagnostics remain available. */ }
+    }
+    // Do not recreate tables the selected cleanup policy just deleted.
+    try {
+        return error_log('UltraCache uninstall cleanup incomplete: ' . $file . ': '
+            . implode(', ', $failure->get_error_codes()) . ': ' . $message);
+    } catch (\Throwable $error) { return false; }
 }
 
 function ultracache_uninstall_wordpress_home_path()
@@ -391,68 +391,58 @@ function ultracache_uninstall_strip_htaccess_managed_blocks($contents)
     return '' === trim($contents) ? '' : (rtrim($contents) . "\n");
 }
 
-function ultracache_uninstall_write_text_file($path, $updated_contents, $original_contents)
+function ultracache_uninstall_write_text_file($path, $updated_contents, $original_contents, &$failure = null)
 {
-    $filesystem = ultracache_uninstall_get_wp_filesystem();
-    if (
-        '' === (string) $path
-        || !$filesystem
-        || !method_exists($filesystem, 'put_contents')
-        || !method_exists($filesystem, 'get_contents')
-    ) {
+    $failure = null;
+    if ('' === (string) $path) {
+        $failure = new WP_Error('ultracache_uninstall_rules_path_missing', __('The managed rules file could not be located.', 'ultracache'));
         return false;
     }
-
-    if (method_exists($filesystem, 'is_writable') && !$filesystem->is_writable($path)) {
-        return false;
-    }
-
-    $mode = defined('FS_CHMOD_FILE') ? FS_CHMOD_FILE : 0644;
-    $written = $filesystem->put_contents($path, (string) $updated_contents, $mode);
-    $read_back = false !== $written ? $filesystem->get_contents($path) : false;
-    if (is_string($read_back) && hash_equals(hash('sha256', (string) $updated_contents), hash('sha256', $read_back))) {
-        return true;
-    }
-
-    $filesystem->put_contents($path, (string) $original_contents, $mode);
-    return false;
+    $result = ultracache_write_file_with_verification(ultracache_uninstall_get_wp_filesystem(),
+        $path, $updated_contents, $original_contents, '.htaccess', 'ultracache_uninstall_rules');
+    if (is_wp_error($result)) { $failure = $result; return false; }
+    return true;
 }
 
-function ultracache_uninstall_remove_htaccess_managed_blocks()
+function ultracache_uninstall_remove_htaccess_managed_blocks(&$failure = null, &$path = null)
 {
+    $failure = null; $path = '';
     $home_path = ultracache_uninstall_wordpress_home_path();
     if ('' === $home_path) {
+        $failure = new WP_Error('ultracache_uninstall_rules_path_missing', __('The managed rules file could not be located.', 'ultracache'));
         return false;
     }
 
     $path = trailingslashit($home_path) . '.htaccess';
     $filesystem = ultracache_uninstall_get_wp_filesystem();
-    if (!$filesystem || !$filesystem->exists($path)) {
-        return true;
-    }
-
-    if (!$filesystem->is_file($path)) {
+    if (!$filesystem || !method_exists($filesystem, 'get_contents')) {
+        $failure = new WP_Error('ultracache_wp_filesystem_unavailable', __('The WordPress Filesystem API is unavailable for reading .htaccess.', 'ultracache'));
         return false;
     }
-
-    $original_contents = $filesystem->get_contents($path);
+    $provider_path = ultracache_filesystem_provider_path($filesystem, $path);
+    $original_contents = $filesystem->get_contents($provider_path);
     if (!is_string($original_contents)) {
+        if (!$filesystem->exists($provider_path)) { return true; }
+        $failure = new WP_Error('ultracache_uninstall_rules_read_failed', __('Failed to read .htaccess through the WordPress Filesystem API.', 'ultracache'));
         return false;
     }
 
     $updated_contents = ultracache_uninstall_strip_htaccess_managed_blocks($original_contents);
-    if ($updated_contents === $original_contents) {
-        return true;
-    }
-
-    return ultracache_uninstall_write_text_file($path, $updated_contents, $original_contents);
+    if ($updated_contents === $original_contents) { return true; }
+    return ultracache_uninstall_write_text_file($path, $updated_contents, $original_contents, $failure);
 }
 
-function ultracache_uninstall_delete_path($path, array $allowed_roots)
+function ultracache_uninstall_delete_path($path, array $allowed_roots, $provider_link = false)
 {
-    $path = (string) $path;
+    $requested_path = str_replace('\\', '/', (string) $path);
+    $path = rtrim($requested_path, '/');
     if ('' === $path) {
-        return true;
+        return '' === $requested_path ? true
+            : new WP_Error('ultracache_cleanup_root_invalid', 'A filesystem root is not an owned cache directory.');
+    }
+    // Trimming a Windows drive root must not turn it into drive-relative IO.
+    if ('Windows' === PHP_OS_FAMILY && preg_match('/^[A-Za-z]:$/', $path)) {
+        return new WP_Error('ultracache_cleanup_root_invalid', 'A filesystem root is not an owned cache directory.');
     }
 
     $filesystem = ultracache_uninstall_get_wp_filesystem();
@@ -460,17 +450,15 @@ function ultracache_uninstall_delete_path($path, array $allowed_roots)
         return false;
     }
 
-    if (!$filesystem->exists($path)) {
-        return true;
-    }
-
-    if (is_link($path)) {
-        return true;
-    }
-
+    $provider_path = ultracache_filesystem_provider_path($filesystem, $path);
+    $link = is_link($path) || $provider_link;
     $allowed = false;
     foreach ($allowed_roots as $root) {
-        if (ultracache_uninstall_path_is_under($path, $root)) {
+        // A link itself can belong to the cache while its target does not.
+        // Validate its parent/name, then unlink it without traversing its data.
+        $root_name = rtrim(str_replace('\\', '/', (string) $root), '/');
+        if ($link ? ($path === $root_name || ultracache_uninstall_path_is_under(dirname($path), $root))
+            : ultracache_uninstall_path_is_under($path, $root)) {
             $allowed = true;
             break;
         }
@@ -480,11 +468,46 @@ function ultracache_uninstall_delete_path($path, array $allowed_roots)
         return false;
     }
 
-    $type = $filesystem->is_dir($path) ? 'd' : 'f';
-    $recursive = 'd' === $type;
-    $result = $filesystem->delete($path, $recursive, $type);
+    if ($link) {
+        // Core's recursive Direct delete follows directory links. The actual
+        // leaf operation must be a file unlink, including dangling links.
+        return $filesystem->delete($provider_path, false, 'f');
+    }
+    if (!$filesystem->exists($provider_path)) { return true; }
 
-    return $result || !$filesystem->exists($path);
+    $directory = $filesystem->is_dir($provider_path);
+    if ($directory) {
+        $entries = $filesystem->dirlist($provider_path, true, false);
+        if (!is_array($entries)) {
+            // Some providers return false for a genuinely empty listing. The
+            // non-recursive removal itself can establish emptiness safely;
+            // it cannot traverse children or an outside-root link target.
+            if ($filesystem->delete($provider_path, false, 'd')) { return true; }
+            return !$filesystem->exists($provider_path) ? true
+                : new WP_Error('ultracache_cleanup_list_failed', 'The cache directory could not be listed: ' . $path);
+        }
+        $failures = new WP_Error();
+        foreach ($entries as $name => $entry) {
+            $name = (string) $name;
+            if ('' === $name || '.' === $name || '..' === $name || basename(str_replace('\\', '/', $name)) !== $name) {
+                $failures->add('ultracache_cleanup_entry_invalid', 'The filesystem returned a non-child cache entry: ' . $name);
+                continue;
+            }
+            $child = $path . '/' . $name;
+            $child_link = in_array($entry['type'] ?? '', array('l', 'link'), true)
+                || str_starts_with((string) ($entry['perms'] ?? ''), 'l');
+            $result = ultracache_uninstall_delete_path($child, $allowed_roots, $child_link);
+            if (is_wp_error($result)) {
+                foreach ($result->get_error_messages() as $message) { $failures->add('ultracache_cleanup_child_failed', $message); }
+            } elseif (!$result) {
+                $failures->add('ultracache_cleanup_child_failed', 'The cache path could not be removed: ' . $child);
+            }
+        }
+        if ($failures->has_errors()) { return $failures; }
+    }
+    $result = $filesystem->delete($provider_path, false, $directory ? 'd' : 'f');
+
+    return $result || !$filesystem->exists($provider_path);
 }
 
 /**
@@ -493,35 +516,9 @@ function ultracache_uninstall_delete_path($path, array $allowed_roots)
  * @param array $patterns SQL LIKE patterns such as "_transient_ultracache_%".
  * @return void
  */
-function ultracache_uninstall_delete_options_by_like_patterns(array $patterns)
+function ultracache_uninstall_delete_options_by_like_patterns(array $patterns, array &$failures = array())
 {
-    global $wpdb;
-
-    if (!($wpdb instanceof wpdb)) {
-        return;
-    }
-
-    foreach ($patterns as $pattern) {
-        $pattern = (string) $pattern;
-        if ('' === $pattern) {
-            continue;
-        }
-
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Uninstall cleanup removes only UltraCache-owned option/transient prefixes.
-        $wpdb->query($wpdb->prepare("DELETE FROM %i WHERE option_name LIKE %s", $wpdb->options, $pattern));
-    }
-
-    if (is_multisite()) {
-        foreach ($patterns as $pattern) {
-            $pattern = (string) $pattern;
-            if ('' === $pattern) {
-                continue;
-            }
-
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Uninstall cleanup removes only UltraCache-owned site option/transient prefixes.
-            $wpdb->query($wpdb->prepare("DELETE FROM %i WHERE meta_key LIKE %s", $wpdb->sitemeta, $pattern));
-        }
-    }
+    return ultracache_lifecycle_delete_option_patterns($patterns, $failures);
 }
 
 /**
@@ -531,22 +528,14 @@ function ultracache_uninstall_delete_options_by_like_patterns(array $patterns)
  *
  * @return array<int, string>
  */
-function ultracache_uninstall_generated_runtime_asset_dirs()
+function ultracache_uninstall_generated_runtime_asset_dirs(?array $buckets = null)
 {
     $base = ultracache_uninstall_uploads_storage_dir('ultracache');
     if ('' === $base) {
         return array();
     }
 
-    return array(
-        $base . 'css-bundles/',
-        $base . 'font-css/',
-        $base . 'google-fonts/',
-        $base . 'optimized-css/',
-        $base . 'deferred-inline-js/',
-        $base . 'theme-css-temp/',
-        $base . 'theme-css-backups/',
-    );
+    return array_map(static function ($bucket) use ($base) { return $base . $bucket . '/'; }, $buckets ?? ultracache_disposable_generated_buckets());
 }
 
 /**
@@ -555,40 +544,10 @@ function ultracache_uninstall_generated_runtime_asset_dirs()
  * @param array $table_basenames Table basenames without the WordPress prefix.
  * @return bool
  */
-function ultracache_uninstall_drop_custom_tables(array $table_basenames)
+function ultracache_uninstall_drop_custom_tables(array $table_basenames, array &$failures = array())
 {
-    if (!isset($GLOBALS['wpdb']) || !($GLOBALS['wpdb'] instanceof wpdb)) {
-        return false;
-    }
-
-    global $wpdb;
-    $success = true;
-
-    foreach ($table_basenames as $table_basename) {
-        $table_basename = (string) $table_basename;
-        if (!preg_match('/^ultracache_[A-Za-z0-9_]+$/', $table_basename)) {
-            $success = false;
-            continue;
-        }
-
-        $table = (string) $wpdb->prefix . $table_basename;
-        if (!preg_match('/^[A-Za-z0-9_]+$/', $table)) {
-            $success = false;
-            continue;
-        }
-
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.DirectDatabaseQuery.SchemaChange -- Uninstall cleanup drops only validated UltraCache-owned custom tables.
-        $wpdb->query($wpdb->prepare('DROP TABLE IF EXISTS %i', $table));
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Final uninstall verification checks only a validated UltraCache-owned custom table name.
-        $remaining = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
-        if ((string) $remaining === $table) {
-            $success = false;
-        }
-    }
-
-    return $success;
+    return ultracache_lifecycle_drop_tables($table_basenames, $failures);
 }
-
 
 /**
  * Delete UltraCache state rows under one validated state-name prefix.
@@ -596,39 +555,9 @@ function ultracache_uninstall_drop_custom_tables(array $table_basenames)
  * @param string $state_prefix State-name prefix.
  * @return bool
  */
-function ultracache_uninstall_delete_state_prefix($state_prefix)
+function ultracache_uninstall_delete_state_prefix($state_prefix, array &$failures = array())
 {
-    if (!isset($GLOBALS['wpdb']) || !($GLOBALS['wpdb'] instanceof wpdb)) {
-        return false;
-    }
-
-    $state_prefix = trim((string) $state_prefix);
-    if ('' === $state_prefix || 1 !== preg_match('/^ultracache_state:[A-Za-z0-9_.:-]+$/', $state_prefix)) {
-        return false;
-    }
-
-    global $wpdb;
-    $table = (string) $wpdb->prefix . 'ultracache_locks';
-    if (!preg_match('/^[A-Za-z0-9_]+$/', $table)) {
-        return false;
-    }
-
-    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Idempotent uninstall checks only the validated UltraCache-owned locks table before deleting state rows.
-    $existing = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
-    if ((string) $existing !== $table) {
-        return true;
-    }
-
-    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Uninstall cleanup deletes only validated UltraCache-owned state rows.
-    $deleted = $wpdb->query(
-        $wpdb->prepare(
-            "DELETE FROM %i WHERE record_type = 'state' AND lock_name LIKE %s",
-            $table,
-            $wpdb->esc_like($state_prefix) . '%'
-        )
-    );
-
-    return false !== $deleted;
+    return !is_wp_error(ultracache_lifecycle_delete_state_prefix($state_prefix, $failures));
 }
 
 function ultracache_uninstall_sanitize_cleanup_policy($policy)
@@ -650,121 +579,58 @@ function ultracache_uninstall_get_cleanup_policy()
 
 function ultracache_run_uninstall_cleanup()
 {
-    ultracache_uninstall_remove_managed_constants_block();
-    ultracache_uninstall_remove_htaccess_managed_blocks();
-
+    global $wpdb;
     $ultracache_policy = ultracache_uninstall_get_cleanup_policy();
     $ultracache_keep_settings = in_array($ultracache_policy, array('plugin_only', 'keep_settings', 'keep_settings_tables'), true);
     $ultracache_keep_tables = in_array($ultracache_policy, array('plugin_only', 'keep_settings_tables'), true);
     $ultracache_delete_cache_files = ('plugin_only' !== $ultracache_policy);
     $ultracache_delete_runtime_options = ('plugin_only' !== $ultracache_policy);
+    $ultracache_sql_failures = array();
+    $ultracache_background_failures = array();
+    $ultracache_filesystem_failures = array(); $ultracache_filesystem_events = array();
+    $ultracache_media_restore_tables = !$ultracache_keep_tables
+        ? ultracache_lifecycle_media_restore_tables($ultracache_sql_failures) : array();
 
-    $ultracache_scheduled_hooks = array(
-        'ultracache_scheduled_cache_cleanup',
-        'ultracache_cron_warm_tick',
-        'ultracache_cron_warm_tick_kickoff',
-        'ultracache_flush_affected_url_batch',
-        'ultracache_process_media_conversion_queue',
-    );
+    $ultracache_retained_storage = $ultracache_delete_cache_files
+        ? ultracache_lifecycle_begin_storage_cleanup($ultracache_keep_tables, $ultracache_sql_failures, $ultracache_keep_settings) : null;
+    $ultracache_publication = $ultracache_delete_cache_files ? ultracache_lifecycle_hold_publication(
+        defined('ULTRACACHE_CACHE_DIR')?ULTRACACHE_CACHE_DIR:ultracache_uninstall_uploads_storage_dir('ultracache/cache')) : null;
+    if (is_wp_error($ultracache_publication)) {
+        ultracache_lifecycle_cleanup_attempt(static fn()=>$ultracache_publication,'cache publication owner','publication-owner',$ultracache_filesystem_failures);
+    }
+    try {
 
-    foreach ($ultracache_scheduled_hooks as $ultracache_hook) {
-        wp_clear_scheduled_hook($ultracache_hook);
+    $ultracache_rules_failure = null; $ultracache_rules_file = '';
+    try {
+        ultracache_uninstall_remove_htaccess_managed_blocks($ultracache_rules_failure, $ultracache_rules_file);
+    } catch (\Throwable $error) {
+        $ultracache_rules_failure = new WP_Error('ultracache_uninstall_rules_exception', $error->getMessage());
     }
 
-    delete_option('ultracache_manual_warm_state');
-    delete_site_option('ultracache_manual_warm_state');
+    ultracache_lifecycle_cleanup_attempt(static function () {
+        if (class_exists('Ultra_Cache_WP', false) && method_exists('Ultra_Cache_WP', 'stop_elementor_cache_invalidation_callbacks')) {
+            return Ultra_Cache_WP::stop_elementor_cache_invalidation_callbacks();
+        }
+        return true;
+    }, 'Elementor invalidation callbacks', 'background-callback-stop', $ultracache_background_failures);
+    ultracache_unschedule_owned_events($ultracache_background_failures);
+    ultracache_lifecycle_delete_option('ultracache_elementor_purge_pending', false, $ultracache_sql_failures);
+    ultracache_lifecycle_delete_option('ultracache_affected_url_batch_v1', false, $ultracache_sql_failures);
+    ultracache_lifecycle_delete_option('ultracache_affected_url_batch_v1', true, $ultracache_sql_failures);
+
+    ultracache_lifecycle_delete_option('ultracache_manual_warm_state', false, $ultracache_sql_failures);
+    ultracache_lifecycle_delete_option('ultracache_manual_warm_state', true, $ultracache_sql_failures);
 
     if ($ultracache_delete_runtime_options) {
-        $ultracache_options = array(
-            'ultracache_cron_warm_state',
-            'ultracache_crawl_scope_summary',
-            'ultracache_wpml_topology_v1',
-            'ultracache_cron_warm_lock_atomic',
-            'ultracache_wp_cache_managed',
-            'ultracache_media_diagnostics_v1',
-            'ultracache_media_library_conversion_test_v1',
-            'ultracache_media_library_conversion_test_sample_v1',
-            'ultracache_media_file_counts',
-            'ultracache_media_storage_stats_v2',
-            'ultracache_avif_encoder_self_test_v1',
-            'ultracache_media_queue_build_state_v1',
-            'ultracache_media_background_paused_v1',
-            'ultracache_media_background_paused_v2',
-            'ultracache_media_stale_worker_state_v1',
-            'ultracache_media_queue_rebuild_generation_v1',
-            'ultracache_media_replacement_active_job_v1',
-            'ultracache_media_replacement_active_job_v2',
-            'ultracache_media_replacement_workflow_state_v1',
-            'ultracache_media_replacement_ref_index_scan_v1',
-            'ultracache_media_replacement_ref_index_specs_v1',
-            'ultracache_media_replacement_intermediate_expand_v1',
-            'ultracache_media_replacement_theme_css_scan_state',
-            'ultracache_media_replacement_theme_css_stream_state_v1',
-            'ultracache_media_replacement_theme_css_scan_manifest_v1',
-            'ultracache_media_replacement_readiness_v1',
-            'ultracache_media_replacement_cli_pause_request_v1',
-            'ultracache_object_cache_last_flush_report',
-            'ultracache_last_css_bundle_summary',
-            'ultracache_settings_google_fonts_last_scan',
-            'ultracache_opcache_last_flush_at',
-            'ultracache_external_cache_detection',
-            'ultracache_elementor_js_compatibility_knowledge',
-            'ultracache_action_queue_heavy_lock_v1',
-            'ultracache_warmup_generation',
-            'ultracache_warm_runtime_reset_version',
-            'ultracache_warm_runtime_reset_state',
-            'ultracache_locks_schema_install_lock',
-            'ultracache_affected_url_batch_v1',
-            'ultracache_varnish_refresh_ahead_state_v1',
-            'ultracache_varnish_refresh_candidates_v1',
-            'ultracache_varnish_metrics_v1',
-            'ultracache_litespeed_detection_v1',
-    'ultracache_woocommerce_endpoint_contract_v1',
-            'ultracache_litespeed_metrics_v1',
-            'ultracache_litespeed_diagnostic_behavior_v1',
-            'ultracache_litespeed_refresh_candidates_v1',
-            'ultracache_litespeed_refresh_ahead_state_v1',
-            'ultracache_litespeed_automation_contract',
-            'ultracache_varnish_diagnostic_basic_v1',
-            'ultracache_varnish_endpoint_capabilities_v1',
-            'ultracache_varnish_esi_capability_v1',
-            'ultracache_varnish_html_variant_capability_v1',
-            'ultracache_varnish_diagnostic_flush_scope_v1',
-            'ultracache_varnish_diagnostic_validators_v1',
-            'ultracache_varnish_diagnostic_accept_vcl_v1',
-            'ultracache_varnish_diagnostic_soft_purge_v1',
-            'ultracache_varnish_diagnostic_multi_endpoint_v1',
-            'ultracache_varnish_html_ttl_default_migration_v1',
-            'ultracache_lcp_last_refresh',
-            'ultracache_manual_warm_state',
-        );
-
-        if (!$ultracache_keep_settings) {
-            array_unshift($ultracache_options, 'ultracache_settings');
-        }
-
-        if (!$ultracache_keep_tables) {
-            $ultracache_options[] = 'ultracache_media_queue_db_version';
-            $ultracache_options[] = 'ultracache_media_queue_units_db_version';
-            $ultracache_options[] = 'ultracache_media_queue_units_migration_state_v1';
-            $ultracache_options[] = 'ultracache_media_page_refs_db_version';
-            $ultracache_options[] = 'ultracache_action_jobs_db_version';
-            $ultracache_options[] = 'ultracache_js_diagnostic_queue_db_version';
-            $ultracache_options[] = 'ultracache_cron_warm_queue_db_version';
-            $ultracache_options[] = 'ultracache_analytics_db_version';
-            $ultracache_options[] = 'ultracache_lcp_observations_db_version';
-            $ultracache_options[] = 'ultracache_cache_asset_refs_db_version';
-            $ultracache_options[] = 'ultracache_css_rewrite_map_db_version';
-            $ultracache_options[] = 'ultracache_locks_db_version';
-        }
+        $ultracache_options = ultracache_owned_cleanup_option_names($ultracache_keep_settings, $ultracache_keep_tables, !empty($ultracache_media_restore_tables));
 
         foreach ($ultracache_options as $ultracache_option) {
-            delete_option($ultracache_option);
-            delete_site_option($ultracache_option);
+            ultracache_lifecycle_delete_option($ultracache_option, false, $ultracache_sql_failures);
+            ultracache_lifecycle_delete_option($ultracache_option, true, $ultracache_sql_failures);
         }
 
-        if (!$ultracache_keep_settings && function_exists('delete_metadata')) {
-            delete_metadata('user', 0, 'ultracache_admin_theme', '', true);
+        if (!$ultracache_keep_settings) {
+            ultracache_lifecycle_delete_user_metadata('ultracache_admin_theme', $ultracache_sql_failures);
         }
 
         $ultracache_transients = array(
@@ -803,73 +669,107 @@ function ultracache_run_uninstall_cleanup()
         );
 
         foreach ($ultracache_transients as $ultracache_transient) {
-            delete_transient($ultracache_transient);
-            delete_site_transient($ultracache_transient);
+            ultracache_lifecycle_cleanup_attempt(static function () use ($ultracache_transient) {
+                delete_transient($ultracache_transient); delete_site_transient($ultracache_transient); return true;
+            }, $ultracache_transient, 'legacy-transient-delete', $ultracache_sql_failures);
         }
 
-        ultracache_uninstall_delete_options_by_like_patterns(array(
-            '_transient_ultracache_%',
-            '_transient_timeout_ultracache_%',
-            '_site_transient_ultracache_%',
-            '_site_transient_timeout_ultracache_%',
-            'ultracache_google_fonts_lock_%',
-            'ultracache_lcp_manual_selector_%',
-        ));
+        ultracache_uninstall_delete_options_by_like_patterns(
+            ultracache_owned_cleanup_option_patterns($ultracache_keep_tables), $ultracache_sql_failures);
+        ultracache_lifecycle_delete_shared_apcu_epochs($ultracache_sql_failures);
 
-        ultracache_uninstall_delete_state_prefix('ultracache_state:admin.notice.');
+        ultracache_uninstall_delete_state_prefix('ultracache_state:admin.notice.', $ultracache_sql_failures);
+        ultracache_uninstall_delete_state_prefix(ultracache_private_store_profile_state_prefix(), $ultracache_sql_failures);
     }
 
-    $ultracache_custom_table_basenames = array(
-        'ultracache_media_queue',
-        'ultracache_media_queue_units',
-        'ultracache_media_page_refs',
-        'ultracache_media_replacement_items',
-        'ultracache_media_replacement_attachment_plans',
-        'ultracache_media_replacement_refs',
-        'ultracache_media_replacement_ref_index',
-        'ultracache_media_replacement_file_refs',
-        'ultracache_media_replacement_theme_css_files',
-        'ultracache_action_jobs',
-        'ultracache_js_diagnostic_jobs',
-        'ultracache_cron_warm_queue',
-        'ultracache_analytics',
-        'ultracache_lcp_observations',
-        'ultracache_cache_asset_refs',
-        'ultracache_css_rewrite_map',
-        'ultracache_locks',
-    );
+    $ultracache_custom_table_basenames = array_diff(ultracache_owned_custom_table_basenames(), $ultracache_media_restore_tables);
+    if ($ultracache_keep_settings) { $ultracache_custom_table_basenames = array_diff($ultracache_custom_table_basenames, array('ultracache_storage_lifecycle')); }
 
-    if (!$ultracache_keep_tables) {
-        ultracache_uninstall_drop_custom_tables($ultracache_custom_table_basenames);
-    }
-
-
-    $ultracache_cache_root = ultracache_uninstall_uploads_storage_dir('ultracache/cache');
-    $ultracache_object_root = ultracache_uninstall_uploads_storage_dir('ultracache/object-cache');
-    $ultracache_allowed_roots = array_filter(array($ultracache_cache_root, $ultracache_object_root));
-
-    if ($ultracache_delete_cache_files) {
+    if ($ultracache_delete_cache_files && !is_wp_error($ultracache_publication)) {
+        $ultracache_allowed_roots = array();
+        // These trusted configuration paths are the resources the running
+        // plugin actually used, including private storage outside uploads.
+        foreach (array('ULTRACACHE_CACHE_DIR', 'ULTRACACHE_OBJECT_CACHE_DIR') as $ultracache_constant) {
+            if (defined($ultracache_constant) && '' !== (string) constant($ultracache_constant)) {
+                $ultracache_configured_root = (string) constant($ultracache_constant);
+                $ultracache_root_link = rtrim(str_replace('\\', '/', $ultracache_configured_root), '/');
+                // The declared root owns its configured storage target. Capture
+                // that target before unlinking the root alias; child links are
+                // still unlinked as leaves and never grant ownership elsewhere.
+                if (is_link($ultracache_root_link)) {
+                    $ultracache_root_target = realpath($ultracache_root_link);
+                    if (false !== $ultracache_root_target) { $ultracache_allowed_roots[] = $ultracache_root_target; }
+                }
+                $ultracache_allowed_roots[] = $ultracache_configured_root;
+            }
+        }
+        // Historical default artifacts remain owned cleanup targets. Their
+        // discovery failure must not cancel the known configured resources.
+        foreach (array('ultracache/cache', 'ultracache/object-cache') as $ultracache_relative) {
+            ultracache_lifecycle_cleanup_filesystem(static function () use ($ultracache_relative, &$ultracache_allowed_roots) {
+                $path = ultracache_uninstall_uploads_storage_dir($ultracache_relative);
+                if ('' === $path) { return new WP_Error('ultracache_cleanup_path_unavailable', 'The default uploads cache path could not be resolved.'); }
+                $ultracache_allowed_roots[] = $path;
+                return true;
+            }, $ultracache_relative, 'cache-path-discovery', $ultracache_filesystem_failures, $ultracache_filesystem_events);
+        }
+        $ultracache_allowed_roots = array_values(array_unique($ultracache_allowed_roots));
         foreach ($ultracache_allowed_roots as $ultracache_root) {
-            ultracache_uninstall_delete_path($ultracache_root, $ultracache_allowed_roots);
+            ultracache_lifecycle_cleanup_filesystem(static fn() => ultracache_uninstall_delete_path($ultracache_root, $ultracache_allowed_roots),
+                $ultracache_root, 'cache-files-delete', $ultracache_filesystem_failures, $ultracache_filesystem_events);
         }
 
-        $ultracache_generated_dirs = ultracache_uninstall_generated_runtime_asset_dirs();
+        $ultracache_generated_dirs = array();
+        ultracache_lifecycle_cleanup_filesystem(static function () use (&$ultracache_generated_dirs) {
+            $ultracache_generated_dirs = ultracache_uninstall_generated_runtime_asset_dirs();
+            return $ultracache_generated_dirs ?: new WP_Error('ultracache_cleanup_path_unavailable', 'Generated runtime asset paths could not be resolved.');
+        }, 'uploads/ultracache', 'generated-path-discovery', $ultracache_filesystem_failures, $ultracache_filesystem_events);
         $ultracache_generated_roots = array_filter(array_map('dirname', $ultracache_generated_dirs));
         foreach ($ultracache_generated_dirs as $ultracache_generated_dir) {
-            ultracache_uninstall_delete_path($ultracache_generated_dir, $ultracache_generated_roots);
+            ultracache_lifecycle_cleanup_filesystem(static fn() => ultracache_uninstall_delete_path($ultracache_generated_dir, $ultracache_generated_roots),
+                $ultracache_generated_dir, 'generated-files-delete', $ultracache_filesystem_failures, $ultracache_filesystem_events);
         }
     }
 
     foreach (array('advanced-cache.php', 'object-cache.php') as $ultracache_dropin_name) {
         $ultracache_dropin = ultracache_uninstall_dropin_path($ultracache_dropin_name);
-        if ('' === $ultracache_dropin || !is_readable($ultracache_dropin)) {
+        if ('' === $ultracache_dropin) {
             continue;
         }
 
-        $ultracache_contents = (string) ultracache_uninstall_get_contents($ultracache_dropin);
-        if (false !== strpos($ultracache_contents, 'UltraCache')) {
-            ultracache_uninstall_delete_path($ultracache_dropin, array(dirname($ultracache_dropin)));
-        }
+        ultracache_lifecycle_cleanup_filesystem(static function () use ($ultracache_dropin, $ultracache_dropin_name) {
+            $filesystem = ultracache_uninstall_get_wp_filesystem();
+            if (!$filesystem) { return new WP_Error('ultracache_dropin_filesystem_unavailable', 'The selected filesystem could not inspect the drop-in: ' . $ultracache_dropin); }
+            $provider_path = ultracache_filesystem_provider_path($filesystem, $ultracache_dropin);
+            // An optional leaf may already have been removed by deactivation.
+            // Keep the real read cause until parent discovery distinguishes
+            // confirmed absence from a failed read of an existing resource.
+            $read_error = '';
+            set_error_handler(static function ($severity, $message) use (&$read_error) { $read_error = (string) $message; return true; });
+            try { $contents = $filesystem->get_contents($provider_path); }
+            catch (Throwable $error) { $contents = false; $read_error = $error->getMessage(); }
+            finally { restore_error_handler(); }
+            if (!is_string($contents)) {
+                // Only successful parent discovery can establish optional absence;
+                // failed exists/NLST must never veto a capable content read.
+                $entries = $filesystem->dirlist(dirname($provider_path), true, false);
+                if (is_array($entries) && !array_key_exists(basename($provider_path), $entries)) { return true; }
+                return new WP_Error('ultracache_dropin_read_failed', 'The drop-in could not be read through the selected filesystem: ' . $ultracache_dropin . ('' !== $read_error ? '. ' . $read_error : ''));
+            }
+            if (!ultracache_is_owned_dropin_contents($ultracache_dropin_name, $contents)) { return true; }
+            // Fixed WordPress filename and proven owned bytes: unlink this leaf
+            // directly, without another inventory gate or recursive traversal.
+            return $filesystem->delete($provider_path, false, 'f');
+        }, $ultracache_dropin, 'dropin-delete', $ultracache_filesystem_failures, $ultracache_filesystem_events);
+    }
+
+    // Decide from the actual deletion result. Removing a false flag first can
+    // re-enable a drop-in which the filesystem subsequently refuses to delete.
+    $ultracache_config_failure = null;
+    try {
+        ultracache_uninstall_remove_managed_constants_block($ultracache_config_failure);
+    } catch (\Throwable $error) {
+        $ultracache_config_failure = new WP_Error('ultracache_uninstall_config_exception', $error->getMessage());
     }
 
     // Run the critical full-cleanup targets last. Loaded shutdown callbacks from the
@@ -886,21 +786,56 @@ function ultracache_run_uninstall_cleanup()
             'ultracache_media_replacement_schema_lock_v1',
             'ultracache_media_replacement_workflow_state_v1',
         ) as $ultracache_final_option) {
-            delete_option($ultracache_final_option);
-            delete_site_option($ultracache_final_option);
+            if ($ultracache_media_restore_tables && in_array($ultracache_final_option, ultracache_media_restore_option_names(), true)) { continue; }
+            ultracache_lifecycle_delete_option($ultracache_final_option, false, $ultracache_sql_failures);
+            ultracache_lifecycle_delete_option($ultracache_final_option, true, $ultracache_sql_failures);
 
             $ultracache_missing_option = new stdClass();
             if ($ultracache_missing_option !== get_option($ultracache_final_option, $ultracache_missing_option)) {
-                delete_option($ultracache_final_option);
+                ultracache_lifecycle_delete_option($ultracache_final_option, false, $ultracache_sql_failures);
             }
             if ($ultracache_missing_option !== get_site_option($ultracache_final_option, $ultracache_missing_option)) {
-                delete_site_option($ultracache_final_option);
+                ultracache_lifecycle_delete_option($ultracache_final_option, true, $ultracache_sql_failures);
             }
         }
 
-        ultracache_uninstall_drop_custom_tables($ultracache_custom_table_basenames);
+        $ultracache_tables_removed = ultracache_uninstall_drop_custom_tables($ultracache_custom_table_basenames, $ultracache_sql_failures);
+        if ($ultracache_tables_removed) {
+            // A surviving ESI proof still needs its failed-write guard. Remove
+            // the guard directory only after its corresponding SQL state is gone.
+            ultracache_lifecycle_cleanup_filesystem(static function () {
+                $dirs = ultracache_uninstall_generated_runtime_asset_dirs(ultracache_owned_state_buckets());
+                if (!$dirs) { return new WP_Error('ultracache_cleanup_path_unavailable', 'The ESI state directory could not be resolved.'); }
+                foreach ($dirs as $dir) {
+                    $owner='analytics-source'===basename($dir)?ultracache_lifecycle_hold_publication($dir,'owner'):null;
+                    if (is_wp_error($owner)) { return $owner; }
+                    try { $result = ultracache_uninstall_delete_path($dir, array(dirname($dir))); }
+                    finally { ultracache_lifecycle_release_publication($owner); }
+                    if (is_wp_error($result) || false === $result) { return $result; }
+                }
+                return true;
+            }, 'uploads/ultracache/varnish-state', 'state-files-delete', $ultracache_filesystem_failures, $ultracache_filesystem_events);
+        }
     }
 
+    if (is_wp_error($ultracache_rules_failure)) {
+        ultracache_uninstall_report_cleanup_failure($ultracache_rules_failure, $ultracache_keep_tables,
+            'rules_cleanup_failed', $ultracache_rules_file, 'managed-rules');
+    }
+    if (is_wp_error($ultracache_config_failure)) {
+        ultracache_uninstall_report_cleanup_failure($ultracache_config_failure, $ultracache_keep_tables,
+            'config_cleanup_failed', ultracache_uninstall_loaded_wp_config_path(), 'managed-constants');
+    }
+
+    ultracache_lifecycle_finish_storage_cleanup($ultracache_retained_storage,
+        !$ultracache_sql_failures && !$ultracache_filesystem_failures && !$ultracache_background_failures
+        && !is_wp_error($ultracache_rules_failure) && !is_wp_error($ultracache_config_failure), $ultracache_sql_failures);
+    } finally { ultracache_lifecycle_release_publication($ultracache_publication); }
+
+    ultracache_lifecycle_report_cleanup_failures($ultracache_background_failures, $ultracache_keep_tables,
+        'uninstall', 'background_cleanup_failed', 'background cleanup incomplete');
+    ultracache_lifecycle_report_sql_failures($ultracache_sql_failures, $ultracache_keep_tables, 'uninstall');
+    ultracache_lifecycle_report_filesystem_events($ultracache_filesystem_events, $ultracache_keep_tables, 'uninstall');
 }
 
 ultracache_run_uninstall_cleanup();

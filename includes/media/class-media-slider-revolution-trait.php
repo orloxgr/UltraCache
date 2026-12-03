@@ -15,8 +15,8 @@ trait Ultra_Cache_Media_Slider_Revolution_Trait
      * Slider Revolution preserves the original image in `orig` and may replace
      * `src` with its own generated WebP at priority 10 on `sr_get_image_lists`.
      * UltraCache runs later and uses `orig` as the stable canonical source.
-     * Existing UltraCache AVIF/WebP variants win when available; if no existing
-     * variant is available, Slider Revolution's current `src` remains untouched.
+     * The shared final HTML carries configured, validated format candidates;
+     * the existing SR7 resource integration selects them in the browser.
      * A real `src2` is treated as its own high-DPI source and is never synthesized
      * when absent.
      *
@@ -52,14 +52,7 @@ trait Ultra_Cache_Media_Slider_Revolution_Trait
             // optimized URL because SR7 uses it to map JSON/PMH references.
             if ('' !== $original_src) {
                 $this->maybe_inventory_slider_revolution_image_source($original_src);
-                $best_src = $this->get_existing_slider_revolution_variant_url($original_src);
-                if ($best_src) {
-                    $image['src'] = $best_src;
-                } elseif ('' === $current_src) {
-                    // Defensive fallback for malformed third-party image-list
-                    // filters: preserve Slider Revolution's original source.
-                    $image['src'] = $original_src;
-                }
+                if ('' === $current_src) { $image['src'] = $original_src; }
             }
 
             // Preserve true Retina/high-DPI semantics. Only rewrite src2 when
@@ -69,10 +62,7 @@ trait Ultra_Cache_Media_Slider_Revolution_Trait
                 if ($src2 !== $original_src) {
                     $this->maybe_inventory_slider_revolution_image_source($src2);
                 }
-                $best_src2 = $this->get_existing_slider_revolution_variant_url($src2);
-                if ($best_src2) {
-                    $image['src2'] = $best_src2;
-                }
+
             }
 
             // Remove only records that are now byte-for-byte identical in all
@@ -89,105 +79,42 @@ trait Ultra_Cache_Media_Slider_Revolution_Trait
     }
 
 
-    /**
-     * Finalize Slider Revolution image-list URLs for the current HTML cache bucket.
-     *
-     * Warm/cache storage can render WordPress once with the `orig` Accept bucket and
-     * derive AVIF/WebP HTML buckets from that shared source document. The normal
-     * `sr_get_image_lists` filter therefore cannot be the final authority for those
-     * derived buckets: it ran while the source render still had the orig Accept
-     * context. This pass runs during UltraCache's final full-document media rewrite,
-     * where `media_rewrite_accept_context` is already scoped to the target bucket.
-     *
-     * Slider Revolution preserves the canonical original URL as base64 in
-     * `data-dbsrc`. Decode that identity, resolve an already-existing UltraCache
-     * variant for the target bucket, and update only `data-src`. A real `data-src2`
-     * is resolved independently from its own URL and is never synthesized when
-     * absent. `data-dbsrc` itself stays byte-for-byte unchanged.
-     *
-     * @param string $html Full frontend HTML.
-     * @return string
-     */
-    private function finalize_slider_revolution_image_lists_for_media_bucket($html) {
-        if (
-            !$this->is_slider_revolution_media_adapter_enabled()
-            || !is_string($html)
-            || '' === $html
-            || false === stripos($html, '<image_lists')
-            || false === stripos($html, 'data-dbsrc')
-        ) {
-            return $html;
+    /** SR7 consumes scalar URLs. Publish the same selected chain before its native resource gate. */
+    private function finalize_slider_revolution_image_lists($html) {
+        if (!$this->is_slider_revolution_media_adapter_enabled() || !is_string($html)
+            || false === stripos($html, '<image_lists')) { return $html; }
+        $updated = preg_replace_callback('~<image_lists\b[^>]*>.*?</image_lists>~is', function ($matches) {
+            $processor = new WP_HTML_Tag_Processor($matches[0]);
+            while ($processor->next_tag('IMG')) {
+                $original = $this->decode_slider_revolution_data_dbsrc((string) $processor->get_attribute('data-dbsrc'));
+                if ('' === $original) { continue; }
+                $this->maybe_inventory_slider_revolution_image_source($original);
+                $selection = array('src' => $this->get_slider_revolution_image_selection($original));
+                $src2 = $processor->get_attribute('data-src2');
+                if (is_string($src2) && '' !== trim($src2)) {
+                    $this->maybe_inventory_slider_revolution_image_source($src2);
+                    $selection['src2'] = $this->get_slider_revolution_image_selection($src2);
+                }
+                $json = wp_json_encode($selection, JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
+                if (false === $json) { continue; }
+                // Canonical native URLs remain usable if scripts/CSP disallow the adapter.
+                // This inert list is read by SR7 after the resource promise resolves.
+                $processor->set_attribute('data-src', $original);
+                $processor->set_attribute('data-ultracache-sr-images', $json);
+            }
+            return $processor->get_updated_html();
+        }, $html);
+        return is_string($updated) ? $updated : $html;
+    }
+
+    private function get_slider_revolution_image_selection($url) {
+        $selection = array('original' => $url, 'main' => $this->get_media_output_mode(), 'fallback' => $this->get_media_fallback_format());
+        // The same availability lookup used by native PICTURE participates in collector planning.
+        foreach ($this->get_css_image_variant_urls($url) as $format => $variant) {
+            $variant = $this->sanitize_media_format_candidate($variant, $url, $format);
+            if ('' !== $variant) { $selection[$format] = $variant; }
         }
-
-        $updated = preg_replace_callback(
-            '~<image_lists\b[^>]*>.*?</image_lists>~is',
-            function ($matches) {
-                $block = isset($matches[0]) ? (string) $matches[0] : '';
-                if ('' === $block || false === stripos($block, '<img')) {
-                    return $block;
-                }
-
-                try {
-                    $processor = new WP_HTML_Tag_Processor($block);
-                    $changed = false;
-
-                    while ($processor->next_tag('IMG')) {
-                        $encoded_original = $processor->get_attribute('data-dbsrc');
-                        $current_src = $processor->get_attribute('data-src');
-                        if (
-                            !is_string($encoded_original)
-                            || '' === trim($encoded_original)
-                            || !is_string($current_src)
-                            || '' === trim($current_src)
-                        ) {
-                            continue;
-                        }
-
-                        $canonical_original = $this->decode_slider_revolution_data_dbsrc($encoded_original);
-                        if ('' === $canonical_original) {
-                            continue;
-                        }
-
-                        // Keep the background inventory path additive. On normal
-                        // warm pages this is usually already a no-op because the
-                        // canonical image was inventoried during sr_get_image_lists.
-                        $this->maybe_inventory_slider_revolution_image_source($canonical_original);
-
-                        $resolved_src = $this->get_existing_slider_revolution_variant_url($canonical_original);
-                        $resolved_src = $this->sanitize_rewritten_public_url_raw($resolved_src);
-                        if ('' !== $resolved_src && $resolved_src !== $current_src) {
-                            $processor->set_attribute('data-src', $resolved_src);
-                            $changed = true;
-                        }
-
-                        // Preserve true Retina/high-DPI semantics. There is no
-                        // encoded orig2 field in SR7 image_lists, so an existing
-                        // src2 is treated as its own canonical public source.
-                        $current_src2 = $processor->get_attribute('data-src2');
-                        if (is_string($current_src2) && '' !== trim($current_src2)) {
-                            $resolved_src2 = $this->get_existing_slider_revolution_variant_url($current_src2);
-                            $resolved_src2 = $this->sanitize_rewritten_public_url_raw($resolved_src2);
-                            if ('' !== $resolved_src2 && $resolved_src2 !== $current_src2) {
-                                $processor->set_attribute('data-src2', $resolved_src2);
-                                $changed = true;
-                            }
-                        }
-                    }
-
-                    if (!$changed) {
-                        return $block;
-                    }
-
-                    $rewritten_block = $processor->get_updated_html();
-                    return is_string($rewritten_block) && '' !== $rewritten_block ? $rewritten_block : $block;
-                } catch (\Throwable $e) {
-                    return $block;
-                }
-            },
-            $html
-        );
-
-        return is_string($updated) && '' !== $updated ? $updated : $html;
+        return $selection;
     }
 
     /**
@@ -247,8 +174,8 @@ trait Ultra_Cache_Media_Slider_Revolution_Trait
 
         if (
             !$is_cache_storage_context
-            && function_exists('ultracache_should_bypass_logged_in_frontend_optimizations')
-            && ultracache_should_bypass_logged_in_frontend_optimizations()
+            && function_exists('ultracache_should_bypass_frontend_optimizations')
+            && ultracache_should_bypass_frontend_optimizations()
         ) {
             return false;
         }
@@ -341,53 +268,4 @@ trait Ultra_Cache_Media_Slider_Revolution_Trait
         return false;
     }
 
-    /**
-     * Resolve an already-existing UltraCache variant without queueing/generating.
-     *
-     * @param string $public_url Canonical local public image URL.
-     * @return string|false
-     */
-    private function get_existing_slider_revolution_variant_url($public_url) {
-        $public_url = trim((string) $public_url);
-        if ('' === $public_url) {
-            return false;
-        }
-
-        $avif_terminal = $this->can_serve_avif() && method_exists($this, 'get_terminal_media_variant_lookup_from_public_url')
-            ? $this->get_terminal_media_variant_lookup_from_public_url($public_url, 'avif')
-            : array('known' => false, 'url' => false);
-        if (!empty($avif_terminal['known']) && !empty($avif_terminal['url'])) {
-            return (string) $avif_terminal['url'];
-        }
-        $webp_terminal = $this->can_serve_webp() && method_exists($this, 'get_terminal_media_variant_lookup_from_public_url')
-            ? $this->get_terminal_media_variant_lookup_from_public_url($public_url, 'webp')
-            : array('known' => false, 'url' => false);
-        if (!empty($webp_terminal['known']) && !empty($webp_terminal['url'])) {
-            return (string) $webp_terminal['url'];
-        }
-        if ((!$this->can_serve_avif() || !empty($avif_terminal['known'])) && (!$this->can_serve_webp() || !empty($webp_terminal['known']))) {
-            return false;
-        }
-
-        $source = $this->get_local_image_source_descriptor_from_public_url($public_url);
-        if (empty($source)) {
-            return false;
-        }
-
-        if ($this->can_serve_avif() && empty($avif_terminal['known'])) {
-            $lookup = $this->get_optimized_media_variant_lookup_from_source_descriptor($source, 'avif');
-            if (!empty($lookup['url'])) {
-                return (string) $lookup['url'];
-            }
-        }
-
-        if ($this->can_serve_webp() && empty($webp_terminal['known'])) {
-            $lookup = $this->get_optimized_media_variant_lookup_from_source_descriptor($source, 'webp');
-            if (!empty($lookup['url'])) {
-                return (string) $lookup['url'];
-            }
-        }
-
-        return false;
-    }
 }

@@ -2,9 +2,10 @@
 /**
  * Complianz JavaScript infrastructure identification.
  *
- * Only Complianz controller/TCF/router infrastructure is protected. Service
- * scripts released after consent continue through the unified runtime
- * NATIVE / DEFER / DELAY classifier.
+ * Identifies Complianz controller/TCF/router infrastructure. The frontend
+ * finder separately preserves native release timing for provider-owned inert
+ * templates after current category/service permission; unrelated scripts use
+ * the ordinary unified classifier.
  *
  * @package UltraCache
  */
@@ -19,6 +20,7 @@ trait Ultra_Cache_Engine_JS_Complianz_Compatibility_Trait
     private function ultracache_complianz_runtime_infrastructure_patterns()
     {
         return array(
+            'cmplz-site-kit-tagmanager-consent-mode',
             'cmplz-cookiebanner-js',
             'cmplz-tcf-stub-js',
             'cmplz-tcf-js',

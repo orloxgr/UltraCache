@@ -28,7 +28,14 @@ trait Ultra_Cache_Media_Source_Animation_Trait
 	 */
 	private function inspect_media_source_animation($source_file) {
 		$source_file = (string) $source_file;
-		$key = str_replace('\\', '/', $source_file);
+		$filesystem = $this->optimized_storage_filesystem();
+		if ($filesystem && get_class($filesystem) === 'WP_Filesystem_Direct') {
+			clearstatcache(true, $source_file);
+			$stat = @stat($source_file);
+		} else {
+			$stat = $this->get_optimized_source_fingerprint($source_file, true);
+		}
+		$key = str_replace('\\', '/', $source_file) . '|' . (int) ($stat['mtime'] ?? 0) . '|' . (int) ($stat['size'] ?? -1);
 		if (isset($this->media_source_animation_inspection_memo[$key])) {
 			return $this->media_source_animation_inspection_memo[$key];
 		}
@@ -44,6 +51,13 @@ trait Ultra_Cache_Media_Source_Animation_Trait
 			'code'        => '',
 			'sourceFile'  => $source_file,
 		);
+
+        if ('image/png' === $mime) {
+            $png = $this->inspect_png_animation_structure($source_file);
+            $result = array_merge($result, $png, array('valid' => !empty($png['determinate']), 'detector' => 'png-chunks'));
+            $this->media_source_animation_inspection_memo[$key] = $result;
+            return $result;
+        }
 
 		if ('image/avif' === $mime) {
 			$imagick = $this->inspect_media_animation_with_imagick_metadata($source_file);
@@ -113,6 +127,42 @@ trait Ultra_Cache_Media_Source_Animation_Trait
 		return $result;
 	}
 
+    /** PNG acTL must precede IDAT; skip compressed pixel payloads entirely. */
+    private function inspect_png_animation_structure($source_file) {
+        $result = array('determinate' => false, 'animated' => false, 'frames' => 0, 'code' => 'png_container_invalid');
+        $size = (int) ultracache_safe_filesize($source_file, 'media_png_animation_size');
+        $read = ultracache_safe_stream_read_chunk($source_file, 0, 8, 'media_png_animation_signature');
+        if ($size < 33 || !is_array($read) || "\x89PNG\r\n\x1a\n" !== $read['data']) { return $result; }
+        $offset = 8;
+        $frames = 0;
+        $default_is_frame = false;
+        while ($offset <= $size - 12) {
+            $read = ultracache_safe_stream_read_chunk($source_file, $offset, 8, 'media_png_animation_chunk');
+            $header = is_array($read) ? $read['data'] : '';
+            if (8 !== strlen($header)) { return $result; }
+            $length = unpack('Nvalue', substr($header, 0, 4))['value'];
+            $type = substr($header, 4, 4);
+            if ($length > $size - $offset - 12) { return $result; }
+            if ('acTL' === $type) {
+                if (8 !== $length) { return $result; }
+                $read = ultracache_safe_stream_read_chunk($source_file, $offset + 8, 8, 'media_png_animation_control');
+                $bytes = is_array($read) ? $read['data'] : '';
+                if (8 !== strlen($bytes)) { return $result; }
+                $frames = unpack('Nvalue', substr($bytes, 0, 4))['value'];
+                if ($frames < 1) { return $result; }
+                if ($frames > 1) { return array('determinate' => true, 'animated' => true, 'frames' => $frames, 'code' => ''); }
+            }
+            if ('fcTL' === $type && 1 === $frames) { $default_is_frame = true; }
+            // acTL permits one frame. When fcTL precedes IDAT, that frame is
+            // the ordinary PNG image: static encoding discards no other image.
+            // A separate frame after IDAT may contain different displayed pixels.
+            if ('IDAT' === $type) { return array('determinate' => true, 'animated' => 1 === $frames && !$default_is_frame, 'frames' => max(1, $frames), 'code' => ''); }
+            if ('IEND' === $type) { return $result; }
+            $offset += 12 + $length;
+        }
+        return $result;
+    }
+
 	/**
 	 * Return the semantic skip reason for a source/output conversion pair.
 	 *
@@ -121,42 +171,10 @@ trait Ultra_Cache_Media_Source_Animation_Trait
 	 * @return string
 	 */
 	private function get_media_source_conversion_skip_reason($source_file, $target_format = '') {
-		$target_format = strtolower(trim((string) $target_format));
-		if ('' !== $target_format && !in_array($target_format, array('best', 'avif', 'webp', 'both'), true)) {
-			return '';
-		}
-
-		$inspection = $this->inspect_media_source_animation($source_file);
-		if (!empty($inspection['animated'])) {
-			return 'image/avif' === (string) ($inspection['mime'] ?? '') ? 'animated_avif_unsupported' : 'animated_webp_unsupported';
-		}
-
-		if ($this->should_ignore_media_color_profile_preservation()) {
-			return '';
-		}
-
-		if ('avif' === $target_format) {
-			$profile = $this->inspect_media_source_color_profile($source_file);
-			$requires_imagick = empty($profile['determinate']) || !empty($profile['hasProfile']);
-			if ($requires_imagick && !$this->supports_imagick_avif()) {
-				return 'color_profile_requires_imagick';
-			}
-			if (!empty($profile['hasProfile']) && !$this->supports_imagick_avif_color_profiles()) {
-				return 'color_profile_capability_unverified';
-			}
-		}
-
-		if ('webp' === $target_format && $this->media_source_requires_color_managed_encoder($source_file)) {
-			$imagick_supported = $this->source_file_matches_target_format($source_file, 'avif')
-				? $this->supports_imagick_avif_to_webp()
-				: $this->supports_imagick_webp();
-			if (!$imagick_supported) {
-				return 'color_profile_requires_imagick';
-			}
-		}
-
-		return '';
-	}
+        // Kept for queue compatibility. Animation and colour metadata select
+        // the actual decoder/writer; neither is successful source admission.
+        return '';
+    }
 
 	/**
 	 * Human-readable detail for one semantic conversion skip.
@@ -166,6 +184,9 @@ trait Ultra_Cache_Media_Source_Animation_Trait
 	 */
 	private function get_media_conversion_skip_detail($reason) {
 		$reason = sanitize_key((string) $reason);
+        if ('animated_png_unsupported' === $reason) { return __('Animated PNG sources are preserved because converting them would discard their animation.', 'ultracache'); }
+        if ('animation_inspection_indeterminate' === $reason) { return __('The source animation state could not be determined safely; the original image was preserved.', 'ultracache'); }
+        if ('color_signaling_unsupported' === $reason) { return __('The AVIF color signaling requires a verified color transform; the original image was preserved.', 'ultracache'); }
 		if ('animated_webp_unsupported' === $reason) {
 			return $this->get_animated_webp_skip_message();
 		}
@@ -223,7 +244,7 @@ trait Ultra_Cache_Media_Source_Animation_Trait
 				$result['code'] = 'imagick_animation_resource_limit_failed';
 				return $result;
 			}
-			if (!$image->pingImage($source_file)) {
+			if (!$this->with_native_media_source_file($source_file, static fn($path) => $image->pingImage($path))) {
 				$result['code'] = 'imagick_animation_ping_failed';
 				return $result;
 			}
@@ -292,31 +313,42 @@ trait Ultra_Cache_Media_Source_Animation_Trait
 
 		$size_data = unpack('Nsize', substr($header, 0, 4));
 		$box_size = is_array($size_data) ? (int) ($size_data['size'] ?? 0) : 0;
-		if ($box_size < 16 || $box_size > $file_size || $box_size > 4096) {
+        $header_size = 8;
+        if (1 === $box_size) {
+            $parts = unpack('Nhigh/Nlow', substr($header, 8, 8));
+            if ($parts['high'] > intdiv(PHP_INT_MAX - $parts['low'], 4294967296)) { return $result; }
+            $box_size = $parts['high'] * 4294967296 + $parts['low'];
+            $header_size = 16;
+        } elseif (0 === $box_size) {
+            $box_size = $file_size;
+        }
+        if ($box_size < $header_size + 8 || $box_size > $file_size || 0 !== ($box_size - $header_size - 8) % 4) {
 			return $result;
 		}
 
-		$box_read = ultracache_safe_stream_read_chunk($source_file, 0, $box_size, 'media_avif_animation_ftyp_box');
-		$box = is_array($box_read) ? (string) ($box_read['data'] ?? '') : '';
-		if (strlen($box) !== $box_size) {
-			return $result;
-		}
-
-		$brands = array();
-		for ($offset = 8; $offset + 4 <= $box_size; $offset += 4) {
-			if (12 === $offset) {
-				continue;
+        $brands = array('avif' => false, 'avis' => false);
+        // The major brand and all compatible brands participate; minor_version
+        // is not a brand. Page reads bound memory, never total coverage.
+        for ($offset = $header_size; $offset < $box_size;) {
+            $length = min(4096, $box_size - $offset);
+            $read = ultracache_safe_stream_read_chunk($source_file, $offset, $length, 'media_avif_animation_ftyp_box');
+            $bytes = is_array($read) ? (string) ($read['data'] ?? '') : '';
+            if (strlen($bytes) !== $length) { return $result; }
+            for ($index = 0; $index < $length; $index += 4) {
+                if ($offset + $index === $header_size + 4) { continue; }
+                $brand = substr($bytes, $index, 4);
+                if (isset($brands[$brand])) { $brands[$brand] = true; }
 			}
-			$brands[] = substr($box, $offset, 4);
+            $offset += $length;
 		}
-		if (in_array('avis', $brands, true)) {
+        if ($brands['avis']) {
 			$result['determinate'] = true;
 			$result['animated'] = true;
 			$result['frames'] = 2;
 			$result['code'] = '';
 			return $result;
 		}
-		if (in_array('avif', $brands, true)) {
+        if ($brands['avif']) {
 			$result['determinate'] = true;
 			$result['animated'] = false;
 			$result['frames'] = 1;
@@ -366,13 +398,10 @@ trait Ultra_Cache_Media_Source_Animation_Trait
 			return $result;
 		}
 
-		$max_chunks = (int) apply_filters('ultracache_media_webp_animation_max_chunks', 4096, $source_file, $file_size);
-		$max_chunks = max(32, min(65536, $max_chunks));
 		$offset = 12;
-		$chunks = 0;
 		while ($offset < $declared_end) {
-			if (++$chunks > $max_chunks || $offset > $declared_end - 8) {
-				$result['code'] = $chunks > $max_chunks ? 'webp_animation_chunk_limit_exceeded' : 'webp_container_truncated';
+			if ($offset > $declared_end - 8) {
+				$result['code'] = 'webp_container_truncated';
 				return $result;
 			}
 

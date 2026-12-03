@@ -42,6 +42,12 @@ trait Ultra_Cache_Engine_Dropin_Lifecycle_Trait
 
         public static function setup_advanced_cache($profile = false)
         {
+            return Ultra_Cache_Storage_Lifecycle::with_current_configuration(
+                static fn()=>self::setup_advanced_cache_owned($profile));
+        }
+
+        private static function setup_advanced_cache_owned($profile)
+        {
             $profile = (bool) $profile;
             $checkpoint = function ($stage, array $extra = array()) use ($profile) {
                 if ($profile && function_exists('ultracache_request_profile_checkpoint')) {
@@ -55,6 +61,7 @@ trait Ultra_Cache_Engine_Dropin_Lifecycle_Trait
                 return;
             }
             $marker = 'UltraCache advanced-cache drop-in';
+
 
             $checkpoint('template_read_start');
             $dropin = self::get_advanced_cache_dropin_contents();
@@ -116,12 +123,21 @@ trait Ultra_Cache_Engine_Dropin_Lifecycle_Trait
                 $status['reason'] = 'filesystem_unavailable';
                 return $status;
             }
-            $status['exists'] = ultracache_dropin_exists('advanced-cache.php');
-            $contents = $status['exists'] ? ultracache_read_dropin('advanced-cache.php') : false;
+            $contents = ultracache_read_dropin('advanced-cache.php');
             $status['readable'] = is_string($contents);
-
-            if (!$status['exists']) {
-                $status['reason'] = 'missing';
+            $status['exists'] = $status['readable'];
+            if (!$status['readable']) {
+                // A denied metadata probe does not establish that the runtime
+                // is missing. Keep real read failure distinct from absence.
+                $missing = false;
+                try {
+                    $status['exists'] = ultracache_dropin_exists('advanced-cache.php');
+                    $filesystem = ultracache_get_wp_filesystem();
+                    $listing_error = '';
+                    $missing = $filesystem && ultracache_dropin_provider_confirms_absence($filesystem,
+                        ultracache_filesystem_provider_path($filesystem, $target), $listing_error);
+                } catch (\Throwable $error) { /* The actual read already reports its failure; status remains read_failed. */ }
+                $status['reason'] = $missing ? 'missing' : 'read_failed';
                 return $status;
             }
 
@@ -184,19 +200,31 @@ trait Ultra_Cache_Engine_Dropin_Lifecycle_Trait
         public static function get_advanced_cache_dropin_contents()
         {
             $template = ultracache_plugin_dir('templates/advanced-cache-template.php');
-            if (!file_exists($template) || !is_readable($template)) {
+            $dropin = (string) ultracache_read_installed_plugin_file('templates/advanced-cache-template.php', 'advanced_cache_template');
+            if ('' === $dropin) {
+                ultracache_filesystem_failure('advanced-cache generation failed', array('context' => 'generate-advanced-cache', 'path' => $template, 'stage' => 'template-read', 'reason' => 'required-template-empty-or-read-failed'));
                 return '';
             }
 
-            $dropin = (string) ultracache_safe_file_get_contents($template, 'advanced_cache_template');
-            if ('' === $dropin) {
-                return '';
+            if (function_exists('ultracache_harden_advanced_cache_query_identity_template')) {
+                $dropin = ultracache_harden_advanced_cache_query_identity_template($dropin);
+                if ('' === $dropin) {
+                    ultracache_filesystem_failure('advanced-cache generation failed', array('context' => 'generate-advanced-cache', 'path' => $template, 'stage' => 'query-identity-generation', 'reason' => 'template-contract-mismatch'));
+                    return '';
+                }
             }
+
+            $snapshot_source = ultracache_read_installed_plugin_file('includes/core/page-cache-snapshot-functions.php', 'page_cache_snapshot_source');
+            if (!is_string($snapshot_source) || 0 !== strpos($snapshot_source, '<?php')) { return ''; }
+            $dropin = str_replace('/*__ULTRACACHE_PAGE_CACHE_SNAPSHOT_FUNCTIONS__*/', substr($snapshot_source, 5), $dropin);
+
 
             return str_replace(
                 array(
                     '__ULTRACACHE_DROPIN_BUILD__',
                     '__ULTRACACHE_SITE_NAMESPACE_SEED__',
+                    '__ULTRACACHE_PHP_SESSION_HIT_FILE__',
+                    '__ULTRACACHE_REUSE_FINALIZATION_FILE__',
                     '__ULTRACACHE_CACHE_DIR__',
                     '__ULTRACACHE_RUNTIME_CONFIG_JSON__',
                     '__ULTRACACHE_RUNTIME_CONFIG_HASH__',
@@ -204,6 +232,8 @@ trait Ultra_Cache_Engine_Dropin_Lifecycle_Trait
                 array(
                     ULTRACACHE_VERSION,
                     ultracache_php_string_literal(ultracache_site_namespace_seed()),
+                    ultracache_php_string_literal(ultracache_plugin_dir('includes/session/class-php-session-public-hit.php')),
+                    ultracache_php_string_literal(ultracache_plugin_dir('includes/integrations/varnish/esi/class-reuse-finalization-bootstrap.php')),
                     ultracache_php_string_literal(untrailingslashit(ULTRACACHE_CACHE_DIR)),
                     ultracache_php_string_literal(self::get_embedded_runtime_config_json()),
                     self::get_embedded_runtime_config_hash(),
@@ -216,39 +246,37 @@ trait Ultra_Cache_Engine_Dropin_Lifecycle_Trait
         {
             $target = function_exists('ultracache_dropin_path') ? ultracache_dropin_path('advanced-cache.php') : '';
             if ('' === $target) {
-                return;
+                return false;
             }
             $contents = ultracache_read_dropin('advanced-cache.php');
-            if (is_string($contents) && false !== strpos($contents, 'UltraCache advanced-cache drop-in')) {
-                ultracache_delete_dropin('advanced-cache.php');
+            if (!is_string($contents)) {
+                $filesystem = ultracache_get_wp_filesystem();
+                $listing_error = '';
+                return $filesystem && ultracache_dropin_provider_confirms_absence($filesystem,
+                    ultracache_filesystem_provider_path($filesystem, $target), $listing_error);
             }
+            if (ultracache_is_owned_dropin_contents('advanced-cache.php', $contents)) {
+                return ultracache_delete_dropin('advanced-cache.php');
+            }
+            return true;
         }
 
         private function recursive_delete($dir)
         {
-            if (!is_dir($dir)) {
-                return;
+            if (is_link($dir) || !is_dir($dir)) {
+                return $this->delete_page_cache_data_path($dir, false, 'page_cache_recursive_delete');
             }
-
-            $items = ultracache_safe_scandir($dir, 'page_cache_recursive_delete scandir');
-            if (!is_array($items)) {
-                return;
-            }
-
+            $items = $this->scan_page_cache_data_directory($dir, 'page_cache_recursive_delete');
+            if (!is_array($items)) { return false; }
+            $deleted = true;
             foreach ($items as $item) {
-                if ('.' === $item || '..' === $item) {
-                    continue;
-                }
-
+                if ('.' === $item || '..' === $item) { continue; }
                 $path = $dir . DIRECTORY_SEPARATOR . $item;
                 if (is_dir($path) && !is_link($path)) {
-                    $this->recursive_delete($path);
-                } else {
-                    ultracache_safe_unlink($path);
-                }
+                    if (!$this->recursive_delete($path)) { $deleted = false; }
+                } elseif (!$this->delete_page_cache_data_path($path, false, 'page_cache_recursive_delete')) { $deleted = false; }
             }
-
-            ultracache_safe_rmdir($dir);
+            return $deleted && $this->delete_page_cache_data_path($dir, true, 'page_cache_recursive_delete');
         }
 
 }

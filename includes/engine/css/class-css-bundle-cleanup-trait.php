@@ -1,6 +1,6 @@
 <?php
 /**
- * CSS bundle temporary-file, orphan, companion-file, and manifest cleanup.
+ * CSS bundle retirement, orphan, companion-file, and SQL registry cleanup.
  *
  * @package UltraCache
  */
@@ -12,62 +12,36 @@ if (!defined('ABSPATH')) {
 trait Ultra_Cache_Engine_CSS_Bundle_Cleanup_Trait
 {
 
-private function cleanup_css_manifest_tmp_files($age_seconds = null, $max_delete = 10)
+/** Retain positive lifetimes that cannot fit, so the actual timestamp write reports the error. */
+private function normalize_css_bundle_lifetime($value)
     {
-        $dir = $this->get_frontpage_css_dir();
-        if (!is_dir($dir) || !is_readable($dir)) {
-            return 0;
-        }
-
-        $age_seconds = null === $age_seconds ? $this->get_css_bundle_manifest_tmp_cleanup_age_seconds() : (int) $age_seconds;
-        $age_seconds = max(60, $age_seconds);
-        $max_delete = max(1, min(100, (int) $max_delete));
-        $now = time();
-        $deleted = 0;
-        $files = (array) glob(trailingslashit($dir) . 'manifest.json.tmp-*');
-
-        foreach ($files as $file) {
-            $file = wp_normalize_path((string) $file);
-            if ('' === $file || !is_file($file) || 'manifest.json.tmp-' !== substr(basename($file), 0, 18)) {
-                continue;
-            }
-            $mtime = @filemtime($file);
-            if (!$mtime || ($now - (int) $mtime) < $age_seconds) {
-                continue;
-            }
-            if (ultracache_safe_unlink($file)) {
-                $deleted++;
-            }
-            if ($deleted >= $max_delete) {
-                break;
-            }
-        }
-
-        if ($deleted > 0) {
-            $this->record_cache_event('css-manifest-tmp-cleanup', array(
-                'deleted' => $deleted,
-                'age_seconds' => $age_seconds,
-            ));
-        }
-
-        return $deleted;
+        return is_numeric($value) && $value >= -1.0 * PHP_INT_MIN
+            ? PHP_INT_MAX : max(0, (int) $value);
     }
 
 private function get_css_bundle_cleanup_grace_seconds()
     {
         $settings = $this->get_settings();
-        $default_seconds = 48 * HOUR_IN_SECONDS;
-        $seconds = isset($settings['css_bundle_cleanup_grace_seconds'])
-            ? (int) $settings['css_bundle_cleanup_grace_seconds']
-            : $default_seconds;
+        return isset($settings['css_bundle_cleanup_grace_seconds'])
+            ? $this->normalize_css_bundle_lifetime($settings['css_bundle_cleanup_grace_seconds'])
+            : ultracache_css_bundle_retention_seconds($settings);
+    }
 
-        /**
-         * Keep this filter as an advanced server-side override. The dashboard setting
-         * supplies the default value, while the filter can still tighten or extend the
-         * policy for managed hosting or custom deployments.
-         */
-        $seconds = (int) apply_filters('ultracache_css_bundle_cleanup_grace_seconds', $seconds);
-        return max(HOUR_IN_SECONDS, min(WEEK_IN_SECONDS, $seconds));
+/** Start a retirement clock once; repeated flushes do not extend old generations. */
+private function retire_css_bundle_file($file, $new_retirement = false, $previous_lifetime = 0)
+    {
+        if (!is_file($file)) { return true; }
+        $lifetime = max($this->normalize_css_bundle_lifetime($previous_lifetime), $this->get_css_bundle_cleanup_grace_seconds());
+        $saved = Ultra_Cache_CSS_Build_Store::retire($file, $lifetime, $new_retirement);
+        if (is_wp_error($saved)) { return $this->report_css_store_failure($saved); }
+        return true;
+    }
+
+private function delete_retired_css_bundle_file($file)
+    {
+        if (!ultracache_safe_unlink($file)) { return false; }
+        $removed = Ultra_Cache_CSS_Build_Store::remove_asset($file);
+        return is_wp_error($removed) ? $this->report_css_store_failure($removed) : true;
     }
 
 private function get_css_bundle_cleanup_max_deletes_per_run()
@@ -82,22 +56,31 @@ private function get_css_bundle_cleanup_max_deletes_per_run()
          * override it for hosts that need stricter filesystem cleanup limits.
          */
         $max = (int) apply_filters('ultracache_css_bundle_cleanup_max_deletes_per_run', $max);
-        return max(5, min(500, $max));
+        return max(0, $max);
     }
 
-private function is_css_bundle_file_recently_protected($file)
+private function is_css_bundle_file_recently_protected($file, &$success = null)
     {
+        $success = true;
         $file = (string) $file;
         if ('' === $file || !is_file($file)) {
             return false;
         }
 
-        $mtime = (int) filemtime($file);
-        if ($mtime <= 0) {
-            return true;
+        $retirement = ultracache_css_bundle_retirement($file);
+        if (is_wp_error($retirement)) {
+            $success = false; $this->report_css_store_failure($retirement); return true;
         }
-
-        return (time() - $mtime) < $this->get_css_bundle_cleanup_grace_seconds();
+        // Newly discovered orphan files start their clock now, never at filemtime.
+        if (!$retirement) {
+            if (!$this->retire_css_bundle_file($file)) { $success = false; return true; }
+            $retirement = ultracache_css_bundle_retirement($file);
+            if (is_wp_error($retirement)) {
+                $success = false; $this->report_css_store_failure($retirement); return true;
+            }
+            if (!$retirement) { $success = false; return true; }
+        }
+        return time() < (int) $retirement['deleteAfter'];
     }
 
 private function get_css_bundle_pair_basename($basename)
@@ -129,26 +112,67 @@ private function get_css_bundle_cached_html_ref_basenames($max_files = 800)
         // 2.57.167: generated CSS refs are tracked in an UltraCache DB table during cache STORE.
         // Do not scan cached HTML here; this runs in cleanup/warm flows and must stay bounded.
         if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_protected_generated_css_basenames')) {
-            $protected = Ultra_Cache_WP::get_protected_generated_css_basenames('css-bundles');
-            return is_array($protected) ? $protected : array();
+            $complete = false;
+            $protected = Ultra_Cache_WP::get_protected_generated_css_basenames('css-bundles', $complete);
+            return $complete && is_array($protected) ? $protected : null;
         }
 
-        return array();
+        return null;
     }
 
-private function cleanup_orphan_frontpage_css_bundles(array $manifest)
+/** Run directory-wide retirement work in scheduled maintenance, not while building a page. */
+public function cleanup_retired_css_bundles()
     {
+        $max_deletes = $this->get_css_bundle_cleanup_max_deletes_per_run();
+        // Zero is the selected number of CSS deletions, independent of other cleanup work.
+        if (0 === $max_deletes) {
+            return array('success' => true, 'deleted' => 0, 'maxDelete' => 0,
+                'backlogLikely' => false, 'retryNeeded' => false);
+        }
+        $success = false; $deleted = 0;
+        $owner = $this->acquire_page_cache_variant_family_lock($this->get_css_bundle_registry_identity());
+        if (!empty($owner['acquired'])) {
+            try {
+                $references = Ultra_Cache_CSS_Build_Store::references();
+                if (is_wp_error($references)) { $this->report_css_store_failure($references); }
+                else {
+                    $collected = Ultra_Cache_CSS_Build_Store::collect_unreferenced_nodes();
+                    if (is_wp_error($collected)) { $this->report_css_store_failure($collected); }
+                    else {
+                        $active = array_fill_keys(array_column($references, 'basename'), true);
+                        $deleted = $this->cleanup_orphan_frontpage_css_bundles($active, $success);
+                    }
+                }
+            } finally { $this->release_page_cache_variant_family_lock($owner); }
+        }
+        return array('success' => (bool) $success, 'deleted' => $deleted, 'maxDelete' => $max_deletes,
+            'backlogLikely' => $deleted >= $max_deletes, 'retryNeeded' => !$success);
+    }
+
+private function cleanup_orphan_frontpage_css_bundles(array $active, &$success = null)
+    {
+        $success = true;
         $dir = $this->get_frontpage_css_dir();
-        if (!is_dir($dir) || !is_readable($dir)) {
+        if (!is_dir($dir)) {
+            return 0;
+        }
+        if (!is_readable($dir)) {
+            $success = false;
+            ultracache_filesystem_failure('CSS bundle cleanup directory is not readable', array('dir' => $dir, 'context' => 'css-bundle-cleanup'));
             return 0;
         }
 
-        $active = $this->get_frontpage_css_manifest_bundle_files($manifest);
         $cached_html_refs = $this->get_css_bundle_cached_html_ref_basenames();
+        if (!is_array($cached_html_refs)) { $success = false; return 0; }
         $deleted = 0;
         $protected_by_ref_index = 0;
         $max_deletes = $this->get_css_bundle_cleanup_max_deletes_per_run();
-        $files = (array) glob(trailingslashit($dir) . '*.css');
+        $files = glob(trailingslashit($dir) . '*.css');
+        if (false === $files) {
+            $success = false;
+            ultracache_filesystem_failure('CSS bundle cleanup directory listing failed', array('dir' => $dir, 'context' => 'css-bundle-cleanup'));
+            return 0;
+        }
 
         foreach ($files as $file) {
             $file = (string) $file;
@@ -169,15 +193,16 @@ private function cleanup_orphan_frontpage_css_bundles(array $manifest)
             }
 
             // Proxy-stale-safe lifecycle: Varnish/browser/CDN can still serve older cached HTML
-            // after the manifest changed. Keep recent bundle files around long enough for stale
+            // after the selected build changed. Keep recent bundle files around long enough for stale
             // HTML refs to keep working instead of returning 404 and breaking CSS.
-            if ($this->is_css_bundle_file_recently_protected($file)) {
+            if ($this->is_css_bundle_file_recently_protected($file, $retirement_saved)) {
+                if (!$retirement_saved) { $success = false; }
                 continue;
             }
 
-            if (ultracache_safe_unlink($file)) {
+            if ($this->delete_retired_css_bundle_file($file)) {
                 $deleted++;
-            }
+            } else { $success = false; }
 
             if ($deleted >= $max_deletes) {
                 break;
@@ -205,7 +230,9 @@ private function delete_all_frontpage_css_bundle_files($force = false)
 
         $deleted = 0;
         $cached_html_refs = $force ? array() : $this->get_css_bundle_cached_html_ref_basenames();
+        if (!is_array($cached_html_refs)) { return 0; }
         $max_deletes = $force ? PHP_INT_MAX : $this->get_css_bundle_cleanup_max_deletes_per_run();
+        if (0 === $max_deletes) { return 0; }
         foreach ((array) glob(trailingslashit($dir) . '*.css') as $file) {
             $file = (string) $file;
             if ('' === $file || !is_file($file)) {
@@ -222,7 +249,7 @@ private function delete_all_frontpage_css_bundle_files($force = false)
                     continue;
                 }
             }
-            if (ultracache_safe_unlink($file)) {
+            if ($this->delete_retired_css_bundle_file($file)) {
                 $deleted++;
             }
             if ($deleted >= $max_deletes) {
@@ -232,33 +259,47 @@ private function delete_all_frontpage_css_bundle_files($force = false)
         return $deleted;
     }
 
-private function delete_frontpage_css_bundle($url = '')
+private function delete_frontpage_css_bundle($url = '', $purge_all = false)
     {
-        $manifest = $this->read_frontpage_css_manifest();
-
         if ('' !== (string) $url) {
-            $key = $this->get_css_bundle_manifest_key($url);
-            if ('' !== $key && isset($manifest['entries'][$key])) {
-                unset($manifest['entries'][$key]);
-            }
-            if ($this->is_frontpage_request_url($url)) {
-                $manifest['entry'] = array();
-            }
-            $this->write_frontpage_css_manifest($manifest);
-            // Do not run orphan cleanup immediately after a single-URL purge.
-            // Reverse proxies or browser caches can still serve stale HTML for that URL
-            // after the local cache file is removed; cleanup will age out retired bundles
-            // through the normal grace-window path instead.
-            return;
+            // Retain retired assets for stale HTML; remove only this URL's selections.
+            return false !== $this->commit_frontpage_css_manifest_entry($url, null);
         }
-
-        // Do not remove recent CSS bundles immediately on purge/flush: reverse proxies can
-        // still serve stale HTML that references those files. Cleanup will remove aged files.
-        $this->delete_all_frontpage_css_bundle_files(false);
-
-        $file = $this->get_frontpage_css_manifest_file();
-        if (file_exists($file)) {
-            ultracache_safe_unlink($file);
+        // Purge and ordinary publication share the same native family owner.
+        $owner = $this->acquire_page_cache_variant_family_lock($this->get_css_bundle_registry_identity());
+        if (empty($owner['acquired'])) { return false; }
+        try {
+            if ($purge_all) {
+                // A full purge deliberately withdraws every generation. There
+                // is no retirement loop, grace period or bounded GC pass here.
+                $cleared = Ultra_Cache_CSS_Build_Store::purge();
+                $this->frontpage_css_manifest_freshness_cache_current_request = array();
+                $dir = rtrim($this->get_frontpage_css_dir(), '/\\');
+                $files_cleared = $this->recursive_delete($dir);
+                if (is_wp_error($cleared)) { return $this->report_css_store_failure($cleared); }
+                return $files_cleared;
+            }
+            $references = Ultra_Cache_CSS_Build_Store::references();
+            if (is_wp_error($references)) { return $this->report_css_store_failure($references); }
+            $active = array();
+            foreach ($references as $reference) { $active[$reference['basename']] = $reference['html_lifetime']; }
+            $retired = true;
+            $files = glob($this->get_frontpage_css_dir() . '*.css');
+            if (false === $files) {
+                ultracache_filesystem_failure('CSS bundle purge directory listing failed', array('dir' => $this->get_frontpage_css_dir()));
+                return false;
+            }
+            foreach ($files as $css) {
+                $name = basename($css);
+                if (!$this->retire_css_bundle_file($css, isset($active[$name]), $active[$name] ?? 0)) { $retired = false; }
+            }
+            $forgotten = Ultra_Cache_CSS_Build_Store::forget();
+            if (is_wp_error($forgotten)) { return $this->report_css_store_failure($forgotten); }
+            $this->frontpage_css_manifest_freshness_cache_current_request = array();
+            $this->delete_all_frontpage_css_bundle_files(false);
+            return $retired;
+        } finally {
+            $this->release_page_cache_variant_family_lock($owner);
         }
     }
 }

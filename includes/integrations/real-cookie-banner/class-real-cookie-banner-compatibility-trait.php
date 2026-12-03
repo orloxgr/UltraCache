@@ -34,6 +34,34 @@ trait Ultra_Cache_WP_Real_Cookie_Banner_Compatibility_Trait
         return is_array($settings) && !empty($settings['realCookieBannerCompatibilityEnabled']);
     }
 
+    /** RCB owns execution of these HTML snippets after its consent decision. */
+    public static function ultracache_prepare_real_cookie_banner_service_scripts($data)
+    {
+        if (!self::ultracache_real_cookie_banner_compatibility_enabled() || !is_array($data)
+            || !is_array($data['frontend']['groups'] ?? null)) {
+            return $data;
+        }
+        foreach ($data['frontend']['groups'] as &$group) {
+            if (!is_array($group['items'] ?? null)) { continue; }
+            foreach ($group['items'] as &$service) {
+                foreach (array('codeOptIn', 'codeOptOut') as $field) {
+                    $html = $service[$field] ?? null;
+                    if (!is_string($html) || false === stripos($html, '<script')) { continue; }
+                    $processor = new WP_HTML_Tag_Processor($html);
+                    while ($processor->next_tag('SCRIPT')) {
+                        // Keep source, type, nonce, integrity and inline bytes.
+                        // RCB still decides whether/when to submit this snippet.
+                        $processor->set_attribute('data-no-defer', '1');
+                    }
+                    $service[$field] = $processor->get_updated_html();
+                }
+            }
+            unset($service);
+        }
+        unset($group);
+        return $data;
+    }
+
     /** Purge UltraCache once per request after an RCB configuration/revision change. */
     private static function ultracache_purge_after_real_cookie_banner_change()
     {

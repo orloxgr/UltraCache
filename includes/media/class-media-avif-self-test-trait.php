@@ -45,6 +45,17 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 			array()
 		);
 
+		$passed_engines = array_keys(array_filter((array) ($report['engines'] ?? array()), static function ($result) {
+			return !empty($result['passed']);
+		}));
+		// Optional engine failures are capability evidence, not user-facing events.
+		if (!$passed_engines && !empty($report['engines'])) {
+			Ultra_Cache_Error_History::record('media_diagnostics', 'avif_unavailable', __('AVIF is unavailable: no encoder passed validation.', 'ultracache'), array(
+				'stage' => 'avif_self_test',
+				'severity' => 'error',
+				'detail' => wp_json_encode(array('engines' => $report['engines'])),
+			));
+		}
 		return !empty($mutation['success']);
 	}
 
@@ -188,21 +199,21 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 		}
 
 		$alpha_contents = is_readable($alpha_source)
-			? (string) ultracache_safe_file_get_contents($alpha_source, 'media_avif_self_test_alpha_asset_hash', true)
+			? (string) file_get_contents($alpha_source)
 			: '';
 		$opaque_contents = is_readable($opaque_source)
-			? (string) ultracache_safe_file_get_contents($opaque_source, 'media_avif_self_test_opaque_asset_hash', true)
+			? (string) file_get_contents($opaque_source)
 			: '';
 		$decoder_contents = is_readable($decoder_source)
-			? (string) ultracache_safe_file_get_contents($decoder_source, 'media_avif_self_test_decoder_asset_hash', true)
+			? (string) file_get_contents($decoder_source)
 			: '';
 		$profile_source = $this->get_avif_encoder_color_profile_self_test_source_path();
 		$profile_contents = is_readable($profile_source)
-			? (string) ultracache_safe_file_get_contents($profile_source, 'media_avif_self_test_profile_asset_hash', true)
+			? (string) file_get_contents($profile_source)
 			: '';
 		$srgb_path = ultracache_plugin_dir('assets/diagnostics/ultracache-srgb.icc');
 		$srgb_contents = is_readable($srgb_path)
-			? (string) ultracache_safe_file_get_contents($srgb_path, 'media_avif_self_test_srgb_asset_hash', true)
+			? (string) file_get_contents($srgb_path)
 			: '';
 
 		$imagick_avif_reported = false;
@@ -277,7 +288,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 		}
 
 		$test_file = $tmp . '.avif';
-		ultracache_safe_unlink($tmp);
+		$this->delete_native_media_temp_file($tmp);
 		$image   = null;
 		$decoded = null;
 
@@ -289,7 +300,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 				$image->stripImage();
 			}
 
-			if (!$image->writeImage($test_file) || !$this->is_valid_generated_media_file($test_file, 'avif', 'media_avif_self_test_imagick_encode')) {
+			if (!$image->writeImage($test_file) || 'image/avif' !== wp_get_image_mime($test_file)) {
 				return $this->build_avif_self_test_engine_result('imagick', true, false, 'failed_encode', __('Imagick did not create a valid AVIF container.', 'ultracache'));
 			}
 
@@ -309,7 +320,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 			);
 			$result['dimensions']  = $dimensions;
 			$result['samples']     = $samples;
-			$result['outputBytes'] = max(0, (int) ultracache_safe_filesize($test_file, 'media_avif_self_test_imagick_size'));
+			$result['outputBytes'] = max(0, (int) filesize($test_file));
 			$result['tests']       = array('alpha' => $result);
 
 			if (empty($validation['passed'])) {
@@ -348,7 +359,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 				$image->destroy();
 			}
 			if (is_file($test_file)) {
-				ultracache_safe_unlink($test_file);
+				$this->delete_native_media_temp_file($test_file);
 				$this->optimized_storage_forget_path($test_file);
 			}
 		}
@@ -377,7 +388,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 			return $this->build_avif_self_test_fixture_result(false, 'temp_file_failed', __('Unable to create the Imagick color-profile AVIF self-test file.', 'ultracache'));
 		}
 		$test_file = $tmp . '.avif';
-		ultracache_safe_unlink($tmp);
+		$this->delete_native_media_temp_file($tmp);
 		$image = null;
 		$reference = null;
 		$decoded = null;
@@ -412,16 +423,16 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 				return $this->build_avif_self_test_fixture_result(false, 'profile_restore_failed', __('Imagick could not restore the bundled source ICC profile.', 'ultracache'));
 			}
 			$mode = 'preserved';
-			if (!$image->writeImage($test_file) || !$this->is_valid_generated_media_file($test_file, 'avif', 'media_avif_self_test_imagick_profile_encode')) {
+			if (!$image->writeImage($test_file) || 'image/avif' !== wp_get_image_mime($test_file)) {
 				return $this->build_avif_self_test_fixture_result(false, 'failed_encode', __('Imagick did not create a valid AVIF from the profiled JPEG.', 'ultracache'));
 			}
 			if (!$this->verify_media_imagick_output_color_profiles($test_file, $profiles, $admission)) {
-				ultracache_safe_unlink($test_file);
+				$this->delete_native_media_temp_file($test_file);
 				if (!$this->convert_media_imagick_image_to_srgb($image, $profiles)) {
 					return $this->build_avif_self_test_fixture_result(false, 'color_management_failed', __('Imagick neither preserved the ICC profile nor converted the pixels to sRGB.', 'ultracache'));
 				}
 				$mode = 'srgb-fallback';
-				if (!$image->writeImage($test_file) || !$this->is_valid_generated_media_file($test_file, 'avif', 'media_avif_self_test_imagick_profile_srgb_encode')) {
+				if (!$image->writeImage($test_file) || 'image/avif' !== wp_get_image_mime($test_file)) {
 					return $this->build_avif_self_test_fixture_result(false, 'srgb_encode_failed', __('Imagick could not encode the sRGB color-management fallback.', 'ultracache'));
 				}
 			}
@@ -456,7 +467,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 			$result['meanRgbDifference'] = (float) ($pixel_validation['meanDifference'] ?? 0.0);
 			$result['maxRgbDifference'] = (float) ($pixel_validation['maxDifference'] ?? 0.0);
 			$result['sourceProfileSha256'] = $this->get_media_color_profile_hashes($profiles);
-			$result['outputBytes'] = max(0, (int) ultracache_safe_filesize($test_file, 'media_avif_self_test_imagick_profile_size'));
+			$result['outputBytes'] = max(0, (int) filesize($test_file));
 			return $result;
 		} catch (\Throwable $e) {
 			/* translators: %s: Imagick exception message. */
@@ -481,7 +492,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 				$image->destroy();
 			}
 			if (is_file($test_file)) {
-				ultracache_safe_unlink($test_file);
+				$this->delete_native_media_temp_file($test_file);
 				$this->optimized_storage_forget_path($test_file);
 			}
 		}
@@ -582,7 +593,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 		}
 
 		$test_file = $tmp . '.avif';
-		ultracache_safe_unlink($tmp);
+		$this->delete_native_media_temp_file($tmp);
 		$image   = null;
 		$decoded = null;
 
@@ -607,7 +618,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 				restore_error_handler();
 			}
 
-			if (!$encoded || !$this->is_valid_generated_media_file($test_file, 'avif', 'media_avif_self_test_gd_encode')) {
+			if (!$encoded || 'image/avif' !== wp_get_image_mime($test_file)) {
 				$message = $gd_warning
 					/* translators: %s: GD AVIF encoding warning message. */
 					? sprintf(__('GD AVIF encoding failed: %s', 'ultracache'), $gd_warning)
@@ -649,7 +660,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 			);
 			$result['dimensions']  = $dimensions;
 			$result['samples']     = $samples;
-			$result['outputBytes'] = max(0, (int) ultracache_safe_filesize($test_file, 'media_avif_self_test_gd_size'));
+			$result['outputBytes'] = max(0, (int) filesize($test_file));
 			$result['tests']       = array('alpha' => $result);
 
 			if (empty($validation['passed'])) {
@@ -680,7 +691,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 				imagedestroy($image);
 			}
 			if (is_file($test_file)) {
-				ultracache_safe_unlink($test_file);
+				$this->delete_native_media_temp_file($test_file);
 				$this->optimized_storage_forget_path($test_file);
 			}
 		}
@@ -700,7 +711,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 		}
 
 		$test_file = $tmp . '.avif';
-		ultracache_safe_unlink($tmp);
+		$this->delete_native_media_temp_file($tmp);
 		$image   = null;
 		$decoded = null;
 
@@ -718,7 +729,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 				$image->stripImage();
 			}
 
-			if (!$image->writeImage($test_file) || !$this->is_valid_generated_media_file($test_file, 'avif', 'media_avif_self_test_imagick_opaque_encode')) {
+			if (!$image->writeImage($test_file) || 'image/avif' !== wp_get_image_mime($test_file)) {
 				return $this->build_avif_self_test_fixture_result(false, 'failed_encode', __('Imagick did not create a valid AVIF from the opaque JPEG.', 'ultracache'));
 			}
 
@@ -737,7 +748,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 			$result['dimensions']    = $dimensions;
 			$result['sourceSamples'] = $source_samples;
 			$result['samples']       = $decoded_samples;
-			$result['outputBytes']   = max(0, (int) ultracache_safe_filesize($test_file, 'media_avif_self_test_imagick_opaque_size'));
+			$result['outputBytes']   = max(0, (int) filesize($test_file));
 			return $result;
 		} catch (\Throwable $e) {
 			/* translators: %s: Imagick opaque JPEG AVIF test error message. */
@@ -752,7 +763,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 				$image->destroy();
 			}
 			if (is_file($test_file)) {
-				ultracache_safe_unlink($test_file);
+				$this->delete_native_media_temp_file($test_file);
 				$this->optimized_storage_forget_path($test_file);
 			}
 		}
@@ -775,7 +786,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 		}
 
 		$test_file = $tmp . '.avif';
-		ultracache_safe_unlink($tmp);
+		$this->delete_native_media_temp_file($tmp);
 		$image   = null;
 		$decoded = null;
 
@@ -814,7 +825,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 				restore_error_handler();
 			}
 
-			if (!$encoded || !$this->is_valid_generated_media_file($test_file, 'avif', 'media_avif_self_test_gd_opaque_encode')) {
+			if (!$encoded || 'image/avif' !== wp_get_image_mime($test_file)) {
 				$message = $warning
 					/* translators: %s: GD opaque JPEG AVIF encoding warning message. */
 					? sprintf(__('GD opaque JPEG AVIF encoding failed: %s', 'ultracache'), $warning)
@@ -855,7 +866,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 			$result['dimensions']    = $dimensions;
 			$result['sourceSamples'] = $source_samples;
 			$result['samples']       = $decoded_samples;
-			$result['outputBytes']   = max(0, (int) ultracache_safe_filesize($test_file, 'media_avif_self_test_gd_opaque_size'));
+			$result['outputBytes']   = max(0, (int) filesize($test_file));
 			return $result;
 		} catch (\Throwable $e) {
 			/* translators: %s: GD opaque JPEG AVIF test error message. */
@@ -868,7 +879,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 				imagedestroy($image);
 			}
 			if (is_file($test_file)) {
-				ultracache_safe_unlink($test_file);
+				$this->delete_native_media_temp_file($test_file);
 				$this->optimized_storage_forget_path($test_file);
 			}
 		}
@@ -965,7 +976,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 			$decode_result['dimensions']    = $dimensions;
 			$decode_result['sourceSamples'] = $source_samples;
 			$decode_result['samples']       = $decoded_samples;
-			$decode_result['outputBytes']   = max(0, (int) ultracache_safe_filesize($source_file, 'media_avif_source_self_test_imagick_size'));
+			$decode_result['outputBytes']   = max(0, (int) filesize($source_file));
 			if (empty($decode_result['passed'])) {
 				$blocked = $this->build_avif_self_test_fixture_result(false, 'source_decode_failed', __('Imagick AVIF to WebP conversion was not attempted because AVIF source decoding failed.', 'ultracache'));
 				return array('decode' => $decode_result, 'avifToWebp' => $blocked);
@@ -987,14 +998,14 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 				return array('decode' => $decode_result, 'avifToWebp' => $temp_failed);
 			}
 			$test_file = $tmp . '.webp';
-			ultracache_safe_unlink($tmp);
+			$this->delete_native_media_temp_file($tmp);
 			$webp_image = clone $decoded;
 			$webp_image->setImageFormat('webp');
 			$webp_image->setImageCompressionQuality(82);
 			if (method_exists($webp_image, 'stripImage')) {
 				$webp_image->stripImage();
 			}
-			if (!$webp_image->writeImage($test_file) || !$this->is_valid_generated_media_file($test_file, 'webp', 'media_avif_to_webp_self_test_imagick_encode')) {
+			if (!$webp_image->writeImage($test_file) || 'image/webp' !== wp_get_image_mime($test_file)) {
 				$failed = $this->build_avif_self_test_fixture_result(false, 'failed_encode', __('Imagick did not create a valid WebP from the bundled AVIF source.', 'ultracache'));
 				return array('decode' => $decode_result, 'avifToWebp' => $failed);
 			}
@@ -1016,7 +1027,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 			$webp_result['dimensions']    = $webp_dimensions;
 			$webp_result['sourceSamples'] = $source_samples;
 			$webp_result['samples']       = $webp_samples;
-			$webp_result['outputBytes']   = max(0, (int) ultracache_safe_filesize($test_file, 'media_avif_to_webp_self_test_imagick_size'));
+			$webp_result['outputBytes']   = max(0, (int) filesize($test_file));
 			return array('decode' => $decode_result, 'avifToWebp' => $webp_result);
 		} catch (\Throwable $e) {
 			$failed = $this->build_avif_self_test_fixture_result(
@@ -1037,7 +1048,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 				}
 			}
 			if ('' !== $test_file && is_file($test_file)) {
-				ultracache_safe_unlink($test_file);
+				$this->delete_native_media_temp_file($test_file);
 				$this->optimized_storage_forget_path($test_file);
 			}
 		}
@@ -1131,7 +1142,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 			$decode_result['dimensions']    = $dimensions;
 			$decode_result['sourceSamples'] = $source_samples;
 			$decode_result['samples']       = $decoded_samples;
-			$decode_result['outputBytes']   = max(0, (int) ultracache_safe_filesize($source_file, 'media_avif_source_self_test_gd_size'));
+			$decode_result['outputBytes']   = max(0, (int) filesize($source_file));
 			if (empty($decode_result['passed'])) {
 				$blocked = $this->build_avif_self_test_fixture_result(false, 'source_decode_failed', __('GD AVIF to WebP conversion was not attempted because AVIF source decoding failed.', 'ultracache'));
 				return array('decode' => $decode_result, 'avifToWebp' => $blocked);
@@ -1147,7 +1158,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 				return array('decode' => $decode_result, 'avifToWebp' => $temp_failed);
 			}
 			$test_file = $tmp . '.webp';
-			ultracache_safe_unlink($tmp);
+			$this->delete_native_media_temp_file($tmp);
 			$webp_warning = '';
 			$encoded = false;
 			// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_set_error_handler -- Scoped handler captures codec warnings and is restored immediately.
@@ -1160,7 +1171,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 			} finally {
 				restore_error_handler();
 			}
-			if (!$encoded || !$this->is_valid_generated_media_file($test_file, 'webp', 'media_avif_to_webp_self_test_gd_encode')) {
+			if (!$encoded || 'image/webp' !== wp_get_image_mime($test_file)) {
 				$message = $webp_warning
 					? sprintf(
 						/* translators: %s: GD WebP encoding warning. */
@@ -1211,7 +1222,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 			$webp_result['dimensions']    = $webp_dimensions;
 			$webp_result['sourceSamples'] = $source_samples;
 			$webp_result['samples']       = $webp_samples;
-			$webp_result['outputBytes']   = max(0, (int) ultracache_safe_filesize($test_file, 'media_avif_to_webp_self_test_gd_size'));
+			$webp_result['outputBytes']   = max(0, (int) filesize($test_file));
 			return array('decode' => $decode_result, 'avifToWebp' => $webp_result);
 		} catch (\Throwable $e) {
 			$failed = $this->build_avif_self_test_fixture_result(
@@ -1235,7 +1246,7 @@ trait Ultra_Cache_Media_Avif_Self_Test_Trait {
 				imagedestroy($reference);
 			}
 			if ('' !== $test_file && is_file($test_file)) {
-				ultracache_safe_unlink($test_file);
+				$this->delete_native_media_temp_file($test_file);
 				$this->optimized_storage_forget_path($test_file);
 			}
 		}

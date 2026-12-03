@@ -157,6 +157,13 @@ trait Ultra_Cache_Engine_JS_Delay_Trait
 
 
 
+    /** A plain assignment writes this reference; RHS and compound reads remain separate. */
+    private function js_delay_safety_reference_is_plain_write($code, $end_offset)
+    {
+        return 1 === preg_match('~\G(?:\s|/\*.*?\*/|//[^\r\n]*(?:\r\n|\r|\n))*=(?!=|>)~s',
+            (string) $code, $assignment, 0, (int) $end_offset);
+    }
+
     private function collect_js_delay_safety_inline_symbols($html)
     {
         $html = is_string($html) ? $html : (string) $html;
@@ -203,9 +210,12 @@ trait Ultra_Cache_Engine_JS_Delay_Trait
                         $refs[(string) $symbol] = true;
                     }
                 }
-                if (preg_match_all('/\bwindow\.([A-Za-z_$][A-Za-z0-9_$]*)\b/m', $trimmed_code, $matches)) {
-                    foreach ((array) ($matches[1] ?? array()) as $symbol) {
-                        $refs[(string) $symbol] = true;
+                if (preg_match_all('/\b(?:window|globalThis)\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)\b/m', $trimmed_code, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+                    foreach ($matches as $reference) {
+                        $end_offset = $reference[0][1] + strlen($reference[0][0]);
+                        if (!$this->js_delay_safety_reference_is_plain_write($trimmed_code, $end_offset)) {
+                            $refs[$reference[1][0]] = true;
+                        }
                     }
                 }
 
@@ -249,7 +259,7 @@ trait Ultra_Cache_Engine_JS_Delay_Trait
             }
 
             $local_path = $this->resolve_local_path_from_public_url($src);
-            if ('' === $local_path || !is_readable($local_path) || (int) @filesize($local_path) > 1048576) {
+            if ('' === $local_path || !is_readable($local_path)) {
                 continue;
             }
 
@@ -319,7 +329,7 @@ trait Ultra_Cache_Engine_JS_Delay_Trait
             }
 
             $local_path = $this->resolve_local_path_from_public_url($src);
-            if ('' === $local_path || !is_readable($local_path) || (int) @filesize($local_path) > 1048576) {
+            if ('' === $local_path || !is_readable($local_path)) {
                 continue;
             }
 
@@ -454,9 +464,16 @@ trait Ultra_Cache_Engine_JS_Delay_Trait
                 }
 
                 foreach ($allowed_globals as $symbol) {
-                    if (!preg_match('/\b' . preg_quote($symbol, '/') . '\s*(?:\[|\.|\b)/', $trimmed_code)) {
-                        continue;
+                    $reads_value = false;
+                    if (preg_match_all('/\b' . preg_quote($symbol, '/') . '\b/', $trimmed_code, $references, PREG_OFFSET_CAPTURE)) {
+                        foreach ($references[0] as $reference) {
+                            if (!$this->js_delay_safety_reference_is_plain_write($trimmed_code, $reference[1] + strlen($reference[0]))) {
+                                $reads_value = true;
+                                break;
+                            }
+                        }
                     }
+                    if (!$reads_value) { continue; }
                     foreach ($records as $record) {
                         if (!$this->delayed_script_record_defines_symbol($record, $symbol)) {
                             continue;
@@ -913,9 +930,6 @@ trait Ultra_Cache_Engine_JS_Delay_Trait
                     'alreadyExcluded' => (bool) $this->delay_safety_exclusion_already_matches($suggestion, $settings),
                 );
 
-                if (count($suggestions) >= 30) {
-                    return $suggestions;
-                }
             }
         }
 
@@ -963,9 +977,6 @@ trait Ultra_Cache_Engine_JS_Delay_Trait
                     'reason' => $reason,
                     'alreadyExcluded' => (bool) $already,
                 );
-                if (count($suggestions) >= 20) {
-                    break 2;
-                }
             }
         }
 
@@ -982,9 +993,6 @@ trait Ultra_Cache_Engine_JS_Delay_Trait
             }
             $seen[$key] = true;
             $suggestions[] = $inline_dependency_suggestion;
-            if (count($suggestions) >= 40) {
-                break;
-            }
         }
 
         foreach ($this->collect_js_delay_safety_targeted_suggestions($html, $settings) as $targeted_suggestion) {
@@ -999,9 +1007,6 @@ trait Ultra_Cache_Engine_JS_Delay_Trait
             }
             $seen[$key] = true;
             $suggestions[] = $targeted_suggestion;
-            if (count($suggestions) >= 20) {
-                break;
-            }
         }
 
         foreach ($this->collect_js_delay_component_recommendations($html, $settings) as $component_suggestion) {
@@ -1016,9 +1021,6 @@ trait Ultra_Cache_Engine_JS_Delay_Trait
             }
             $seen[$key] = true;
             $suggestions[] = $component_suggestion;
-            if (count($suggestions) >= 80) {
-                break;
-            }
         }
 
         $missing = 0;
@@ -1090,20 +1092,20 @@ trait Ultra_Cache_Engine_JS_Delay_Trait
         $tag_lc = strtolower((string) $tag);
 
         $protected_handles = array(
+            'wpb_composer_front_js',
+            'wpb_composer_front_js-js',
+            'vc_accordion_script',
+            'vc_accordion_script-js',
+            'vc_tabs_script',
+            'vc_tabs_script-js',
+            'vc_tta_autoplay_script',
+            'vc_tta_autoplay_script-js',
             'vc_waypoints',
             'vc_waypoints-js',
             'vc_carousel_js',
             'vc_carousel_js-js',
             'wpb_flexslider',
             'wpb_flexslider-js',
-            'nivo-slider',
-            'nivo-slider-js',
-            'isotope',
-            'isotope-js',
-            'jquery-ui-tabs',
-            'jquery-ui-tabs-js',
-            'jquery-ui-accordion',
-            'jquery-ui-accordion-js',
         );
 
         if (in_array($handle_lc, $protected_handles, true)) {
@@ -1112,13 +1114,16 @@ trait Ultra_Cache_Engine_JS_Delay_Trait
 
         $haystack = $src_lc . ' ' . $tag_lc;
         $is_wpbakery_asset = false !== strpos($haystack, '/js_composer/') || false !== strpos($haystack, 'wpbakery');
+        $is_frontend_bootstrap = 1 === preg_match('~/js_composer_front(?:\.min)?\.js(?:[?\s\"\'>#]|$)~', $src_lc);
         $is_waypoints_asset = false !== strpos($haystack, '/vc_waypoints/') || false !== strpos($haystack, 'vc-waypoints') || false !== strpos($haystack, 'vc_waypoints');
+        $is_tta_asset = false !== strpos($haystack, '/vc_accordion/') || false !== strpos($haystack, '/vc_tabs/') || false !== strpos($haystack, '/vc-tta-autoplay/');
         $is_carousel_asset = false !== strpos($haystack, '/vc_carousel/') || false !== strpos($haystack, 'vc-carousel') || false !== strpos($haystack, 'vc_carousel');
         $is_flexslider_asset = false !== strpos($haystack, '/flexslider/') || false !== strpos($haystack, 'jquery.flexslider');
         $is_nivo_asset = false !== strpos($haystack, '/nivo-slider/') || false !== strpos($haystack, 'jquery.nivo.slider');
         $is_isotope_asset = false !== strpos($haystack, '/isotope-layout/') || false !== strpos($haystack, 'isotope.pkgd');
+        $is_generic_vendor_handle = in_array($handle_lc, array('nivo-slider', 'nivo-slider-js', 'isotope', 'isotope-js', 'jquery-ui-tabs', 'jquery-ui-tabs-js', 'jquery-ui-accordion', 'jquery-ui-accordion-js'), true);
 
-        return $is_wpbakery_asset && ($is_waypoints_asset || $is_carousel_asset || $is_flexslider_asset || $is_nivo_asset || $is_isotope_asset);
+        return $is_wpbakery_asset && ($is_frontend_bootstrap || $is_generic_vendor_handle || $is_waypoints_asset || $is_tta_asset || $is_carousel_asset || $is_flexslider_asset || $is_nivo_asset || $is_isotope_asset);
     }
 
 
@@ -1279,24 +1284,20 @@ trait Ultra_Cache_Engine_JS_Delay_Trait
 
             $dependency = $scripts->registered[$handle];
             $src = (string) $dependency->src;
-            if (0 === strpos($src, '//')) {
-                $src = (is_ssl() ? 'https:' : 'http:') . $src;
-            } elseif (!preg_match('#^https?://#i', $src)) {
-                $src = trailingslashit((string) $scripts->base_url) . ltrim($src, '/');
+            // Match WP_Scripts::do_item(), including its default core version
+            // and the source filter used by CDN/cache/asset URL integrations.
+            if (!preg_match('#^(https?:)?//#', $src)
+                && !(!empty($scripts->content_url) && 0 === strpos($src, (string) $scripts->content_url))) {
+                $src = (string) $scripts->base_url . $src;
             }
-
-            // A false/empty version means WordPress has not finalized the exact
-            // script URL yet. Do not emit a speculative `?ver` preload that can
-            // differ from the URL printed later by the script loader.
-            $dependency_version = $dependency->ver;
-            if ((false === $dependency_version || '' === (string) $dependency_version) && false === strpos($src, 'ver=')) {
-                continue;
+            $version = null === $dependency->ver ? '' : ($dependency->ver ? $dependency->ver : $scripts->default_version);
+            if (isset($scripts->args[$handle])) {
+                $version = $version ? $version . '&amp;' . $scripts->args[$handle] : $scripts->args[$handle];
             }
-            if (null !== $dependency_version && false === strpos($src, 'ver=')) {
-                $src = add_query_arg('ver', (string) $dependency_version, $src);
+            if (!empty($version)) {
+                $src = add_query_arg('ver', $version, $src);
             }
-
-            $src = esc_url($src);
+            $src = esc_url_raw(apply_filters('script_loader_src', $src, $handle));
             if ('' === $src || isset($existing[$src])) {
                 continue;
             }
@@ -1345,7 +1346,7 @@ trait Ultra_Cache_Engine_JS_Delay_Trait
         $reason = isset($route['reason']) ? (string) $route['reason'] : '';
 
         return 'delay' === (string) ($route['lane'] ?? '')
-            && in_array($reason, array('non-critical-first-party', 'non-critical-first-party-aggressive'), true);
+            && in_array($reason, array('non-critical-first-party', 'non-critical-first-party-aggressive', 'manual-delay-list'), true);
     }
 
     private function should_delay_script($handle, $src, $tag, array $settings = array())
@@ -1370,36 +1371,14 @@ trait Ultra_Cache_Engine_JS_Delay_Trait
         }
 
         $policy = $this->ultracache_build_unified_js_execution_policy($settings);
-        $patterns = isset($policy['patterns']) && is_array($policy['patterns']) ? $policy['patterns'] : array();
-        $visible_native = $this->is_js_excluded_by_user_patterns($handle, $src, $tag, '', $settings);
-        $visible_defer = $this->is_script_user_force_deferred($handle, $src, $tag, $settings);
-        $elementor_protected = $this->should_protect_elementor_compatibility_script($handle, $src, $tag, $settings);
-        $wpbakery_protected = $this->should_protect_wpbakery_animation_script($handle, $src, $tag, $settings);
-        $woocommerce_protected = $this->should_protect_woocommerce_variable_product_interaction_script($handle, $src, $tag, $settings);
-
-        $integration_route = array();
-        if ($elementor_protected) {
-            $integration_route = array('lane' => 'defer', 'reason' => 'explicit-elementor-compatibility', 'action' => 'defer-native', 'interactionEligible' => true);
-        } elseif ($wpbakery_protected) {
-            $integration_route = array('lane' => 'defer', 'reason' => 'explicit-wpbakery-compatibility', 'action' => 'defer-force-ordered', 'interactionEligible' => true);
-        } elseif ($woocommerce_protected) {
-            $integration_route = array('lane' => 'defer', 'reason' => 'explicit-woocommerce-variable-product-compatibility', 'action' => 'defer-force-ordered', 'interactionEligible' => true);
-        }
-
-        $facts = array(
-            'visibleNativePattern' => $visible_native ? 'registered-visible-native' : '',
-            'visibleDeferPattern' => $visible_defer ? 'registered-visible-defer' : '',
-            'explicitIntegrationRoute' => $integration_route,
-            // This adapter answers only third-party Delay policy. Delay All and
-            // first-party non-critical routing are owned by their dedicated passes.
-            'delayAllCandidate' => false,
-            'safePattern' => $this->get_matching_third_party_delay_pattern($handle, $src, $tag, isset($patterns['safe']) && is_array($patterns['safe']) ? $patterns['safe'] : array()),
-            'functionalPattern' => $this->get_matching_third_party_delay_pattern($handle, $src, $tag, isset($patterns['functional']) && is_array($patterns['functional']) ? $patterns['functional'] : array()),
-            'isThirdParty' => $this->is_external_third_party_script_url($src),
-            'nonCriticalPattern' => '',
-            'aggressiveNonCriticalCandidate' => false,
-            'asyncRoute' => array(),
-        );
+        $facts = $this->ultracache_build_registered_script_policy_facts($tag, $handle, $src, $settings, $policy);
+        // Only answer third-party Delay here. Keep the canonical integration
+        // and visible-list facts; other passes own the remaining scheduling.
+        $facts['delayAllCandidate'] = false;
+        $facts['manualDelayPattern'] = '';
+        $facts['nonCriticalPattern'] = '';
+        $facts['aggressiveNonCriticalCandidate'] = false;
+        $facts['asyncRoute'] = array();
         $route = $this->ultracache_evaluate_unified_js_execution_policy($policy, $facts);
         $reason = isset($route['reason']) ? (string) $route['reason'] : '';
         if ('delay' !== (string) ($route['lane'] ?? '') || !in_array($reason, array('safe-third-party', 'functional-third-party', 'all-third-party'), true)) {
@@ -1423,39 +1402,77 @@ trait Ultra_Cache_Engine_JS_Delay_Trait
 
         $inline_code = (string) $this->get_inline_script_code_from_tag($tag);
         $policy = $this->ultracache_build_unified_js_execution_policy($settings);
-        $patterns = isset($policy['patterns']) && is_array($policy['patterns']) ? $policy['patterns'] : array();
-        $haystacks = array(strtolower(trim((string) $handle)), strtolower($tag), strtolower($inline_code));
-        $first_match = function (array $candidates) use ($haystacks) {
-            foreach ($candidates as $pattern) {
-                $pattern = strtolower(trim((string) $pattern));
-                if ('' === $pattern) {
-                    continue;
-                }
-                foreach ($haystacks as $haystack) {
-                    if ($this->third_party_delay_pattern_matches_haystack($haystack, $pattern)) {
-                        return $pattern;
-                    }
-                }
-            }
-            return '';
-        };
-
-        $facts = array(
-            'visibleNativePattern' => $this->is_js_excluded_by_user_patterns($handle, '', $tag, $inline_code, $settings) ? 'inline-visible-native' : '',
-            'visibleDeferPattern' => $this->is_script_user_force_deferred($handle, '', $tag, $settings) ? 'inline-visible-defer' : '',
-            'explicitIntegrationRoute' => array(),
-            'delayAllCandidate' => false,
-            'safePattern' => $first_match(isset($patterns['safe']) && is_array($patterns['safe']) ? $patterns['safe'] : array()),
-            'functionalPattern' => $first_match(isset($patterns['functional']) && is_array($patterns['functional']) ? $patterns['functional'] : array()),
-            'isThirdParty' => false,
-            'nonCriticalPattern' => '',
-            'aggressiveNonCriticalCandidate' => false,
-            'asyncRoute' => array(),
-        );
+        $facts = $this->ultracache_build_registered_script_policy_facts($tag, $handle, '', $settings, $policy, $inline_code);
+        $facts['delayAllCandidate'] = false;
+        $facts['manualDelayPattern'] = '';
+        $facts['nonCriticalPattern'] = '';
+        $facts['aggressiveNonCriticalCandidate'] = false;
+        $facts['asyncRoute'] = array();
         $route = $this->ultracache_evaluate_unified_js_execution_policy($policy, $facts);
         $reason = isset($route['reason']) ? (string) $route['reason'] : '';
         if ('delay' !== (string) ($route['lane'] ?? '') || !in_array($reason, array('safe-third-party', 'functional-third-party'), true)) {
             return array('matched' => false, 'reason' => $reason);
+        }
+
+        // UET's self-loader creates its public queue synchronously. Holding the
+        // whole bootstrap breaks native event handlers that push into that queue
+        // before the SDK arrives. Let the original bootstrap run; the existing
+        // dynamic finder still delays the actual bat.js request and its onload.
+        if ('safe-third-party' === $reason
+            && false !== stripos($inline_code, 'bat.bing.com/bat.js')
+            && preg_match('/\bnew\s+(?:window\s*\.\s*)?UET\s*\(/', $inline_code)
+            && preg_match('/\.\s*createElement\s*\(/', $inline_code)) {
+            return array('matched' => true, 'queue_bootstrap' => true, 'reason' => $reason, 'matched_pattern' => (string) ($route['matched_pattern'] ?? ''));
+        }
+        // Keep Google's documented public queue/API available to native event
+        // handlers. The separate gtag.js resource still follows the chosen Delay
+        // policy; config and events remain queued until that SDK is released.
+        // The initializer and API must refer to the same actual queue name.
+        if ('safe-third-party' === $reason
+            && preg_match('/\bfunction\s+gtag\s*\(\s*\)\s*\{\s*(?:window\s*\.\s*)?([\w$]+)\s*\.\s*push\s*\(\s*arguments\s*\)\s*;?\s*\}/u', $inline_code, $google_queue)
+            && preg_match('/(?<![\w$])(?:window\s*\.\s*)?' . preg_quote($google_queue[1], '/') . '\s*=\s*(?:window\s*\.\s*)?' . preg_quote($google_queue[1], '/') . '\s*\|\|\s*\[\s*\]/u', $inline_code)) {
+            return array('matched' => true, 'queue_bootstrap' => true, 'queue_sdk' => 'google-tag', 'queue_name' => $google_queue[1], 'reason' => $reason, 'matched_pattern' => (string) ($route['matched_pattern'] ?? ''));
+        }
+        // Meta's original fbq queues native events before fbevents.js arrives.
+        // Preserve that API; the dynamic finder still holds the SDK itself.
+        if ('safe-third-party' === $reason
+            && false !== stripos($inline_code, 'connect.facebook.net/')
+            && false !== stripos($inline_code, '/fbevents.js')
+            && preg_match('/\.\s*fbq\s*=\s*function\s*\(/', $inline_code)
+            && preg_match('/\.\s*queue\s*\.\s*push\s*\(\s*arguments\s*\)/', $inline_code)
+            && preg_match('/\.\s*createElement\s*\(/', $inline_code)) {
+            return array('matched' => true, 'queue_bootstrap' => true, 'reason' => $reason, 'matched_pattern' => (string) ($route['matched_pattern'] ?? ''));
+        }
+
+
+        // Pinterest's documented pintrk API also queues before its self-loaded
+        // SDK arrives. Preserve the API and let the existing finder delay core.js.
+        if ('safe-third-party' === $reason
+            && false !== stripos($inline_code, 's.pinimg.com/ct/core.js')
+            && preg_match('/\bwindow\s*\.\s*pintrk\s*=\s*function\s*\(/', $inline_code)
+            && preg_match('/\bwindow\s*\.\s*pintrk\s*\.\s*queue\s*\.\s*push\s*\(/', $inline_code)
+            && preg_match('/\.\s*createElement\s*\(/', $inline_code)) {
+            return array('matched' => true, 'queue_bootstrap' => true, 'reason' => $reason, 'matched_pattern' => (string) ($route['matched_pattern'] ?? ''));
+        }
+
+        // TikTok's native queue methods must be callable before its self-loaded
+        // SDK arrives. Keep that bootstrap and let the finder hold the SDK.
+        if ('safe-third-party' === $reason
+            && false !== strpos($inline_code, 'TiktokAnalyticsObject')
+            && false !== stripos($inline_code, 'analytics.tiktok.com/i18n/pixel/events.js')
+            && preg_match('/\.\s*setAndDefer\s*=\s*function\s*\(/', $inline_code)
+            && preg_match('/\.\s*createElement\s*\(/', $inline_code)) {
+            return array('matched' => true, 'queue_bootstrap' => true, 'reason' => $reason, 'matched_pattern' => (string) ($route['matched_pattern'] ?? ''));
+        }
+
+        // Insight Tag's native lintrk API queues event calls until its SDK loads.
+        // Keep the authored queue available; the finder still delays the SDK.
+        if ('safe-third-party' === $reason
+            && false !== stripos($inline_code, 'snap.licdn.com/li.lms-analytics/insight.min.js')
+            && preg_match('/\bwindow\s*\.\s*lintrk\s*=\s*function\s*\(/', $inline_code)
+            && preg_match('/\bwindow\s*\.\s*lintrk\s*\.\s*q\s*\.\s*push\s*\(/', $inline_code)
+            && preg_match('/\.\s*createElement\s*\(/', $inline_code)) {
+            return array('matched' => true, 'queue_bootstrap' => true, 'reason' => $reason, 'matched_pattern' => (string) ($route['matched_pattern'] ?? ''));
         }
 
         return array(
@@ -1500,31 +1517,7 @@ trait Ultra_Cache_Engine_JS_Delay_Trait
             return false;
         }
 
-        /*
-         * Visible third-party patterns are fragments, but prefix-style token
-         * markers ending in '-' or '_' must start at an identifier boundary.
-         * This keeps values such as "foo-" matching "foo-banner" without
-         * accidentally matching the suffix inside an unrelated identifier.
-         * URL/domain/code fragments retain normal substring
-         * semantics, as do simple words such as "recaptcha" so established
-         * matches like "grecaptcha" are not changed.
-         */
-        $requires_left_boundary = 1 === preg_match('/^[a-z0-9_-]+[-_]$/', $pattern);
-        $offset = 0;
-        while (false !== ($position = strpos($haystack, $pattern, $offset))) {
-            if (!$requires_left_boundary || 0 === $position) {
-                return true;
-            }
-
-            $previous = substr($haystack, $position - 1, 1);
-            if (1 !== preg_match('/[a-z0-9_]/', $previous)) {
-                return true;
-            }
-
-            $offset = $position + 1;
-        }
-
-        return false;
+        return false !== strpos($haystack, $pattern);
     }
 
 
@@ -1559,7 +1552,11 @@ trait Ultra_Cache_Engine_JS_Delay_Trait
     public function enqueue_delayed_script_loader()
     {
         $settings = $this->get_settings();
-        if ((empty($settings['delay_safe_third_party_js']) && empty($settings['delay_functional_third_party_js']) && empty($settings['delay_all_third_party_js']) && empty($settings['delay_non_critical_js']) && empty($settings['lcp_boundary_defer']) && empty($settings['delay_all_js'])) || is_admin() || (function_exists('ultracache_should_bypass_logged_in_frontend_optimizations') && ultracache_should_bypass_logged_in_frontend_optimizations())) {
+        // A warm/collector worker can run in wp-admin while compiling an
+        // independently captured public page. Its delayed nodes need the same
+        // loader/configuration as an ordinary frontend compilation.
+        $admin_request = is_admin() && empty($GLOBALS['ultracache_anonymous_public_cache_transform']);
+        if ((empty($settings['delay_js_include_list']) && empty($settings['delay_safe_third_party_js']) && empty($settings['delay_functional_third_party_js']) && empty($settings['delay_all_third_party_js']) && empty($settings['delay_non_critical_js']) && empty($settings['lcp_boundary_defer']) && empty($settings['delay_all_js'])) || $admin_request || (function_exists('ultracache_should_bypass_frontend_optimizations') && ultracache_should_bypass_frontend_optimizations())) {
             return;
         }
 
@@ -1589,7 +1586,7 @@ trait Ultra_Cache_Engine_JS_Delay_Trait
          * 3.12.11 Unified Routing. The browser receives the exact same
          * declarative policy snapshot (ordered rules + flags + visible pattern
          * sets) used by the registered-script router. The native bootstrap gets
-         * only the visible NATIVE patterns required for parser-early bypass;
+         * visible lists required to preserve parser-early routing precedence;
          * the full rule interpreter remains inside the deferred loader.
          */
         $dynamic_policy = $this->ultracache_build_unified_js_execution_policy($settings);
@@ -1602,6 +1599,7 @@ trait Ultra_Cache_Engine_JS_Delay_Trait
         if ($this->ultracache_enqueue_frontend_js_helper($dynamic_finder_handle, 'dynamic-script-finder-bootstrap.js', array(), false)) {
             $native_policy_json = wp_json_encode(array(
                 'nativePatterns' => isset($dynamic_policy['patterns']['native']) && is_array($dynamic_policy['patterns']['native']) ? $dynamic_policy['patterns']['native'] : array(),
+                'deferPatterns' => isset($dynamic_policy['patterns']['defer']) && is_array($dynamic_policy['patterns']['defer']) ? $dynamic_policy['patterns']['defer'] : array(),
                 'realCookieBannerCompatibility' => !empty($dynamic_policy['flags']['realCookieBannerCompatibility']),
                 'realCookieBannerInfrastructurePatterns' => isset($dynamic_policy['patterns']['realCookieBannerInfrastructure']) && is_array($dynamic_policy['patterns']['realCookieBannerInfrastructure']) ? $dynamic_policy['patterns']['realCookieBannerInfrastructure'] : array(),
                 'complianzCompatibility' => !empty($dynamic_policy['flags']['complianzCompatibility']),
@@ -1626,6 +1624,7 @@ trait Ultra_Cache_Engine_JS_Delay_Trait
             if ($this->ultracache_enqueue_frontend_js_helper($interaction_bootstrap_handle, 'delayed-js-interaction-bootstrap.js', array(), false)) {
                 $bootstrap_config = array(
                     'autoEvents' => $auto_events,
+                    'notificationEvents' => $this->get_delayed_js_notification_event_names($settings),
                 );
                 $bootstrap_json = wp_json_encode($bootstrap_config, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
                 if (is_string($bootstrap_json) && '' !== $bootstrap_json && function_exists('wp_script_add_data')) {
@@ -1654,13 +1653,11 @@ trait Ultra_Cache_Engine_JS_Delay_Trait
             'minimumReleaseMs'  => (int) round(1000 * $minimum_release_seconds),
             'dynamicPolicyEncoded' => $dynamic_policy_encoded,
             'runtimeScanInfiniteTriggerMs' => $runtime_scan_infinite_trigger_ms,
-            'scriptTimeoutMs' => 8000,
+            'moduleEvaluationFenceUrl' => add_query_arg('ver', ULTRACACHE_VERSION, ultracache_normalize_public_url(ultracache_plugin_url('assets/js/module-evaluation-fence.js'))),
             'firstPartyParallelExecution' => !empty($settings['first_party_js_parallel_execution']),
             'thirdPartyParallelExecution' => !empty($settings['third_party_js_parallel_execution']),
-            // 3.10.03 benchmark tuning: fetch up to four eligible same-origin delayed scripts in parallel
-            // while keeping JavaScript execution strictly ordered. Keep this explicit so 2/4/6 can be A/B tested later.
+            // The browser schedules downloads; execution keeps its selected order.
             'orderedFetchEnabled' => true,
-            'orderedFetchConcurrency' => 4,
         ));
     }
 

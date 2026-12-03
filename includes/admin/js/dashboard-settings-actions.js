@@ -26,6 +26,7 @@
 			settingsRef,
 			committedSettingsRef,
 			lastSettingsSavePromiseRef,
+			settingsSaveFailuresRef,
 			setSettings,
 			setAdvancedForm,
 			setRedisForm,
@@ -54,6 +55,16 @@
 			return Object.keys(patch).some((key) => CRITICAL_SETTING_KEYS.indexOf(key) !== -1);
 		}
 
+		function getSettingsDiagnosticWarningText(response) {
+			return Object.entries(response && response.diagnosticWarnings || {}).map(([stage, message]) => stage + ': ' + String(message)).join(' | ');
+		}
+
+		function getSettingsSaveNotice(response, critical) {
+			const saved = response && response.success === false ? response.message : (critical ? 'Critical cache settings saved.' : 'Settings saved.');
+			const warning = getSettingsDiagnosticWarningText(response);
+			return warning ? saved + ' ' + __('Diagnostic refresh failed:', 'ultracache') + ' ' + warning : saved;
+		}
+
 		function getSettingsResponseKeysForPatch(patch) {
 			const keys = {};
 			Object.keys(patch || {}).forEach((key) => {
@@ -64,6 +75,11 @@
 				keys.cacheFreshTtlMinutes = true;
 				keys.cacheMaxStaleMinutes = true;
 			}
+			if (keys.lcpFrontendDiscoveryEnabled || keys.lcpFrontendDiscoveryDuration) {
+				keys.lcpFrontendDiscoveryStartedAt = true;
+				keys.lcpFrontendDiscoveryExpiresAt = true;
+			}
+
 			if (keys.pageCssBundleOnEntryEnabled || keys.pageAsyncBundleOnEntryEnabled) {
 				keys.pageCssBundleOnEntryEnabled = true;
 				keys.pageAsyncBundleOnEntryEnabled = true;
@@ -95,6 +111,9 @@
 
 			const committed = Object.assign({}, responseSettings);
 			committedSettingsRef.current = committed;
+			if (Object.prototype.hasOwnProperty.call(committed, 'dashboardMessagesRetention')) {
+				admin.get('errorHistory').configure(committed.dashboardMessagesRetention);
+			}
 
 			const opts = options || {};
 			let nextSettings = null;
@@ -136,25 +155,94 @@
 			const settingsPatch = Object.assign({}, patch || {});
 			const opts = options || {};
 			const requestPatch = Object.assign({}, settingsPatch);
+			const scopeKeys = ['warmMenuLocation', 'warmMenuDepth', 'warmFullSiteSources'];
+			const scopeChanged = scopeKeys.some(key => Object.prototype.hasOwnProperty.call(settingsPatch, key)
+				&& String(settingsPatch[key] || '') !== String((committedSettingsRef.current || {})[key] || ''));
 			if (opts.preserveConfiguredInfrastructure) {
 				requestPatch.preserveConfiguredInfrastructure = true;
 			}
 			if (opts.runtimeJsScanDecision && typeof opts.runtimeJsScanDecision === 'object') {
 				requestPatch.runtimeJsScanDecision = JSON.stringify(Object.assign({ source: 'runtime-scan-auto' }, opts.runtimeJsScanDecision));
 			}
-			const response = await apiRequest('save_settings', { settings_json: JSON.stringify(requestPatch) });
-			applySettingsSaveResponse(response || {}, settingsPatch, opts);
-			return response;
+			try {
+				let response;
+				try {
+					response = await apiRequest('save_settings', { settings_json: JSON.stringify(requestPatch) });
+				} catch (error) {
+					// The server may have saved the selected settings while an
+					// independent cache/diagnostic step failed. Apply the real
+					// committed values; preserve the failed follow-up outcome.
+					if (!error || !error.data || error.data.settingsSaved !== true || !error.data.settings || typeof error.data.settings !== 'object' || Array.isArray(error.data.settings)) { throw error; }
+					response = error.data;
+				}
+				if (!response || !response.settings || typeof response.settings !== 'object' || Array.isArray(response.settings)) {
+					throw new Error('Settings save did not return confirmed server settings. Retry the save.');
+				}
+				applySettingsSaveResponse(response, settingsPatch, opts);
+				if (!opts.queuedNotice && getSettingsDiagnosticWarningText(response)) {
+					pushToast({ type: 'error', title: __('Settings saved; diagnostics refresh failed', 'ultracache'), text: getSettingsDiagnosticWarningText(response) });
+				}
+				if (opts.fullReplace) { settingsSaveFailuresRef.current = {}; }
+				else { Object.keys(settingsPatch).forEach(key => { delete settingsSaveFailuresRef.current[key]; }); }
+				const secretChanged = settingsPatch.clearRedisPassword === true || settingsPatch.clearVarnishCliKey === true
+					|| ['redisPassword', 'varnishCliKey'].some(key => typeof settingsPatch[key] === 'string' && settingsPatch[key] !== '');
+				if (secretChanged) {
+					// PHP constants in the Save request still describe its old bootstrap.
+					// Read the saved configuration in a fresh request, independently of
+					// the completed Save; status refresh must not turn it into a failure.
+					apiRequest('read_settings').then(fresh => {
+						applySettingsSaveResponse({ settings: fresh }, settingsPatch, opts);
+					}).catch(error => {
+						pushToast({ type: 'error', title: __('Settings saved; password status refresh failed', 'ultracache'), text: String(error && error.message || error) });
+					});
+				}
+				if (scopeChanged) {
+					// Counts describe the selected scope; they do not hold its Save.
+					apiRequest('crawl_scope_summary').then(preview => {
+						const summary = preview && preview.crawlScopeSummary;
+						const current = settingsRef.current || {};
+						const previewSources = summary && (summary.selectedFullSiteSources || []).slice().sort().join(',');
+						const currentSources = String(current.warmFullSiteSources || '').split(/[\r\n,]+/).filter(Boolean).sort().join(',');
+						if (summary && String(summary.selectedMenuLocation || '') === String(current.warmMenuLocation || '')
+							&& String(summary.selectedMenuDepth || '') === String(current.warmMenuDepth || '')
+							&& previewSources === currentSources) {
+							applyDashboardPayload(preview, { skipSettings: true });
+						}
+					}).catch(error => {
+						pushToast({ type: 'error', title: __('Settings saved; warm-source preview unavailable', 'ultracache'), text: String(error && error.message || error) });
+					});
+				}
+				return response;
+			} catch (error) {
+				if (error && error.operationUnconfirmed) {
+					// Read what the server actually stores; that is a current snapshot,
+					// not proof that all stages of the earlier Save completed.
+					try {
+						const fresh = await apiRequest('read_settings');
+						applyServerSettings(fresh, opts.fullReplace ? { fullReplace: true } : { patch: settingsPatch });
+					} catch (readError) {
+						pushToast({ type: 'error', text: 'The Save outcome is unconfirmed and current settings could not be read: ' + String(readError && readError.message || readError) });
+					}
+				}
+				const failure = {
+					message: String(error && error.message || 'The server did not confirm the settings save.').slice(0, 600),
+				};
+				Object.keys(settingsPatch).forEach(key => { settingsSaveFailuresRef.current[key] = failure; });
+				throw error;
+			}
 		}
 
-		async function waitForSettingsSaveToSettle() {
-			const savePromise = lastSettingsSavePromiseRef.current || Promise.resolve();
-			await savePromise;
+		async function waitForSettingsSaveToSettle(savePromise) {
+			const barrier = typeof savePromise === 'undefined' ? lastSettingsSavePromiseRef.current : savePromise;
+			await (barrier || Promise.resolve());
 			return true;
 		}
 
-		async function syncQueuedSettingsBeforeAction() {
-			await waitForSettingsSaveToSettle();
+		async function syncQueuedSettingsBeforeAction(savePromise) {
+			// Independent operations use committed server settings. A previous failed
+			// save is reported by its own toast/history, not a global operation veto.
+			const barrier = typeof savePromise === 'undefined' ? lastSettingsSavePromiseRef.current : savePromise;
+			await Promise.resolve(barrier).catch(() => null);
 		}
 
 		function queueSettingsPatch(patch, options) {
@@ -168,17 +256,28 @@
 			setSettings(next);
 			const criticalPatch = isCriticalSettingsPatch(queuedPatch);
 			const queuedSave = enqueueUiOperation('settings_save', criticalPatch ? 'Save critical settings' : 'Save settings', async () => {
-				const response = await saveSettingsPatch(queuedPatch, opts);
-				if (response && response.settings) {
-					committedSettingsRef.current = Object.assign({}, response.settings);
+				try {
+					return await saveSettingsPatch(queuedPatch, Object.assign({}, opts, { queuedNotice: true }));
+				} catch (error) {
+					const restored = Object.assign({}, settingsRef.current || {});
+					Object.keys(queuedPatch).forEach(key => {
+						if (restored[key] === queuedPatch[key]) { restored[key] = (committedSettingsRef.current || {})[key]; }
+					});
+					settingsRef.current = restored;
+					setSettings(restored);
+					throw error;
 				}
-				return response;
 			}, {
 				processingText: criticalPatch ? 'Processing critical settings save…' : 'Processing settings save…',
-				successText: criticalPatch ? 'Critical cache settings saved.' : 'Settings saved.',
+				successText: result => getSettingsSaveNotice(result, criticalPatch),
+				resultType: result => (result && result.success === false) || getSettingsDiagnosticWarningText(result) ? 'error' : 'success',
 				failedText: 'Settings save failed.',
+				propagateError: true,
 			});
-			lastSettingsSavePromiseRef.current = queuedSave.catch(() => null);
+			// Event handlers may intentionally ignore the promise; dependent callers
+			// still receive its real failure and cannot run an uncommitted trial.
+			queuedSave.catch(() => null);
+			lastSettingsSavePromiseRef.current = queuedSave;
 			return queuedSave;
 		}
 
@@ -295,7 +394,7 @@
 					return;
 				}
 				const status = String(variant.status || '').toLowerCase();
-				if (status === 'generated' || status === 'source') {
+				if (status === 'generated') {
 					successful += 1;
 				} else if (status === 'failed') {
 					failed += 1;
@@ -352,6 +451,14 @@
 				};
 			}
 
+			if (avif.failed === 0 && webp.failed === 0 && (avif.supported || webp.supported)) {
+				return {
+					determinate: false,
+					patch: null,
+					mode: 'unchanged',
+					message: __('No new image conversion was demonstrated. Existing image-format settings were preserved.', 'ultracache'),
+				};
+			}
 			return {
 				determinate: true,
 				mode: 'conversion-off',
@@ -363,17 +470,25 @@
 		function getOptimalIntegrationPatch(plan) {
 			const capabilities = plan && plan.capabilities && typeof plan.capabilities === 'object' ? plan.capabilities : {};
 			const integrations = capabilities.integrations && typeof capabilities.integrations === 'object' ? capabilities.integrations : {};
-			const wooActive = !!(integrations.woocommerce && integrations.woocommerce.active);
-			const mailerliteActive = !!(integrations.mailerlite && integrations.mailerlite.active);
-			return {
-				patch: {
-					woocommerceCartFragmentsSuppressEmptyEnabled: wooActive,
-					woocommerceCartFragmentsDelayEnabled: false,
-					lazyMailerliteNonceEnabled: mailerliteActive,
-				},
-				wooActive: wooActive,
-				mailerliteActive: mailerliteActive,
+			const active = key => !!(integrations[key] && integrations[key].active);
+			const wooActive = active('woocommerce');
+			const mailerliteActive = active('mailerlite');
+			const patch = {
+				woocommerceCartFragmentsSuppressEmptyEnabled: wooActive,
+				woocommerceCartFragmentsDelayEnabled: false,
+				lazyMailerliteNonceEnabled: mailerliteActive,
 			};
+			const enabledLabels = [];
+			[
+				['wpbakery', 'protectWpBakeryAnimationsEnabled', __('Protect WPBakery animations', 'ultracache')],
+				['elementor', 'protectElementorCompatibilityEnabled', __('Elementor Compatibility', 'ultracache')],
+				['woocommerce', 'woocommerceVariableProductCompatibilityEnabled', __('WooCommerce JS Compatibility', 'ultracache')],
+				['realCookieBanner', 'realCookieBannerCompatibilityEnabled', __('Real Cookie Banner Compatibility', 'ultracache')],
+				['complianz', 'complianzCompatibilityEnabled', __('Complianz Compatibility', 'ultracache')],
+			].forEach(([integration, setting, label]) => {
+				if (active(integration)) { patch[setting] = true; enabledLabels.push(label); }
+			});
+			return { patch, wooActive, mailerliteActive, enabledLabels };
 		}
 
 		function getOptimalPageDeliveryContext(plan, currentSettings) {
@@ -391,30 +506,6 @@
 				liteSpeedDetected: liteSpeedDetected,
 				liteSpeedAlreadyEnabled: !!current.liteSpeedCacheEnabled,
 				apacheStaticAlreadyEnabled: !!current.apacheStaticHtmlDeliveryEnabled,
-			};
-		}
-
-		function getOptimalNginxContext(plan, currentSettings) {
-			const sourcePlan = plan && typeof plan === 'object' ? plan : {};
-			const capabilities = sourcePlan.capabilities && typeof sourcePlan.capabilities === 'object' ? sourcePlan.capabilities : {};
-			const server = capabilities.server && typeof capabilities.server === 'object' ? capabilities.server : {};
-			const externalCache = capabilities.externalCache && typeof capabilities.externalCache === 'object' ? capabilities.externalCache : {};
-			const nginx = externalCache.nginx && typeof externalCache.nginx === 'object' ? externalCache.nginx : {};
-			const analysis = sourcePlan.analysis && typeof sourcePlan.analysis === 'object' ? sourcePlan.analysis : {};
-			const detectedCaches = analysis.externalCaches && analysis.externalCaches.layers && typeof analysis.externalCaches.layers === 'object'
-				? analysis.externalCaches.layers
-				: {};
-			const detectedNginx = detectedCaches.nginx && typeof detectedCaches.nginx === 'object' ? detectedCaches.nginx : {};
-			const current = currentSettings && typeof currentSettings === 'object' ? currentSettings : {};
-			const serverDetected = String(server.type || '').trim().toLowerCase() === 'nginx' || !!nginx.serverDetected;
-			const flushHookAvailable = !!nginx.flushHookAvailable || !!detectedNginx.flushable;
-			const integrationDetected = flushHookAvailable || !!nginx.integrationDetected || !!detectedNginx.detected;
-
-			return {
-				serverDetected: serverDetected,
-				integrationDetected: integrationDetected,
-				flushHookAvailable: flushHookAvailable,
-				flushAllEnabled: !!current.flushAllIncludeNginx,
 			};
 		}
 
@@ -525,471 +616,563 @@
 			};
 		}
 
+		function getWizardJavascriptSettingsPatch(choice) {
+			const mainPatch = {};
+			const javascriptStrategyChoice = String(choice || '').toLowerCase();
+			if (javascriptStrategyChoice === 'speed') {
+				Object.assign(mainPatch, {
+					javascriptStrategy: 'delay',
+					deferJsEnabled: false,
+					delayAllJsEnabled: true,
+					delayedLocalJsAutoStart: 'infinite',
+					delayedJsAutostartAfterLoadEnabled: false,
+					delayedJsAutostartMousemoveEnabled: true,
+					delayedJsAutostartClickEnabled: true,
+					delayedJsAutostartTouchPointerEnabled: true,
+					delayedJsAutostartKeyboardEnabled: true,
+					mainThreadReliefEnabled: true,
+				});
+			} else if (javascriptStrategyChoice === 'user_experience') {
+				Object.assign(mainPatch, {
+					javascriptStrategy: 'defer',
+					deferJsEnabled: true,
+					delayAllJsEnabled: false,
+					delayedLocalJsAutoStart: 'custom',
+					delayedLocalJsAutoStartSeconds: 2,
+					delayedJsAutostartAfterLoadEnabled: false,
+					delayedJsAutostartMousemoveEnabled: true,
+					delayedJsAutostartClickEnabled: true,
+					delayedJsAutostartTouchPointerEnabled: true,
+					delayedJsAutostartKeyboardEnabled: true,
+				});
+			}
+			return mainPatch;
+		}
+
+		async function applyWizardChoices(options = {}) {
+			const failures = [];
+			const diagnostics = [];
+			let javascriptChanged = false;
+			let objectCacheChanged = false;
+			const attempt = async (phase, operation) => {
+				try { await operation(); }
+				catch (error) { failures.push({ phase, error }); }
+			};
+			if (options.applyJavascript !== false) { await attempt('settings', async () => {
+				const patch = getWizardJavascriptSettingsPatch(options.javascriptStrategyChoice);
+				if (!Object.keys(patch).length) { throw new Error(__('Select the JavaScript profile before continuing.', 'ultracache')); }
+				Object.keys(patch).forEach(key => { if ((settingsRef.current || {})[key] === patch[key]) { delete patch[key]; } });
+				if (Object.keys(patch).length) { await queueSettingsPatch(patch, { preserveConfiguredInfrastructure: true }); javascriptChanged = true; }
+			}); }
+			if (options.applyObjectCache !== false) { await attempt('object_cache', async () => {
+				const current = settingsRef.current || {};
+				const backend = String(options.objectCacheBackend || '').trim().toLowerCase();
+				if (['external', 'redis', 'apcu', 'sqlite', 'disk'].indexOf(backend) === -1) {
+					throw new Error(__('Select the Object Cache backend before continuing.', 'ultracache'));
+				}
+				const patch = backend === 'external' ? { objectCacheEnabled: false }
+					: (!current.objectCacheEnabled || String(current.objectCacheBackend || '').toLowerCase() !== backend)
+						? await getOptimalObjectCachePatch(current, backend) : {};
+				Object.keys(patch).forEach(key => { if (current[key] === patch[key]) { delete patch[key]; } });
+				if (Object.keys(patch).length) { await queueSettingsPatch(patch, { preserveConfiguredInfrastructure: true }); objectCacheChanged = true; }
+				if (backend !== 'external') {
+					try { await verifyOptimalObjectCacheConfiguration({ objectCacheBackend: backend }); }
+					catch (error) { diagnostics.push({ phase: 'object_cache', error }); }
+				}
+			}); }
+			return { success: !failures.length, failures, diagnostics, javascriptChanged, objectCacheChanged };
+		}
+
 		async function applyOptimalSettings(options = {}) {
 			const recipe = OPTIMAL_SETTINGS_RECIPE;
-			const onProgress = options && typeof options.onProgress === 'function' ? options.onProgress : () => {};
+			const configurationSteps = Object.assign({}, options.configurationSteps || {});
+			const latestProgress = {};
+			const onProgress = item => {
+				if (item && item.phase) { latestProgress[item.phase] = item; }
+				if (typeof options.onProgress === 'function') { options.onProgress(item); }
+			};
 			if (!recipe || !recipe.patch) {
 				return;
 			}
-			const saveOptimalSettingsPatch = (patch) => saveSettingsPatch(patch, { preserveConfiguredInfrastructure: true });
 			return enqueueUiOperation('apply_optimal_settings', 'Setup Wizard', async (toastId) => {
-				onProgress({ phase: 'settings', state: 'running', message: __('Applying recommended cache and frontend settings…', 'ultracache') });
+				const failures = [], diagnostics = [];
+				let configurationChanged = false, activeConfigurationPhase = '';
+				const recordIssue = (collection, phase, error, callback) => {
+					if (collection.some(issue => issue.phase === phase && issue.error === error)) { return; }
+					collection.push({ phase, error });
+					if (typeof callback === 'function') { callback({ phase, error }); }
+					else { admin.get('core').reportNonFatalAdminError('wizard.' + phase, error, { severity: 'error' }); }
+				};
+				const recordFailure = (phase, error) => recordIssue(failures, phase, error, options.onFailure);
+				const recordDiagnostic = (phase, error) => recordIssue(diagnostics, phase, error, options.onDiagnostic);
+				const saveOptimalSettingsPatch = async (patch, preserveConfiguredInfrastructure = true) => {
+					const before = Object.assign({}, settingsRef.current || {});
+					let response;
+					try { response = await saveSettingsPatch(patch, { preserveConfiguredInfrastructure }); }
+					catch (error) {
+						if (activeConfigurationPhase !== 'settings') { recordFailure(activeConfigurationPhase, error); }
+						throw error;
+					}
+					if (Object.keys(patch).some(key => before[key] !== (settingsRef.current || {})[key])) { configurationChanged = true; }
+					return response;
+				};
+				const runConfigurationStep = async (phase, operation, fatal = false) => {
+					if (configurationSteps[phase]) {
+						onProgress(Object.assign({ phase }, configurationSteps[phase], {
+							message: __('Previous configuration step retained.', 'ultracache') + ' ' + configurationSteps[phase].message,
+						}));
+						return;
+					}
+					activeConfigurationPhase = phase;
+					try { await operation(); }
+					catch (error) {
+						if (fatal) { throw error; }
+						recordFailure(phase, error);
+						onProgress({ phase, state: 'warning', message: String(error && error.message || error) });
+					}
+					finally { activeConfigurationPhase = ''; }
+					if (failures.some(failure => failure.phase === phase)) { return; }
+					const progress = latestProgress[phase];
+					configurationSteps[phase] = progress && ['complete', 'warning'].includes(progress.state)
+						? { state: progress.state, message: progress.message }
+						: { state: 'complete', message: __('No applicable integration detected; existing settings preserved.', 'ultracache') };
+					if (typeof options.onConfigurationCheckpoint === 'function') {
+						try { await options.onConfigurationCheckpoint(Object.assign({}, configurationSteps)); }
+						catch (error) { recordDiagnostic('configuration_progress', error); }
+					}
+				};
 				const basePatch = getOptimalSettingsPatch();
 				const wizardObjectCacheChoice = String(options && options.objectCacheBackend || '').trim().toLowerCase();
-				const cacheConflictStatus = await apiRequest('cache_conflicts_status', {
-					pageCacheRequested: !!basePatch.pageCacheEnabled,
-					objectCacheRequested: wizardObjectCacheChoice !== 'external',
-				});
-				if (cacheConflictStatus && cacheConflictStatus.blocked) {
-					throw new Error(cacheConflictStatus.message || __('Another active cache plugin must be deactivated before UltraCache can continue.', 'ultracache'));
-				}
 				const splitObjectPatch = splitOptimalObjectCachePatch(basePatch);
 				const splitCompressionPatch = splitOptimalCompressionPatch(splitObjectPatch.mainPatch);
 				const mainPatch = Object.assign({}, splitCompressionPatch.mainPatch);
-				const javascriptStrategyChoice = String(options && options.javascriptStrategyChoice || '').toLowerCase();
-				if (javascriptStrategyChoice === 'speed') {
-					Object.assign(mainPatch, {
-						javascriptStrategy: 'delay',
-						deferJsEnabled: false,
-						delayAllJsEnabled: true,
-						delayedLocalJsAutoStart: 'infinite',
-						delayedJsAutostartAfterLoadEnabled: false,
-						delayedJsAutostartMousemoveEnabled: true,
-						delayedJsAutostartScrollEnabled: false,
-						delayedJsAutostartClickEnabled: true,
-						delayedJsAutostartTouchPointerEnabled: true,
-						delayedJsAutostartKeyboardEnabled: true,
-						mainThreadReliefEnabled: true,
-					});
-				} else if (javascriptStrategyChoice === 'user_experience') {
-					Object.assign(mainPatch, {
-						javascriptStrategy: 'defer',
-						deferJsEnabled: true,
-						delayAllJsEnabled: false,
-						delayedLocalJsAutoStart: 'custom',
-						delayedLocalJsAutoStartSeconds: 2,
-						delayedJsAutostartAfterLoadEnabled: false,
-						delayedJsAutostartMousemoveEnabled: true,
-						delayedJsAutostartScrollEnabled: false,
-						delayedJsAutostartClickEnabled: true,
-						delayedJsAutostartTouchPointerEnabled: true,
-						delayedJsAutostartKeyboardEnabled: true,
-					});
-				}
-				const planRecommendationsForCompatibility = options && options.plan && options.plan.recommendations && typeof options.plan.recommendations === 'object' ? options.plan.recommendations : {};
-				const planIntegrationRecommendations = planRecommendationsForCompatibility.integrations && typeof planRecommendationsForCompatibility.integrations === 'object' ? planRecommendationsForCompatibility.integrations : {};
-				if (planIntegrationRecommendations.realCookieBannerCompatibility) {
-					mainPatch.realCookieBannerCompatibilityEnabled = true;
-				}
-				if (planIntegrationRecommendations.complianzCompatibility) {
-					mainPatch.complianzCompatibilityEnabled = true;
-				}
+				Object.assign(mainPatch, getWizardJavascriptSettingsPatch(options && options.javascriptStrategyChoice));
+				const integrationSetup = getOptimalIntegrationPatch(options && options.plan);
+				// Apply detected compatibility before any setup probe reads frontend HTML.
+				Object.assign(mainPatch, integrationSetup.patch);
 				extractOptimalPatchKeys(mainPatch, ['mediaUploadConversionEnabled', 'mediaUploadFormat', 'mediaOutputMode', 'mediaFallbackFormat']);
 				const fontPatch = extractOptimalPatchKeys(mainPatch, ['googleFontsLocalOptimizationEnabled', 'fontMixCssBundleEnabled', 'fontMixCssBundleAsyncEnabled', 'delayIconFontsEnabled']);
 				extractOptimalPatchKeys(mainPatch, ['woocommerceCartFragmentsSuppressEmptyEnabled', 'woocommerceCartFragmentsDelayEnabled', 'lazyMailerliteNonceEnabled']);
 				const objectCacheBefore = getOptimalObjectCacheSnapshot();
-				const firstPassOptimistic = Object.assign({}, settingsRef.current || {}, mainPatch);
-				settingsRef.current = firstPassOptimistic;
-				setSettings(firstPassOptimistic);
-				setAdvancedForm((prev) => Object.assign({}, prev, {
-					cacheFreshTtlMinutes: Object.prototype.hasOwnProperty.call(mainPatch, 'cacheFreshTtlMinutes') ? mainPatch.cacheFreshTtlMinutes : prev.cacheFreshTtlMinutes,
-					cacheMaxStaleMinutes: Object.prototype.hasOwnProperty.call(mainPatch, 'cacheMaxStaleMinutes') ? mainPatch.cacheMaxStaleMinutes : prev.cacheMaxStaleMinutes,
-				}));
+				let firstResponse = null;
+				await runConfigurationStep('settings', async () => {
+					onProgress({ phase: 'settings', state: 'running', message: __('Applying recommended cache and frontend settings…', 'ultracache') });
+					const cacheConflictStatus = await apiRequest('cache_conflicts_status', {
+						pageCacheRequested: !!basePatch.pageCacheEnabled,
+						objectCacheRequested: wizardObjectCacheChoice !== 'external',
+					});
+					if (cacheConflictStatus && cacheConflictStatus.blocked) {
+						throw new Error(cacheConflictStatus.message || __('Another active cache plugin must be deactivated before UltraCache can continue.', 'ultracache'));
+					}
+					pushToast({ id: toastId, type: 'info', title: 'Setup Wizard', text: __("Saving recommended settings…", 'ultracache'), persistent: true });
+					firstResponse = await saveOptimalSettingsPatch(mainPatch);
+					setAdvancedForm((prev) => Object.assign({}, prev, {
+						cacheFreshTtlMinutes: Object.prototype.hasOwnProperty.call(mainPatch, 'cacheFreshTtlMinutes') ? (settingsRef.current || {}).cacheFreshTtlMinutes : prev.cacheFreshTtlMinutes,
+						cacheMaxStaleMinutes: Object.prototype.hasOwnProperty.call(mainPatch, 'cacheMaxStaleMinutes') ? (settingsRef.current || {}).cacheMaxStaleMinutes : prev.cacheMaxStaleMinutes,
+					}));
+					onProgress({ phase: 'settings', state: 'complete', message: __('Recommended cache and frontend settings saved.', 'ultracache') });
+					pushToast({ id: toastId, type: 'success', title: 'Setup Wizard', text: __("Recommended settings saved.", 'ultracache'), persistent: true });
+				}, true);
 
-				pushToast({ id: toastId, type: 'info', title: 'Setup Wizard', text: __("Saving recommended settings…", 'ultracache'), persistent: true });
-				const firstResponse = await saveOptimalSettingsPatch(mainPatch);
-				onProgress({ phase: 'settings', state: 'complete', message: __('Recommended cache and frontend settings saved.', 'ultracache') });
-				pushToast({ id: toastId, type: 'success', title: 'Setup Wizard', text: __("Recommended settings saved.", 'ultracache'), persistent: true });
-
+				const pageDeliveryContext = getOptimalPageDeliveryContext(options && options.plan, settingsRef.current || {});
+				const selectedServices = options.services || null;
 				let apacheStaticCapability = null;
 				let pageDeliveryMode = 'php-early-cache';
 				let pageDeliveryWarning = '';
-				const pageDeliveryContext = getOptimalPageDeliveryContext(options && options.plan, settingsRef.current || {});
-				onProgress({ phase: 'page_delivery', state: 'running', message: __('Selecting the best available HTML delivery path…', 'ultracache') });
-
-				if (pageDeliveryContext.liteSpeedDetected) {
-					const liteSpeedPatch = {
-						apacheStaticHtmlDeliveryEnabled: false,
-						liteSpeedCacheEnabled: true,
-						flushAllIncludeLiteSpeed: true,
-					};
-					await saveOptimalSettingsPatch(liteSpeedPatch);
-					pageDeliveryMode = 'litespeed-native';
-					onProgress({ phase: 'page_delivery', state: 'complete', message: __('LiteSpeed origin detected; Native LiteSpeed HTML Cache enabled.', 'ultracache') });
-				} else {
-					const apacheStaticAlreadyEnabled = !!(settingsRef.current || {}).apacheStaticHtmlDeliveryEnabled;
-					if (apacheStaticAlreadyEnabled) {
-						pageDeliveryMode = 'apache-static-preserved';
-						onProgress({ phase: 'page_delivery', state: 'complete', message: __('Apache Static HTML Delivery is already enabled; the existing verified delivery mode was preserved.', 'ultracache') });
-					} else {
-						try {
-							// The setting owns capability detection. The wizard only asks the
-							// Apache Static switch to enable itself and reports the result.
-							await saveOptimalSettingsPatch({
-								apacheStaticHtmlDeliveryEnabled: true,
-								liteSpeedCacheEnabled: false,
-							});
-							pageDeliveryMode = 'apache-static';
-							onProgress({ phase: 'page_delivery', state: 'complete', message: __('Apache-compatible static delivery verified by the Apache Static switch; Apache Static HTML Delivery enabled.', 'ultracache') });
-						} catch (error) {
-							pageDeliveryMode = 'php-early-cache';
-							pageDeliveryWarning = error && error.message
-								? error.message
-								: __('Apache Static HTML Delivery could not be verified by its switch, so UltraCache PHP early cache will be used.', 'ultracache');
-							onProgress({ phase: 'page_delivery', state: 'warning', message: pageDeliveryWarning });
+				await runConfigurationStep('page_delivery', async () => {
+					onProgress({ phase: 'page_delivery', state: 'running', message: __('Selecting the best available HTML delivery path…', 'ultracache') });
+					if (selectedServices && !selectedServices.liteSpeedEnabled) {
+						if ((settingsRef.current || {}).liteSpeedCacheEnabled || (settingsRef.current || {}).flushAllIncludeLiteSpeed) {
+							await saveOptimalSettingsPatch({ liteSpeedCacheEnabled: false, flushAllIncludeLiteSpeed: false });
 						}
 					}
-				}
 
-				let nginxMode = 'not-detected';
-				let nginxWarning = '';
-				const nginxContext = getOptimalNginxContext(options && options.plan, settingsRef.current || {});
-				if (nginxContext.flushHookAvailable) {
-					if (nginxContext.flushAllEnabled) {
-						nginxMode = 'helper-preserved-enabled';
-						onProgress({ phase: 'nginx_integration', state: 'complete', message: __('Nginx Helper purge hook detected; the existing Flush All integration was already enabled and was preserved.', 'ultracache') });
+					if (selectedServices ? selectedServices.liteSpeedEnabled : pageDeliveryContext.liteSpeedDetected) {
+						const liteSpeedPatch = {
+							apacheStaticHtmlDeliveryEnabled: false,
+							liteSpeedCacheEnabled: true,
+							flushAllIncludeLiteSpeed: true,
+						};
+						await saveOptimalSettingsPatch(liteSpeedPatch);
+						pageDeliveryMode = 'litespeed-native';
+						onProgress({ phase: 'page_delivery', state: pageDeliveryContext.liteSpeedDetected ? 'complete' : 'warning', message: pageDeliveryContext.liteSpeedDetected
+							? __('LiteSpeed origin detected; Native LiteSpeed HTML Cache enabled.', 'ultracache')
+							: __('Native LiteSpeed HTML Cache configured as selected. The origin check has not confirmed a LiteSpeed server; native cache delivery remains unverified.', 'ultracache') });
 					} else {
-						await saveOptimalSettingsPatch({ flushAllIncludeNginx: true });
-						nginxMode = 'helper-enabled';
-						onProgress({ phase: 'nginx_integration', state: 'complete', message: __('Nginx Helper purge hook detected and Flush All integration enabled.', 'ultracache') });
+						const apacheStaticAlreadyEnabled = !!(settingsRef.current || {}).apacheStaticHtmlDeliveryEnabled;
+						if (apacheStaticAlreadyEnabled) {
+							pageDeliveryMode = 'apache-static-preserved';
+							onProgress({ phase: 'page_delivery', state: 'complete', message: __('Apache Static HTML Delivery is already enabled; the existing verified delivery mode was preserved.', 'ultracache') });
+						} else {
+							try {
+								// The setting owns capability detection. The wizard only asks the
+								// Apache Static switch to enable itself and reports the result.
+								await saveOptimalSettingsPatch({
+									apacheStaticHtmlDeliveryEnabled: true,
+									liteSpeedCacheEnabled: false,
+								});
+								pageDeliveryMode = 'apache-static';
+								onProgress({ phase: 'page_delivery', state: 'complete', message: __('Apache-compatible static delivery verified by the Apache Static switch; Apache Static HTML Delivery enabled.', 'ultracache') });
+							} catch (error) {
+								pageDeliveryMode = 'php-early-cache';
+								pageDeliveryWarning = error && error.message
+									? error.message
+									: __('Apache Static HTML Delivery could not be verified by its switch, so UltraCache PHP early cache will be used.', 'ultracache');
+								onProgress({ phase: 'page_delivery', state: 'warning', message: pageDeliveryWarning });
+							}
+						}
 					}
-				} else if (nginxContext.integrationDetected) {
-					nginxMode = 'helper-no-purge-hook';
-					nginxWarning = __('Nginx Helper was detected, but its purge hook is not available. Existing Nginx integration settings were preserved.', 'ultracache');
-					onProgress({ phase: 'nginx_integration', state: 'warning', message: nginxWarning });
-				} else if (nginxContext.serverDetected) {
-					nginxMode = 'server-detected-no-helper';
-					let nginxDeliveryMessage = __('Nginx server detected; no Nginx Helper purge integration was found. Existing Nginx integration settings were preserved.', 'ultracache');
-					if (pageDeliveryMode === 'apache-static') {
-						nginxDeliveryMessage = __('Nginx server detected; Apache-compatible static delivery was verified behind it. No Nginx Helper purge integration was found.', 'ultracache');
-					} else if (pageDeliveryMode === 'php-early-cache') {
-						nginxDeliveryMessage = __('Nginx server detected; Apache Static delivery was not verified, so UltraCache PHP early cache will be used. No Nginx Helper purge integration was found.', 'ultracache');
-					}
-					onProgress({ phase: 'nginx_integration', state: 'complete', message: nginxDeliveryMessage });
-				}
-
+				});
 
 				let varnishWarning = '';
 				let varnishMode = 'not-detected';
 				let varnishDiscovery = null;
 				let varnishVerification = null;
-				const varnishContext = getOptimalVarnishContext(options && options.plan, settingsRef.current || {});
-				const varnishSettingsBeforeDiscovery = getOptimalVarnishSettingsSnapshot(settingsRef.current || {});
+				await runConfigurationStep('varnish', async () => {
+					if (options.varnishConfigurationError) { throw options.varnishConfigurationError; }
+					if (selectedServices && !selectedServices.varnishEnabled) {
+						if ((settingsRef.current || {}).varnishCliEnabled || (settingsRef.current || {}).flushAllIncludeVarnish) {
+							await saveOptimalSettingsPatch({ varnishCliEnabled: false, flushAllIncludeVarnish: false });
+						}
+						onProgress({ phase: 'varnish', state: 'complete', message: __('Varnish integration disabled by the setup selection; saved connection details preserved.', 'ultracache') });
+						return;
+					}
+					const varnishContext = getOptimalVarnishContext(options && options.plan, settingsRef.current || {});
+					const varnishSettingsBeforeDiscovery = getOptimalVarnishSettingsSnapshot(settingsRef.current || {});
 
-				if (pageDeliveryContext.liteSpeedDetected) {
-					if (varnishContext.configured) {
-						varnishMode = 'preserved-litespeed';
-						onProgress({
-							phase: 'varnish',
-							state: 'complete',
-							message: __('Existing Varnish configuration preserved; automatic Varnish setup is skipped on LiteSpeed.', 'ultracache'),
-						});
+					if (pageDeliveryContext.liteSpeedDetected && !selectedServices) {
+						if (varnishContext.configured) {
+							varnishMode = 'preserved-litespeed';
+							onProgress({
+								phase: 'varnish',
+								state: 'complete',
+								message: __('Existing Varnish configuration preserved; automatic Varnish setup is skipped on LiteSpeed.', 'ultracache'),
+							});
+						} else {
+							varnishMode = 'not-detected';
+						}
 					} else {
-						varnishMode = 'not-detected';
-					}
-				} else {
-					let shouldVerifyConfiguredVarnish = varnishContext.configured;
-					if (shouldVerifyConfiguredVarnish) {
-						onProgress({ phase: 'varnish', state: 'running', message: __('Verifying the existing Varnish integration…', 'ultracache') });
-					}
-
-					if (!shouldVerifyConfiguredVarnish) {
-						let discoveryFoundVarnish = false;
-						try {
-							varnishDiscovery = await apiRequest('varnish_discover', { verifyCandidate: true, persistVerified: false });
-							const discoveryStatus = String(varnishDiscovery && varnishDiscovery.status || '');
-							if (varnishDiscovery && varnishDiscovery.verified && varnishDiscovery.configuration) {
-								discoveryFoundVarnish = true;
-								varnishMode = 'discovered';
-								onProgress({ phase: 'varnish', state: 'running', message: __('Varnish detected; verifying exact invalidation…', 'ultracache') });
-								const candidatePatch = getOptimalVarnishCandidatePatch(varnishDiscovery.configuration);
-								await saveSettingsPatch(Object.assign({}, candidatePatch, {
-									varnishCliEnabled: false,
-									flushAllIncludeVarnish: false,
-								}));
-								shouldVerifyConfiguredVarnish = true;
-							} else if (varnishDiscovery && varnishDiscovery.requiresToken) {
-								discoveryFoundVarnish = true;
-								varnishMode = 'token-required';
-								varnishWarning = String(varnishDiscovery.message || __('Varnish was detected, but automatic configuration requires a token or control key. Existing Varnish settings were left unchanged.', 'ultracache'));
-							} else if (varnishDiscovery && varnishDiscovery.configuration) {
-								discoveryFoundVarnish = true;
-								varnishMode = 'unverified-candidate';
-								varnishWarning = String(varnishDiscovery.message || __('A Varnish endpoint candidate was found, but exact invalidation could not be verified. Existing Varnish settings were left unchanged.', 'ultracache'));
-							} else if (['varnish-not-detected', 'not-found', 'site-url-unavailable'].indexOf(discoveryStatus) !== -1 || (varnishDiscovery && varnishDiscovery.success === false && !varnishDiscovery.configuration)) {
-								varnishMode = 'not-detected';
-							}
-						} catch (error) {
-							if (discoveryFoundVarnish || varnishMode === 'discovered') {
-								varnishMode = 'discovery-error';
-								varnishWarning = error && error.message ? error.message : __('Varnish was detected, but automatic setup could not be completed. Existing Varnish settings were left unchanged.', 'ultracache');
-							} else {
-								// No Varnish evidence means no Varnish row in the wizard.
-								varnishMode = 'not-detected';
-								varnishWarning = '';
-							}
+						let shouldVerifyConfiguredVarnish = varnishContext.configured;
+						if (shouldVerifyConfiguredVarnish) {
+							onProgress({ phase: 'varnish', state: 'running', message: __('Verifying the existing Varnish integration…', 'ultracache') });
 						}
-					}
 
-					if (shouldVerifyConfiguredVarnish) {
-						const verifyingDiscoveredCandidate = varnishMode === 'discovered';
-						try {
-							varnishVerification = await apiRequest('varnish_behavior_test', { diagnosticEnable: true });
-							const verificationPayload = getVarnishVerificationPayload(varnishVerification);
-							const verified = !!(verificationPayload && verificationPayload.verified && verificationPayload.exactInvalidationVerified);
-							if (!verified) {
-								throw Object.assign(new Error(verificationPayload && verificationPayload.message ? String(verificationPayload.message) : __('Varnish exact invalidation was not verified.', 'ultracache')), { data: verificationPayload || null });
-							}
-							await saveSettingsPatch({ varnishCliEnabled: true, flushAllIncludeVarnish: true });
-							varnishMode = verifyingDiscoveredCandidate ? 'discovered-verified' : 'configured-verified';
-							varnishWarning = '';
-						} catch (error) {
-							const payload = getVarnishVerificationPayload(error);
-							varnishVerification = payload || varnishVerification;
-							const verificationMessage = error && error.message ? error.message : __('Varnish capability verification failed.', 'ultracache');
-							if (verifyingDiscoveredCandidate) {
-								try {
-									await saveSettingsPatch(varnishSettingsBeforeDiscovery);
-									varnishWarning = __('The discovered Varnish candidate failed persisted capability verification, so the previous Varnish settings were restored.', 'ultracache') + ' ' + verificationMessage;
-									varnishMode = 'discovered-verification-failed-restored';
-								} catch (rollbackError) {
-									throw new Error(__('The discovered Varnish candidate failed verification and the previous Varnish settings could not be restored.', 'ultracache') + ' ' + verificationMessage);
+						if (!shouldVerifyConfiguredVarnish) {
+							let discoveryFoundVarnish = false;
+							try {
+								varnishDiscovery = await apiRequest('varnish_discover', { verifyCandidate: false, persistVerified: false });
+								const discoveryStatus = String(varnishDiscovery && varnishDiscovery.status || '');
+								if (varnishDiscovery && varnishDiscovery.success && !varnishDiscovery.requiresToken && varnishDiscovery.configuration) {
+									discoveryFoundVarnish = true;
+									varnishMode = 'discovered';
+									onProgress({ phase: 'varnish', state: 'running', message: __('Varnish detected; verifying exact invalidation…', 'ultracache') });
+									const candidatePatch = getOptimalVarnishCandidatePatch(varnishDiscovery.configuration);
+									await saveSettingsPatch(Object.assign({}, candidatePatch, {
+										varnishCliEnabled: false,
+										flushAllIncludeVarnish: false,
+									}));
+									shouldVerifyConfiguredVarnish = true;
+								} else if (varnishDiscovery && varnishDiscovery.requiresToken) {
+									discoveryFoundVarnish = true;
+									varnishMode = 'token-required';
+									varnishWarning = String(varnishDiscovery.message || __('Varnish was detected, but automatic configuration requires a token or control key. Existing Varnish settings were left unchanged.', 'ultracache'));
+								} else if (varnishDiscovery && varnishDiscovery.configuration) {
+									discoveryFoundVarnish = true;
+									varnishMode = 'unverified-candidate';
+									varnishWarning = String(varnishDiscovery.message || __('A Varnish endpoint candidate was found, but exact invalidation could not be verified. Existing Varnish settings were left unchanged.', 'ultracache'));
+								} else if (['varnish-not-detected', 'not-found', 'site-url-unavailable'].indexOf(discoveryStatus) !== -1 || (varnishDiscovery && varnishDiscovery.success === false && !varnishDiscovery.configuration)) {
+									varnishMode = 'not-detected';
 								}
-							} else {
-								varnishWarning = __('Varnish capability verification failed. Existing Varnish endpoint, secret, and enable-state settings were preserved.', 'ultracache') + ' ' + verificationMessage;
-								varnishMode = 'configured-verification-failed-preserved';
+							} catch (error) {
+								if (discoveryFoundVarnish || varnishMode === 'discovered') {
+									varnishMode = 'discovery-error';
+									varnishWarning = error && error.message ? error.message : __('Varnish was detected, but automatic setup could not be completed. Existing Varnish settings were left unchanged.', 'ultracache');
+								} else {
+									// No Varnish evidence means no Varnish row in the wizard.
+									varnishMode = 'not-detected';
+									varnishWarning = '';
+								}
 							}
 						}
-					}
 
-					if (varnishWarning) {
-						onProgress({ phase: 'varnish', state: 'warning', message: varnishWarning });
-					} else if (varnishMode === 'configured-verified') {
-						onProgress({ phase: 'varnish', state: 'complete', message: __('Existing Varnish configuration preserved; exact invalidation verified and Flush All integration enabled.', 'ultracache') });
-					} else if (varnishMode === 'discovered-verified') {
-						onProgress({ phase: 'varnish', state: 'complete', message: __('Varnish detected; exact invalidation verified, configuration saved, and Flush All integration enabled.', 'ultracache') });
+						if (shouldVerifyConfiguredVarnish) {
+							const verifyingDiscoveredCandidate = varnishMode === 'discovered';
+							const reportDetection = state => {
+								if (!options.verifiedVarnishResult && typeof options.onVarnishDetection === 'function') { options.onVarnishDetection(state); }
+							};
+							try {
+								reportDetection({ starting: true, status: 'queued', message: __('Preparing Varnish capability detection…', 'ultracache') });
+								varnishVerification = options.verifiedVarnishResult || await apiRequest('varnish_behavior_test', { diagnosticEnable: true }, {
+									onProgress: job => { reportDetection(job); onProgress({ phase: 'varnish', state: 'running', message: job.message }); },
+								});
+								const verificationPayload = getVarnishVerificationPayload(varnishVerification);
+								const verified = !!(verificationPayload && verificationPayload.verified && verificationPayload.exactInvalidationVerified);
+								if (!verified) {
+									throw Object.assign(new Error(verificationPayload && verificationPayload.message ? String(verificationPayload.message) : __('Varnish exact invalidation was not verified.', 'ultracache')), { data: verificationPayload || null });
+								}
+								await saveSettingsPatch({ varnishCliEnabled: true, flushAllIncludeVarnish: true });
+								reportDetection({ status: 'done', message: verificationPayload.message || __('Capability detection completed.', 'ultracache'), result: verificationPayload });
+								varnishMode = verifyingDiscoveredCandidate ? 'discovered-verified' : 'configured-verified';
+								varnishWarning = '';
+							} catch (error) {
+								const payload = getVarnishVerificationPayload(error);
+								varnishVerification = payload || varnishVerification;
+								const verificationMessage = error && error.message ? error.message : __('Varnish capability verification failed.', 'ultracache');
+								reportDetection({ status: 'failed', message: verificationMessage, result: payload });
+								if (verifyingDiscoveredCandidate) {
+									try {
+										await saveSettingsPatch(varnishSettingsBeforeDiscovery);
+										varnishWarning = __('The discovered Varnish candidate failed persisted capability verification, so the previous Varnish settings were restored.', 'ultracache') + ' ' + verificationMessage;
+										varnishMode = 'discovered-verification-failed-restored';
+									} catch (rollbackError) {
+										throw new Error(__('The discovered Varnish candidate failed verification and the previous Varnish settings could not be restored.', 'ultracache') + ' ' + verificationMessage);
+									}
+								} else {
+									varnishWarning = __('Varnish capability verification failed. Existing Varnish endpoint, secret, and enable-state settings were preserved.', 'ultracache') + ' ' + verificationMessage;
+									varnishMode = 'configured-verification-failed-preserved';
+								}
+							}
+						}
+
+						if (selectedServices && selectedServices.varnishEnabled && varnishMode === 'not-detected') {
+							varnishWarning = __('Varnish was selected, but no control endpoint was configured or discovered. Enter the connection settings in the service controls and retry detection.', 'ultracache');
+						}
+						if (varnishWarning) {
+							onProgress({ phase: 'varnish', state: 'warning', message: varnishWarning });
+						} else if (varnishMode === 'configured-verified') {
+							onProgress({ phase: 'varnish', state: 'complete', message: __('Existing Varnish configuration preserved; exact invalidation verified and Flush All integration enabled.', 'ultracache') });
+						} else if (varnishMode === 'discovered-verified') {
+							onProgress({ phase: 'varnish', state: 'complete', message: __('Varnish detected; exact invalidation verified, configuration saved, and Flush All integration enabled.', 'ultracache') });
+						}
 					}
-				}
+				});
 
 				let warmScopeWarning = '';
-				if (options && options.preserveWarmScope) {
-					onProgress({ phase: 'warm_scope', state: 'complete', message: __('Wizard warm-up selections preserved.', 'ultracache') });
-				} else {
-					const warmScope = getOptimalWarmScopePatch(options && options.plan);
-					onProgress({ phase: 'warm_scope', state: 'running', message: __('Configuring the recommended site warm-up scope…', 'ultracache') });
-					if (warmScope.patch && Object.keys(warmScope.patch).length) {
-						await saveOptimalSettingsPatch(warmScope.patch);
-					}
-					if (warmScope.menuRecommended) {
-						const warmMessage = __('Primary menu, Depth 1, and recommended full-site warm-up sources configured.', 'ultracache');
-						onProgress({ phase: 'warm_scope', state: 'complete', message: warmMessage });
-						pushToast({ id: toastId, type: 'success', title: 'Setup Wizard', text: warmMessage, persistent: true });
-					} else if (warmScope.sources.length) {
-						warmScopeWarning = warmScope.menuStatus === 'ambiguous'
-							? __('Recommended full-site warm-up sources were configured, but multiple assigned menus prevented automatic primary-menu selection. The existing menu selection was preserved.', 'ultracache')
-							: __('Recommended full-site warm-up sources were configured. No assigned frontend menu was available, so the existing menu selection was preserved.', 'ultracache');
-						onProgress({ phase: 'warm_scope', state: 'warning', message: warmScopeWarning });
-						pushToast({ type: 'warning', title: __('Warm-up menu unchanged', 'ultracache'), text: warmScopeWarning });
+				await runConfigurationStep('warm_scope', async () => {
+					if (options && options.preserveWarmScope) {
+						onProgress({ phase: 'warm_scope', state: 'complete', message: __('Wizard warm-up selections preserved.', 'ultracache') });
 					} else {
-						warmScopeWarning = __('No deterministic site warm-up scope was available, so the existing warm-up scope was preserved.', 'ultracache');
-						onProgress({ phase: 'warm_scope', state: 'warning', message: warmScopeWarning });
-						pushToast({ type: 'warning', title: __('Warm-up scope unchanged', 'ultracache'), text: warmScopeWarning });
+						const warmScope = getOptimalWarmScopePatch(options && options.plan);
+						onProgress({ phase: 'warm_scope', state: 'running', message: __('Configuring the recommended site warm-up scope…', 'ultracache') });
+						if (warmScope.patch && Object.keys(warmScope.patch).length) {
+							await saveOptimalSettingsPatch(warmScope.patch);
+						}
+						if (warmScope.menuRecommended) {
+							const warmMessage = __('Primary menu, Depth 1, and recommended full-site warm-up sources configured.', 'ultracache');
+							onProgress({ phase: 'warm_scope', state: 'complete', message: warmMessage });
+							pushToast({ id: toastId, type: 'success', title: 'Setup Wizard', text: warmMessage, persistent: true });
+						} else if (warmScope.sources.length) {
+							warmScopeWarning = warmScope.menuStatus === 'ambiguous'
+								? __('Recommended full-site warm-up sources were configured, but multiple assigned menus prevented automatic primary-menu selection. The existing menu selection was preserved.', 'ultracache')
+								: __('Recommended full-site warm-up sources were configured. No assigned frontend menu was available, so the existing menu selection was preserved.', 'ultracache');
+							onProgress({ phase: 'warm_scope', state: 'warning', message: warmScopeWarning });
+							pushToast({ type: 'warning', title: __('Warm-up menu unchanged', 'ultracache'), text: warmScopeWarning });
+						} else {
+							warmScopeWarning = __('No deterministic site warm-up scope was available, so the existing warm-up scope was preserved.', 'ultracache');
+							onProgress({ phase: 'warm_scope', state: 'warning', message: warmScopeWarning });
+							pushToast({ type: 'warning', title: __('Warm-up scope unchanged', 'ultracache'), text: warmScopeWarning });
+						}
 					}
-				}
-
+				});
 
 				let compressionWarning = '';
 				let compressionMode = 'unchanged';
-				onProgress({ phase: 'compression', state: 'running', message: __('Testing live HTML compression and selecting the correct delivery mode…', 'ultracache') });
-				pushToast({ id: toastId, type: 'info', title: 'Setup Wizard', text: __('Testing HTML compression…', 'ultracache'), persistent: true });
-				try {
-					const compressionDecision = await detectOptimalHtmlCompression();
-					compressionMode = compressionDecision.mode || 'unchanged';
-					if (compressionDecision.determinate && compressionDecision.patch) {
-						const current = settingsRef.current || {};
-						const changed = !!current.gzipEnabled !== !!compressionDecision.patch.gzipEnabled
-							|| !!current.brotliEnabled !== !!compressionDecision.patch.brotliEnabled;
-						if (changed) {
-							await saveOptimalSettingsPatch(compressionDecision.patch);
+				await runConfigurationStep('compression', async () => {
+					onProgress({ phase: 'compression', state: 'running', message: __('Testing live HTML compression and selecting the correct delivery mode…', 'ultracache') });
+					pushToast({ id: toastId, type: 'info', title: 'Setup Wizard', text: __('Testing HTML compression…', 'ultracache'), persistent: true });
+					try {
+						const compressionDecision = await detectOptimalHtmlCompression();
+						compressionMode = compressionDecision.mode || 'unchanged';
+						if (compressionDecision.determinate && compressionDecision.patch) {
+							const current = settingsRef.current || {};
+							const changed = !!current.gzipEnabled !== !!compressionDecision.patch.gzipEnabled
+								|| !!current.brotliEnabled !== !!compressionDecision.patch.brotliEnabled;
+							if (changed) {
+								await saveOptimalSettingsPatch(compressionDecision.patch);
+							}
+							onProgress({ phase: 'compression', state: 'complete', message: compressionDecision.message || __('HTML compression configured.', 'ultracache') });
+							pushToast({ id: toastId, type: 'success', title: 'Setup Wizard', text: compressionDecision.message || __('HTML compression configured.', 'ultracache'), persistent: true });
+						} else {
+							compressionWarning = compressionDecision.message || __('HTML compression was not changed because the live probe was inconclusive.', 'ultracache');
+							onProgress({ phase: 'compression', state: 'warning', message: compressionWarning });
+							pushToast({ type: 'warning', title: __('HTML Compression unchanged', 'ultracache'), text: compressionWarning });
 						}
-						onProgress({ phase: 'compression', state: 'complete', message: compressionDecision.message || __('HTML compression configured.', 'ultracache') });
-						pushToast({ id: toastId, type: 'success', title: 'Setup Wizard', text: compressionDecision.message || __('HTML compression configured.', 'ultracache'), persistent: true });
-					} else {
-						compressionWarning = compressionDecision.message || __('HTML compression was not changed because the live probe was inconclusive.', 'ultracache');
+					} catch (error) {
+						compressionWarning = error && error.message ? error.message : __('HTML compression capability detection failed.', 'ultracache');
 						onProgress({ phase: 'compression', state: 'warning', message: compressionWarning });
 						pushToast({ type: 'warning', title: __('HTML Compression unchanged', 'ultracache'), text: compressionWarning });
 					}
-				} catch (error) {
-					compressionWarning = error && error.message ? error.message : __('HTML compression capability detection failed.', 'ultracache');
-					onProgress({ phase: 'compression', state: 'warning', message: compressionWarning });
-					pushToast({ type: 'warning', title: __('HTML Compression unchanged', 'ultracache'), text: compressionWarning });
-				}
+				});
 
 				let objectCachePatch = {};
 				let objectCacheWarning = '';
-				const planCapabilities = options && options.plan && options.plan.capabilities && typeof options.plan.capabilities === 'object' ? options.plan.capabilities : {};
-				const planObjectCache = planCapabilities.objectCache && typeof planCapabilities.objectCache === 'object' ? planCapabilities.objectCache : {};
-				const objectCacheRecommendation = options && options.plan && options.plan.recommendations && options.plan.recommendations.objectCache && typeof options.plan.recommendations.objectCache === 'object'
-					? options.plan.recommendations.objectCache
-					: {};
-				const skipUltraCacheObjectCache = String(options && options.objectCacheBackend || '').toLowerCase() === 'external';
-				const requestedObjectCacheBackend = ['redis', 'apcu', 'sqlite', 'disk'].indexOf(String(options && options.objectCacheBackend || '').toLowerCase()) !== -1
-					? String(options.objectCacheBackend).toLowerCase()
-					: '';
-				const requestedBackendChangesCurrent = !!requestedObjectCacheBackend && (!objectCacheBefore.objectCacheEnabled || String(objectCacheBefore.objectCacheBackend || '').toLowerCase() !== requestedObjectCacheBackend);
-				const preserveExistingObjectCache = !requestedBackendChangesCurrent && (!!objectCacheRecommendation.preserveExisting || !!planObjectCache.configured || !!objectCacheBefore.objectCacheEnabled);
-				const objectCacheManagedByUltraCache = Object.prototype.hasOwnProperty.call(objectCacheRecommendation, 'managedByUltraCache')
-					? !!objectCacheRecommendation.managedByUltraCache
-					: !!objectCacheBefore.objectCacheEnabled;
+				await runConfigurationStep('object_cache', async () => {
+					if (options.objectCacheConfigurationError) { throw options.objectCacheConfigurationError; }
+					const planCapabilities = options && options.plan && options.plan.capabilities && typeof options.plan.capabilities === 'object' ? options.plan.capabilities : {};
+					const planObjectCache = planCapabilities.objectCache && typeof planCapabilities.objectCache === 'object' ? planCapabilities.objectCache : {};
+					const objectCacheRecommendation = options && options.plan && options.plan.recommendations && options.plan.recommendations.objectCache && typeof options.plan.recommendations.objectCache === 'object'
+						? options.plan.recommendations.objectCache
+						: {};
+					const skipUltraCacheObjectCache = String(options && options.objectCacheBackend || '').toLowerCase() === 'external';
+					const requestedObjectCacheBackend = ['redis', 'apcu', 'sqlite', 'disk'].indexOf(String(options && options.objectCacheBackend || '').toLowerCase()) !== -1
+						? String(options.objectCacheBackend).toLowerCase()
+						: '';
+					const requestedBackendChangesCurrent = !!requestedObjectCacheBackend && (!objectCacheBefore.objectCacheEnabled || String(objectCacheBefore.objectCacheBackend || '').toLowerCase() !== requestedObjectCacheBackend);
+					const preserveExistingObjectCache = !requestedBackendChangesCurrent && (!!objectCacheRecommendation.preserveExisting || !!planObjectCache.configured || !!objectCacheBefore.objectCacheEnabled);
+					const objectCacheManagedByUltraCache = Object.prototype.hasOwnProperty.call(objectCacheRecommendation, 'managedByUltraCache')
+						? !!objectCacheRecommendation.managedByUltraCache
+						: !!objectCacheBefore.objectCacheEnabled;
 
-				if (skipUltraCacheObjectCache) {
-					onProgress({ phase: 'object_cache', state: 'running', message: __('Leaving Object Cache management outside UltraCache…', 'ultracache') });
-					if (objectCacheBefore.objectCacheEnabled) {
-						await saveSettingsPatch({ objectCacheEnabled: false });
-					}
-					onProgress({ phase: 'object_cache', state: 'complete', message: __('UltraCache Object Cache is not managing object-cache.php.', 'ultracache') });
-				} else if (preserveExistingObjectCache) {
-					onProgress({ phase: 'object_cache', state: 'running', message: __('Preserving the existing Object Cache configuration…', 'ultracache') });
-					if (objectCacheManagedByUltraCache && objectCacheBefore.objectCacheEnabled) {
-						try {
-							await verifyOptimalObjectCacheConfiguration(objectCacheBefore);
-							onProgress({ phase: 'object_cache', state: 'complete', message: __('Existing Object Cache configuration preserved and runtime-verified.', 'ultracache') });
-							pushToast({ id: toastId, type: 'success', title: 'Setup Wizard', text: __('Existing Object Cache configuration preserved.', 'ultracache'), persistent: true });
-						} catch (error) {
-							const validationMessage = error && error.message ? error.message : __('Object Cache runtime validation failed.', 'ultracache');
-							objectCacheWarning = __('Existing Object Cache configuration was preserved unchanged, but runtime verification failed. ', 'ultracache') + validationMessage;
-							onProgress({ phase: 'object_cache', state: 'warning', message: objectCacheWarning });
-							pushToast({ type: 'warning', title: __('Object Cache preserved', 'ultracache'), text: objectCacheWarning });
-						}
-					} else {
-						onProgress({ phase: 'object_cache', state: 'complete', message: __('Existing external Object Cache configuration preserved without modification.', 'ultracache') });
-						pushToast({ id: toastId, type: 'success', title: 'Setup Wizard', text: __('Existing external Object Cache preserved.', 'ultracache'), persistent: true });
-					}
-				} else {
-					onProgress({ phase: 'object_cache', state: 'running', message: requestedObjectCacheBackend ? __('Verifying the Object Cache backend selected in the Wizard…', 'ultracache') : __('Detecting and verifying the best Object Cache backend…', 'ultracache') });
-					pushToast({ id: toastId, type: 'info', title: 'Setup Wizard', text: __("Setting up Object Cache…", 'ultracache'), persistent: true });
 					try {
-						objectCachePatch = await getOptimalObjectCachePatch(Object.assign({}, settingsRef.current || {}, basePatch), requestedObjectCacheBackend);
-					} catch (error) {
-						objectCacheWarning = error && error.message ? error.message : 'Object Cache backend detection failed.';
-					}
-
-					if (objectCachePatch && Object.keys(objectCachePatch).length) {
-						const objectOptimistic = Object.assign({}, settingsRef.current || {}, objectCachePatch);
-						settingsRef.current = objectOptimistic;
-						setSettings(objectOptimistic);
-						setRedisForm((prev) => Object.assign({}, prev, objectCachePatch));
-						try {
-							await saveSettingsPatch(objectCachePatch);
-							onProgress({ phase: 'object_cache', state: 'running', message: __('Object Cache selected. Verifying runtime payload storage…', 'ultracache') });
-							await verifyOptimalObjectCacheConfiguration(objectCachePatch);
-							onProgress({ phase: 'object_cache', state: 'complete', message: __('Object Cache configured and runtime-verified.', 'ultracache') });
-							pushToast({ id: toastId, type: 'success', title: 'Setup Wizard', text: __('Object Cache configured and verified.', 'ultracache'), persistent: true });
-						} catch (error) {
-							const validationMessage = error && error.message ? error.message : __('Object Cache runtime validation failed.', 'ultracache');
-							try {
-								await saveSettingsPatch(objectCacheBefore);
-								setRedisForm((prev) => Object.assign({}, prev, objectCacheBefore));
-								objectCacheWarning = __('Object Cache validation failed and the previous configuration was restored. ', 'ultracache') + validationMessage;
-							} catch (rollbackError) {
-								throw new Error(__('Object Cache validation failed and the previous configuration could not be restored. ', 'ultracache') + validationMessage);
+						if (skipUltraCacheObjectCache) {
+							onProgress({ phase: 'object_cache', state: 'running', message: __('Leaving Object Cache management outside UltraCache…', 'ultracache') });
+							await saveOptimalSettingsPatch({ objectCacheEnabled: false });
+							onProgress({ phase: 'object_cache', state: 'complete', message: __('UltraCache Object Cache is not managing object-cache.php.', 'ultracache') });
+						} else if (preserveExistingObjectCache && !objectCacheManagedByUltraCache) {
+							onProgress({ phase: 'object_cache', state: 'complete', message: __('Existing external Object Cache configuration preserved without modification.', 'ultracache') });
+						} else {
+							let verificationPatch = objectCacheBefore;
+							if (preserveExistingObjectCache) {
+								onProgress({ phase: 'object_cache', state: 'running', message: __('Preserving the existing Object Cache configuration…', 'ultracache') });
+							} else {
+								onProgress({ phase: 'object_cache', state: 'running', message: requestedObjectCacheBackend ? __('Applying the Object Cache backend selected in the Wizard…', 'ultracache') : __('Detecting the best Object Cache backend…', 'ultracache') });
+								objectCachePatch = options.objectCacheConnectionSaved && requestedObjectCacheBackend
+									? { objectCacheEnabled: true, objectCacheBackend: requestedObjectCacheBackend }
+									: await getOptimalObjectCachePatch(Object.assign({}, settingsRef.current || {}, basePatch), requestedObjectCacheBackend);
+							if (Object.keys(objectCachePatch).length) { await saveOptimalSettingsPatch(objectCachePatch, false); }
+								verificationPatch = objectCachePatch;
 							}
-							onProgress({ phase: 'object_cache', state: 'warning', message: objectCacheWarning });
-							pushToast({ type: 'warning', title: __('Object Cache setup restored', 'ultracache'), text: objectCacheWarning });
+							try {
+								onProgress({ phase: 'object_cache', state: 'running', message: __('Object Cache settings applied. Checking runtime payload storage…', 'ultracache') });
+								await verifyOptimalObjectCacheConfiguration(verificationPatch);
+								onProgress({ phase: 'object_cache', state: 'complete', message: preserveExistingObjectCache ? __('Existing Object Cache configuration preserved and runtime-verified.', 'ultracache') : __('Object Cache configured and runtime-verified.', 'ultracache') });
+							} catch (error) {
+								objectCacheWarning = __('Object Cache settings applied; runtime verification needs review. ', 'ultracache') + String(error && error.message || error);
+								recordDiagnostic('object_cache', error);
+								onProgress({ phase: 'object_cache', state: 'warning', message: objectCacheWarning });
+								pushToast({ type: 'warning', title: __('Object Cache verification', 'ultracache'), text: objectCacheWarning });
+							}
 						}
-					} else if (objectCacheWarning) {
-						onProgress({ phase: 'object_cache', state: 'warning', message: __('Object Cache was not changed: ', 'ultracache') + objectCacheWarning });
-						pushToast({ type: 'warning', title: __("Object Cache setup skipped", 'ultracache'), text: 'Recommended settings were saved, but Object Cache was not changed. ' + objectCacheWarning });
-					} else {
-						onProgress({ phase: 'object_cache', state: 'complete', message: __('Object Cache already uses the recommended configuration.', 'ultracache') });
-						pushToast({ id: toastId, type: 'success', title: 'Setup Wizard', text: __("Object Cache unchanged.", 'ultracache'), persistent: true });
+					} catch (error) {
+						objectCacheWarning = __('Object Cache configuration did not complete. ', 'ultracache') + String(error && error.message || error);
+						recordFailure('object_cache', error);
+						onProgress({ phase: 'object_cache', state: 'warning', message: objectCacheWarning });
+						pushToast({ type: 'warning', title: __('Object Cache needs attention', 'ultracache'), text: objectCacheWarning });
 					}
-				}
+				});
 
 				let mediaWarning = '';
 				let mediaMode = 'unchanged';
-				onProgress({ phase: 'media', state: 'running', message: __('Testing AVIF/WebP conversion and selecting the optimal image formats…', 'ultracache') });
-				pushToast({ id: toastId, type: 'info', title: 'Setup Wizard', text: __('Testing Media Library image conversion…', 'ultracache'), persistent: true });
-				try {
-					const mediaReport = await apiRequest('media_conversion_test_run', {});
-					const mediaDecision = getOptimalMediaDecision(mediaReport);
-					mediaMode = mediaDecision.mode || 'unchanged';
-					if (mediaDecision.determinate && mediaDecision.patch) {
-						await saveOptimalSettingsPatch(mediaDecision.patch);
-						const mediaState = mediaMode === 'conversion-off' ? 'warning' : 'complete';
-						onProgress({ phase: 'media', state: mediaState, message: mediaDecision.message });
-						pushToast({ type: mediaState === 'complete' ? 'success' : 'warning', title: __('Media setup', 'ultracache'), text: mediaDecision.message });
-					} else {
-						mediaWarning = mediaDecision.message;
+				await runConfigurationStep('media', async () => {
+					onProgress({ phase: 'media', state: 'running', message: __('Testing AVIF/WebP conversion and selecting the optimal image formats…', 'ultracache') });
+					pushToast({ id: toastId, type: 'info', title: 'Setup Wizard', text: __('Testing Media Library image conversion…', 'ultracache'), persistent: true });
+					try {
+						const mediaReport = await apiRequest('media_conversion_test_run', {});
+						if (mediaReport && mediaReport.applicable === false) {
+							mediaMode = 'not-applicable';
+							onProgress({ phase: 'media', state: 'complete', message: mediaReport.message });
+							pushToast({ type: 'info', title: __('Media formats unchanged', 'ultracache'), text: mediaReport.message });
+							return;
+						}
+						const mediaDecision = getOptimalMediaDecision(mediaReport);
+						mediaMode = mediaDecision.mode || 'unchanged';
+						if (mediaDecision.determinate && mediaDecision.patch) {
+							await saveOptimalSettingsPatch(mediaDecision.patch);
+							const mediaState = mediaMode === 'conversion-off' ? 'warning' : 'complete';
+							onProgress({ phase: 'media', state: mediaState, message: mediaDecision.message });
+							pushToast({ type: mediaState === 'complete' ? 'success' : 'warning', title: __('Media setup', 'ultracache'), text: mediaDecision.message });
+						} else {
+							mediaWarning = mediaDecision.message;
+							onProgress({ phase: 'media', state: 'warning', message: mediaWarning });
+							pushToast({ type: 'warning', title: __('Media formats unchanged', 'ultracache'), text: mediaWarning });
+						}
+					} catch (error) {
+						mediaWarning = error && error.message ? error.message : __('Image conversion validation failed, so the existing image-format settings were preserved.', 'ultracache');
 						onProgress({ phase: 'media', state: 'warning', message: mediaWarning });
 						pushToast({ type: 'warning', title: __('Media formats unchanged', 'ultracache'), text: mediaWarning });
 					}
-				} catch (error) {
-					mediaWarning = error && error.message ? error.message : __('Image conversion validation failed, so the existing image-format settings were preserved.', 'ultracache');
-					onProgress({ phase: 'media', state: 'warning', message: mediaWarning });
-					pushToast({ type: 'warning', title: __('Media formats unchanged', 'ultracache'), text: mediaWarning });
-				}
+				});
 
 				let queryAllowlistWarning = '';
-				onProgress({ phase: 'query_allowlist', state: 'running', message: __('Populating the Query-string args whitelist with the existing detection flow…', 'ultracache') });
-				try {
-					const currentQueryAllowlist = String(settingsRef.current && settingsRef.current.cacheQueryStringAllowlist || '');
-					const populatedQueryAllowlist = await populateQueryStringAllowlist(currentQueryAllowlist);
-					if (populatedQueryAllowlist === null) {
-						throw new Error(__('Query-string args whitelist population failed.', 'ultracache'));
+				await runConfigurationStep('query_allowlist', async () => {
+					onProgress({ phase: 'query_allowlist', state: 'running', message: __('Populating the Query-string args whitelist with the existing detection flow…', 'ultracache') });
+					try {
+						const currentQueryAllowlist = String(settingsRef.current && settingsRef.current.cacheQueryStringAllowlist || '');
+						const populatedQueryAllowlist = await populateQueryStringAllowlist(currentQueryAllowlist);
+						if (populatedQueryAllowlist === null) {
+							throw new Error(__('Query-string args whitelist population failed.', 'ultracache'));
+						}
+						await saveOptimalSettingsPatch({ cacheQueryStringAllowlist: String(populatedQueryAllowlist || '') });
+						onProgress({ phase: 'query_allowlist', state: 'complete', message: __('Query-string args whitelist processed with Populate and saved.', 'ultracache') });
+					} catch (error) {
+						queryAllowlistWarning = error && error.message ? error.message : __('Query-string args whitelist could not be populated.', 'ultracache');
+						onProgress({ phase: 'query_allowlist', state: 'warning', message: queryAllowlistWarning });
 					}
-					await saveOptimalSettingsPatch({ cacheQueryStringAllowlist: String(populatedQueryAllowlist || '') });
-					onProgress({ phase: 'query_allowlist', state: 'complete', message: __('Query-string args whitelist processed with Populate and saved.', 'ultracache') });
-				} catch (error) {
-					queryAllowlistWarning = error && error.message ? error.message : __('Query-string args whitelist could not be populated.', 'ultracache');
-					onProgress({ phase: 'query_allowlist', state: 'warning', message: queryAllowlistWarning });
-				}
+				});
 
 				let fontsWarning = '';
-				onProgress({ phase: 'fonts', state: 'running', message: __('Enabling the recommended font optimization settings…', 'ultracache') });
-				if (Object.keys(fontPatch).length) {
-					await saveOptimalSettingsPatch(fontPatch);
-				}
-
-				const fontWarnings = [];
-				if (fontPatch.googleFontsLocalOptimizationEnabled && typeof runGoogleFontsLocalOptimizationEnableEffects === 'function') {
+				await runConfigurationStep('fonts', async () => {
+					const fontWarnings = [];
+					onProgress({ phase: 'fonts', state: 'running', message: __('Enabling the recommended font optimization settings…', 'ultracache') });
+					const fontSettingsPatch = Object.assign({}, fontPatch);
+					Object.keys(fontSettingsPatch).forEach(key => { if ((settingsRef.current || {})[key] === fontSettingsPatch[key]) { delete fontSettingsPatch[key]; } });
 					try {
-						await runGoogleFontsLocalOptimizationEnableEffects({ background: false });
+						if (Object.keys(fontSettingsPatch).length) { await saveOptimalSettingsPatch(fontSettingsPatch); }
 					} catch (error) {
-						fontWarnings.push(error && error.message ? String(error.message) : __('Google Fonts cache rebuild did not complete.', 'ultracache'));
+						recordFailure('fonts', error);
+						fontWarnings.push(String(error && error.message || error));
 					}
-				}
-				if (fontPatch.delayIconFontsEnabled && typeof runDelayIconFontsEnableEffects === 'function') {
-					try {
-						const iconResult = await runDelayIconFontsEnableEffects({ persistImmediately: true });
-						if (!iconResult || Math.max(0, Number(iconResult.detected || 0)) === 0) {
-							fontWarnings.push(__('Delay icon fonts is enabled, but no likely icon font patterns were detected on the front page.', 'ultracache'));
+
+					if (fontPatch.googleFontsLocalOptimizationEnabled && typeof runGoogleFontsLocalOptimizationEnableEffects === 'function') {
+						try {
+							await runGoogleFontsLocalOptimizationEnableEffects();
+						} catch (error) {
+							recordDiagnostic('fonts', error);
+							fontWarnings.push(error && error.message ? String(error.message) : __('Google Fonts cache rebuild did not complete.', 'ultracache'));
 						}
-					} catch (error) {
-						fontWarnings.push(error && error.message ? String(error.message) : __('Icon-font pattern detection did not complete.', 'ultracache'));
 					}
-				}
+					if (fontPatch.delayIconFontsEnabled && typeof runDelayIconFontsEnableEffects === 'function') {
+						try {
+							const iconResult = await runDelayIconFontsEnableEffects({ persistImmediately: true });
+							if (!iconResult || Math.max(0, Number(iconResult.detected || 0)) === 0) {
+								fontWarnings.push(__('No likely icon font patterns were detected on the front page.', 'ultracache'));
+							}
+						} catch (error) {
+							recordDiagnostic('fonts', error);
+							fontWarnings.push(error && error.message ? String(error.message) : __('Icon-font pattern detection did not complete.', 'ultracache'));
+						}
+					}
 
-				if (fontWarnings.length) {
-					fontsWarning = fontWarnings.join(' ');
-					onProgress({ phase: 'fonts', state: 'warning', message: fontsWarning });
-				} else {
-					onProgress({ phase: 'fonts', state: 'complete', message: __('Local Google Fonts optimization, generated Font-Mix bundling, and icon-font delay are enabled and prepared.', 'ultracache') });
-				}
+					if (fontWarnings.length) {
+						fontsWarning = fontWarnings.join(' ');
+						onProgress({ phase: 'fonts', state: 'warning', message: fontsWarning });
+					} else {
+						onProgress({ phase: 'fonts', state: 'complete', message: __('Local Google Fonts optimization, generated Font-Mix bundling, and icon-font delay are enabled and prepared.', 'ultracache') });
+					}
+				});
 
-				const integrationSetup = getOptimalIntegrationPatch(options && options.plan);
-				onProgress({ phase: 'integrations', state: 'running', message: __('Applying plugin-specific optimizations only where the integration is detected…', 'ultracache') });
-				await saveOptimalSettingsPatch(integrationSetup.patch);
-				const integrationMessage = (integrationSetup.wooActive ? __('WooCommerce empty-cart suppression enabled.', 'ultracache') : __('WooCommerce optimization not applicable.', 'ultracache'))
-					+ ' ' + (integrationSetup.mailerliteActive ? __('MailerLite lazy nonce refresh enabled.', 'ultracache') : __('MailerLite optimization not applicable.', 'ultracache'));
-				onProgress({ phase: 'integrations', state: 'complete', message: integrationMessage });
+				await runConfigurationStep('integrations', async () => {
+					onProgress({ phase: 'integrations', state: 'running', message: __('Applying plugin-specific optimizations only where the integration is detected…', 'ultracache') });
+					const integrationPatch = Object.assign({}, integrationSetup.patch);
+					Object.keys(integrationPatch).forEach(key => { if ((settingsRef.current || {})[key] === integrationPatch[key]) { delete integrationPatch[key]; } });
+					try {
+						if (Object.keys(integrationPatch).length) { await saveOptimalSettingsPatch(integrationPatch); }
+						const integrationMessage = (integrationSetup.wooActive ? __('WooCommerce empty-cart suppression enabled.', 'ultracache') : __('WooCommerce optimization not applicable.', 'ultracache'))
+							+ ' ' + (integrationSetup.mailerliteActive ? __('MailerLite lazy nonce refresh enabled.', 'ultracache') : __('MailerLite optimization not applicable.', 'ultracache'))
+							+ (integrationSetup.enabledLabels.length ? ' ' + __('Enabled compatibility controls:', 'ultracache') + ' ' + integrationSetup.enabledLabels.join(', ') + '.' : '');
+						onProgress({ phase: 'integrations', state: 'complete', message: integrationMessage });
+					} catch (error) {
+						recordFailure('integrations', error);
+						onProgress({ phase: 'integrations', state: 'warning', message: String(error && error.message || error) });
+					}
+				});
 
-
-				onProgress({ phase: 'complete', state: 'complete', message: __('Recommended configuration applied.', 'ultracache') });
-				return { firstResponse: firstResponse, pageDeliveryMode: pageDeliveryMode, pageDeliveryWarning: pageDeliveryWarning, apacheStaticCapability: apacheStaticCapability, nginxMode: nginxMode, nginxWarning: nginxWarning, varnishMode: varnishMode, varnishWarning: varnishWarning, varnishDiscovery: varnishDiscovery, varnishVerification: varnishVerification, objectCacheWarning: objectCacheWarning, compressionWarning: compressionWarning, warmScopeWarning: warmScopeWarning, mediaWarning: mediaWarning, queryAllowlistWarning: queryAllowlistWarning, fontsWarning: fontsWarning, compressionMode: compressionMode, mediaMode: mediaMode };
+				onProgress({ phase: 'complete', state: failures.length ? 'warning' : 'complete', message: failures.length ? __('Configuration has unfinished steps. Independent setup work continued.', 'ultracache') : __('Recommended configuration applied.', 'ultracache') });
+				return { success: !failures.length, failures, diagnostics, configurationSteps, configurationChanged, hasWarnings: Object.values(configurationSteps).some(step => step.state === 'warning'), firstResponse: firstResponse, pageDeliveryMode: pageDeliveryMode, pageDeliveryWarning: pageDeliveryWarning, apacheStaticCapability: apacheStaticCapability, varnishMode: varnishMode, varnishWarning: varnishWarning, varnishDiscovery: varnishDiscovery, varnishVerification: varnishVerification, objectCacheWarning: objectCacheWarning, compressionWarning: compressionWarning, warmScopeWarning: warmScopeWarning, mediaWarning: mediaWarning, queryAllowlistWarning: queryAllowlistWarning, fontsWarning: fontsWarning, compressionMode: compressionMode, mediaMode: mediaMode };
 			}, {
 				processingText: 'Preparing recommended configuration…',
-				successText: (result) => result && (result.pageDeliveryWarning || result.nginxWarning || result.varnishWarning || result.objectCacheWarning || result.compressionWarning || result.warmScopeWarning || result.mediaWarning || result.queryAllowlistWarning || result.fontsWarning) ? 'Setup Wizard completed with warnings.' : 'Setup Wizard configuration applied.',
+				resultType: result => result && result.success === false ? 'error' : 'success',
+				successText: (result) => result && result.success === false ? 'Setup Wizard configuration has unfinished steps.' : result && (result.hasWarnings || result.pageDeliveryWarning || result.varnishWarning || result.objectCacheWarning || result.compressionWarning || result.warmScopeWarning || result.mediaWarning || result.queryAllowlistWarning || result.fontsWarning) ? 'Setup Wizard completed with warnings.' : 'Setup Wizard configuration applied.',
 				failedText: 'Setup Wizard failed.',
 			});
 		}
@@ -1003,8 +1186,9 @@
 				const formSnapshot = Object.assign({}, advancedForm || {});
 				const patch = {
 					cacheCleanupIntervalHours: Number(formSnapshot.cacheCleanupIntervalHours || 24),
-					cssBundleCleanupGraceHours: Number(formSnapshot.cssBundleCleanupGraceHours || 48),
-					cssBundleCleanupDeleteLimit: Number(formSnapshot.cssBundleCleanupDeleteLimit || 60),
+					cssBundleCleanupGraceMode: formSnapshot.cssBundleCleanupGraceMode || 'automatic',
+					cssBundleCleanupGraceHours: formSnapshot.cssBundleCleanupGraceHours ?? 48,
+					cssBundleCleanupDeleteLimit: formSnapshot.cssBundleCleanupDeleteLimit ?? 60,
 					cronWarmPagesPerMinute: Number(formSnapshot.cronWarmPagesPerMinute || 0),
 					scheduledWarmLimit: Number(formSnapshot.scheduledWarmLimit || 1),
 					cacheFreshTtlMinutes: Number(formSnapshot.cacheFreshTtlMinutes || 1440),
@@ -1014,6 +1198,7 @@
 				if (response && response.settings) {
 					setAdvancedForm((prev) => Object.assign({}, prev, {
 						cacheCleanupIntervalHours: response.settings.cacheCleanupIntervalHours || prev.cacheCleanupIntervalHours,
+						cssBundleCleanupGraceMode: response.settings.cssBundleCleanupGraceMode || prev.cssBundleCleanupGraceMode,
 						cssBundleCleanupGraceHours: typeof response.settings.cssBundleCleanupGraceHours === 'undefined' ? prev.cssBundleCleanupGraceHours : response.settings.cssBundleCleanupGraceHours,
 						cssBundleCleanupDeleteLimit: typeof response.settings.cssBundleCleanupDeleteLimit === 'undefined' ? prev.cssBundleCleanupDeleteLimit : response.settings.cssBundleCleanupDeleteLimit,
 						cronWarmPagesPerMinute: typeof response.settings.cronWarmPagesPerMinute === 'undefined' ? prev.cronWarmPagesPerMinute : response.settings.cronWarmPagesPerMinute,
@@ -1026,18 +1211,29 @@
 			}, { processingText: 'Processing advanced settings save…', successText: 'Advanced settings saved.', failedText: 'Failed to save advanced settings.' });
 		}
 
+		function reportSettingsTransferError(action, error) {
+			const message = error && error.message ? error.message : 'Settings transfer failed.';
+			let entry;
+			try {
+				entry = admin.get('core').reportNonFatalAdminError('settings.' + action, error, { severity: 'error' });
+			} catch (diagnosticError) { /* Diagnostic recording must not suppress the visible failure. */ }
+			pushToast({
+				historyEventId: entry && entry.eventId,
+				type: 'error',
+				title: action === 'export' ? __('Settings export failed', 'ultracache') : __('Settings import failed', 'ultracache'),
+				text: message,
+			});
+		}
+
 		function exportSettingsFile() {
 			try {
-				const payload = buildSettingsExportPayload(settings);
+				const payload = buildSettingsExportPayload(settings, initialDefaults);
 				const stamp = new Date().toISOString().replace(/[:.]/g, '-');
 				const filename = 'ultracache-settings-' + (ultracache.version || 'export') + '-' + stamp + '.json';
 				triggerFileDownload(filename, JSON.stringify(payload, null, 2), 'application/json');
 				pushToast({ type: 'success', text: __("Settings exported.", 'ultracache') });
 			} catch (error) {
-				pushToast({
-					type: 'error',
-					text: error && error.message ? error.message : 'Failed to export settings.',
-				});
+				reportSettingsTransferError('export', error);
 			}
 		}
 
@@ -1058,18 +1254,24 @@
 			}
 
 			setBusy(true);
+			let stage = 'read';
 			try {
 				const rawText = await file.text();
+				stage = 'parse';
 				const parsed = JSON.parse(rawText);
-				const importedSettings = getTransferableSettingsFromImport(parsed);
-				const response = await saveSettingsPatch(importedSettings, { fullReplace: true });
+				stage = 'settings';
+				const importedSettings = getTransferableSettingsFromImport(parsed, initialDefaults);
+				stage = 'save';
+				await saveSettingsPatch(importedSettings, { fullReplace: true });
 
 				pushToast({ type: 'success', text: 'Settings imported from ' + file.name + '.' });
 			} catch (error) {
-				pushToast({
-					type: 'error',
-					text: error && error.message ? error.message : 'Failed to import settings.',
-				});
+				if (stage === 'parse' && error instanceof SyntaxError) {
+					// Native JSON errors may quote file contents, including credentials.
+					const position = error.message.match(/\(line \d+ column \d+\)|position \d+/i);
+					error = new SyntaxError(__('Invalid JSON in settings file.', 'ultracache') + (position ? ' ' + position[0] : ''));
+				}
+				reportSettingsTransferError('import.' + stage, error);
 			} finally {
 				if (input) {
 					input.value = '';
@@ -1096,7 +1298,11 @@
 
 			setBusy(true);
 			try {
-				const response = await saveSettingsPatch(defaultsPayload, { fullReplace: true });
+				const resetPayload = Object.assign({}, defaultsPayload, {
+					redisPassword: '', varnishCliKey: '',
+					clearRedisPassword: true, clearVarnishCliKey: true,
+				});
+				const response = await saveSettingsPatch(resetPayload, { fullReplace: true });
 				setInspectResult(null);
 				pushToast({ type: 'success', text: __("UltraCache settings were reset to defaults, including visible safeguard lists.", 'ultracache') });
 			} catch (error) {
@@ -1116,6 +1322,7 @@
 			syncQueuedSettingsBeforeAction,
 			queueSettingsPatch,
 			applyOptimalSettings,
+			applyWizardChoices,
 			updateAdvancedField,
 			saveAdvancedSettings,
 			exportSettingsFile,

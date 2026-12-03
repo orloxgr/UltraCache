@@ -118,16 +118,16 @@ trait Ultra_Cache_WP_Setup_Planning_Trait
 
         if (false !== strpos($lower, 'litespeed')) {
             $type = 'litespeed';
+        } elseif (false !== strpos($lower, 'nginx')) {
+            $type = 'nginx';
+        } elseif (false !== strpos($lower, 'apache')) {
+            $type = 'apache';
         } elseif (!empty($persistent_litespeed['detected'])) {
             $type = 'litespeed';
             $detection_source = 'persistent-litespeed-evidence';
             if ('' === $software) {
                 $software = sanitize_text_field((string) ($persistent_litespeed['server'] ?? 'LiteSpeed'));
             }
-        } elseif (false !== strpos($lower, 'nginx')) {
-            $type = 'nginx';
-        } elseif (false !== strpos($lower, 'apache')) {
-            $type = 'apache';
         }
 
         return array(
@@ -347,7 +347,7 @@ trait Ultra_Cache_WP_Setup_Planning_Trait
         $active_plugins = array_map('strtolower', array_map('strval', $active_plugins));
 
         $woocommerce = class_exists('WooCommerce') || self::setup_active_plugin_matches($active_plugins, 'woocommerce/');
-        $mailerlite = self::setup_active_plugin_matches($active_plugins, 'mailerlite');
+        $mailerlite = defined('MAILERLITE_PLUGIN_URL') && class_exists('MailerLiteForms\\Views\\CustomForm');
         $elementor = defined('ELEMENTOR_VERSION')
             || defined('ELEMENTOR_PRO_VERSION')
             || class_exists('Elementor\\Plugin')
@@ -497,20 +497,12 @@ trait Ultra_Cache_WP_Setup_Planning_Trait
         $stored_litespeed = isset($stored_layers['litespeed']) && is_array($stored_layers['litespeed'])
             ? $stored_layers['litespeed']
             : array();
-        $stored_nginx = isset($stored_layers['nginx']) && is_array($stored_layers['nginx'])
-            ? $stored_layers['nginx']
-            : array();
         $stored_varnish = isset($stored_layers['varnish']) && is_array($stored_layers['varnish'])
             ? $stored_layers['varnish']
             : array();
 
-        $litespeed_detected = 'litespeed' === $server_type || !empty($stored_litespeed['detected']);
-        $nginx_server_detected = 'nginx' === $server_type;
-        $nginx_integration_detected = !empty($stored_nginx['detected'])
-            || class_exists('Nginx_Helper')
-            || class_exists('Nginx_Helper_Admin')
-            || has_action('rt_nginx_helper_purge_all');
-        $nginx_flush_hook_available = !empty($stored_nginx['flushable']) || has_action('rt_nginx_helper_purge_all') > 0;
+        $litespeed_detected = 'litespeed' === $server_type
+            || ('unknown' === $server_type && !empty($stored_litespeed['detected']));
         $varnish_configured = !empty($settings['varnishConnectionConfigured'])
             || (
                 !empty($settings['varnishCliEnabled'])
@@ -528,16 +520,8 @@ trait Ultra_Cache_WP_Setup_Planning_Trait
                 'status' => $litespeed_detected ? 'detected' : 'not_detected',
                 'detected' => (bool) $litespeed_detected,
                 'configured' => !empty($settings['liteSpeedCacheEnabled']),
-                'flushable' => !empty($stored_litespeed['flushable']),
-                'source' => 'litespeed' === $server_type ? 'server' : (!empty($stored_litespeed['detected']) ? 'external-cache-detection' : ''),
-            ),
-            'nginx' => array(
-                'status' => ($nginx_server_detected || $nginx_integration_detected) ? 'detected' : 'not_detected',
-                'detected' => (bool) ($nginx_server_detected || $nginx_integration_detected),
-                'serverDetected' => (bool) $nginx_server_detected,
-                'integrationDetected' => (bool) $nginx_integration_detected,
-                'flushHookAvailable' => (bool) $nginx_flush_hook_available,
-                'configured' => !empty($settings['flushAllIncludeNginx']),
+                'flushable' => $litespeed_detected && !empty($stored_litespeed['flushable']),
+                'source' => 'litespeed' === $server_type ? 'server' : ($litespeed_detected ? 'external-cache-detection' : ''),
             ),
             'varnish' => array(
                 'status' => $varnish_configured ? 'configured' : ($varnish_detected ? 'detected' : 'not_configured'),

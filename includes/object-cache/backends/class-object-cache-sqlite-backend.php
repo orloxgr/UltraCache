@@ -52,12 +52,8 @@ final class Ultra_Cache_Object_Cache_SQLite_Backend extends Ultra_Cache_Object_C
 		$group = $this->context->normalize_group($group);
 		$key = $this->context->normalize_key($key);
 
-		if ($this->context->runtime_has($key, $group)) {
-			return $this->set($key, $data, $group, (int) $expire);
-		}
-
 		if ($this->context->is_non_persistent_group($group)) {
-			return false;
+			return $this->context->runtime_has($key, $group) ? $this->set($key, $data, $group, (int) $expire) : false;
 		}
 
 		$payload = $this->context->build_payload($key, $group, $data, (int) $expire);

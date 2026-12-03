@@ -28,12 +28,6 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
         return hash('sha256', $this->get_automatic_lcp_observation_selector());
     }
 
-    private function lcp_observation_url_has_query_string($url)
-    {
-        $parts = wp_parse_url((string) $url);
-        return is_array($parts) && array_key_exists('query', $parts) && '' !== trim((string) $parts['query']);
-    }
-
     private function is_lcp_frontend_discovery_active(?array $settings = null)
     {
         $settings = null === $settings ? $this->get_settings() : $settings;
@@ -79,16 +73,21 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
         return in_array($this->normalize_lcp_request_credentials_mode($mode), array('none', 'anonymous', 'use-credentials'), true);
     }
 
+    private function normalize_lcp_resource_request_credentials_mode($resource_type, $mode)
+    {
+        // Background observations refer to the painted CSS image. A slider's
+        // auxiliary Image request does not change CSS's no-CORS fetch mode.
+        // Apply this to saved observations too, including already locked maps.
+        return 'background' === $resource_type ? 'none' : $this->normalize_lcp_request_credentials_mode($mode);
+    }
+
     private function is_lcp_frontend_discovery_audience_allowed(array $settings)
     {
-        $is_admin_user = is_user_logged_in() && current_user_can('manage_options');
         if (!empty($settings['lcp_frontend_discovery_admins_only'])) {
-            return $is_admin_user;
+            return is_user_logged_in() && current_user_can('manage_options');
         }
 
-        // Anonymous public visitors and full administrators represent the
-        // cacheable public page. Other logged-in roles may see private output.
-        return !is_user_logged_in() || $is_admin_user;
+        return true;
     }
 
     private function create_lcp_observation_token($page_url, $selector_hash)
@@ -123,8 +122,8 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
             ? $this->normalize_public_resource_url((string) ($candidate['resource_url'] ?? ''))
             : '';
         $element_tag = substr(sanitize_key((string) ($candidate['element_tag'] ?? '')), 0, 80);
-        $request_credentials_mode = $this->normalize_lcp_request_credentials_mode($candidate['request_credentials_mode'] ?? 'unknown');
-        $selector = substr(sanitize_text_field((string) ($candidate['selector'] ?? '')), 0, 512);
+        $request_credentials_mode = $this->normalize_lcp_resource_request_credentials_mode($resource_type, $candidate['request_credentials_mode'] ?? 'unknown');
+        $selector = sanitize_text_field((string) ($candidate['selector'] ?? ''));
         if ('' === $selector) {
             $selector = '' !== $element_tag ? $element_tag : 'unknown';
         }
@@ -145,6 +144,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
             'element_tag'              => $element_tag,
             'selector'                 => $selector,
             'observed_at'              => max(1, absint($candidate['observed_at'] ?? time())),
+            'sample_id'                => preg_match('/^[a-f0-9]{32}$/', (string) ($candidate['sample_id'] ?? '')) ? (string) $candidate['sample_id'] : '',
         );
     }
 
@@ -275,13 +275,20 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
             return '';
         }
 
-        if (!empty($parts['query'])) {
-            return '';
+        $query = '';
+        if (isset($parts['query']) && '' !== (string) $parts['query']) {
+            // Use the same selected query dimensions and identity as HTML caching.
+            // Never merge distinct page variants or retain arbitrary session args.
+            $evaluation = $this->evaluate_query_for_cache((string) $parts['query']);
+            if (empty($evaluation['cacheable'])) {
+                return '';
+            }
+            $query = '?' . $evaluation['normalized_query'];
         }
 
         $path = isset($parts['path']) ? '/' . ltrim((string) $parts['path'], '/') : '/';
         $port = isset($parts['port']) ? ':' . absint($parts['port']) : '';
-        return esc_url_raw($scheme . '://' . strtolower((string) $parts['host']) . $port . $path);
+        return esc_url_raw($scheme . '://' . strtolower((string) $parts['host']) . $port . $path . $query);
     }
 
     /**
@@ -291,6 +298,20 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
      * @return bool
      */
     public function is_lcp_observation_page_cacheable_url($url)
+    {
+        $url = $this->normalize_lcp_observation_page_url($url);
+        if (!$this->is_lcp_observation_page_eligible_url($url)) {
+            return false;
+        }
+        if (method_exists($this, 'inspect_url')) {
+            $inspection = $this->inspect_url($url);
+            return is_array($inspection) && !empty($inspection['cacheable']);
+        }
+        return method_exists($this, 'is_cacheable_local_url') && $this->is_cacheable_local_url($url);
+    }
+
+    /** A public LCP target is independent of permission to store its HTML. */
+    public function is_lcp_observation_page_eligible_url($url)
     {
         static $decisions = array();
 
@@ -309,7 +330,6 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
             '/wp-admin' === $path
             || 0 === strpos($path, '/wp-admin/')
             || '/wp-login.php' === $path
-            || false !== strpos($path, '/search/')
             || preg_match('#/feed(?:/|$)#', $path)
         ) {
             $decisions[$url] = false;
@@ -338,14 +358,8 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
             }
         }
 
-        if (method_exists($this, 'inspect_url')) {
-            $inspection = $this->inspect_url($url);
-            $decisions[$url] = is_array($inspection) && !empty($inspection['cacheable']);
-            return (bool) $decisions[$url];
-        }
-
-        $decisions[$url] = method_exists($this, 'is_cacheable_local_url') && $this->is_cacheable_local_url($url);
-        return (bool) $decisions[$url];
+        $decisions[$url] = true;
+        return true;
     }
 
     /**
@@ -406,7 +420,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
     private function get_lcp_observation_records_for_page($page_url, array $selectors)
     {
         $page_url = $this->normalize_lcp_observation_page_url($page_url);
-        if ('' === $page_url || !$this->is_lcp_observation_page_cacheable_url($page_url)) {
+        if ('' === $page_url || !$this->is_lcp_observation_page_eligible_url($page_url)) {
             return array();
         }
 
@@ -476,11 +490,11 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
         return $records;
     }
 
-    private function get_lcp_observation_records_for_current_request()
+    private function get_lcp_observation_records_for_current_request($page_url = '')
     {
         static $records_by_key = array();
 
-        $page_url = $this->normalize_lcp_observation_page_url($this->get_current_request_url());
+        $page_url = $this->normalize_lcp_observation_page_url('' !== (string) $page_url ? $page_url : $this->get_current_request_url());
         $manual_configuration = $this->get_effective_manual_lcp_configuration($page_url);
         if (!empty($manual_configuration['images'])) {
             return array();
@@ -772,6 +786,21 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
         return true;
     }
 
+    /** Match resource URLs only in body element tags, never HEAD preloads or script text. */
+    private function find_lcp_resource_tag_boundary($html, $resource_url)
+    {
+        $body = stripos($html, '<body');
+        if (false === $body) { $head_end = stripos($html, '</head>'); $body = false === $head_end ? 0 : $head_end + 7; }
+        $needles = array_unique(array($resource_url, esc_url($resource_url), esc_attr($resource_url), str_replace('&', '&amp;', $resource_url)));
+        foreach (ultracache_scan_raw_html_tags($html, array(), $body) as $tag) {
+            if (!empty($tag['closing']) || in_array($tag['name'], array('link', 'script', 'style'), true)) { continue; }
+            foreach ($needles as $needle) {
+                if ('' !== $needle && false !== strpos((string) $tag['raw'], $needle)) { return (int) $tag['end']; }
+            }
+        }
+        return -1;
+    }
+
     /** Find the final-HTML boundary represented by the browser mapping. */
     private function ultracache_find_observed_lcp_boundary_offset($html)
     {
@@ -791,12 +820,8 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
             }
             $resource_url = trim((string) ($record['resource_url'] ?? ''));
             if ('' !== $resource_url) {
-                foreach (array($resource_url, esc_url($resource_url), esc_attr($resource_url), str_replace('&', '&amp;', $resource_url)) as $needle) {
-                    $pos = '' !== $needle ? stripos($html, $needle) : false;
-                    if (false !== $pos) {
-                        $boundaries[] = (int) $pos + strlen($needle);
-                    }
-                }
+                $end = $this->find_lcp_resource_tag_boundary($html, $resource_url);
+                if ($end > 0) { $boundaries[] = $end; }
             }
 
             $selector = trim((string) ($record['selector'] ?? ''));
@@ -958,7 +983,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
         $record['viewport'] = $viewport;
         $record['resource_type'] = $resource_type;
         $record['resource_url'] = $resource_url;
-        $record['request_credentials_mode'] = $this->normalize_lcp_request_credentials_mode($record['request_credentials_mode'] ?? 'unknown');
+        $record['request_credentials_mode'] = $this->normalize_lcp_resource_request_credentials_mode($resource_type, $record['request_credentials_mode'] ?? 'unknown');
         $record['element_tag'] = $tag;
         $record['tag'] = $tag;
         $record['selector'] = $selector;
@@ -1052,13 +1077,13 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
         return $policy;
     }
 
-    private function apply_observed_lcp_priority_markup($html)
+    private function apply_observed_lcp_priority_markup($html, $page_url = '')
     {
         if (!is_string($html) || '' === $html || !$this->html_tag_processor_available()) {
             return $html;
         }
 
-        $records = $this->get_lcp_observation_records_for_current_request();
+        $records = $this->get_lcp_observation_records_for_current_request($page_url);
         if (empty($records)) {
             return $html;
         }
@@ -1079,7 +1104,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
             return $html;
         }
 
-        $page_url = $this->normalize_lcp_observation_page_url($this->get_current_request_url());
+        $page_url = $this->normalize_lcp_observation_page_url('' !== (string) $page_url ? $page_url : $this->get_current_request_url());
 
         try {
             if ('image' === $resource_type && 'img' === $tag) {
@@ -1208,13 +1233,13 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
         return false;
     }
 
-    private function inject_observed_lcp_priority_preloads($html, $require_observed_credentials = false)
+    private function inject_observed_lcp_priority_preloads($html, $require_observed_credentials = false, $page_url = '')
     {
         if (!is_string($html) || '' === $html || false === stripos($html, '</head>')) {
             return $html;
         }
 
-        $page_url = $this->normalize_lcp_observation_page_url($this->get_current_request_url());
+        $page_url = $this->normalize_lcp_observation_page_url('' !== (string) $page_url ? $page_url : $this->get_current_request_url());
         $manual_configuration = $this->get_effective_manual_lcp_configuration($page_url);
         if (!empty($manual_configuration['images'])) {
             return $html;
@@ -1254,9 +1279,12 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
             $resource_type = (string) ($record['resource_type'] ?? '');
             $resource_url = $this->normalize_public_resource_url((string) ($record['resource_url'] ?? ''));
             $media = (string) ($candidate['media'] ?? '');
-            $request_credentials_mode = $require_observed_credentials
-                ? $this->normalize_lcp_request_credentials_mode($record['request_credentials_mode'] ?? 'unknown')
-                : ($this->is_same_origin_public_resource_url($resource_url) ? 'none' : 'anonymous');
+            $request_credentials_mode = $this->normalize_lcp_resource_request_credentials_mode(
+                $resource_type,
+                $require_observed_credentials
+                    ? $this->normalize_lcp_request_credentials_mode($record['request_credentials_mode'] ?? 'unknown')
+                    : ($this->is_same_origin_public_resource_url($resource_url) ? 'none' : 'anonymous')
+            );
             if (
                 !in_array($resource_type, array('image', 'background', 'poster'), true)
                 || '' === $resource_url
@@ -1310,11 +1338,8 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
 
         $credentials_learning_enabled = $this->is_lcp_request_credentials_learning_enabled($settings);
         $request_url = $this->get_current_request_url();
-        if ($this->lcp_observation_url_has_query_string($request_url)) {
-            return;
-        }
         $page_url = $this->normalize_lcp_observation_page_url($request_url);
-        if ('' === $page_url || !$this->is_lcp_observation_page_cacheable_url($page_url)) {
+        if ('' === $page_url || !$this->is_lcp_observation_page_eligible_url($page_url)) {
             return;
         }
 
@@ -1444,9 +1469,6 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
         $credentials_learning_enabled = $this->is_lcp_request_credentials_learning_enabled($settings);
 
         $raw_page_url = isset($request['pageUrl']) ? (string) $request['pageUrl'] : '';
-        if ($this->lcp_observation_url_has_query_string($raw_page_url)) {
-            wp_send_json_error(array('message' => __('LCP frontend discovery does not accept URLs with query parameters.', 'ultracache')), 400);
-        }
         $page_url = $this->normalize_lcp_observation_page_url($raw_page_url);
         $selector_hash = isset($request['selectorHash']) ? strtolower(preg_replace('/[^a-f0-9]/i', '', (string) $request['selectorHash'])) : '';
         $token = isset($request['token']) ? sanitize_text_field($request['token']) : '';
@@ -1458,7 +1480,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
             ? $this->normalize_lcp_request_credentials_mode($request['requestCredentialsMode'])
             : 'unknown';
         $tag = isset($request['tag']) ? sanitize_key($request['tag']) : '';
-        $element_selector = isset($request['elementSelector']) ? substr(sanitize_text_field($request['elementSelector']), 0, 512) : '';
+        $element_selector = isset($request['elementSelector']) ? sanitize_text_field($request['elementSelector']) : '';
 
         $source_url = ultracache_server_value('HTTP_ORIGIN');
         if ('' === $source_url) {
@@ -1477,13 +1499,41 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
         if ('' === $page_url || 64 !== strlen($selector_hash) || !$this->validate_lcp_observation_token($token, $page_url, $selector_hash)) {
             wp_send_json_error(array('message' => __('Invalid LCP observation token.', 'ultracache')), 403);
         }
-        if (!$this->is_lcp_observation_page_cacheable_url($page_url)) {
-            wp_send_json_error(array('message' => __('LCP frontend discovery requires a cacheable URL without query parameters.', 'ultracache')), 400);
+        if (!$this->is_lcp_observation_page_eligible_url($page_url)) {
+            wp_send_json_error(array('message' => __('LCP frontend discovery requires an eligible public frontend URL.', 'ultracache')), 400);
         }
         if (!in_array($viewport, array('mobile', 'tablet', 'desktop'), true) || !in_array($resource_type, array('text', 'image', 'background', 'poster', 'video', 'unknown'), true)) {
             wp_send_json_error(array('message' => __('Invalid LCP observation payload.', 'ultracache')), 400);
         }
 
+        $sample_id = isset($request['sampleId']) && preg_match('/^[a-f0-9]{32}$/', (string) $request['sampleId']) ? (string) $request['sampleId'] : '';
+        $page_hash = $this->get_lcp_observation_page_hash($page_url);
+        $result = $this->mutate_lcp_observation_page($page_hash, function () use ($page_url, $selector_hash, $viewport, $mode, $resource_type, $resource_url, $request_credentials_mode, $tag, $element_selector, $credentials_learning_enabled, $sample_id) {
+            return $this->store_lcp_observation_candidate($page_url, $selector_hash, $viewport, $mode, $resource_type, $resource_url, $request_credentials_mode, $tag, $element_selector, $credentials_learning_enabled, $sample_id);
+        });
+        if (is_wp_error($result)) { wp_send_json_error(array('message' => $result->get_error_message()), (int) ($result->get_error_data()['status'] ?? 500)); }
+
+        $purged = false;
+        $refresh_queued = false;
+        if (!empty($result['shouldRefresh'])) {
+            // Learning changes delivery priority, not page content. Keep the
+            // ready page available until the queued force-origin refresh
+            // publishes its replacement and invalidates the proxy afterwards.
+            if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'enqueue_lcp_refresh_url')) {
+                $refresh_queued = (bool) Ultra_Cache_WP::enqueue_lcp_refresh_url($page_url);
+            }
+        }
+
+        unset($result['shouldRefresh']);
+        $result['purged'] = $purged;
+        $result['refreshQueued'] = $refresh_queued;
+        $this->maybe_cleanup_lcp_observations_table();
+        wp_send_json_success($result);
+    }
+
+
+    private function store_lcp_observation_candidate($page_url, $selector_hash, $viewport, $mode, $resource_type, $resource_url, $request_credentials_mode, $tag, $element_selector, $credentials_learning_enabled, $sample_id)
+    {
         $manual_configuration = $this->get_effective_manual_lcp_configuration($page_url);
         $selectors = isset($manual_configuration['selectors']) && is_array($manual_configuration['selectors'])
             ? $manual_configuration['selectors']
@@ -1493,7 +1543,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
         $row_selector_hash = $this->get_automatic_lcp_observation_selector_hash();
         if (!empty($selectors)) {
             if ('manual' !== $mode) {
-                wp_send_json_error(array('message' => __('Manual LCP selectors take precedence over automatic discovery.', 'ultracache')), 409);
+                return new WP_Error('ultracache_lcp_observation', __('Manual LCP selectors take precedence over automatic discovery.', 'ultracache'), array('status' => 409));
             }
             foreach ($selectors as $selector) {
                 if ($this->get_lcp_observation_selector_hash($selector) === $selector_hash) {
@@ -1502,12 +1552,12 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
                 }
             }
             if ('' === $matched_selector) {
-                wp_send_json_error(array('message' => __('Unknown manual LCP selector.', 'ultracache')), 400);
+                return new WP_Error('ultracache_lcp_observation', __('Unknown manual LCP selector.', 'ultracache'), array('status' => 400));
             }
             $observation_source = 'manual';
             $row_selector_hash = $selector_hash;
         } elseif ('automatic' !== $mode || !hash_equals($row_selector_hash, $selector_hash)) {
-            wp_send_json_error(array('message' => __('Invalid automatic LCP discovery scope.', 'ultracache')), 400);
+            return new WP_Error('ultracache_lcp_observation', __('Invalid automatic LCP discovery scope.', 'ultracache'), array('status' => 400));
         }
 
         if (in_array($resource_type, array('image', 'background', 'poster', 'video'), true)) {
@@ -1521,7 +1571,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
                 ? $this->is_lcp_candidate_video_url($resource_url)
                 : $this->is_lcp_candidate_image_url($resource_url);
             if ('' === $resource_url || !$valid_resource || '' === $resource_host || !in_array($resource_host, $allowed_hosts, true)) {
-                wp_send_json_error(array('message' => __('Invalid LCP resource URL.', 'ultracache')), 400);
+                return new WP_Error('ultracache_lcp_observation', __('Invalid LCP resource URL.', 'ultracache'), array('status' => 400));
             }
         } else {
             $resource_url = '';
@@ -1543,7 +1593,16 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
             $matched_selector = $element_selector;
         }
 
+        global $wpdb;
         $existing = $this->get_lcp_observation_row($page_url, $row_selector_hash, $viewport);
+        if ('' !== (string) $wpdb->last_error) { return new WP_Error('ultracache_lcp_read', __('LCP mapping could not be read.', 'ultracache'), array('status' => 500)); }
+        if ('' !== $sample_id) {
+            foreach ($this->decode_lcp_candidate_window($existing['candidate_window'] ?? '') as $sample) {
+                if ($sample_id === ($sample['sample_id'] ?? '')) {
+                    return array('stored' => false, 'changed' => false, 'status' => (string) ($existing['learning_state'] ?? 'learning'), 'duplicate' => true, 'shouldRefresh' => false);
+                }
+            }
+        }
         $existing_is_locked = 'confirmed' === sanitize_key((string) ($existing['status'] ?? ''))
             && 'locked' === sanitize_key((string) ($existing['learning_state'] ?? ''));
         if ($existing_is_locked) {
@@ -1558,7 +1617,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
                     time()
                 );
             }
-            wp_send_json_success(array(
+            return array(
                 'stored'            => false,
                 'changed'           => false,
                 'status'            => 'locked',
@@ -1566,7 +1625,8 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
                 'confirmationCount' => absint($existing['confirmation_count'] ?? 2),
                 'purged'            => false,
                 'refreshQueued'     => false,
-            ));
+                'shouldRefresh'     => false,
+            );
         }
         if ('confirmed' !== sanitize_key((string) ($existing['status'] ?? ''))) {
             $existing = array();
@@ -1579,6 +1639,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
             'element_tag'              => $tag,
             'selector'      => $matched_selector,
             'observed_at'   => time(),
+            'sample_id'     => $sample_id,
         ));
         $evaluation = $this->evaluate_lcp_candidate_window($existing, $candidate);
         $active = isset($evaluation['active']) && is_array($evaluation['active']) ? $evaluation['active'] : $candidate;
@@ -1614,32 +1675,18 @@ trait Ultra_Cache_Engine_LCP_Observation_Trait
             'observed_at'        => $now,
         ));
         if (!$stored) {
-            wp_send_json_error(array('message' => __('Unable to store the LCP discovery result.', 'ultracache')), 500);
+            return new WP_Error('ultracache_lcp_observation', __('Unable to store the LCP discovery result.', 'ultracache'), array('status' => 500));
         }
 
-        $purged = false;
-        $refresh_queued = false;
-        if ($should_refresh) {
-            if (method_exists($this, 'purge_page_cache_url_only')) {
-                $purged = (bool) $this->purge_page_cache_url_only($page_url);
-            } elseif (method_exists($this, 'purge_url')) {
-                $purged = (bool) $this->purge_url($page_url);
-            }
-            if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'enqueue_lcp_refresh_url')) {
-                $refresh_queued = (bool) Ultra_Cache_WP::enqueue_lcp_refresh_url($page_url);
-            }
-        }
-
-        wp_send_json_success(array(
+        return array(
             'stored'            => true,
             'changed'           => $active_changed,
             'status'            => $is_locked ? 'locked' : 'learning',
             'observationCount'  => max(1, absint($existing['observation_count'] ?? 0) + 1),
             'confirmationCount' => max(1, absint($evaluation['confirmation_count'] ?? 1)),
             'observationSource' => $observation_source,
-            'purged'            => $purged,
-            'refreshQueued'     => $refresh_queued,
-        ));
+            'shouldRefresh' => $should_refresh,
+        );
     }
 
 }

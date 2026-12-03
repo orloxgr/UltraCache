@@ -99,10 +99,9 @@ trait Ultra_Cache_WP_LiteSpeed_Diagnostics_Trait
                 : array(),
             'semanticTags' => array(
                 'enabled' => self::is_native_litespeed_html_cache_enabled(),
-                'pageMetadata' => 'page-cache .lstags sidecar',
+                'pageMetadata' => 'atomic page-cache publication',
                 'deliveryPath' => self::is_native_litespeed_html_cache_enabled() ? 'advanced-cache' : 'standard',
                 'exactUrlTagFallback' => true,
-                'serverRuleContract' => (string) get_option('ultracache_litespeed_semantic_rules_contract', ''),
             ),
             'metrics' => self::get_litespeed_metrics_status(),
         ));

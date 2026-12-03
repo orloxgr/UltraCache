@@ -47,55 +47,12 @@ trait Ultra_Cache_WP_Varnish_Discovery_Probes_Trait
     }
 
     /**
-     * Probe the canonical homepage once and confirm that the public response
-     * passes through Varnish.
-     *
-     * @param string $url     Canonical homepage URL.
-     * @param int    $timeout Timeout seconds.
-     * @return array
-     */
-    private static function probe_varnish_discovery_homepage($url, $timeout)
-    {
-        $response = ultracache_safe_loopback_remote_request($url, array(
-            'method' => 'GET',
-            'timeout' => max(2, min(10, (int) $timeout)),
-            'redirection' => 0,
-            'headers' => array(
-                'Accept' => 'text/html,application/xhtml+xml,*/*;q=0.8',
-                'Accept-Encoding' => 'identity',
-            ),
-            'cookies' => array(),
-        ), 'varnish_discovery_homepage');
-
-        if (is_wp_error($response)) {
-            return array(
-                'success' => false,
-                'varnishDetected' => false,
-                'httpCode' => 0,
-                'message' => self::sanitize_varnish_string($response->get_error_message()),
-            );
-        }
-
-        $code = (int) wp_remote_retrieve_response_code($response);
-        $message = trim((string) wp_remote_retrieve_response_message($response));
-        $evidence = self::get_varnish_discovery_http_evidence($response);
-
-        return array(
-            'success' => $code >= 200 && $code < 400,
-            'varnishDetected' => !empty($evidence['detected']),
-            'httpCode' => $code,
-            'message' => self::sanitize_varnish_string('HTTP ' . $code . ('' !== $message ? ' ' . $message : '')),
-        );
-    }
-
-    /**
-     * Classify one invalidation response using portable Varnish evidence.
+     * Identify a listener using portable Varnish evidence, without proving control capability.
      *
      * @param array|WP_Error $response HTTP response.
-     * @param string         $method   Attempted method.
      * @return array
      */
-    private static function classify_varnish_discovery_invalidation_response($response, $method)
+    private static function classify_varnish_discovery_listener_response($response)
     {
         if (is_wp_error($response)) {
             return array(
@@ -120,18 +77,16 @@ trait Ultra_Cache_WP_Varnish_Discovery_Probes_Trait
         }
 
         $evidence = self::get_varnish_discovery_http_evidence($response);
-        $text = strtolower($message . ' ' . $summary);
-        $action_confirmed = 1 === preg_match('/\b(purged?|ban(?:ned)?|ban added|invalidated?|cache cleared|cache flushed|flush(?:ed)? successfully)\b/i', $text);
-        $authentication_required = in_array($code, array(401, 403, 407), true)
-            || 1 === preg_match('/\b(auth(?:entication|orization)?|unauthorized|forbidden|secret|token|control key|permission denied)\b/i', $text);
-        $accepted = $code >= 200 && $code < 300
-            && (!empty($evidence['detected']) || $action_confirmed || '' === $body);
+        $authentication_required = !empty($evidence['detected']) && in_array($code, array(401, 403, 407), true);
+        // A 404/405 can still identify a control-only listener. This is always
+        // an unverified candidate; only the separate canary can prove invalidation.
+        $accepted = !empty($evidence['detected']) && $code >= 200 && $code < 500 && !$authentication_required;
 
         $detail = 'HTTP ' . $code . ('' !== $message ? ' ' . $message : '');
         if ('' !== $summary) {
             $detail .= ' · ' . $summary;
         } elseif ('' === $message) {
-            $detail .= ' ' . strtoupper((string) $method) . ' OK';
+            $detail .= ' HEAD';
         }
 
         return array(
@@ -139,24 +94,22 @@ trait Ultra_Cache_WP_Varnish_Discovery_Probes_Trait
             'httpCode' => $code,
             'detail' => self::sanitize_varnish_string($detail),
             'varnishEvidence' => !empty($evidence['detected']),
-            'actionConfirmed' => $action_confirmed,
+            'actionConfirmed' => false,
             'authenticationRequired' => $authentication_required,
         );
     }
 
     /**
-     * Send one homepage invalidation request to a candidate listener.
+     * Read a candidate listener without invalidation or configured credentials.
      *
      * @param array  $candidate      Candidate endpoint.
      * @param string $site_host      Canonical host.
      * @param string $site_scheme    Canonical public scheme.
      * @param string $request_target Canonical homepage request target.
-     * @param string $method         PURGE or BAN.
-     * @param string $token          Optional configured token.
      * @param int    $timeout        Timeout seconds.
      * @return array
      */
-    private static function send_varnish_discovery_invalidation(array $candidate, $site_host, $site_scheme, $request_target, $method, $token, $timeout)
+    private static function probe_varnish_discovery_listener(array $candidate, $site_host, $site_scheme, $request_target, $timeout)
     {
         $endpoint = self::build_varnish_discovery_endpoint_label(
             (string) ($candidate['scheme'] ?? 'http'),
@@ -168,30 +121,24 @@ trait Ultra_Cache_WP_Varnish_Discovery_Probes_Trait
         }
 
         $request_target = '/' . ltrim((string) $request_target, '/');
-        $escaped_host = str_replace(array('\\', '"', "\r", "\n"), array('\\\\', '\\"', '', ''), (string) $site_host);
-        $escaped_target = str_replace(array('\\', '"', "\r", "\n"), array('\\\\', '\\"', '', ''), preg_quote($request_target, '/'));
-        $expression = 'req.http.host == "' . $escaped_host . '" && req.url ~ "^' . $escaped_target . '$"';
         $headers = array(
             'Host' => (string) $site_host,
             'X-Forwarded-Proto' => (string) $site_scheme,
-            'X-Ban-Expression' => $expression,
-            'X-UltraCache-Purge' => '1',
+            'Accept' => 'text/html,application/xhtml+xml,*/*;q=0.8',
+            'Accept-Encoding' => 'identity',
         );
-        if ('' !== trim((string) $token)) {
-            $headers['X-UltraCache-Token'] = trim((string) $token);
-        }
 
         $response = ultracache_safe_configured_infrastructure_remote_request($endpoint . $request_target, array(
-            'method' => strtoupper((string) $method),
-            'timeout' => max(1, min(5, (int) $timeout)),
+            'method' => 'HEAD',
+            'timeout' => max(1, (int) $timeout),
             'redirection' => 0,
             'headers' => $headers,
-            'body' => '',
-        ), 'configured_varnish_discovery_invalidation');
+            'cookies' => array(),
+        ), 'configured_varnish_discovery_listener');
 
-        $result = self::classify_varnish_discovery_invalidation_response($response, $method);
+        $result = self::classify_varnish_discovery_listener_response($response);
         $result['endpoint'] = $endpoint;
-        $result['method'] = strtoupper((string) $method);
+        $result['method'] = 'HEAD';
         return $result;
     }
 }

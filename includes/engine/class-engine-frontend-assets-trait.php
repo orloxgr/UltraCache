@@ -5,6 +5,23 @@ if (!defined('ABSPATH')) {
 
 trait Ultra_Cache_Engine_Frontend_Assets_Trait
 {
+    /** Keep managed PICTURE sources aligned with later application image changes. */
+    public function enqueue_media_picture_runtime()
+    {
+        if (is_admin() || (function_exists('ultracache_should_bypass_frontend_optimizations') && ultracache_should_bypass_frontend_optimizations())) { return false; }
+        if (empty($this->get_settings()['media_optimization_enabled'])) { return false; }
+        return $this->ultracache_enqueue_frontend_js_helper('ultracache-media-picture-runtime', 'media-picture-runtime.js', array(), false);
+    }
+
+    /** Existing runtime bundle/lane owner also owns the post-load issuer helper. */
+    public function enqueue_guest_cookie_delivery_runtime()
+    {
+        if (empty($this->get_settings()['independent_cookie_delivery_enabled'])) { return false; }
+        // The same publisher-issued marker works with standalone static/PHP
+        // delivery and proxies. Without that marker the helper makes no call.
+        return $this->ultracache_enqueue_frontend_js_helper('ultracache-guest-cookie-delivery', 'guest-cookie-delivery.js', array(), false);
+    }
+
     /**
      * Normalize a plugin-owned frontend JavaScript asset path.
      *
@@ -101,6 +118,8 @@ trait Ultra_Cache_Engine_Frontend_Assets_Trait
     protected function ultracache_enqueue_frontend_js_helper($handle, $relative_path, $dependencies = array(), $in_footer = false)
     {
         $handle = sanitize_key((string) $handle);
+        if ('ultracache-frontend-error-reporter' === $handle
+            && !ultracache_debug_enabled($this->get_settings())) { return false; }
         $runtime_module = method_exists($this, 'ultracache_get_frontend_runtime_module')
             ? $this->ultracache_get_frontend_runtime_module($handle)
             : array();
@@ -221,17 +240,32 @@ trait Ultra_Cache_Engine_Frontend_Assets_Trait
 var factories=window.__ultracacheRuntimeModuleFactories=window.__ultracacheRuntimeModuleFactories||Object.create(null);
 var executed=window.__ultracacheRuntimeModuleExecuted=window.__ultracacheRuntimeModuleExecuted||Object.create(null);
 var queue=window.__ultracacheRuntimeModuleActivationQueue=window.__ultracacheRuntimeModuleActivationQueue||[];
+var states=window.__ultracacheRuntimeModuleState=window.__ultracacheRuntimeModuleState||Object.create(null);
+var prerequisites=window.__ultracacheRuntimeModulePrerequisites=window.__ultracacheRuntimeModulePrerequisites||Object.create(null);
 if(typeof window.__ultracacheActivateRuntimeModule!=='function'){
-window.__ultracacheActivateRuntimeModule=function(id){
+window.__ultracacheActivateRuntimeModule=function(id,retryFailed){
 id=String(id||'');
-if(!id||executed[id]){return true;}
+if(!id){return false;}
+if(executed[id]){return true;}
+var state=states[id];
+if(state&&(state.phase==='running'||(state.phase==='failed'&&retryFailed!==true))){return false;}
 var factory=factories[id];
 if(typeof factory!=='function'){
 if(queue.indexOf(id)===-1){queue.push(id);}
 return false;
 }
+state=states[id]={phase:'running',attempts:state?state.attempts+1:1,error:''};
+var required=prerequisites[id]||[];
+for(var i=0;i<required.length;i++){
+if(!window.__ultracacheActivateRuntimeModule(required[i],retryFailed)){
+state.phase='waiting';
+if(queue.indexOf(id)===-1){queue.push(id);}
+return false;
+}
+}
+try{factory();}catch(error){state.phase='failed';state.error=String(error&&error.message||error);window.setTimeout(function(){throw error;},0);return false;}
+state.phase='completed';
 executed[id]=1;
-try{factory();}catch(error){window.setTimeout(function(){throw error;},0);}
 return true;
 };
 }
@@ -255,38 +289,35 @@ JS;
      * Build/reuse one content-addressed bundle containing only current-request modules.
      *
      * @param string   $lane       native|defer|delay.
-     * @param string[] $module_ids Included registry ids.
+     * @param string[] $module_ids Included factory ids.
+     * @param array|null $activation_module_ids Explicit activations when earlier packets already supply factories.
      * @return array{path?:string,url?:string,hash?:string,filename?:string}
      */
-    private function ultracache_build_frontend_runtime_bundle_asset($lane, array $module_ids)
+    private function ultracache_build_frontend_runtime_bundle_asset($lane, array $module_ids, $activation_module_ids = null)
     {
         $lane = strtolower(trim((string) $lane));
         $module_ids = array_values(array_unique(array_filter(array_map('sanitize_key', $module_ids))));
         sort($module_ids, SORT_STRING);
-        if (!in_array($lane, array('native', 'defer', 'delay'), true) || empty($module_ids)) {
+        if (!in_array($lane, array('native', 'defer', 'delay'), true) || (empty($module_ids) && null === $activation_module_ids)) {
             return array();
         }
 
-        $fingerprint = 'runtime-bundle-v1|' . (defined('ULTRACACHE_VERSION') ? ULTRACACHE_VERSION : '') . '|' . $lane . '|' . implode(',', $module_ids);
-        $hash = substr(hash('sha256', $fingerprint), 0, 24);
-        $filename = 'runtime-' . $lane . '-' . $hash . '.js';
         $dir = $this->ultracache_frontend_runtime_bundle_dir();
-        $url = $this->ultracache_frontend_runtime_bundle_url($filename);
-        if ('' === $dir || '' === $url) {
-            return array();
-        }
-        $file = $dir . $filename;
-        if (is_file($file) && filesize($file) > 0) {
-            return array('path' => $file, 'url' => $url, 'hash' => $hash, 'filename' => $filename);
-        }
-
         $definitions = $this->ultracache_frontend_runtime_module_definitions();
-        $activation_module_ids = array_values(array_intersect(
-            $module_ids,
-            $this->ultracache_get_frontend_runtime_auto_module_ids($lane)
-        ));
+        $activation_module_ids = null === $activation_module_ids
+            ? array_values(array_intersect($module_ids, $this->ultracache_get_frontend_runtime_auto_module_ids($lane)))
+            : array_values(array_unique(array_filter(array_map('sanitize_key', (array) $activation_module_ids))));
         sort($activation_module_ids, SORT_STRING);
+        foreach ($activation_module_ids as $module_id) {
+            if (empty($definitions[$module_id]) || $lane !== (string) ($definitions[$module_id]['lane'] ?? '')) { return array(); }
+        }
 
+        // Prebuilt assets need no Node/minifier on the WordPress server. A stale,
+        // missing or damaged build falls back to the maintained source below.
+        $min_dir = defined('ULTRACACHE_PATH') ? trailingslashit(ULTRACACHE_PATH) . 'assets/js/min/' : '';
+        $manifest = '' !== $min_dir && is_readable($min_dir . 'manifest.json') && function_exists('ultracache_guarded_asset_file_get_contents')
+            ? json_decode((string) ultracache_guarded_asset_file_get_contents($min_dir . 'manifest.json', 'json', 'runtime_bundle_manifest', true), true)
+            : array();
         $payload = $this->ultracache_frontend_runtime_bundle_prelude();
         foreach ($module_ids as $module_id) {
             if (empty($definitions[$module_id]) || $lane !== (string) ($definitions[$module_id]['lane'] ?? '')) {
@@ -303,16 +334,42 @@ JS;
             if (!is_string($source) || '' === trim($source)) {
                 return array();
             }
+            $source = str_replace("\r\n", "\n", $source);
+            $entry = isset($manifest['version']) && 1 === $manifest['version'] && isset($manifest['assets'][$asset])
+                ? $manifest['assets'][$asset] : array();
+            if (isset($entry['source'], $entry['minified']) && hash('sha256', $source) === $entry['source']) {
+                $compact = ultracache_guarded_asset_file_get_contents($min_dir . $asset, 'js', 'runtime_bundle_compact_' . $lane, true);
+                $compact = is_string($compact) ? str_replace("\r\n", "\n", $compact) : '';
+                if ('' !== $compact && hash('sha256', $compact) === $entry['minified']) {
+                    $source = $compact;
+                }
+            }
             if (function_exists('ultracache_strip_source_mapping_url_comments')) {
                 $source = ultracache_strip_source_mapping_url_comments($source);
             }
             $payload .= "\n/* UltraCache runtime module: " . $module_id . " */\n";
+            $payload .= 'prerequisites[' . wp_json_encode($module_id) . ']=' . wp_json_encode(array_values((array) ($definitions[$module_id]['runtime_dependencies'] ?? array()))) . ";\n";
             $payload .= 'factories[' . wp_json_encode($module_id) . "]=function(){\n" . $source . "\n};\n";
         }
         $payload .= "\nvar autoModules=" . wp_json_encode($activation_module_ids) . ";\n";
         $payload .= $this->ultracache_frontend_runtime_bundle_postlude();
         if ("\n" !== substr($payload, -1)) {
             $payload .= "\n";
+        }
+
+        // Address the actual delivered code and activation set, so rebuilt or
+        // fallback sources cannot reuse an older bundle under the same version.
+        $fingerprint = 'runtime-bundle-v2|' . (defined('ULTRACACHE_VERSION') ? ULTRACACHE_VERSION : '') . '|' . $lane . '|' . $payload;
+        $hash = substr(hash('sha256', $fingerprint), 0, 24);
+        $filename = 'runtime-' . $lane . '-' . $hash . '.js';
+        $url = $this->ultracache_frontend_runtime_bundle_url($filename);
+        if ('' === $dir || '' === $url) {
+            return array();
+        }
+        $file = $dir . $filename;
+        $existing = is_file($file) ? ultracache_guarded_asset_file_get_contents($file, 'js', 'runtime_bundle_verify_' . $lane, true) : false;
+        if (is_string($existing) && hash_equals(hash('sha256', $payload), hash('sha256', $existing))) {
+            return array('path' => $file, 'url' => $url, 'hash' => $hash, 'filename' => $filename, 'modules' => $module_ids);
         }
 
         if (!is_dir($dir) && function_exists('wp_mkdir_p')) {
@@ -325,15 +382,116 @@ JS;
         if (!is_file($index) && function_exists('ultracache_safe_file_put_contents')) {
             ultracache_safe_file_put_contents($index, "<?php\n// Silence is golden.\n", 0, 'runtime_js_bundle_index');
         }
-        if (!is_file($file)) {
-            $written = function_exists('ultracache_safe_file_put_contents')
-                ? ultracache_safe_file_put_contents($file, $payload, LOCK_EX, 'runtime_js_bundle_asset')
-                : false;
-            if (false === $written || !is_file($file)) {
-                return array();
+        if (!function_exists('ultracache_safe_publish_asset')
+            || !ultracache_safe_publish_asset($file, $payload, 'runtime_js_bundle_asset')) {
+            return array();
+        }
+        return array('path' => $file, 'url' => $url, 'hash' => $hash, 'filename' => $filename, 'modules' => $module_ids);
+    }
+
+    /** Read the factory/activation inventory from an actual plugin-generated asset. */
+    private function ultracache_frontend_runtime_asset_inventory($source_url, $lane, $document_url = null)
+    {
+        $parts = wp_parse_url((string) $source_url);
+        $filename = basename((string) ($parts['path'] ?? ''));
+        if (!preg_match('/^runtime-' . preg_quote($lane, '/') . '-([a-f0-9]{24})\.js$/D', $filename, $match)) { return array(); }
+        $base_url = preg_split('/[?#]/', (string) $source_url, 2)[0];
+        if (str_starts_with($base_url, '/') && !str_starts_with($base_url, '//')) {
+            if (false === $document_url) { return array(); }
+            $base_url = WP_Http::make_absolute_url($base_url, $document_url ?: home_url('/'));
+        }
+        if ($base_url !== $this->ultracache_frontend_runtime_bundle_url($filename)) { return array(); }
+        $source = ultracache_guarded_asset_file_get_contents($this->ultracache_frontend_runtime_bundle_dir() . $filename, 'js', 'runtime_bundle_inventory', true);
+        if (!is_string($source) || !hash_equals($match[1], substr(hash('sha256', 'runtime-bundle-v2|' . ULTRACACHE_VERSION . '|' . $lane . '|' . $source), 0, 24))) { return array(); }
+        // This is the compiler's own envelope, not an interpretation of authored JavaScript.
+        if (!str_starts_with($source, $this->ultracache_frontend_runtime_bundle_prelude())
+            || !str_ends_with($source, $this->ultracache_frontend_runtime_bundle_postlude() . "\n")) { return array(); }
+        preg_match_all('~\n/\* UltraCache runtime module: ([a-z0-9_-]+) \*/\n~', $source, $factories);
+        $activation_start = strrpos($source, "\nvar autoModules=");
+        if (false === $activation_start || !preg_match('/\A\nvar autoModules=(\[[^\n]*\]);\n/', substr($source, $activation_start), $activation)) { return array(); }
+        $modules = array_values(array_unique($factories[1]));
+        $auto = json_decode($activation[1], true);
+        if (!is_array($auto)) { return array(); }
+        $definitions = $this->ultracache_frontend_runtime_module_definitions();
+        foreach (array_merge($modules, $auto) as $module_id) {
+            if (!is_string($module_id) || empty($definitions[$module_id]) || $lane !== $definitions[$module_id]['lane']) { return array(); }
+        }
+        return array('modules' => $modules, 'auto' => $auto);
+    }
+
+    /**
+     * Keep each packet's activation/config position, without retransmitting factories
+     * already supplied by an earlier ordered packet. The original render and workers
+     * are independent; only their final document has the actual execution order.
+     */
+    private function ultracache_compact_composed_runtime_bundles($html, $document_url = '')
+    {
+        if (!is_string($html) || false === strpos($html, 'data-ultracache-runtime-bundle') || !class_exists('WP_HTML_Tag_Processor')) { return $html; }
+        if (!function_exists('ultracache_scan_raw_html_tags')) { require_once __DIR__ . '/../core/html-tag-scanner-functions.php'; }
+        $document_url = $document_url ?: home_url('/');
+        $relative_base = $document_url; $base_seen = false;
+        $document_origin = WP_Http::make_absolute_url('/', $document_url);
+        $blocking = array(); $deferred = array(); $inventories = array(); $edits = array();
+        foreach (ultracache_scan_raw_html_tags($html, array('script', 'base')) as $token) {
+            if ($token['closing']) { continue; }
+            if ('base' === $token['name']) {
+                $base = new WP_HTML_Tag_Processor($token['raw']);
+                if (!$base_seen && $base->next_tag('BASE') && null !== $base->get_attribute('href')) {
+                    $base_seen = true;
+                    $base_url = WP_Http::make_absolute_url((string) $base->get_attribute('href'), $document_url);
+                    // A foreign base may be accepted or rejected by native CSP.
+                    // Neither outcome authorizes assuming a root-relative asset
+                    // came from our storage origin. Absolute assets stay eligible.
+                    if (WP_Http::make_absolute_url('/', $base_url) !== $document_origin) { $relative_base = false; }
+                }
+                continue;
+            }
+            // The native parser needs a complete SCRIPT raw-text element before
+            // exposing its opening tag. The sentinel closer is never published.
+            $processor = new WP_HTML_Tag_Processor($token['raw'] . '</script>');
+            if (!$processor->next_tag('SCRIPT')) { continue; }
+            $lane = $processor->get_attribute('data-ultracache-runtime-bundle');
+            $src = $processor->get_attribute('src');
+            $type = strtolower(trim((string) $processor->get_attribute('type')));
+            if (!in_array($lane, array('native', 'defer'), true) || !is_string($src) || '' === $src
+                || !in_array($type, array('', 'text/javascript', 'application/javascript'), true)
+                || null !== $processor->get_attribute('async') || null !== $processor->get_attribute('nomodule')
+                || null !== $processor->get_attribute('integrity')) { continue; }
+            $is_deferred = null !== $processor->get_attribute('defer');
+            $inventory_key = $lane . '|' . wp_json_encode($relative_base) . '|' . $src;
+            if (!array_key_exists($inventory_key, $inventories)) { $inventories[$inventory_key] = $this->ultracache_frontend_runtime_asset_inventory($src, $lane, $relative_base); }
+            $inventory = $inventories[$inventory_key];
+            if (!$inventory) { continue; }
+            // Deferred packets cannot supply factories to a parser-blocking script.
+            // CSP/CORS or referrer-dependent delivery may accept the later
+            // packet while rejecting an earlier one. Preserve these boundaries.
+            $context = wp_json_encode(array(
+                'nonce' => $processor->get_attribute('nonce'),
+                'crossorigin' => $processor->get_attribute('crossorigin'),
+                'referrerpolicy' => $processor->get_attribute('referrerpolicy'),
+            ));
+            $available = $blocking[$context] ?? array();
+            if ($is_deferred) { $available += $deferred[$context] ?? array(); }
+            $remaining = array_values(array_diff($inventory['modules'], array_keys($available)));
+            if (count($remaining) < count($inventory['modules'])) {
+                $asset = $this->ultracache_build_frontend_runtime_bundle_asset($lane, $remaining, $inventory['auto']);
+                if (!empty($asset['url'])) {
+                    $parts = wp_parse_url($src);
+                    $url = $asset['url'];
+                    if (!isset($parts['scheme']) && !isset($parts['host']) && str_starts_with($src, '/')) {
+                        $url = (string) wp_parse_url($url, PHP_URL_PATH);
+                    }
+                    $url .= (isset($parts['query']) ? '?' . $parts['query'] : '') . (isset($parts['fragment']) ? '#' . $parts['fragment'] : '');
+                    $processor->set_attribute('src', $url);
+                    $edits[] = array('offset' => $token['offset'], 'length' => strlen($token['raw']), 'html' => substr($processor->get_updated_html(), 0, -strlen('</script>')));
+                }
+            }
+            foreach ($inventory['modules'] as $module_id) {
+                if ($is_deferred) { $deferred[$context][$module_id] = true; } else { $blocking[$context][$module_id] = true; }
             }
         }
-        return array('path' => $file, 'url' => $url, 'hash' => $hash, 'filename' => $filename);
+        foreach (array_reverse($edits) as $edit) { $html = substr_replace($html, $edit['html'], $edit['offset'], $edit['length']); }
+        return $html;
     }
 
     /** Queue one dependency-bound module activation after its declared dependency. */
@@ -414,9 +572,7 @@ JS;
     {
         $bundle = $this->ultracache_get_frontend_runtime_bundle_by_lane($lane);
         $bundle_handle = sanitize_key((string) ($bundle['handle'] ?? ''));
-        if ('' !== $bundle_handle && function_exists('wp_dequeue_script')) {
-            wp_dequeue_script($bundle_handle);
-        }
+        $fallback_handles = array();
         $definitions = $this->ultracache_frontend_runtime_module_definitions();
         foreach ($module_ids as $module_id) {
             if (empty($this->ultracache_frontend_runtime_requested_modules[$module_id]) || empty($definitions[$module_id])) {
@@ -445,6 +601,18 @@ JS;
                 $this->ultracache_add_frontend_js_helper_script_data($handle, 'strategy', 'defer');
             }
             wp_enqueue_script($handle);
+            $fallback_handles[] = $handle;
+        }
+        // Keep the original queue anchor. WordPress resolves these dependencies
+        // at its reserved position, before scripts enqueued after early capture.
+        // Dequeuing and re-appending standalone helpers would install capture late.
+        $scripts = function_exists('wp_scripts') ? wp_scripts() : null;
+        if ('' !== $bundle_handle && is_object($scripts) && isset($scripts->registered[$bundle_handle])) {
+            $scripts->registered[$bundle_handle]->src = false;
+            $scripts->registered[$bundle_handle]->deps = array_values(array_unique(array_merge(
+                $this->ultracache_frontend_runtime_bundle_dependencies($lane),
+                $fallback_handles
+            )));
         }
     }
 
@@ -474,7 +642,11 @@ JS;
      */
     public function ultracache_finalize_frontend_runtime_bundles()
     {
-        if (is_admin() || (function_exists('ultracache_should_bypass_logged_in_frontend_optimizations') && ultracache_should_bypass_logged_in_frontend_optimizations())) {
+        // Each feature decides whether to request its modules. An authenticated
+        // admin worker can compile a captured anonymous page; suppressing its
+        // packets would leave transformed public markup without its runtimes.
+        // Ordinary dashboard requests still never publish frontend packets.
+        if (is_admin() && empty($GLOBALS['ultracache_anonymous_public_cache_transform'])) {
             return;
         }
         foreach (array('native', 'defer', 'delay') as $lane) {
@@ -518,9 +690,42 @@ JS;
         }
     }
 
+    /** Ensure a required dependency-free module is delivered even without wp_head/footer. */
+    private function ultracache_ensure_frontend_runtime_module_in_html($html, $handle, &$delivered = null)
+    {
+        $delivered = false;
+        $module = $this->ultracache_get_frontend_runtime_module($handle);
+        if (empty($module['id']) || !empty($module['dependencies']) || !empty($module['runtime_dependencies'])) { return $html; }
+        $id = $module['id']; $lane = $module['lane'];
+        $standalone = $this->ultracache_frontend_js_asset_url($module['asset']);
+        $processor = new WP_HTML_Tag_Processor($html);
+        while ($processor->next_tag('SCRIPT')) {
+            $src = $processor->get_attribute('src');
+            if (!is_string($src) || !in_array($processor->get_attribute('type'), array(null, '', 'text/javascript', 'application/javascript'), true)) { continue; }
+            if (preg_split('/[?#]/', $src, 2)[0] === $standalone) { $delivered = true; return $html; }
+            if ($processor->get_attribute('data-ultracache-runtime-bundle') !== $lane) { continue; }
+            $inventory = $this->ultracache_frontend_runtime_asset_inventory($src, $lane);
+            if (in_array($id, $inventory['auto'] ?? array(), true)) { $delivered = true; return $html; }
+        }
+        // Reuse the registry's compiler and declared lane, not another loader.
+        $asset = $this->ultracache_build_frontend_runtime_bundle_asset($lane, array($id), array($id));
+        $attributes = array('src' => $asset['url'] ?? $standalone,
+            'data-ultracache-runtime-activation' => $id);
+        if (empty($attributes['src'])) { return $html; }
+        if ('defer' === $lane) { $attributes['defer'] = true; }
+        if (!empty($asset['url'])) {
+            $attributes['data-ultracache-runtime-bundle'] = $lane;
+            $attributes['data-ultracache-modules'] = $id;
+        }
+        $markup = wp_get_script_tag($attributes);
+        $delivered = true;
+        $position = strripos($html, '</body>');
+        return false === $position ? $html . $markup : substr_replace($html, $markup, $position, 0);
+    }
+
     /**
-     * Render a zero-network late activation for a module whose factory was reserved.
-     * Falls back to its standalone source if the lane bundle could not be built.
+     * Activate an included factory, or load the module's standalone source when
+     * first needed after the lane bundle has already been printed.
      */
     protected function ultracache_render_frontend_runtime_module_activation($handle)
     {
@@ -530,7 +735,7 @@ JS;
         }
         $module_id = (string) $module['id'];
         $lane = (string) ($module['lane'] ?? 'native');
-        if (!empty($this->ultracache_frontend_runtime_bundle_assets[$lane])) {
+        if (in_array($module_id, (array) ($this->ultracache_frontend_runtime_bundle_assets[$lane]['modules'] ?? array()), true)) {
             $code = '(function(w){var i=' . wp_json_encode($module_id) . ';if(typeof w.__ultracacheActivateRuntimeModule==="function"){w.__ultracacheActivateRuntimeModule(i);}else{var q=w.__ultracacheRuntimeModuleActivationQueue=w.__ultracacheRuntimeModuleActivationQueue||[];if(q.indexOf(i)===-1){q.push(i);}}})(window);';
             if (function_exists('wp_get_inline_script_tag')) {
                 return wp_get_inline_script_tag($code, array('data-ultracache-runtime-activation' => $module_id));
@@ -543,9 +748,9 @@ JS;
             return '';
         }
         if (function_exists('wp_get_script_tag')) {
-            return wp_get_script_tag(array('src' => $src, 'data-ultracache-runtime-fallback' => $module_id));
+            return wp_get_script_tag(array('src' => $src, 'data-ultracache-runtime-activation' => $module_id));
         }
-        return '<script src="' . esc_url($src) . '" data-ultracache-runtime-fallback="' . esc_attr($module_id) . '"></script>';
+        return '<script src="' . esc_url($src) . '" data-ultracache-runtime-activation="' . esc_attr($module_id) . '"></script>';
     }
 
 
@@ -558,39 +763,64 @@ JS;
      */
     public function enqueue_async_css_runtime_helper()
     {
-        if (is_admin() || (function_exists('ultracache_should_bypass_logged_in_frontend_optimizations') && ultracache_should_bypass_logged_in_frontend_optimizations())) {
+        if (is_admin() || (function_exists('ultracache_should_bypass_frontend_optimizations') && ultracache_should_bypass_frontend_optimizations())) {
             return;
         }
 
         $settings = $this->get_settings();
-        $critical_chain_delay_enabled = !empty($settings['critical_request_chain_relief'])
-            && !empty($settings['critical_request_chain_delay_list'])
-            && is_array($settings['critical_request_chain_delay_list']);
-
         $runtime_required = !empty($settings['async_css'])
             || !empty($settings['async_external_css'])
-            || !empty($settings['async_consent_css'])
             || !empty($settings['aggressive_async_css'])
             || !empty($settings['font_mix_css_bundle_async'])
             || !empty($settings['delay_icon_fonts'])
-            || $critical_chain_delay_enabled;
+            || !empty($settings['async_css_include_list']);
 
         $handle = 'ultracache-async-css-runtime';
 
         if (!$runtime_required) {
-            /*
-             * Auto-detect Consent CSS decides only after final HTML rewriting.
-             * Reserve the tiny factory now so a later confirmed rewrite can
-             * activate it without introducing a fourth/late network request.
-             */
-            if (!empty($settings['async_consent_css_auto']) && empty($settings['async_consent_css'])) {
-                $this->ultracache_reserve_frontend_runtime_module($handle);
-            }
+            // Auto mode loads its existing helper only after a real final-HTML
+            // match. Reserving a factory here already adds a network runtime.
             return;
         }
 
+        $this->ultracache_enqueue_frontend_js_helper('ultracache-stylesheet-load-state', 'stylesheet-load-state.js', array(), false);
         $this->ultracache_enqueue_frontend_js_helper($handle, 'async-css-runtime.js', array(), false);
+        // Both modules start independently. Reporter failure is not a CSS dependency.
+        try {
+            $reporter = 'ultracache-frontend-error-reporter';
+            if ($this->ultracache_enqueue_frontend_js_helper($reporter, 'frontend-error-reporter.js', array(), false)) {
+                $this->ultracache_add_frontend_js_helper_data($reporter, 'ultracacheFrontendErrorReporterConfig', Ultra_Cache_Frontend_Error_Reporter::config());
+            }
+        } catch (Throwable $error) { $this->ultracache_record_css_reporter_preparation_failure('enqueue', $error); }
+    }
 
+    protected function ultracache_record_css_reporter_preparation_failure($stage, Throwable $error)
+    {
+        try {
+            $saved = Ultra_Cache_Error_History::record('frontend_css', 'reporter_prepare_failed', $error->getMessage(),
+                array('stage'=>'reporter-' . $stage, 'source_kind'=>'server-reported', 'source_identity'=>'frontend-error-reporter'));
+            if (!$saved) { error_log('UltraCache CSS reporter preparation failed: ' . $error->getMessage()); }
+        } catch (Throwable $logging_error) {
+            // A failing diagnostic channel cannot replace the selected CSS output.
+            try { error_log('UltraCache CSS reporter preparation failed: ' . $error->getMessage()); } catch (Throwable $ignored) {}
+        }
+    }
+
+    /** Report-only transport for an actual final-HTML async match after head output. */
+    protected function ultracache_render_late_frontend_error_reporter()
+    {
+        if (!ultracache_debug_enabled($this->get_settings())) { return ''; }
+        if ($this->ultracache_is_frontend_runtime_module_requested('ultracache-frontend-error-reporter')) {
+            return '';
+        }
+        $json = wp_json_encode(Ultra_Cache_Frontend_Error_Reporter::config(), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
+        if (!is_string($json)) { return ''; }
+        $config = wp_get_inline_script_tag('window.ultracacheFrontendErrorReporterConfig=' . $json . ';', array('id'=>'ultracache-frontend-error-reporter-config'));
+        $transport = wp_get_script_tag(array(
+            'src'=>add_query_arg('ver', ULTRACACHE_VERSION, $this->ultracache_frontend_js_asset_url('frontend-error-reporter.js')),
+            'async'=>true, 'data-ultracache-runtime-activation'=>'frontend-error-reporter',
+        ));
+        return $config . $transport;
     }
 
     /**
@@ -610,7 +840,7 @@ JS;
      */
     public function enqueue_lazy_third_party_iframe_runtime_helper()
     {
-        if (is_admin() || (function_exists('ultracache_should_bypass_logged_in_frontend_optimizations') && ultracache_should_bypass_logged_in_frontend_optimizations())) {
+        if (is_admin() || (function_exists('ultracache_should_bypass_frontend_optimizations') && ultracache_should_bypass_frontend_optimizations())) {
             return;
         }
 
@@ -620,20 +850,41 @@ JS;
         }
 
         $handle = 'ultracache-lazy-third-party-iframes';
-        if ($this->ultracache_enqueue_frontend_js_helper(
+        $this->ultracache_enqueue_frontend_js_helper(
             $handle,
             'lazy-third-party-iframes.js',
             array(),
             false
-        ) && function_exists('wp_script_add_data')) {
-            $this->ultracache_add_frontend_js_helper_script_data($handle, 'strategy', 'defer');
-        }
+        );
     }
 
+
+    /** Parser-early diagnostics share the registered native diagnostic path. */
+    private function enqueue_standalone_diagnostic_helper($handle, $asset, $global, array $data)
+    {
+        $module = $this->ultracache_get_frontend_runtime_module($handle);
+        if (empty($module['diagnostic_only']) || ($module['lane'] ?? '') !== 'native'
+            || !preg_match('/\A[A-Za-z_][A-Za-z0-9_]*\z/D', $global)) { return false; }
+        $src = $this->ultracache_frontend_js_asset_url($asset);
+        $json = wp_json_encode($data, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
+        if ('' === $src || !is_string($json) || '' === $json) { return false; }
+        if (wp_script_is($handle, 'registered')) { wp_deregister_script($handle); }
+        if (!wp_register_script($handle, $src, array(), ULTRACACHE_VERSION, array('in_footer' => false))) { return false; }
+        if (!wp_add_inline_script($handle, 'window.' . $global . '=' . $json . ';', 'before')) { return false; }
+        wp_enqueue_script($handle);
+        return true;
+    }
 
     public function enqueue_runtime_js_scan_collector()
     {
         if (is_admin()) {
+            return;
+        }
+
+        $preview = class_exists('Ultra_Cache_Part_Delivery_Preview', false) ? Ultra_Cache_Part_Delivery_Preview::current() : null;
+        if (($preview['kind'] ?? '') === 'frontend') {
+            $this->enqueue_standalone_diagnostic_helper('ultracache-frontend-observation', 'frontend-observation.js',
+                'ultracacheFrontendObservationConfig', array('enabled' => true));
             return;
         }
 
@@ -657,37 +908,10 @@ JS;
          * not defer or delay it.
          */
         $handle = 'ultracache-runtime-js-scan-collector';
-        $src = $this->ultracache_frontend_js_asset_url('runtime-js-scan-collector.js');
-        if ('' === $src) {
-            return;
-        }
-
-        if (wp_script_is($handle, 'registered')) {
-            wp_deregister_script($handle);
-        }
-
-        wp_register_script(
-            $handle,
-            $src,
-            array(),
-            ULTRACACHE_VERSION,
-            array('in_footer' => false)
-        );
-
-        $json = wp_json_encode(array(
-            'scanId'      => $scan_id,
-            'scanContext' => $scan_context,
-        ), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
-        if (!is_string($json) || '' === $json) {
-            return;
-        }
-
-        wp_add_inline_script(
-            $handle,
-            'window.ultracacheRuntimeJsScanConfig = ' . $json . ';',
-            'before'
-        );
-        wp_enqueue_script($handle);
+        if (!$this->enqueue_standalone_diagnostic_helper($handle, 'runtime-js-scan-collector.js', 'ultracacheRuntimeJsScanConfig',
+            array('scanId' => $scan_id, 'scanContext' => $scan_context))) { return; }
+        wp_enqueue_script('ultracache-runtime-js-functional-checks',
+            $this->ultracache_frontend_js_asset_url('runtime-js-functional-checks.js'), array($handle), ULTRACACHE_VERSION, false);
     }
 
     /**
@@ -701,7 +925,7 @@ JS;
      */
     public function enqueue_mailerlite_lazy_nonce_helper()
     {
-        if (is_admin() || (function_exists('ultracache_should_bypass_logged_in_frontend_optimizations') && ultracache_should_bypass_logged_in_frontend_optimizations())) {
+        if (is_admin() || (function_exists('ultracache_should_bypass_frontend_optimizations') && ultracache_should_bypass_frontend_optimizations())) {
             return;
         }
 
@@ -734,11 +958,13 @@ JS;
 
         $cookie_names = array();
         if (isset($_COOKIE) && is_array($_COOKIE)) {
-            $cookie_names = array_keys(wp_unslash($_COOKIE));
+            $cookie_names = array_keys($_COOKIE);
         }
 
         foreach ($cookie_names as $cookie_name) {
-            if ($this->cookie_name_matches_any_pattern($cookie_name, array('woocommerce_items_in_cart', 'woocommerce_cart_hash', 'wp_woocommerce_session_'))) {
+            $cookie_name = strtolower(trim((string) $cookie_name));
+            if (in_array($cookie_name, array('woocommerce_items_in_cart', 'woocommerce_cart_hash'), true)
+                || 0 === strpos($cookie_name, 'wp_woocommerce_session_')) {
                 return true;
             }
         }
@@ -757,8 +983,15 @@ JS;
             return $script_data;
         }
 
-        if (function_exists('ultracache_should_bypass_logged_in_frontend_optimizations') && ultracache_should_bypass_logged_in_frontend_optimizations()) {
+        if (function_exists('ultracache_should_bypass_frontend_optimizations') && ultracache_should_bypass_frontend_optimizations()) {
             return $script_data;
+        }
+
+        if ($this->woocommerce_async_cart_enabled() && $this->woocommerce_async_cart_parent_approved()) {
+            // This actually separated cart uses the common loader's native
+            // mutation events. Keep third-party handles/dependencies intact,
+            // while Woo's own script-data filter disables duplicate polling.
+            return null;
         }
 
         if ((method_exists($this, 'is_woocommerce_varnish_esi_mini_cart_rendered_for_request')
@@ -817,11 +1050,30 @@ JS;
         return array_values(array_unique(array_map('sanitize_key', $events)));
     }
 
+    private function get_delayed_js_notification_event_names(array $settings)
+    {
+        $events = $this->get_delayed_js_autostart_event_names($settings);
+        // Native pointer presses can produce a later click; clicks and editing keys
+        // can emit input/change as part of the
+        // same activation. These notifications are not new load triggers.
+        if (in_array('pointerdown', $events, true)) {
+            $events[] = 'click';
+        }
+        if (in_array('click', $events, true) || in_array('keydown', $events, true)) {
+            $events = array_merge($events, array('input', 'change'));
+        }
+        if (in_array('keydown', $events, true)) {
+            $events = array_merge($events, array('keypress', 'beforeinput', 'keyup'));
+        }
+        return array_values(array_unique($events));
+    }
+
     public function enqueue_woocommerce_cart_fragments_delay_helper()
     {
-        if (is_admin() || (function_exists('ultracache_should_bypass_logged_in_frontend_optimizations') && ultracache_should_bypass_logged_in_frontend_optimizations())) {
+        if (is_admin() || (function_exists('ultracache_should_bypass_frontend_optimizations') && ultracache_should_bypass_frontend_optimizations())) {
             return;
         }
+        if ($this->woocommerce_async_cart_enabled()) { return; }
 
         if (!class_exists('WooCommerce') && !defined('WC_VERSION') && !function_exists('WC')) {
             return;
@@ -846,6 +1098,8 @@ JS;
         $woocommerce_auto_timer_enabled = !('delayed-js' === $woocommerce_delay_timing && 'infinite' === (string) ($settings['delayed_local_js_auto_start'] ?? 'custom'));
 
         $this->ultracache_add_frontend_js_helper_data($handle, 'ultracacheWooCartFragmentsDelayConfig', array(
+            'cartUrl'          => function_exists('wc_get_cart_url') ? wc_get_cart_url() : '',
+            'checkoutUrl'      => function_exists('wc_get_checkout_url') ? wc_get_checkout_url() : '',
             'autoEvents'       => $this->get_delayed_js_autostart_event_names($settings),
             'autoAfterLoad'    => !empty($settings['delayed_js_autostart_after_load']),
             'autoTimerEnabled' => $woocommerce_auto_timer_enabled,

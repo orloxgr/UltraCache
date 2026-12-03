@@ -5,6 +5,9 @@
 # edits or additional per-template control layer are required. UltraCache may use:
 #   - local-direct exact PURGE through this vhost, or
 #   - the existing Varnish admin connection for exact, batch, HTML, and host BAN.
+# The front Nginx must overwrite X-Forwarded-Proto with the original browser
+# protocol. HTML varies on that normalized value; exact PURGE removes both variants.
+# This template does not implement the optional ultracache-cwp-v2 token adapter.
 #
 # WooCommerce shared-parent reuse requires two independent UltraCache signals:
 #   1. Request opt-in cookie: ultracache_esi_optin=1
@@ -29,6 +32,11 @@ backend %backend_domain%  {
 sub vcl_recv {
     if (regsub(regsub(req.http.host, ":[0-9]+$", ""), "[.]$", "") == "%domain%") {
         set req.backend_hint = %backend_domain% ;
+        if (req.http.X-Forwarded-Proto ~ "(?i)^https$") {
+            set req.http.X-Forwarded-Proto = "https";
+        } else {
+            set req.http.X-Forwarded-Proto = "http";
+        }
 
         # Preserve the original client IP supplied by the front proxy.
         if (req.restarts == 0) {
@@ -271,7 +279,9 @@ sub vcl_recv {
                 req.url ~ "(?i)\.(avif|gif|gz|ico|jpeg|jpg|mp3|mp4|ogg|ogv|pdf|png|svg|webm|webp|woff|woff2|zip)(\?.*)?$"
             ) {
                 unset req.http.Accept-Encoding;
-            } else if (req.http.Accept-Encoding ~ "(?i)gzip") {
+            } else if (req.http.Accept-Encoding ~ "(?i)(^|,)[[:blank:]]*gzip[[:blank:]]*;[[:blank:]]*q[[:blank:]]*=[[:blank:]]*0([.]0*)?[[:blank:]]*(,|$)") {
+                unset req.http.Accept-Encoding;
+            } else if (req.http.Accept-Encoding ~ "(?i)(^|,)[[:blank:]]*gzip[[:blank:]]*(;|,|$)") {
                 set req.http.Accept-Encoding = "gzip";
             } else {
                 unset req.http.Accept-Encoding;
@@ -287,11 +297,13 @@ sub vcl_recv {
             return (hash);
         }
 
-        # Remove only cookies known not to personalize rendered HTML.
+        # Remove only cookies known not to personalize rendered HTML. WooCommerce
+        # order attribution is client-side until order submission; non-read-only
+        # requests and checkout AJAX have already passed with their cookies intact.
         if (req.http.Cookie) {
             set req.http.Cookie = regsuball(
                 req.http.Cookie,
-                "(?i)(^|;[ ]*)(__utm[a-z0-9_]*|_ga(_[a-z0-9]+)?|_gid|_gat(_[a-z0-9]+)?|_fbp|has_js)=[^;]*",
+                "(?i)(^|;[ ]*)(__utm[a-z0-9_]*|_ga(_[a-z0-9]+)?|_gid|_gat(_[a-z0-9]+)?|_fbp|has_js|sbjs_(session|udata|first_add|current_add|first|current|migrations))=[^;]*",
                 ""
             );
             set req.http.Cookie = regsuball(
@@ -379,7 +391,8 @@ sub vcl_hit {
         # WooCommerce site can never receive an empty shared cart parent.
         if (
             req.http.X-UltraCache-ESI-Candidate == "1" &&
-            obj.http.X-UltraCache-ESI-Shared-Parent != "1"
+            obj.http.X-UltraCache-ESI-Shared-Parent != "1" &&
+            obj.http.X-UltraCache-Woo-Async-Parent != "1"
         ) {
             set req.http.X-Cache-Mode = "PASS";
             return (pass);
@@ -404,6 +417,15 @@ sub vcl_backend_fetch {
 
 sub vcl_backend_response {
     if (regsub(regsub(bereq.http.host, ":[0-9]+$", ""), "[.]$", "") == "%domain%") {
+        # Use protocol as a secondary Vary key so normal exact PURGE still
+        # removes every scheme/Accept/encoding variant in the same object head.
+        if (beresp.http.Content-Type ~ "(?i)^text/html" && beresp.http.Vary != "*") {
+            if (!beresp.http.Vary) {
+                set beresp.http.Vary = "X-Forwarded-Proto";
+            } else if (beresp.http.Vary !~ "(?i)(^|,)[[:blank:]]*X-Forwarded-Proto[[:blank:]]*(,|$)") {
+                set beresp.http.Vary = beresp.http.Vary + ", X-Forwarded-Proto";
+            }
+        }
         # Private ESI fragments must execute for every delivery and must never be stored.
         if (bereq.http.X-ESI-Private-Request == "1") {
             set beresp.ttl = 0s;
@@ -473,6 +495,18 @@ sub vcl_backend_response {
             return (deliver);
         }
 
+        # ESI composition is independent of shared-cache admission. A cold
+        # response can create a session cookie and still contain private cart
+        # fragments. Compose it without removing cookies or storing the parent.
+        if (
+            beresp.status == 200 &&
+            beresp.http.Content-Type ~ "(?i)^text/html" &&
+            beresp.http.Surrogate-Control ~ "(?i)ESI/1[.]0"
+        ) {
+            set beresp.do_esi = true;
+            unset beresp.http.Surrogate-Control;
+        }
+
         # Respect the origin application's cache policy.
         if (
             beresp.http.Set-Cookie ||
@@ -483,16 +517,6 @@ sub vcl_backend_response {
             set beresp.ttl = 0s;
             set beresp.uncacheable = true;
             return (deliver);
-        }
-
-        # Enable ESI only when the origin explicitly requests it.
-        if (
-            beresp.status == 200 &&
-            beresp.http.Content-Type ~ "(?i)^text/html" &&
-            beresp.http.Surrogate-Control ~ "(?i)ESI/1[.]0"
-        ) {
-            set beresp.do_esi = true;
-            unset beresp.http.Surrogate-Control;
         }
 
         # Store object-side metadata for efficient ban-lurker processing. These

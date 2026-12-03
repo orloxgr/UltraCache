@@ -9,6 +9,8 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
+require_once __DIR__ . '/cookie-policy-catalogue.php';
+
 /**
  * Logged-in frontend requests must receive the normal WordPress output without
  * UltraCache frontend performance transformations.
@@ -32,6 +34,31 @@ function ultracache_should_bypass_logged_in_frontend_optimizations()
     return function_exists('is_user_logged_in') && is_user_logged_in();
 }
 
+/** An original cold response uses native assets; captured workers still optimize. */
+function ultracache_is_first_visit_background_response()
+{
+    return empty($GLOBALS['ultracache_anonymous_public_cache_transform'])
+        && !empty($GLOBALS['ultracache_first_visit_background_response']);
+}
+
+function ultracache_should_bypass_frontend_optimizations()
+{
+    // This authenticated operation returns cookies/JSON, not a page to analyze.
+    if (class_exists('Ultra_Cache_Guest_Publication', false) && Ultra_Cache_Guest_Publication::is_issuer()) { return true; }
+    // A validated ESI endpoint owns its fragment output. The surrounding
+    // WordPress output buffer must not treat it as a complete public page
+    // (CSS manifest lookup, bundle scheduling, fonts and page helpers).
+    // These actions run after endpoint token and transport checks, so an
+    // untrusted query argument cannot disable normal page transformations.
+    if (function_exists('did_action') && (did_action('ultracache_before_esi_fragment_render')
+        || did_action('ultracache_litespeed_esi_before_fragment_render'))) {
+        return true;
+    }
+
+    return ultracache_should_bypass_logged_in_frontend_optimizations()
+        || ultracache_is_first_visit_background_response();
+}
+
 /**
  * Query arguments used only by Browser Runtime Scan control/diagnostic requests.
  *
@@ -43,6 +70,9 @@ function ultracache_runtime_js_scan_control_query_args()
         'ultracache_runtime_js_scan',
         'ultracache_runtime_js_scan_id',
         'ultracache_runtime_js_scan_token',
+        'ultracache_critical_css_frame',
+        'ultracache_critical_css_source',
+        'uc_critical_mode',
         'ultracache_runtime_js_scan_nonce',
         'ultracache_runtime_js_scan_mode',
         'ultracache_runtime_js_scan_context',
@@ -229,94 +259,75 @@ function ultracache_runtime_js_scan_target_identity_url($url)
 }
 
 /**
- * Mint a short-lived, capability-free token that can only enable one anonymous
- * Browser Runtime Scan collector for one scan id and one same-site target URL.
+ * Mint a short-lived diagnostic grant for one scan, purpose and same-site URL.
+ * The default scope enables only the anonymous Runtime JS collector. Cookie
+ * observations use a distinct scope and validate the durable work owner.
  *
  * @param string $scan_id Scan id.
  * @param string $target_url Target URL.
+ * @param string $measurement_stage Measurement purpose bound to the scan token.
+ * @param string $scope Diagnostic consumer; scopes cannot authorize one another.
  * @return string
  */
-function ultracache_runtime_js_scan_mint_token($scan_id, $target_url)
+function ultracache_runtime_js_scan_mint_token($scan_id, $target_url, $measurement_stage = 'manual', $scope = 'runtime-js')
 {
     $scan_id = sanitize_key((string) $scan_id);
-    $target_url = ultracache_runtime_js_scan_normalize_target_url($target_url);
     $target_identity = ultracache_runtime_js_scan_target_identity_url($target_url);
-    if ('' === $scan_id || strlen($scan_id) > 64 || '' === $target_url || '' === $target_identity) {
+    if ('' === $scan_id || strlen($scan_id) > 64 || '' === $target_identity || !in_array($scope, array('runtime-js', 'cookie-observation', 'part-observation'), true)) {
         return '';
     }
 
-    $token = wp_generate_password(48, false, false);
-    if ('' === $token) {
-        return '';
-    }
-
-    $ttl = 300;
-    $record = array(
-        'scan_id'        => $scan_id,
-        'target_hash'    => hash('sha256', $target_identity),
-        'expires_at'     => time() + $ttl,
-        'remaining_uses' => 3,
-    );
-    $key = 'ultracache_rtscan_' . hash('sha256', $token);
-
-    if (!set_transient($key, $record, $ttl)) {
-        return '';
-    }
-
-    return $token;
+    // Authorization must survive ordinary Object Cache eviction or recovery.
+    // Sign its context instead of storing that context in an ephemeral transient.
+    $record = wp_json_encode(array(
+        'scan_id' => $scan_id,
+        'measurement_stage' => in_array($measurement_stage, array('baseline', 'optimized'), true) ? $measurement_stage : 'manual',
+        'target_hash' => hash('sha256', $target_identity),
+        'expires_at' => time() + 300,
+        'id' => wp_generate_password(24, false, false),
+        'scope' => $scope,
+    ));
+    if (!is_string($record) || '' === $record) { return ''; }
+    $payload = rtrim(strtr(base64_encode($record), '+/', '-_'), '=');
+    return $payload . '.' . hash_hmac('sha256', 'ultracache-runtime-js-scan|' . $payload, wp_salt('auth'));
 }
 
-/**
- * Verify and consume one use of an anonymous Browser Runtime Scan token.
- *
- * @param string $token Token.
- * @param string $scan_id Scan id.
- * @param string $request_url Current request URL.
- * @return bool
- */
-function ultracache_runtime_js_scan_verify_token($token, $scan_id, $request_url)
+/** Verify purpose-bound diagnostic authorization and consume one durable grant. */
+function ultracache_runtime_js_scan_verify_token($token, $scan_id, $request_url, &$context = null, $scope = 'runtime-js')
 {
+    $context = null;
     $token = sanitize_text_field((string) $token);
     $scan_id = sanitize_key((string) $scan_id);
-    $request_url = ultracache_runtime_js_scan_normalize_target_url($request_url);
-    if ('' === $token || '' === $scan_id || '' === $request_url) {
-        return false;
-    }
-
-    $key = 'ultracache_rtscan_' . hash('sha256', $token);
-    $record = get_transient($key);
-    if (!is_array($record)) {
-        return false;
-    }
-
-    $stored_scan_id = sanitize_key((string) ($record['scan_id'] ?? ''));
-    $stored_target_hash = (string) ($record['target_hash'] ?? '');
     $request_identity = ultracache_runtime_js_scan_target_identity_url($request_url);
-    $expires_at = (int) ($record['expires_at'] ?? 0);
-    $remaining_uses = (int) ($record['remaining_uses'] ?? 0);
+    $parts = explode('.', $token);
+    if (2 !== count($parts) || '' === $scan_id || '' === $request_identity) { return false; }
+    $signature = hash_hmac('sha256', 'ultracache-runtime-js-scan|' . $parts[0], wp_salt('auth'));
+    if (!hash_equals($signature, $parts[1])) { return false; }
+    $decoded = base64_decode(strtr($parts[0], '-_', '+/'), true);
+    $record = false !== $decoded ? json_decode($decoded, true) : null;
+    if (!is_array($record)
+        || !in_array($scope, array('runtime-js', 'cookie-observation', 'part-observation'), true)
+        || ($record['scope'] ?? 'runtime-js') !== $scope
+        || !hash_equals((string) ($record['scan_id'] ?? ''), $scan_id)
+        || !hash_equals((string) ($record['target_hash'] ?? ''), hash('sha256', $request_identity))
+        || (int) ($record['expires_at'] ?? 0) < time()) { return false; }
 
-    if ('' === $stored_scan_id || !hash_equals($stored_scan_id, $scan_id)) {
-        return false;
+    // Keep the existing three-use replay protection. The atomic database-backed
+    // grants already enforce it; a second transient counter and mutex are not
+    // needed, and would make authorization depend on cache availability again.
+    if (!function_exists('ultracache_acquire_lock')) { return false; }
+    $lock_name = 'ultracache_rtscan_use_' . hash('sha256', $token);
+    $owner = wp_generate_uuid4();
+    for ($slot = 0; $slot < 3; $slot++) {
+        $now = time();
+        if ((int) $record['expires_at'] < $now) { return false; }
+        if (ultracache_acquire_lock($lock_name . ':grant' . $slot, $owner, max(1, (int) $record['expires_at'] - $now + 1))) {
+            $context = array('measurement_stage' => (string) $record['measurement_stage']);
+            return true;
+        }
     }
-    if ('' === $stored_target_hash || '' === $request_identity || !hash_equals($stored_target_hash, hash('sha256', $request_identity))) {
-        return false;
-    }
-    if ($expires_at < time() || $remaining_uses < 1) {
-        delete_transient($key);
-        return false;
-    }
-
-    $remaining_uses--;
-    if ($remaining_uses < 1) {
-        delete_transient($key);
-    } else {
-        $record['remaining_uses'] = $remaining_uses;
-        set_transient($key, $record, max(1, $expires_at - time()));
-    }
-
-    return true;
+    return false;
 }
-
 
 /**
  * Normalize one cookie-pattern list shared by request and response policy.
@@ -392,53 +403,6 @@ function ultracache_cookie_name_matches_any_pattern($cookie_name, array $pattern
 }
 
 /**
- * Whether every cookie name matches the supplied pattern set.
- *
- * @param array $cookie_names Cookie names.
- * @param array $patterns     Patterns.
- * @return bool
- */
-function ultracache_all_cookie_names_match_patterns(array $cookie_names, array $patterns)
-{
-    if (empty($cookie_names) || empty($patterns)) {
-        return false;
-    }
-
-    foreach ($cookie_names as $cookie_name) {
-        if (!ultracache_cookie_name_matches_any_pattern($cookie_name, $patterns)) {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-/**
- * Return the canonical private/auth/cart response-cookie patterns.
- *
- * This is the single Policy v2 response-cookie source used by page storage and
- * outer-cache clean handoff. Extensions may add patterns through the existing
- * WordPress filter without teaching Varnish or LiteSpeed a second list.
- *
- * @param array $settings Runtime settings.
- * @return array<int,string>
- */
-function ultracache_get_response_cookie_reject_patterns(array $settings)
-{
-    $patterns = array(
-        'wordpress_logged_in_',
-        'wordpress_sec_',
-        'wp-postpass_',
-        'woocommerce_items_in_cart',
-        'woocommerce_cart_hash',
-        'wp_woocommerce_session_',
-    );
-
-    $patterns = apply_filters('ultracache_response_cookie_reject_patterns', $patterns, $settings);
-    return ultracache_normalize_cookie_pattern_list($patterns);
-}
-
-/**
  * Classify response cookie names using Cacheability Policy v2.
  *
  * @param array $cookie_names Cookie names only; values are never inspected or persisted.
@@ -457,40 +421,18 @@ function ultracache_response_cookie_cache_policy(array $cookie_names, array $set
         );
     }
 
-    if (empty($settings['cache_safe_tracking_cookies'])) {
-        return array(
-            'decision' => 'reject',
-            'reason' => 'strict-response-cookie-policy',
-            'matchedCookies' => $cookie_names,
-            'knownSafe' => false,
-        );
-    }
-
-    $reject_patterns = ultracache_get_response_cookie_reject_patterns($settings);
-    $matched = array();
+    $known_safe = true;
     foreach ($cookie_names as $cookie_name) {
-        if (ultracache_cookie_name_matches_any_pattern($cookie_name, $reject_patterns)) {
-            $matched[] = (string) $cookie_name;
+        $rule = ultracache_cookie_policy_rule_for_name($cookie_name, (array) ($settings['cookie_policy_rules'] ?? array()));
+        if ('private' === ($rule['action'] ?? '')) {
+            return array('decision' => 'reject', 'reason' => 'cookie-policy-private-response-cookie',
+                'matchedCookies' => array($cookie_name), 'knownSafe' => false);
         }
+        $known_safe = $known_safe && 'shared' === ($rule['action'] ?? '');
     }
-
-    if (!empty($matched)) {
-        return array(
-            'decision' => 'reject',
-            'reason' => 'private-response-cookie',
-            'matchedCookies' => array_values(array_unique($matched)),
-            'knownSafe' => false,
-        );
-    }
-
-    $safe_patterns = ultracache_normalize_cookie_pattern_list(
-        !empty($settings['safe_tracking_cookie_patterns']) && is_array($settings['safe_tracking_cookie_patterns'])
-            ? $settings['safe_tracking_cookie_patterns']
-            : array()
-    );
-    $known_safe = !empty($safe_patterns) && ultracache_all_cookie_names_match_patterns($cookie_names, $safe_patterns);
 
     return array(
+        // The common policy classifies names. Set-Cookie values are never stored.
         'decision' => 'allow',
         'reason' => $known_safe ? 'known-safe-response-cookie' : 'public-response-cookie',
         'matchedCookies' => array(),
@@ -513,12 +455,19 @@ function ultracache_extract_set_cookie_names($header_values)
             continue;
         }
 
-        // Requests normally preserves Set-Cookie as separate values. The regex
-        // also tolerates a proxy/client that joined multiple cookie values.
-        if (preg_match_all('/(?:^|,\s*)([!#$%&\'*+\-.^_`|~0-9A-Za-z]+)=/', $header_value, $matches)) {
+        // Requests normally preserves separate values. Read the first literal
+        // name without treating punctuation inside it as a field separator.
+        $equals = strpos($header_value, '=');
+        if (false === $equals) { continue; }
+        $first_name = trim(substr($header_value, 0, $equals));
+        if (ultracache_cookie_policy_valid_name($first_name)) { $names[$first_name] = $first_name; }
+        // Retain support for clients which join subsequent Set-Cookie fields.
+        if (preg_match_all('/,\s*([^;=,]+?)=/u', substr($header_value, $equals + 1), $matches)) {
             foreach ((array) ($matches[1] ?? array()) as $name) {
-                $name = preg_replace('/[^A-Za-z0-9_\-.]/', '', (string) $name);
-                if ('' !== $name) {
+                $name = trim($name);
+                // Preserve the same literal identity used by request rules;
+                // punctuation must not turn a Private cookie into another name.
+                if (ultracache_cookie_policy_valid_name($name)) {
                     $names[$name] = $name;
                 }
             }

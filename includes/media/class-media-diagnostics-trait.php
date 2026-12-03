@@ -57,7 +57,7 @@ trait Ultra_Cache_Media_Diagnostics_Trait
 				'' === $fingerprint
 				|| !hash_equals($this->get_media_encoder_capability_fingerprint(), $fingerprint)
 				|| $invalidated_at >= $tested_at
-				|| (empty($status['gd_webp']) && $gd_webp_retry_after > 0 && time() >= $gd_webp_retry_after)
+				|| (empty($status['gd_webp_test_passed'] ?? $status['gd_webp']) && $gd_webp_retry_after > 0 && time() >= $gd_webp_retry_after)
 			) {
 				return array();
 			}
@@ -141,6 +141,10 @@ trait Ultra_Cache_Media_Diagnostics_Trait
 
 		private function invalidate_media_work_summary_cache() {
 			$this->mark_media_summary_state_dirty(self::MEDIA_WORK_SUMMARY_STATE, 'media_work_changed');
+			$this->invalidate_media_optimized_storage_health();
+		}
+
+		private function invalidate_media_optimized_storage_health() {
 			foreach (array('best', 'avif', 'webp', 'both') as $format) {
 				$this->mark_media_summary_state_dirty(self::MEDIA_STORAGE_HEALTH_STATE_PREFIX . $format, 'media_storage_changed');
 			}
@@ -285,15 +289,26 @@ trait Ultra_Cache_Media_Diagnostics_Trait
 			return $summary;
 		}
 
+		/** Current callable backends remain distinct from historical diagnostic results. */
+		private function add_live_media_encoder_availability(array $status) {
+			$status['imagick_avif_available'] = $this->supports_imagick_avif();
+			$status['gd_avif_available'] = $this->supports_gd_avif();
+			$status['imagick_webp'] = $this->supports_imagick_webp();
+			$status['gd_webp'] = $this->supports_gd_webp();
+			$status['avif_source_to_webp'] = $this->supports_avif_source_to_webp();
+			$status['supported'] = $status['imagick_avif_available'] || $status['gd_avif_available'] || $status['imagick_webp'] || $status['gd_webp'];
+			return $status;
+		}
+
 		public function get_support_status($force_refresh = false) {
 			if (!$force_refresh) {
 				$stored = $this->read_media_encoder_capability_status();
 				if (is_array($stored) && array_key_exists('supported', $stored)) {
-					return $stored;
+					return $this->add_live_media_encoder_availability($stored);
 				}
 			}
 
-			$avif_self_test = $this->run_avif_encoder_self_test(false);
+			$avif_self_test = $this->run_avif_encoder_self_test($force_refresh);
 			$imagick              = extension_loaded('imagick');
 			$imagick_avif         = !empty($avif_self_test['engines']['imagick']['passed']);
 			$imagick_avif_decode  = !empty($avif_self_test['engines']['imagick']['avifDecodePassed']);
@@ -302,7 +317,7 @@ trait Ultra_Cache_Media_Diagnostics_Trait
 			$gd_avif              = !empty($avif_self_test['engines']['gd']['passed']);
 			$gd_avif_decode       = !empty($avif_self_test['engines']['gd']['avifDecodePassed']);
 			$gd_avif_to_webp      = !empty($avif_self_test['engines']['gd']['avifToWebpPassed']);
-			$gd_webp              = $this->supports_gd_webp();
+			$gd_webp              = $this->run_gd_webp_probe($force_refresh);
 			$gd_webp_probe        = $this->read_gd_webp_probe_state();
 			$diag           = $this->get_media_diagnostic_state();
 			$preferred      = $this->detect_preferred_image_editor_class();
@@ -326,6 +341,8 @@ trait Ultra_Cache_Media_Diagnostics_Trait
 				'gd_avif_decode'           => $gd_avif_decode,
 				'gd_avif_to_webp'          => $gd_avif_to_webp,
 				'gd_webp'                  => $gd_webp,
+				'gd_webp_test_passed'      => $gd_webp,
+				'gd_webp_probe'            => $gd_webp_probe,
 				'gd_webp_tested_at'        => max(0, (int) ($gd_webp_probe['testedAt'] ?? 0)),
 				'gd_webp_retry_after'      => max(0, (int) ($gd_webp_probe['retryAfter'] ?? 0)),
 				'avif_source_to_webp'       => ($imagick_avif_to_webp || $gd_avif_to_webp),
@@ -340,6 +357,7 @@ trait Ultra_Cache_Media_Diagnostics_Trait
 				'cached'                   => false,
 			);
 
+			$status = $this->add_live_media_encoder_availability($status);
 			$this->persist_media_encoder_capability_status($status);
 			$status['testedAt'] = time();
 			$status['fingerprint'] = $this->get_media_encoder_capability_fingerprint();
@@ -375,7 +393,14 @@ trait Ultra_Cache_Media_Diagnostics_Trait
 
 		private function save_media_file_counts(array $counts) {
 			$counts = $this->normalize_media_file_counts($counts);
-			update_option(self::MEDIA_FILE_COUNTS_OPTION, $counts, false);
+			unset($counts['persistenceError'], $counts['scanErrors']);
+			global $wpdb;
+			$wpdb->last_error = '';
+			$updated = update_option(self::MEDIA_FILE_COUNTS_OPTION, $counts, false);
+			if (!$updated && !empty($wpdb->last_error)) {
+				$counts['persistenceError'] = (string) $wpdb->last_error;
+				if (class_exists('Ultra_Cache_Error_History')) { Ultra_Cache_Error_History::record('media_count', 'counts_write_failed', $counts['persistenceError'], array('stage' => 'save_counts')); }
+			}
 			return $counts;
 		}
 
@@ -427,90 +452,120 @@ trait Ultra_Cache_Media_Diagnostics_Trait
 				return;
 			}
 
+			// Inventory evidence changes with the physical output, independently of queue state.
+			$this->invalidate_media_optimized_storage_health();
 			$counts = $this->get_media_file_counts();
 			$counts[$format] = max(0, (int) $counts[$format] + $file_delta);
+			// Incremental option counts are estimates under concurrent conversion.
+			// Only a completed recount can clear this diagnostic freshness flag.
+			$counts['needsRecount'] = true;
 			$counts['initialized'] = true;
 			$counts['updatedAt'] = time();
 			$this->save_media_file_counts($counts);
 		}
 
-		private function scan_media_file_counts($max_files = 500000, $time_budget = 10.0) {
-			$scan = static function($dir, $extension) use ($max_files, $time_budget) {
-				$count = 0;
-				$scanned = 0;
-				$truncated = false;
-				$timed_out = false;
-				$deadline = microtime(true) + max(0.1, min(20.0, (float) $time_budget));
-				if (!$dir || !is_dir($dir) || !is_readable($dir)) {
-					return array('files' => 0, 'scannedFiles' => 0, 'truncated' => false, 'timedOut' => false, 'error' => '');
-				}
-
+		/** Scan the complete tree for direct callers; no invented file/time quota. */
+		private function scan_media_file_counts() {
+			$scan = static function ($dir, $extension) {
+				$result = array('files' => 0, 'scannedFiles' => 0, 'error' => '');
+				if (!$dir || !file_exists($dir)) { return $result; }
 				try {
+					if (!is_dir($dir) || !is_readable($dir)) { throw new RuntimeException('Cannot read optimized image directory: ' . $dir); }
 					$iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS));
 					foreach ($iterator as $item) {
-						if (microtime(true) >= $deadline) {
-							$truncated = true;
-							$timed_out = true;
-							break;
-						}
-						if (!$item->isFile()) {
-							continue;
-						}
-						$scanned++;
-						if (strtolower($item->getExtension()) === strtolower($extension)) {
-							$count++;
-						}
-						if ($scanned >= $max_files) {
-							$truncated = true;
-							break;
-						}
+						if (!$item->isFile()) { continue; }
+						$result['scannedFiles']++;
+						if (strtolower($item->getExtension()) === $extension) { $result['files']++; }
 					}
-				} catch (Exception $e) {
-					return array('files' => $count, 'scannedFiles' => $scanned, 'truncated' => true, 'timedOut' => $timed_out, 'error' => (string) $e->getMessage());
-				}
-
-				return array('files' => $count, 'scannedFiles' => $scanned, 'truncated' => $truncated, 'timedOut' => $timed_out, 'error' => '');
+				} catch (Throwable $error) { $result['error'] = $error->getMessage(); }
+				return $result;
 			};
-
 			$avif = $scan(defined('ULTRACACHE_AVIF_DIR') ? ULTRACACHE_AVIF_DIR : '', 'avif');
 			$webp = $scan(defined('ULTRACACHE_WEBP_DIR') ? ULTRACACHE_WEBP_DIR : '', 'webp');
-			$avif_files = max(0, (int) ($avif['files'] ?? 0));
-			$webp_files = max(0, (int) ($webp['files'] ?? 0));
+			return array('avif' => $avif['files'], 'webp' => $webp['files'],
+				'errors' => array_filter(array('avif' => $avif['error'], 'webp' => $webp['error'])));
+		}
 
-			return array(
-				'total'          => $avif_files + $webp_files,
-				'avif'           => $avif_files,
-				'webp'           => $webp_files,
-				'scanIncomplete' => !empty($avif['truncated']) || !empty($webp['truncated']) || !empty($avif['timedOut']) || !empty($webp['timedOut']) || !empty($avif['error']) || !empty($webp['error']),
-				'avifScan'       => $avif,
-				'webpScan'       => $webp,
-			);
+		private function complete_media_file_count(array $scan) {
+			$counts = $this->get_media_file_counts();
+			$errors = $scan['errors'] ?? array();
+			foreach (array('avif', 'webp') as $format) {
+				if (empty($errors[$format])) { $counts[$format] = (int) $scan[$format]; }
+				elseif (class_exists('Ultra_Cache_Error_History')) {
+					Ultra_Cache_Error_History::record('media_count', 'directory_read_failed', $errors[$format], array('format' => $format, 'stage' => 'recount'));
+				}
+			}
+			$counts['initialized'] = !empty($counts['initialized']) || count($errors) < 2;
+			$counts['needsRecount'] = !empty($errors);
+			$counts['updatedAt'] = time();
+			if (!$errors) { $counts['recountedAt'] = time(); }
+			$counts = $this->save_media_file_counts($counts);
+			if ($errors) { $counts['scanErrors'] = $errors; }
+			return $counts;
 		}
 
 		public function recount_media_files() {
-			$scan = $this->scan_media_file_counts();
-			if (empty($scan['scanIncomplete'])) {
-				return $this->save_media_file_counts(
-					array(
-						'avif'         => (int) $scan['avif'],
-						'webp'         => (int) $scan['webp'],
-						'initialized'  => true,
-						'needsRecount' => false,
-						'updatedAt'    => time(),
-						'recountedAt'  => time(),
-					)
-				);
-			}
+			return $this->complete_media_file_count($this->scan_media_file_counts());
+		}
 
-			$counts = $this->get_media_file_counts();
-			$counts['needsRecount'] = true;
-			$counts['updatedAt'] = time();
-			return $this->save_media_file_counts($counts);
+		/** Durable dashboard batches continue until the full inventory is consumed. */
+		public function run_media_file_count_batch(array $state = array()) {
+			if (!$state) {
+				$state = array('avif' => 0, 'webp' => 0, 'scannedFiles' => 0, 'errors' => array(),
+					'directories' => array(array('format' => 'webp', 'path' => '', 'after' => ''), array('format' => 'avif', 'path' => '', 'after' => '')));
+			}
+			$roots = array('avif' => ULTRACACHE_AVIF_DIR, 'webp' => ULTRACACHE_WEBP_DIR);
+			$limit = max(1, (int) apply_filters('ultracache_media_file_count_batch_size', 1000));
+			$deadline = microtime(true) + max(0.001, (float) apply_filters('ultracache_media_file_count_batch_seconds', 5.0));
+			$work = 0;
+			while ($state['directories'] && $work < $limit && (0 === $work || microtime(true) < $deadline)) {
+				$index = count($state['directories']) - 1; $frame = $state['directories'][$index]; $format = $frame['format'];
+				$dir = rtrim($roots[$format], '/\\') . ($frame['path'] !== '' ? '/' . $frame['path'] : '');
+				if (!file_exists($dir)) { array_pop($state['directories']); continue; }
+				$error = '';
+				if (!is_dir($dir) || !is_readable($dir)) { $error = 'Cannot read optimized image directory: ' . $dir; $names = false; }
+				else {
+					$names = @scandir($dir, SCANDIR_SORT_NONE);
+					if (!is_array($names)) { $native = error_get_last(); $error = (string) ($native['message'] ?? ('Cannot read optimized image directory: ' . $dir)); }
+				}
+				if (!is_array($names)) {
+					$state['errors'][$format] = $error;
+					$state['directories'] = array_values(array_filter($state['directories'], static fn($pending) => $pending['format'] !== $format));
+					$work++; continue;
+				}
+				sort($names, SORT_STRING);
+				$low = 0; $high = count($names);
+				while ($low < $high) { $mid = intdiv($low + $high, 2); if (strcmp($names[$mid], $frame['after']) <= 0) { $low = $mid + 1; } else { $high = $mid; } }
+				for ($position = $low; $position < count($names) && $work < $limit && (0 === $work || microtime(true) < $deadline); $position++) {
+					$name = $names[$position]; $state['directories'][$index]['after'] = $name; $work++;
+					if ('.' === $name || '..' === $name) { continue; }
+					$path = $dir . '/' . $name;
+					if (is_dir($path) && !is_link($path)) { $state['directories'][] = array('format' => $format, 'path' => ltrim($frame['path'] . '/' . $name, '/'), 'after' => ''); break; }
+					if (!is_file($path)) { continue; }
+					$state['scannedFiles']++;
+					if (strtolower(pathinfo($name, PATHINFO_EXTENSION)) === $format) { $state[$format]++; }
+				}
+				if ($position >= count($names) && count($state['directories']) - 1 === $index) { array_pop($state['directories']); }
+			}
+			$done = !$state['directories'];
+			$result = array('done' => $done, 'state' => $state, 'message' => sprintf(__('Counted %d optimized image files; continuing through the remaining directories.', 'ultracache'), $state['avif'] + $state['webp']));
+			if ($done) {
+				$result['counts'] = $this->complete_media_file_count($state);
+				$errors = array_values($result['counts']['scanErrors'] ?? array());
+				if (!empty($result['counts']['persistenceError'])) { $errors[] = $result['counts']['persistenceError']; }
+				$result['success'] = !$errors;
+				$result['message'] = $errors ? implode(' | ', $errors) : sprintf(__('Optimized image file count updated. Found %d files.', 'ultracache'), $result['counts']['total']);
+			}
+			return $result;
 		}
 
 		public function get_media_ids_batch( $offset = 0, $limit = 100, $include_work_summary = true ) {
 			$offset = max( 0, (int) $offset );
 			$limit  = max( 1, min( 500, (int) $limit ) );
+			global $wpdb;
+			// WP_Query may use cached IDs and perform no SQL. Attribute only this
+			// operation's errors, not a previous independent diagnostic failure.
+			$wpdb->last_error = '';
 
 			$query = new WP_Query(
 				array(
@@ -534,6 +589,10 @@ trait Ultra_Cache_Media_Diagnostics_Trait
 				)
 			);
 
+			if ('' !== $wpdb->last_error) {
+				return array('success' => false, 'code' => 'media_library_read_failed', 'message' => $wpdb->last_error,
+					'items' => array(), 'total' => 0, 'nextOffset' => $offset, 'hasMore' => false);
+			}
 			$items       = array_map( 'intval', (array) $query->posts );
 			$total       = (int) $query->found_posts;
 			$next_offset = min( $total, $offset + count( $items ) );

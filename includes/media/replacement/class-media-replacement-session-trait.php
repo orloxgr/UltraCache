@@ -14,13 +14,13 @@ trait Ultra_Cache_Media_Replacement_Session_Trait
         return 'ultracache_media_replacement_workflow_state_v1';
     }
 
-    private function get_media_replacement_current_output_policy()
+    private function get_media_replacement_current_output_policy($saved = null)
     {
         $target_format = method_exists($this, 'get_media_replacement_format') ? $this->get_media_replacement_format() : 'webp';
         $target_format = in_array($target_format, array('avif', 'webp'), true) ? $target_format : 'webp';
 
         $fallback_format = 'original';
-        $saved = $this->get_media_replacement_workflow_state();
+        $saved = is_array($saved) ? $saved : $this->get_media_replacement_workflow_state();
         $format_lock = $this->get_media_replacement_format_lock_state($saved);
         if (!empty($format_lock['locked'])) {
             $target_format = (string) $format_lock['targetFormat'];
@@ -32,115 +32,210 @@ trait Ultra_Cache_Media_Replacement_Session_Trait
         return array($target_format, $fallback_format);
     }
 
+    private $media_replacement_worker_runtime = null;
+    private $media_replacement_chunk_locks = array();
+    private $media_replacement_validated_session_token = '';
+    private $media_replacement_worker_session_token = '';
+
+    /** Hold the actual PHP request, including long IO and idle SQL reconnects. */
+    private function acquire_media_replacement_worker_lock($name, array $payload, $ttl)
+    {
+        if (isset($this->media_replacement_chunk_locks[$name])) { return ''; }
+        $token = wp_generate_uuid4();
+        $payload['token'] = $token;
+        $payload['startedAt'] = time();
+        $acquired = false;
+        try {
+            if (null === $this->media_replacement_worker_runtime) {
+                $this->media_replacement_worker_runtime = ultracache_create_native_worker_runtime();
+            }
+            $payload['nativeRuntime'] = $this->media_replacement_worker_runtime['metadata'];
+            // Another live chunk owns this work, not a failed resource. Let it
+            // finish before reading the state for our next chunk. Actual lock
+            // storage/ownership errors still throw from the native acquisition.
+            while (!ultracache_acquire_lock($name, $token, max(15, (int) $ttl), $payload)) {
+                usleep(100000);
+            }
+            $acquired = true;
+            $this->media_replacement_chunk_locks[$name] = $token;
+            $session = $this->read_media_replacement_session_lock();
+            $session_token = $this->media_replacement_validated_session_token;
+            // Inventory can also run without a dashboard. Associate its actual
+            // work only with the matching readiness owner; never require one.
+            if ('' === $session_token && 'media_replacement_readiness' === ($payload['context'] ?? '')
+                && 'readiness' === ($session['payload']['activeStep'] ?? '')
+                && get_current_user_id() === (int) ($session['payload']['userId'] ?? -1)) {
+                $session_token = (string) ($session['token'] ?? '');
+            }
+            if ('' !== $session_token) {
+                if (empty($session['token']) || !hash_equals($session['token'], $session_token)) {
+                    throw new RuntimeException('Media Library replacement session changed owner before worker acquisition.');
+                }
+                if (!ultracache_mutate_lock_payload(self::MEDIA_REPLACEMENT_MANUAL_SESSION_LOCK, $session_token,
+                    self::MEDIA_REPLACEMENT_MANUAL_SESSION_TTL, static function ($current) use ($payload) {
+                        $current['nativeRuntime'] = $payload['nativeRuntime'];
+                        return $current;
+                    })) {
+                    throw new RuntimeException('Could not associate the Media Library replacement session with its actual PHP worker. '
+                        . ($GLOBALS['wpdb']->last_error ?? ''));
+                }
+                $this->media_replacement_worker_session_token = $session_token;
+            }
+            return $token;
+        } catch (Throwable $error) {
+            if ($acquired) {
+                ultracache_release_lock($name, $token);
+                unset($this->media_replacement_chunk_locks[$name]);
+            }
+            throw new Ultra_Cache_Media_Replacement_Storage_Exception($error->getMessage(), 0, $error);
+        } finally {
+            if (!$this->media_replacement_chunk_locks && null !== $this->media_replacement_worker_runtime) {
+                fclose($this->media_replacement_worker_runtime['stream']);
+                $this->media_replacement_worker_runtime = null;
+                $this->media_replacement_validated_session_token = '';
+            }
+        }
+    }
+
+    private function release_media_replacement_worker_lock($name, $token)
+    {
+        if ('' === (string) $token) { return; }
+        try {
+            $released = ultracache_release_lock($name, (string) $token);
+            if (!$released) {
+                $current = ultracache_get_lock($name);
+                if (!empty($current['token']) && hash_equals($current['token'], (string) $token)) {
+                    throw new RuntimeException('Could not release the completed Media Library worker lock: ' . $name
+                        . ' ' . ($GLOBALS['wpdb']->last_error ?? ''));
+                }
+            }
+            unset($this->media_replacement_chunk_locks[$name]);
+            if (!$this->media_replacement_chunk_locks && '' !== $this->media_replacement_worker_session_token) {
+                $session = $this->read_media_replacement_session_lock();
+                // Explicit Pause/End may already have released this session.
+                if (!empty($session['token']) && hash_equals($session['token'], $this->media_replacement_worker_session_token)
+                    && ($session['payload']['nativeRuntime'] ?? null) === $this->media_replacement_worker_runtime['metadata']) {
+                    $native = $this->media_replacement_worker_runtime['metadata'];
+                    if (!ultracache_mutate_lock_payload(self::MEDIA_REPLACEMENT_MANUAL_SESSION_LOCK, $session['token'],
+                        self::MEDIA_REPLACEMENT_MANUAL_SESSION_TTL, static function ($current) use ($native) {
+                            if (($current['nativeRuntime'] ?? null) === $native) { unset($current['nativeRuntime']); }
+                            return $current;
+                        })) {
+                        throw new RuntimeException('Could not save the Media Library replacement session after its PHP worker completed.');
+                    }
+                }
+            }
+        } catch (Throwable $error) {
+            // Cleanup/observation must not replace an actual completed result.
+            Ultra_Cache_Error_History::record('media_replacement', 'worker_release_failed', $error->getMessage(), array('stage' => 'worker_release'));
+        } finally {
+            unset($this->media_replacement_chunk_locks[$name]);
+            if (!$this->media_replacement_chunk_locks && null !== $this->media_replacement_worker_runtime) {
+                fclose($this->media_replacement_worker_runtime['stream']);
+                $this->media_replacement_worker_runtime = null;
+                $this->media_replacement_worker_session_token = '';
+                $this->media_replacement_validated_session_token = '';
+            }
+        }
+    }
+
+    private function media_replacement_session_is_active(array $lock)
+    {
+        if (empty($lock['token'])) { return false; }
+        if (!empty($lock['payload']['nativeRuntime'])) {
+            try {
+                $active = ultracache_native_worker_runtime_active($lock['payload']['nativeRuntime']);
+            } catch (Throwable $error) {
+                throw new Ultra_Cache_Media_Replacement_Storage_Exception($error->getMessage(), 0, $error);
+            }
+            if (null !== $active) { return $active; }
+            // Node-local descriptors cannot replace the existing remote lease
+            // contract. Do not introduce an unresolvable cross-node veto here.
+        }
+        return (int) ($lock['expiresAt'] ?? 0) > time();
+    }
+
+    private function read_media_replacement_session_lock()
+    {
+        try {
+            return ultracache_get_lock(self::MEDIA_REPLACEMENT_MANUAL_SESSION_LOCK, true);
+        } catch (Throwable $error) {
+            throw new Ultra_Cache_Media_Replacement_Storage_Exception($error->getMessage(), 0, $error);
+        }
+    }
+
+    /** Heartbeat changes its own fields atomically, preserving physical ownership. */
+    private function renew_media_replacement_session($token, $active_step, $owner)
+    {
+        try {
+            return ultracache_mutate_lock_payload(self::MEDIA_REPLACEMENT_MANUAL_SESSION_LOCK, $token,
+                self::MEDIA_REPLACEMENT_MANUAL_SESSION_TTL, static function ($current) use ($active_step, $owner) {
+                    return array_merge($current, array('activeStep' => $active_step, 'userId' => get_current_user_id(),
+                        'updatedAt' => time(), 'owner' => $owner));
+                });
+        } catch (Throwable $error) {
+            throw new Ultra_Cache_Media_Replacement_Storage_Exception($error->getMessage(), 0, $error);
+        }
+    }
+
     private function acquire_media_replacement_readiness_lock($target_format, $ttl = 45)
     {
-        if (!function_exists('ultracache_acquire_lock')) {
-            return '';
-        }
-
-        $token = wp_generate_uuid4();
-        $payload = array(
-            'token'        => $token,
-            'context'      => 'media_replacement_readiness',
-            'targetFormat' => sanitize_key((string) $target_format),
-            'startedAt'    => time(),
-        );
-        return ultracache_acquire_lock(self::MEDIA_REPLACEMENT_READINESS_LOCK, $token, max(15, (int) $ttl), $payload) ? $token : '';
+        return $this->acquire_media_replacement_worker_lock(self::MEDIA_REPLACEMENT_READINESS_LOCK, array('context' => 'media_replacement_readiness', 'targetFormat' => sanitize_key((string) $target_format)), $ttl);
     }
 
     private function release_media_replacement_readiness_lock($token)
     {
-        if ('' !== (string) $token && function_exists('ultracache_release_lock')) {
-            ultracache_release_lock(self::MEDIA_REPLACEMENT_READINESS_LOCK, (string) $token);
-        }
+        $this->release_media_replacement_worker_lock(self::MEDIA_REPLACEMENT_READINESS_LOCK, $token);
     }
 
     private function acquire_media_replacement_prepare_chunk_lock($ttl = 45)
     {
-        if (!function_exists('ultracache_acquire_lock')) {
-            return '';
-        }
-
-        $token = wp_generate_uuid4();
-        $payload = array(
-            'token'     => $token,
-            'context'   => 'media_replacement_prepare_chunk',
-            'startedAt' => time(),
-        );
-        return ultracache_acquire_lock('ultracache_media_replacement_prepare_chunk_v1', $token, max(15, (int) $ttl), $payload) ? $token : '';
+        return $this->acquire_media_replacement_worker_lock('ultracache_media_replacement_prepare_chunk_v1', array('context' => 'media_replacement_prepare_chunk'), $ttl);
     }
 
     private function release_media_replacement_prepare_chunk_lock($token)
     {
-        if ('' !== (string) $token && function_exists('ultracache_release_lock')) {
-            ultracache_release_lock('ultracache_media_replacement_prepare_chunk_v1', (string) $token);
-        }
+        $this->release_media_replacement_worker_lock('ultracache_media_replacement_prepare_chunk_v1', $token);
     }
 
     private function acquire_media_replacement_do_chunk_lock($ttl = 45)
     {
-        if (!function_exists('ultracache_acquire_lock')) {
-            return '';
-        }
-
-        $token = wp_generate_uuid4();
-        $payload = array(
-            'token'     => $token,
-            'context'   => 'media_replacement_do_chunk',
-            'startedAt' => time(),
-        );
-        return ultracache_acquire_lock('ultracache_media_replacement_do_chunk_v1', $token, max(15, (int) $ttl), $payload) ? $token : '';
+        return $this->acquire_media_replacement_worker_lock('ultracache_media_replacement_do_chunk_v1', array('context' => 'media_replacement_do_chunk'), $ttl);
     }
 
     private function release_media_replacement_do_chunk_lock($token)
     {
-        if ('' !== (string) $token && function_exists('ultracache_release_lock')) {
-            ultracache_release_lock('ultracache_media_replacement_do_chunk_v1', (string) $token);
-        }
+        $this->release_media_replacement_worker_lock('ultracache_media_replacement_do_chunk_v1', $token);
     }
 
     private function acquire_media_replacement_verify_chunk_lock($ttl = 45)
     {
-        if (!function_exists('ultracache_acquire_lock')) {
-            return '';
-        }
-
-        $token = wp_generate_uuid4();
-        $payload = array(
-            'token'     => $token,
-            'context'   => 'media_replacement_verify_chunk',
-            'startedAt' => time(),
-        );
-        return ultracache_acquire_lock('ultracache_media_replacement_verify_chunk_v1', $token, max(15, (int) $ttl), $payload) ? $token : '';
+        return $this->acquire_media_replacement_worker_lock('ultracache_media_replacement_verify_chunk_v1', array('context' => 'media_replacement_verify_chunk'), $ttl);
     }
 
     private function release_media_replacement_verify_chunk_lock($token)
     {
-        if ('' !== (string) $token && function_exists('ultracache_release_lock')) {
-            ultracache_release_lock('ultracache_media_replacement_verify_chunk_v1', (string) $token);
-        }
+        $this->release_media_replacement_worker_lock('ultracache_media_replacement_verify_chunk_v1', $token);
     }
 
     private function acquire_media_replacement_delete_chunk_lock($ttl = 45)
     {
-        if (!function_exists('ultracache_acquire_lock')) {
-            return '';
-        }
-
-        $token = wp_generate_uuid4();
-        $payload = array(
-            'token'     => $token,
-            'context'   => 'media_replacement_delete_chunk',
-            'startedAt' => time(),
-        );
-        return ultracache_acquire_lock('ultracache_media_replacement_delete_chunk_v1', $token, max(15, (int) $ttl), $payload) ? $token : '';
+        return $this->acquire_media_replacement_worker_lock('ultracache_media_replacement_delete_chunk_v1', array('context' => 'media_replacement_delete_chunk'), $ttl);
     }
 
     private function release_media_replacement_delete_chunk_lock($token)
     {
-        if ('' !== (string) $token && function_exists('ultracache_release_lock')) {
-            ultracache_release_lock('ultracache_media_replacement_delete_chunk_v1', (string) $token);
-        }
+        $this->release_media_replacement_worker_lock('ultracache_media_replacement_delete_chunk_v1', $token);
+    }
+
+    private function acquire_media_replacement_rollback_chunk_lock($ttl = 45)
+    {
+        return $this->acquire_media_replacement_worker_lock('ultracache_media_replacement_rollback_chunk_v1', array('context' => 'media_replacement_rollback_chunk'), $ttl);
+    }
+
+    private function release_media_replacement_rollback_chunk_lock($token)
+    {
+        $this->release_media_replacement_worker_lock('ultracache_media_replacement_rollback_chunk_v1', $token);
     }
 
     private function normalize_media_replacement_manual_session_token($token)
@@ -151,10 +246,8 @@ trait Ultra_Cache_Media_Replacement_Session_Trait
 
     public function get_media_library_replacement_session_status()
     {
-        $lock = function_exists('ultracache_get_lock')
-            ? ultracache_get_lock(self::MEDIA_REPLACEMENT_MANUAL_SESSION_LOCK)
-            : array();
-        $active = !empty($lock['token']) && (int) ($lock['expiresAt'] ?? 0) > time();
+        $lock = $this->read_media_replacement_session_lock();
+        $active = $this->media_replacement_session_is_active($lock);
         $payload = $active && isset($lock['payload']) && is_array($lock['payload']) ? $lock['payload'] : array();
 
         return array(
@@ -172,16 +265,13 @@ trait Ultra_Cache_Media_Replacement_Session_Trait
     private function media_replacement_workflow_exists(array $state)
     {
         $state = $this->normalize_media_replacement_workflow_state($state);
-        if ($this->media_replacement_has_registry_rows()) {
-            return true;
-        }
-
         return '' !== (string) $state['active_step']
             || !in_array((string) $state['run_status'], array('', 'idle'), true)
             || '' !== (string) $state['prepare_started_at']
             || '' !== (string) $state['do_started_at']
             || '' !== (string) $state['verify_started_at']
-            || '' !== (string) $state['delete_started_at'];
+            || '' !== (string) $state['delete_started_at']
+            || $this->media_replacement_has_registry_rows();
     }
 
     private function get_media_replacement_resume_stage(array $state, array $readiness = array())
@@ -217,7 +307,7 @@ trait Ultra_Cache_Media_Replacement_Session_Trait
         if (in_array($active_step, array('delete_originals', 'delete_failed'), true)) {
             return 'delete';
         }
-        if (in_array($active_step, array('rollback_database', 'rollback_theme_css', 'rollback_metadata', 'rollback_files', 'rollback_failed'), true)) {
+        if (in_array($active_step, array('rollback_database', 'rollback_theme_css', 'rollback_metadata', 'rollback_files', 'rollback_flush', 'rollback_failed'), true)) {
             return 'rollback';
         }
 
@@ -226,54 +316,12 @@ trait Ultra_Cache_Media_Replacement_Session_Trait
 
     private function media_replacement_has_destructive_progress(array $state)
     {
-        $state = $this->normalize_media_replacement_workflow_state($state);
-        if ('rollback_complete' === (string) $state['active_step']) {
-            return false;
-        }
-        if ('' !== $state['do_started_at'] || '' !== $state['do_completed_at'] || '' !== $state['verify_started_at'] || '' !== $state['delete_started_at']) {
-            return true;
-        }
-
-        return in_array($state['active_step'], array(
-            'metadata_apply',
-            'database_recovery_scan',
-            'database_recovery_match',
-            'database_recovery_preview',
-            'database_apply',
-            'theme_css_apply',
-            'do_complete',
-            'do_failed',
-            'destination_verify',
-            'metadata_verify',
-            'database_verify',
-            'theme_css_verify',
-            'cleanup_preview',
-            'verify_complete',
-            'verify_failed',
-            'delete_originals',
-            'delete_failed',
-            'delete_complete',
-            'rollback_database',
-            'rollback_theme_css',
-            'rollback_metadata',
-            'rollback_files',
-            'rollback_failed',
-        ), true);
+        return ultracache_media_replacement_has_destructive_progress($this->normalize_media_replacement_workflow_state($state));
     }
 
     private function get_media_replacement_format_lock_state(array $state)
     {
-        $state = $this->normalize_media_replacement_workflow_state($state);
-        $completed = 'complete' === $state['workflow_stage'] || 'delete_complete' === $state['active_step'];
-        $locked = $this->media_replacement_workflow_exists($state) && !$completed && $this->media_replacement_has_destructive_progress($state);
-
-        return array(
-            'locked'       => $locked,
-            'targetFormat' => $locked ? $state['target_format'] : '',
-            'message'      => $locked
-                ? __('Image replacement format is locked because the destructive Do stage has started. Complete the current workflow or use the existing recovery path before changing it.', 'ultracache')
-                : '',
-        );
+        return ultracache_media_replacement_format_lock_state($this->normalize_media_replacement_workflow_state($state));
     }
 
     private function reconcile_media_replacement_recovery_state()
@@ -350,38 +398,41 @@ trait Ultra_Cache_Media_Replacement_Session_Trait
         $this->reconcile_media_replacement_recovery_state();
         $session = $this->get_media_library_replacement_session_status();
         if (!empty($session['active'])) {
-            return array_merge($this->get_media_library_replacement_workflow_status(), array(
+            return array(
                 'success' => false,
                 'blocked' => true,
                 'message' => __('Pause the active Media Library replacement workflow before restarting the plan.', 'ultracache'),
-            ));
+            );
         }
 
         $state = $this->normalize_media_replacement_workflow_state($this->get_media_replacement_workflow_state());
         if (!$this->media_replacement_workflow_exists($state)) {
-            return array_merge($this->get_media_library_replacement_workflow_status(), array(
-                'success' => true,
+            return array_merge($this->get_media_replacement_workflow_runner_capabilities(), array(
+                'success' => true, 'status' => 'workflow_reset', 'runStatus' => 'idle', 'workflowStage' => 'prepare',
                 'message' => __('There is no Media Library replacement workflow to restart.', 'ultracache'),
             ));
         }
         if ($this->media_replacement_has_destructive_progress($state)) {
-            return array_merge($this->get_media_library_replacement_workflow_status(), array(
+            return array(
                 'success' => false,
                 'blocked' => true,
                 'message' => __('Restart is blocked because Do has already started. Resume the current workflow or use the explicit rollback/uninstall recovery path.', 'ultracache'),
-            ));
+            );
         }
 
         $reset = $this->reset_media_replacement_workflow_for_restart($state);
         if (empty($reset['success'])) {
-            return array_merge($this->get_media_library_replacement_workflow_status(), array(
+            return array(
                 'success' => false,
-                'blocked' => true,
+                'blocked' => empty($reset['cleanupFailed']),
+                'cleanupFailed' => !empty($reset['cleanupFailed']),
+                'failures' => (array) ($reset['failures'] ?? array()),
                 'message' => (string) ($reset['message'] ?? __('The Media Library replacement workflow could not be restarted.', 'ultracache')),
-            ));
+            );
         }
 
-        return array_merge($this->get_media_library_replacement_workflow_status(), array(
+        return array_merge($this->get_media_replacement_workflow_runner_capabilities(), array(
+            'status' => 'workflow_reset', 'runStatus' => 'idle', 'workflowStage' => 'prepare',
             'success' => true,
             'restarted' => true,
             'message' => __('The Media Library replacement workflow was cleared. Start Prepare to build the singleton plan again from the beginning.', 'ultracache'),
@@ -400,25 +451,13 @@ trait Ultra_Cache_Media_Replacement_Session_Trait
         $this->update_media_replacement_readiness_state($state);
     }
 
-    private function update_media_replacement_prepare_run_status($run_status, $active_step = 'prepare')
+    private function update_media_replacement_prepare_run_status($run_status)
     {
         $saved = $this->normalize_media_replacement_workflow_state($this->get_media_replacement_workflow_state());
         if (!$this->media_replacement_workflow_exists($saved)) {
             return;
         }
 
-        $prepare_steps = array(
-            'registry_scan',
-            'copy',
-            'validate',
-            'metadata_plan',
-            'database_scan',
-            'database_match',
-            'database_preview',
-            'theme_css_scan',
-            'theme_css_preview',
-            'pre_do_validate',
-        );
         $run_status = in_array((string) $run_status, array('running', 'paused', 'failed', 'completed'), true) ? (string) $run_status : 'idle';
         if ('prepare_complete' === $saved['active_step'] && 'completed' === $saved['run_status'] && 'completed' !== $run_status) {
             return;
@@ -429,9 +468,7 @@ trait Ultra_Cache_Media_Replacement_Session_Trait
 
         $saved['run_status'] = $run_status;
         if ('running' === $run_status) {
-            if (!in_array($saved['active_step'], $prepare_steps, true)) {
-                $saved['active_step'] = in_array($active_step, $prepare_steps, true) ? $active_step : 'registry_scan';
-            }
+            // Session bookkeeping cannot choose or restart actual Prepare work.
             $saved['heartbeat_at'] = current_time('mysql', true);
             $saved['paused_at'] = '';
         } elseif ('paused' === $run_status) {
@@ -569,7 +606,7 @@ trait Ultra_Cache_Media_Replacement_Session_Trait
             return;
         }
 
-        $rollback_steps = array('rollback_database', 'rollback_theme_css', 'rollback_metadata', 'rollback_files', 'rollback_failed');
+        $rollback_steps = array('rollback_database', 'rollback_theme_css', 'rollback_metadata', 'rollback_files', 'rollback_flush', 'rollback_failed');
         if (!in_array($saved['active_step'], $rollback_steps, true) && 'rollback_complete' !== $saved['active_step']) {
             return;
         }
@@ -597,7 +634,7 @@ trait Ultra_Cache_Media_Replacement_Session_Trait
         }
 
         if ('prepare' === $active_step) {
-            $this->update_media_replacement_prepare_run_status($run_status, 'prepare');
+            $this->update_media_replacement_prepare_run_status($run_status);
             return;
         }
 
@@ -623,15 +660,15 @@ trait Ultra_Cache_Media_Replacement_Session_Trait
 
     private function validate_media_replacement_session_token($token, $active_step)
     {
+        $this->media_replacement_validated_session_token = '';
         $token = $this->normalize_media_replacement_manual_session_token($token);
         $active_step = sanitize_key((string) $active_step);
-        $lock = function_exists('ultracache_get_lock') ? ultracache_get_lock(self::MEDIA_REPLACEMENT_MANUAL_SESSION_LOCK) : array();
+        $lock = $this->read_media_replacement_session_lock();
         $payload = isset($lock['payload']) && is_array($lock['payload']) ? $lock['payload'] : array();
         $active_token = !empty($lock['token']) ? (string) $lock['token'] : '';
-        $expires_at = max(0, (int) ($lock['expiresAt'] ?? 0));
         $locked_step = sanitize_key((string) ($payload['activeStep'] ?? ''));
 
-        if ('' === $token || '' === $active_token || $expires_at <= time() || !hash_equals($active_token, $token) || $locked_step !== $active_step) {
+        if ('' === $token || '' === $active_token || !$this->media_replacement_session_is_active($lock) || !hash_equals($active_token, $token) || $locked_step !== $active_step) {
             return array(
                 'success' => false,
                 'blocked' => true,
@@ -640,6 +677,7 @@ trait Ultra_Cache_Media_Replacement_Session_Trait
             );
         }
 
+        $this->media_replacement_validated_session_token = $token;
         return array('success' => true);
     }
 
@@ -659,19 +697,9 @@ trait Ultra_Cache_Media_Replacement_Session_Trait
         $state = $this->get_media_library_replacement_session_status();
         if ('begin' === $action) {
             if ('' !== $token && !empty($state['active']) && function_exists('ultracache_renew_lock')) {
-                $lock = function_exists('ultracache_get_lock') ? ultracache_get_lock(self::MEDIA_REPLACEMENT_MANUAL_SESSION_LOCK) : array();
+                $lock = $this->read_media_replacement_session_lock();
                 if (!empty($lock['token']) && hash_equals((string) $lock['token'], $token)) {
-                    $renewed = ultracache_renew_lock(
-                        self::MEDIA_REPLACEMENT_MANUAL_SESSION_LOCK,
-                        $token,
-                        self::MEDIA_REPLACEMENT_MANUAL_SESSION_TTL,
-                        array(
-                            'activeStep' => $active_step,
-                            'userId'     => get_current_user_id(),
-                            'updatedAt'  => time(),
-                            'owner'      => $owner,
-                        )
-                    );
+                    $renewed = $this->renew_media_replacement_session($token, $active_step, $owner);
                     if ($renewed) {
                         $this->update_media_replacement_session_run_status('running', $active_step);
                         return array_merge(array('success' => true, 'token' => $token), $this->get_media_library_replacement_session_status());
@@ -693,12 +721,7 @@ trait Ultra_Cache_Media_Replacement_Session_Trait
                 self::MEDIA_REPLACEMENT_MANUAL_SESSION_LOCK,
                 $token,
                 self::MEDIA_REPLACEMENT_MANUAL_SESSION_TTL,
-                array(
-                    'activeStep' => $active_step,
-                    'userId'     => get_current_user_id(),
-                    'updatedAt'  => time(),
-                    'owner'      => $owner,
-                )
+                array('activeStep' => $active_step, 'userId' => get_current_user_id(), 'updatedAt' => time(), 'owner' => $owner)
             );
             if (!$acquired) {
                 return array_merge(array(
@@ -708,22 +731,18 @@ trait Ultra_Cache_Media_Replacement_Session_Trait
                     'message' => __('The Media Library replacement workflow acquired the dashboard lease elsewhere first.', 'ultracache'),
                 ), $this->get_media_library_replacement_session_status());
             }
-            $this->update_media_replacement_session_run_status('running', $active_step);
+            try {
+                $this->update_media_replacement_session_run_status('running', $active_step);
+            } catch (Ultra_Cache_Media_Replacement_Storage_Exception $error) {
+                // A failed first state write must not strand a new dashboard lease.
+                ultracache_release_lock(self::MEDIA_REPLACEMENT_MANUAL_SESSION_LOCK, $token);
+                throw $error;
+            }
             return array_merge(array('success' => true, 'token' => $token), $this->get_media_library_replacement_session_status());
         }
 
         if ('renew' === $action) {
-            $renewed = '' !== $token && function_exists('ultracache_renew_lock') && ultracache_renew_lock(
-                self::MEDIA_REPLACEMENT_MANUAL_SESSION_LOCK,
-                $token,
-                self::MEDIA_REPLACEMENT_MANUAL_SESSION_TTL,
-                array(
-                    'activeStep' => $active_step,
-                    'userId'     => get_current_user_id(),
-                    'updatedAt'  => time(),
-                    'owner'      => $owner,
-                )
-            );
+            $renewed = '' !== $token && function_exists('ultracache_renew_lock') && $this->renew_media_replacement_session($token, $active_step, $owner);
             if ($renewed) {
                 $this->update_media_replacement_session_run_status('running', $active_step);
             }
@@ -736,7 +755,7 @@ trait Ultra_Cache_Media_Replacement_Session_Trait
         }
 
         if ('pause' === $action || 'end' === $action) {
-            $lock = function_exists('ultracache_get_lock') ? ultracache_get_lock(self::MEDIA_REPLACEMENT_MANUAL_SESSION_LOCK) : array();
+            $lock = $this->read_media_replacement_session_lock();
             $active_token = !empty($lock['token']) ? (string) $lock['token'] : '';
             if ('' === $active_token) {
                 if ('pause' === $action) {

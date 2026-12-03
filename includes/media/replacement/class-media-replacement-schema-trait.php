@@ -203,11 +203,17 @@ trait Ultra_Cache_Media_Replacement_Schema_Trait
         return true;
     }
 
-    private function media_replacement_schema_ready_for_current_version()
+    private function media_replacement_schema_ready_for_current_version($require_version = true)
     {
-        return self::MEDIA_REPLACEMENT_DB_VERSION === (string) get_option(self::MEDIA_REPLACEMENT_DB_VERSION_OPTION, '')
-            && $this->media_replacement_items_table_exists()
-            && $this->media_replacement_attachment_plans_table_exists()
+        return (!$require_version || self::MEDIA_REPLACEMENT_DB_VERSION === (string) get_option(self::MEDIA_REPLACEMENT_DB_VERSION_OPTION, ''))
+            && $this->media_replacement_registry_schema_is_recognized()
+            && $this->media_replacement_table_exists($this->get_media_replacement_workflow_table_name())
+            && $this->media_replacement_table_has_columns($this->get_media_replacement_workflow_table_name(), array('state_id', 'state_value'));
+    }
+
+    private function media_replacement_registry_schema_is_recognized()
+    {
+        return $this->media_replacement_items_table_exists()
             && $this->media_replacement_refs_table_exists()
             && $this->media_replacement_ref_index_table_exists()
             && $this->media_replacement_file_refs_table_exists()
@@ -215,7 +221,7 @@ trait Ultra_Cache_Media_Replacement_Schema_Trait
             && $this->media_replacement_table_has_columns($this->get_media_replacement_items_table_name(), array('old_file_hash', 'destination_existed', 'destination_overwritten', 'destination_previous_size', 'destination_previous_hash', 'destination_backup_path', 'destination_backup_size', 'destination_backup_hash', 'destination_published_size', 'destination_published_hash', 'blocker_code', 'blocker_detail', 'decision', 'decision_generation', 'decided_by', 'decided_at'))
             && $this->media_replacement_table_has_columns($this->get_media_replacement_refs_table_name(), array('row_identity'))
             && $this->media_replacement_table_has_columns($this->get_media_replacement_ref_index_table_name(), array('row_identity'))
-            && $this->media_replacement_table_has_columns($this->get_media_replacement_file_refs_table_name(), array('apply_old_found', 'apply_new_found', 'verify_old_found', 'verify_new_found'))
+            && $this->media_replacement_table_has_columns($this->get_media_replacement_file_refs_table_name(), array('verify_old_found', 'verify_new_found'))
             && $this->media_replacement_table_has_columns($this->get_media_replacement_theme_css_files_table_name(), array('checksum_after', 'checksum_scheme'));
     }
 
@@ -317,7 +323,6 @@ trait Ultra_Cache_Media_Replacement_Schema_Trait
         }
 
         return !$this->media_replacement_items_table_exists()
-            && !$this->media_replacement_attachment_plans_table_exists()
             && !$this->media_replacement_refs_table_exists()
             && !$this->media_replacement_ref_index_table_exists()
             && !$this->media_replacement_file_refs_table_exists()
@@ -333,16 +338,16 @@ trait Ultra_Cache_Media_Replacement_Schema_Trait
         }
 
         $items_table     = $this->get_media_replacement_items_table_name();
-        $attachment_plans_table = $this->get_media_replacement_attachment_plans_table_name();
         $refs_table      = $this->get_media_replacement_refs_table_name();
         $ref_index_table = $this->get_media_replacement_ref_index_table_name();
         $file_refs_table = $this->get_media_replacement_file_refs_table_name();
         $theme_css_files_table = $this->get_media_replacement_theme_css_files_table_name();
-        if ('' === $items_table || '' === $attachment_plans_table || '' === $refs_table || '' === $ref_index_table || '' === $file_refs_table || '' === $theme_css_files_table) {
+        if ('' === $items_table || '' === $refs_table || '' === $ref_index_table || '' === $file_refs_table || '' === $theme_css_files_table) {
             return false;
         }
 
         if ($this->media_replacement_schema_ready_for_current_version()) {
+            $this->media_replacement_state_store_ready[$this->get_media_replacement_workflow_table_name()] = true;
             return true;
         }
 
@@ -359,35 +364,45 @@ trait Ultra_Cache_Media_Replacement_Schema_Trait
 
         try {
             if ($this->media_replacement_schema_ready_for_current_version()) {
+                $this->media_replacement_state_store_ready[$this->get_media_replacement_workflow_table_name()] = true;
                 return true;
             }
 
             $version = (string) get_option(self::MEDIA_REPLACEMENT_DB_VERSION_OPTION, '');
             $legacy_storage_exists = '' !== $version
                 || $this->media_replacement_items_table_exists()
-                || $this->media_replacement_attachment_plans_table_exists()
                 || $this->media_replacement_refs_table_exists()
                 || $this->media_replacement_ref_index_table_exists()
                 || $this->media_replacement_file_refs_table_exists()
                 || $this->media_replacement_theme_css_files_table_exists();
 
-            $additive_schema_upgrade = in_array($version, array('8', '9', '10', '11', '12', '13', '14'), true)
+            $additive_schema_upgrade = in_array($version, array('8', '9', '10', '11', '12', '13', '14', '15'), true)
                 && $this->media_replacement_items_table_exists()
                 && $this->media_replacement_refs_table_exists()
                 && $this->media_replacement_ref_index_table_exists()
                 && $this->media_replacement_file_refs_table_exists();
 
             if ($legacy_storage_exists && self::MEDIA_REPLACEMENT_DB_VERSION !== $version && !$additive_schema_upgrade) {
-                if (!$this->reset_legacy_media_replacement_storage()) {
+                // A lost version option is not authorization to erase an existing plan.
+                // Adopt only a fully recognized current shape; preserve unknown/future schemas.
+                if ((is_numeric($version) && (int) $version > (int) self::MEDIA_REPLACEMENT_DB_VERSION)
+                    || !$this->media_replacement_registry_schema_is_recognized()) {
                     return false;
                 }
+                if (!$this->initialize_media_replacement_workflow_store()) { return false; }
+                if (!update_option(self::MEDIA_REPLACEMENT_DB_VERSION_OPTION, self::MEDIA_REPLACEMENT_DB_VERSION, false)
+                    && self::MEDIA_REPLACEMENT_DB_VERSION !== (string) get_option(self::MEDIA_REPLACEMENT_DB_VERSION_OPTION, '')) {
+                    return false;
+                }
+                $this->finish_media_replacement_workflow_store_migration();
+                return true;
             }
 
             if (!function_exists('ultracache_require_wordpress_admin_include') || !ultracache_require_wordpress_admin_include('upgrade.php', 'dbDelta')) {
                 return false;
             }
 
-            $charset_collate = $wpdb->get_charset_collate();
+            $charset_collate = ultracache_sql_charset_collate();
 
             $items_sql = "CREATE TABLE {$items_table} (
                 id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
@@ -441,31 +456,6 @@ trait Ultra_Cache_Media_Replacement_Schema_Trait
                 KEY job_decision (job_id, decision),
                 KEY job_cursor (job_id, id),
                 KEY target_format (target_format),
-                KEY updated_at (updated_at)
-            ) ENGINE=InnoDB {$charset_collate};";
-
-            $attachment_plans_sql = "CREATE TABLE {$attachment_plans_table} (
-                id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
-                job_id varchar(64) NOT NULL DEFAULT '',
-                attachment_id bigint(20) unsigned NOT NULL DEFAULT 0,
-                main_item_id bigint(20) unsigned NOT NULL DEFAULT 0,
-                old_attached_file text NOT NULL,
-                new_attached_file text NOT NULL,
-                old_mime varchar(100) NOT NULL DEFAULT '',
-                new_mime varchar(100) NOT NULL DEFAULT '',
-                old_metadata_json longtext NOT NULL,
-                final_metadata_json longtext NOT NULL,
-                plan_hash char(64) NOT NULL DEFAULT '',
-                status varchar(24) NOT NULL DEFAULT 'prepared',
-                error_message text NULL,
-                created_at datetime NULL DEFAULT NULL,
-                updated_at datetime NULL DEFAULT NULL,
-                applied_at datetime NULL DEFAULT NULL,
-                restored_at datetime NULL DEFAULT NULL,
-                PRIMARY KEY  (id),
-                UNIQUE KEY job_attachment (job_id, attachment_id),
-                KEY job_status (job_id, status),
-                KEY main_item_id (main_item_id),
                 KEY updated_at (updated_at)
             ) ENGINE=InnoDB {$charset_collate};";
 
@@ -587,11 +577,11 @@ trait Ultra_Cache_Media_Replacement_Schema_Trait
             ) ENGINE=InnoDB {$charset_collate};";
 
             dbDelta($items_sql);
-            dbDelta($attachment_plans_sql);
             dbDelta($refs_sql);
             dbDelta($ref_index_sql);
             dbDelta($file_refs_sql);
             dbDelta($theme_css_files_sql);
+            if (!$this->initialize_media_replacement_workflow_store()) { return false; }
 
             if ($this->media_replacement_items_table_exists()) {
                 $legacy_index = $wpdb->get_var($wpdb->prepare('SHOW INDEX FROM %i WHERE Key_name = %s', $items_table, 'job_attachment'));
@@ -607,7 +597,6 @@ trait Ultra_Cache_Media_Replacement_Schema_Trait
             }
 
             if ($this->media_replacement_items_table_exists()
-                && $this->media_replacement_attachment_plans_table_exists()
                 && $this->media_replacement_refs_table_exists()
                 && $this->media_replacement_ref_index_table_exists()
                 && $this->media_replacement_file_refs_table_exists()
@@ -615,10 +604,12 @@ trait Ultra_Cache_Media_Replacement_Schema_Trait
                 && $this->media_replacement_table_has_columns($items_table, array('old_file_hash', 'destination_existed', 'destination_overwritten', 'destination_previous_size', 'destination_previous_hash', 'destination_backup_path', 'destination_backup_size', 'destination_backup_hash', 'destination_published_size', 'destination_published_hash', 'blocker_code', 'blocker_detail', 'decision', 'decision_generation', 'decided_by', 'decided_at'))
                 && $this->media_replacement_table_has_columns($refs_table, array('row_identity'))
                 && $this->media_replacement_table_has_columns($ref_index_table, array('row_identity'))
-                && $this->media_replacement_table_has_columns($file_refs_table, array('apply_old_found', 'apply_new_found', 'verify_old_found', 'verify_new_found'))
+                && $this->media_replacement_table_has_columns($file_refs_table, array('verify_old_found', 'verify_new_found'))
                 && $this->media_replacement_table_has_columns($theme_css_files_table, array('checksum_after', 'checksum_scheme'))
             ) {
-                update_option(self::MEDIA_REPLACEMENT_DB_VERSION_OPTION, self::MEDIA_REPLACEMENT_DB_VERSION, false);
+                if (!update_option(self::MEDIA_REPLACEMENT_DB_VERSION_OPTION, self::MEDIA_REPLACEMENT_DB_VERSION, false)
+                    && self::MEDIA_REPLACEMENT_DB_VERSION !== (string) get_option(self::MEDIA_REPLACEMENT_DB_VERSION_OPTION, '')) { return false; }
+                $this->finish_media_replacement_workflow_store_migration();
                 return true;
             }
 
@@ -645,12 +636,15 @@ trait Ultra_Cache_Media_Replacement_Schema_Trait
             'refIndexTable'  => $ref_index_table,
             'fileRefsTable'  => $file_refs_table,
             'themeCssFilesTable' => $theme_css_files_table,
+            'workflowStateTable' => $this->get_media_replacement_workflow_table_name(),
             'itemsReady'     => '' !== $items_table && $this->media_replacement_items_table_exists(),
+            'attachmentPlansRequired' => false, // Retired projection; presence is legacy diagnostics only.
             'attachmentPlansReady' => '' !== $attachment_plans_table && $this->media_replacement_attachment_plans_table_exists(),
             'refsReady'      => '' !== $refs_table && $this->media_replacement_refs_table_exists(),
             'refIndexReady'  => '' !== $ref_index_table && $this->media_replacement_ref_index_table_exists(),
             'fileRefsReady'  => '' !== $file_refs_table && $this->media_replacement_file_refs_table_exists(),
             'themeCssFilesReady' => '' !== $theme_css_files_table && $this->media_replacement_theme_css_files_table_exists(),
+            'workflowStateReady' => $this->media_replacement_table_exists($this->get_media_replacement_workflow_table_name()),
         );
     }
 

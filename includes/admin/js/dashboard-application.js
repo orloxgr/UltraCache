@@ -25,8 +25,10 @@
 	const mediaReplacementModule = adminModules && typeof adminModules.get === 'function' ? adminModules.get('mediaReplacement') : null;
 	const mediaReplacementUiModule = adminModules && typeof adminModules.get === 'function' ? adminModules.get('mediaReplacementUi') : null;
 	const cacheModule = adminModules && typeof adminModules.get === 'function' ? adminModules.get('cache') : null;
+	const criticalCssModule = adminModules.get('criticalCss');
+	const { ErrorHistoryCard } = adminModules.get('errorHistory');
 	const lifecycleModule = adminModules && typeof adminModules.get === 'function' ? adminModules.get('lifecycle') : null;
-	if (!core || !api || !settingsModule || !dashboardSettingsActionsModule || !dashboardSectionsModule || !dashboardDiagnosticsUiModule || !help || !ui || !themeModule || !diagnosticsModule || !jobsModule || !warmupModule || !mediaModule || !mediaReplacementModule || !mediaReplacementUiModule || !cacheModule || !lifecycleModule) {
+	if (!core || !api || !settingsModule || !dashboardSettingsActionsModule || !dashboardSectionsModule || !dashboardDiagnosticsUiModule || !help || !ui || !themeModule || !diagnosticsModule || !jobsModule || !warmupModule || !mediaModule || !mediaReplacementModule || !mediaReplacementUiModule || !cacheModule || !lifecycleModule || !criticalCssModule) {
 		throw new Error('UltraCache admin core/api/settings/dashboard-settings-actions/dashboard-sections/dashboard-diagnostics-ui/help/ui/theme/diagnostics/jobs/warmup/media/media-replacement/media-replacement-ui/cache/lifecycle modules were not loaded.');
 	}
 	const {
@@ -50,6 +52,7 @@
 		sleep,
 		ignoreExpectedAdminFailure,
 		reportNonFatalAdminError,
+		refreshAfterCompletedWork,
 	} = core;
 	const { configure: configureApi, apiRequest } = api;
 	const {
@@ -63,16 +66,13 @@
 		getJavascriptStrategyValue,
 		getJavascriptStrategyPatch,
 		getJavascriptStrategyDescription,
+		getFragmentDeliveryDescription,
 		getWooCommerceCartFragmentsBehaviorValue,
 		getWooCommerceCartFragmentsBehaviorPatch,
-		getWooCommerceFrontendStrategyValue,
-		getWooCommerceFrontendStrategyPatch,
-		normalizeHtmlCompressionDelivery,
 		getHtmlCompressionDeliveryValue,
 		getHtmlCompressionDeliveryPatch,
 		getHtmlCompressionDeliveryDescription,
 		normalizeLineListItems,
-		mergeLineListAppendOnly,
 		buildSettingsExportPayload,
 		getTransferableSettingsFromImport,
 		triggerFileDownload,
@@ -92,11 +92,11 @@
 		VersionHelpModal,
 		Card,
 		SettingsAccordionCard,
-		StatCard,
 		Button,
 		ToggleRow,
 		SaveableTextAreaField,
 		NumberRow,
+        CommittedNumberInput,
 		TextField,
 		SelectField,
 		CustomSelect,
@@ -122,6 +122,9 @@
 		buildRuntimeJsScanUrl,
 		requestRuntimeJsConsoleFixer,
 		runRuntimeSiteScanAction,
+		RuntimeScanProgressDialog,
+		runtimeSiteScanHasPendingWork,
+		runtimeScanClassificationStatus,
 	} = diagnosticsModule;
 	const {
 		configure: configureJobsModule,
@@ -133,7 +136,6 @@
 		createJobRunner,
 	} = jobsModule;
 	const {
-		configure: configureWarmupModule,
 		normalizeCssBundleScopeValue,
 		getFirstVisitCssBundleHandling,
 		getFirstVisitCssBundlePatch,
@@ -156,6 +158,7 @@
 		createController: createMediaController,
 	} = mediaModule;
 	const { useMediaReplacementState, useMediaReplacementWorkflow } = mediaReplacementModule;
+	const { CriticalCssCard } = criticalCssModule;
 	const { createMediaReplacementUi } = mediaReplacementUiModule;
 	const {
 		getDefaultVarnishServersForMode,
@@ -167,8 +170,11 @@
 		LiteSpeedCard,
 		ExternalCacheFlushSettingsCard,
 		RedisCard,
+		isObjectCacheConnectionDirty,
+		isVarnishFormDirty,
 		getObjectCacheBackendChoices,
 	} = cacheModule;
+	const { VarnishCapabilityDialog } = adminModules.get('varnish');
 	const {
 		useDashboardState,
 		useDashboardLifecycle,
@@ -229,11 +235,9 @@
 	const CLEAR_NOTICE_DELAY = 4200;
 	const SYSTEM_NOTICE_DELAY = 7000;
 	const SYSTEM_NOTICE_COOLDOWN = 24 * 60 * 60 * 1000;
-	const STATS_REFRESH_INTERVAL = 60000;
 	const ACTION_QUEUE_POLL_DELAY = 750;
 	const JOB_STORAGE_KEY = 'ultracache-dashboard-job-state-v3';
 	const DEFAULT_QUEUE_BATCH_SIZE = 100;
-	const MAX_WARM_ITEM_RETRIES = 2;
 	const MEDIA_UNIT_DELAY_MS = 250;
 
 	configureJobsModule({
@@ -241,31 +245,36 @@
 		defaultBatchSize: DEFAULT_QUEUE_BATCH_SIZE,
 		getNextEtaCheckpoint: getNextMediaEtaCheckpoint,
 	});
-	configureWarmupModule({
-		maxItemRetries: MAX_WARM_ITEM_RETRIES,
-	});
 	configureMediaModule({
 		unitDelayMs: MEDIA_UNIT_DELAY_MS,
 	});
 
 	const {
-		CacheStatisticsPanel,
+		PageOptimizationProgress,
+		CookieDatabaseCard,
+		CookieScan,
+        PartScan,
+        FrontendOptimization,
 		ActivitySummaryCard,
 	} = createDashboardSections({
 		h,
+		useState,
+		useEffect,
+		useRef,
+		RuntimeScanProgressDialog,
+		apiRequest,
+		triggerFileDownload,
+		Button,
+		ToggleRow,
 		__,
+        CommittedNumberInput,
 		classNames,
 		formatNumber,
 		formatPercent,
 		formatLooseTime,
-		StatCard,
 		StatusPill,
-		hasDashboardStatsCounters,
+		hasCacheMeasurements,
 		formatStatsNumber,
-		formatStatsPercent,
-		getStatsRefreshHint,
-		formatObjectEntries,
-		getObjectEntriesHint,
 	});
 
 	const {
@@ -296,39 +305,12 @@
 	});
 
 
-	async function requestHtmlCompressionCapabilities() {
-		const response = await apiRequest('compression_capabilities', {});
-		const source = response && response.capabilities && typeof response.capabilities === 'object'
-			? response.capabilities
-			: {};
-
-		return {
-			ready: true,
-			probed: true,
-			serverCompression: !!source.serverManaged,
-			serverGzip: !!source.serverGzip,
-			serverBrotli: !!source.serverBrotli,
-			gzipAvailable: !!source.gzipAvailable,
-			brotliAvailable: !!source.brotliAvailable,
-			blocked: !!source.blocked,
-			probeComplete: !!source.probeComplete,
-			indeterminate: !!source.indeterminate,
-			brokenGzip: !!source.brokenGzip,
-			brokenBrotli: !!source.brokenBrotli,
-			message: source.message ? String(source.message) : '',
-		};
-	}
-
-
-	function hasDashboardStatsCounters(stats) {
+	function hasCacheMeasurements(stats) {
 		if (!stats || typeof stats !== 'object') {
 			return false;
 		}
 		return (
-			typeof stats.pageCacheHits !== 'undefined' ||
-			typeof stats.pageCacheMisses !== 'undefined' ||
 			typeof stats.pageCacheFiles !== 'undefined' ||
-			typeof stats.objectCacheHits !== 'undefined' ||
 			typeof stats.objectCacheEntries !== 'undefined' ||
 			typeof stats.cacheSizeBytes !== 'undefined' ||
 			typeof stats.cacheSizeHuman !== 'undefined'
@@ -336,15 +318,9 @@
 	}
 
 	function formatStatsNumber(stats, value) {
-		return hasDashboardStatsCounters(stats) ? formatNumber(value) : 'Refreshing…';
-	}
-
-	function formatStatsPercent(stats, value) {
-		return hasDashboardStatsCounters(stats) ? formatPercent(value) : 'Refreshing…';
-	}
-
-	function getStatsRefreshHint(stats, fallback) {
-		return hasDashboardStatsCounters(stats) ? fallback : 'Fetching live REST counters…';
+		if (typeof value === 'undefined') return __('Not measured', 'ultracache');
+		if (value === null) return __('Unavailable', 'ultracache');
+		return formatNumber(value);
 	}
 
 	function getCssCleanupGraceLabel(storageCssBundles) {
@@ -365,7 +341,7 @@
 		currentSettings = currentSettings || {};
 		const breakdown = Array.isArray(crawlScopeSummary.sourceBreakdown) ? crawlScopeSummary.sourceBreakdown : [];
 		const selectedCap = Number(typeof formValues.scheduledWarmLimit !== 'undefined' ? formValues.scheduledWarmLimit : currentSettings.scheduledWarmLimit || 1);
-		const maxUrls = Number(crawlScopeSummary.maxUrls || 0);
+		const summarySampleLimit = Number(crawlScopeSummary.summarySampleLimitPerLanguage || 0);
 		const selectedSourceKeys = splitWarmSourceList(
 			typeof currentSettings.warmFullSiteSources !== 'undefined'
 				? currentSettings.warmFullSiteSources
@@ -421,14 +397,14 @@
 		let totalText = '';
 		if (selectedItems.length) {
 			sourceText = selectedItems.map((item) => item.label + ' ' + formatNumber(item.count) + ' URL' + (item.count === 1 ? '' : 's')).join(' | ');
-			totalText = ' Total available from selected sources: ' + formatNumber(discoveredTotal) + ' unique URL' + (discoveredTotal === 1 ? '' : 's') + '.';
+			totalText = ' Selected-source count estimate: ' + formatNumber(discoveredTotal) + ' unique URL' + (discoveredTotal === 1 ? '' : 's') + '.';
 		} else if (selectedSourceKeys.length) {
 			sourceText = 'selected sources are saved; counts are being refreshed or no cacheable URLs were found for them yet';
 		} else {
 			sourceText = 'no full-site warm-up sources selected yet';
 		}
 		const capText = ' Current cap: ' + formatNumber(Number.isFinite(selectedCap) ? Math.max(0, selectedCap) : 0) + '.';
-		const globalCapText = maxUrls > 0 ? ' Global crawl cap: ' + formatNumber(maxUrls) + '.' : '';
+		const globalCapText = ' Warm-up continues until the selected sources are exhausted.' + (summarySampleLimit > 0 ? ' Dashboard source counts are estimates sampled from up to ' + formatNumber(summarySampleLimit) + ' URLs per language.' : '');
 
 		return 'Cap for scheduled / cron warm-up. The sources are chosen from the "Full-site warm-up sources" setting in the Warm Cache box. Selected sources are: ' + sourceText + '. URLs are processed in the above priority order.' + totalText + capText + globalCapText;
 	}
@@ -475,22 +451,6 @@
 		return !!String(value.warmMenuLocation || '').trim() && ['1', '2', '3', 'all'].indexOf(String(value.warmMenuDepth || '').trim()) !== -1;
 	}
 
-	function hasFullSiteWarmScope(settingsValue) {
-		const value = settingsValue || settingsRef.current || settings || {};
-		return splitWarmSourceList(value.warmFullSiteSources).length > 0;
-	}
-
-	function formatObjectEntries(stats) {
-		if (stats && (stats.dashboardStatsDisabled || stats.disabled)) {
-			return 'Disabled';
-		}
-		if (!hasDashboardStatsCounters(stats)) {
-			return 'Refreshing…';
-		}
-		const value = formatNumber(stats && typeof stats.objectCacheEntries !== 'undefined' ? stats.objectCacheEntries : 0);
-		return stats && stats.objectCacheStatsPartial ? value + '+' : value;
-	}
-
 	function getObjectEntriesHint(stats) {
 		const parts = [];
 		const backendLabel = (value) => {
@@ -534,18 +494,18 @@
 
 
 
-	async function processJobItem(type, item, shouldCancel, manualSessionToken = '') {
+	async function processJobItem(type, item, shouldCancel, manualSessionToken = '', jobState, checkpointItem) {
 		if (isWarmJobType(type)) {
-			return processWarmJobItem(type, item, shouldCancel, manualSessionToken);
+			return processWarmJobItem(type, item, shouldCancel, manualSessionToken, jobState, checkpointItem);
 		}
-		return processMediaJobItem(type, item, shouldCancel, manualSessionToken);
+		return processMediaJobItem(type, item, shouldCancel, manualSessionToken, jobState, checkpointItem);
 	}
 
-	async function fetchJobBatch(type, cursor, limit, scope) {
+	async function fetchJobBatch(type, cursor, limit, scope, state) {
 		if (isWarmJobType(type)) {
-			return fetchWarmJobBatch(type, cursor, limit, scope);
+			return fetchWarmJobBatch(type, cursor, limit, scope, state);
 		}
-		return fetchMediaJobBatch(cursor, limit);
+		return fetchMediaJobBatch(cursor, limit, state);
 	}
 
 
@@ -588,30 +548,42 @@
 
 
 
-	function FirstRunSetupWizard({ open, state, plan, loading, loadError, applying, applyComplete, progress, process, etaText, javascriptNotice, javascriptStrategyChoice, objectCacheBackend, objectCacheOptions, warmScope, menuLocation, menuDepth, fullSiteSources, menuOptions, menuDepthOptions, fullSiteSourceOptions, mediaStepActive, mediaSkipRequested, onJavascriptStrategyChoiceChange, onObjectCacheBackendChange, onWarmScopeChange, onMenuLocationChange, onMenuDepthChange, onFullSiteSourcesChange, onSkipMedia, onClose, onStart, onRetry, onApply, onFinish }) {
+	function FirstRunSetupWizard({ open, state, plan, loading, loadError, applying, applyComplete, progress, process, etaText, javascriptNotice, javascriptStrategyChoice, objectCacheBackend, objectCacheOptions, warmScope, menuLocation, menuDepth, fullSiteSources, menuOptions, menuDepthOptions, fullSiteSourceOptions, mediaStepActive, mediaSkipRequested, onJavascriptStrategyChoiceChange, onObjectCacheBackendChange, onWarmScopeChange, onMenuLocationChange, onMenuDepthChange, onFullSiteSourcesChange, onSkipMedia, onClose, onStart, onRetry, onRetryJavascript, onReviewServices, onApply, onFinish, serviceControls, serviceBusy, serviceScreen, serviceSelection, onServiceSelectionChange, onServiceNavigate, onRefreshServices, analysisContent, compareFrontend, onCompareFrontendChange }) {
 		if (!open) {
 			return null;
 		}
 
 		const wizardState = state && typeof state === 'object' ? state : {};
+		javascriptNotice = javascriptNotice || String(wizardState.javascript_notice || '') || (wizardState.javascript_status === 'verified' ? '' : __('Automatic JavaScript verification has not been confirmed. A browser check is recommended.', 'ultracache'));
+		const javascriptVerificationTitle = !javascriptNotice
+			? __('Automated JavaScript checks are complete.', 'ultracache')
+			: (wizardState.javascript_status === 'warning'
+				? __('Configuration applied; JavaScript verification needs review.', 'ultracache')
+				: __('Configuration applied; automatic JavaScript verification is incomplete.', 'ultracache'));
 		const status = String(wizardState.status || 'pending');
 		const currentStep = String(wizardState.current_step || 'welcome');
 		const progressItems = Array.isArray(progress) ? progress : [];
 		const done = status === 'completed' || currentStep === 'done';
 		const verify = status === 'in_progress' && currentStep === 'verify' && !applying;
+		const javascriptPending = runtimeSiteScanHasPendingWork(wizardState.javascript_scan);
 		const welcome = status === 'pending' && currentStep === 'welcome' && !loading && !plan;
-		const normalizedWarmScope = ['homepage', 'homepage_menu', 'full_site'].indexOf(String(warmScope || '')) !== -1 ? String(warmScope) : 'homepage';
+		const normalizedWarmScope = ['homepage', 'homepage_menu', 'full_site'].indexOf(String(warmScope || '')) !== -1 ? String(warmScope) : '';
 		const menuChoiceReady = !!String(menuLocation || '').trim() && ['1', '2', '3', 'all'].indexOf(String(menuDepth || '').trim()) !== -1;
 		const warmChoiceReady = normalizedWarmScope === 'homepage'
 			|| (normalizedWarmScope === 'homepage_menu' && menuChoiceReady)
 			|| (normalizedWarmScope === 'full_site' && !!String(fullSiteSources || '').trim());
 		const normalizedJavascriptStrategyChoice = ['user_experience', 'speed'].indexOf(String(javascriptStrategyChoice || '')) !== -1 ? String(javascriptStrategyChoice) : 'user_experience';
-		const setupChoicesReady = !!normalizedJavascriptStrategyChoice && !!String(objectCacheBackend || '').trim() && warmChoiceReady;
+		const serviceReview = ['analyze', 'configure'].includes(currentStep);
+		const services = Array.isArray(serviceControls) ? serviceControls : [];
+		const screens = ['choices'].concat(services.filter(service => serviceSelection && serviceSelection[service.key]).map(service => service.key));
+		const screen = screens.includes(serviceScreen) ? serviceScreen : 'choices';
+		const screenIndex = screens.indexOf(screen);
+		const currentService = services.find(service => service.key === screen);
+		const setupChoicesReady = !serviceBusy && !!normalizedJavascriptStrategyChoice && !!String(objectCacheBackend || '').trim() && warmChoiceReady;
 		const lastErrorPhase = String(wizardState.last_error_phase || '');
 		const errorPhaseTitles = {
 			settings: __('Configuration needs attention.', 'ultracache'),
 			page_delivery: __('Page delivery setup needs attention.', 'ultracache'),
-			nginx_integration: __('Nginx integration needs attention.', 'ultracache'),
 			varnish: __('Varnish integration needs attention.', 'ultracache'),
 			compression: __('HTML compression setup needs attention.', 'ultracache'),
 			object_cache: __('Object Cache setup needs attention.', 'ultracache'),
@@ -628,6 +600,10 @@
 			js_runtime_scan: __('JavaScript check needs attention.', 'ultracache'),
 		};
 		const persistedErrorTitle = errorPhaseTitles[lastErrorPhase] || __('Setup needs attention.', 'ultracache');
+		const applyLabel = currentStep === 'prepare'
+			? (wizardState.last_error ? __('Retry preparation', 'ultracache') : __('Continue preparation', 'ultracache'))
+			: (currentStep === 'javascript' ? __('Continue JavaScript scan', 'ultracache')
+				: (wizardState.last_error ? __('Retry configuration', 'ultracache') : __('Next', 'ultracache')));
 
 		const close = () => {
 			if (!applying && typeof onClose === 'function') {
@@ -637,6 +613,7 @@
 
 		return h('div', {
 			className: 'uc-media-test-modal uc-setup-modal uc-first-run-wizard',
+			'data-setup-screen': serviceReview ? screen : currentStep,
 			role: 'presentation',
 			onClick: close,
 			key: 'first-run-setup-wizard',
@@ -658,7 +635,7 @@
 					key: 'close',
 				}, '×'),
 				h('div', { className: 'uc-support-modal__eyebrow', key: 'eyebrow' }, __('Setup Wizard', 'ultracache')),
-				h('h3', { className: 'uc-support-modal__title', id: 'uc-first-run-wizard-title', key: 'title' }, done ? __('UltraCache is configured', 'ultracache') : (verify ? __('Verify the website', 'ultracache') : __('UltraCache Setup Wizard', 'ultracache'))),
+				h('h3', { className: 'uc-support-modal__title', id: 'uc-first-run-wizard-title', key: 'title' }, done ? __('UltraCache is configured', 'ultracache') : (applying ? __('Please do not leave or close this page until the Setup Wizard finishes.', 'ultracache') : (verify ? __('Verify the website', 'ultracache') : __('UltraCache Setup Wizard', 'ultracache')))),
 
 				welcome ? h('div', { className: 'uc-setup-modal__content', key: 'welcome' }, [
 					h('p', { className: 'uc-support-modal__text', key: 'intro' }, __('UltraCache can analyze this website and apply the recommended performance configuration automatically. The setup uses live capability checks where required instead of guessing.', 'ultracache')),
@@ -686,7 +663,7 @@
 
 				!loading && !loadError && plan && !done && !verify && !applying ? h('div', { className: 'uc-setup-modal__content uc-setup-modal__content--review', key: 'review' }, [
 					h('p', { className: 'uc-support-modal__text', key: 'intro' }, __('Choose the JavaScript optimization profile, Object Cache backend, and how far UltraCache should warm the website. The Wizard uses the existing UltraCache settings and subsystems.', 'ultracache')),
-					h('section', { className: 'uc-setup-modal__section uc-setup-modal__section--choices', key: 'choices' }, [
+					(!serviceReview || screen === 'choices') ? h('section', { className: 'uc-setup-modal__section uc-setup-modal__section--choices', key: 'choices' }, [
 						h('h4', { className: 'uc-setup-modal__section-title', key: 'title' }, __('Setup choices', 'ultracache')),
 						h('div', { className: 'grid grid-cols-1 gap-4', key: 'fields' }, [
 							h(SelectField, {
@@ -701,6 +678,9 @@
 								],
 								key: 'javascript-strategy-choice',
 							}),
+                            h(ToggleRow, {key: 'compare-frontend', label: __('Compare and optimize frontend', 'ultracache'),
+                                description: __('After Cookie Decisions and parts analysis, compare CSS delivery, CSS minification and Main Thread Relief. Each option uses two anonymous browser visits. Save measured improvements and retain the previous settings for restoration.', 'ultracache'),
+                                checked: compareFrontend, onChange: onCompareFrontendChange, disabled: applying}),
 							h(SelectField, {
 								label: __('Object Cache', 'ultracache'),
 								description: __('Choose an UltraCache Object Cache backend, or leave Object Cache management to another plugin/integration.', 'ultracache'),
@@ -717,6 +697,7 @@
 								onChange: onWarmScopeChange,
 								disabled: applying,
 								options: [
+									...(normalizedWarmScope ? [] : [{ value: '', label: __('Select the scope to resume', 'ultracache') }]),
 									{ value: 'homepage', label: __('Homepage', 'ultracache') },
 									{ value: 'homepage_menu', label: __('Homepage + Menu', 'ultracache') },
 									{ value: 'full_site', label: __('Full Site', 'ultracache') },
@@ -751,6 +732,24 @@
 								key: 'full-site-source-choice',
 							}) : null,
 						]),
+					]) : null,
+					serviceReview && screen === 'choices' ? h('section', { className: 'uc-setup-modal__section uc-wizard-services', key: 'services' }, [
+						h('h4', { className: 'uc-setup-modal__section-title', key: 'title' }, __('Cache services', 'ultracache')),
+						h('p', { className: 'uc-support-modal__text', key: 'intro' }, __('Select the connection pages to open next. Object Cache comes first, then Varnish. Unselected pages are skipped; existing connection settings are preserved.', 'ultracache')),
+						h(Button, { onClick: onRefreshServices, disabled: serviceBusy, key: 'detect' }, __('Refresh service detection', 'ultracache')),
+						...services.map(service => h(ToggleRow, { key: service.key, label: service.label,
+							description: __('Open this service on its own setup page. Connection tests are optional.', 'ultracache'),
+							checked: !!(serviceSelection && serviceSelection[service.key]), disabled: serviceBusy,
+							onChange: value => onServiceSelectionChange(service.key, value) })),
+					]) : null,
+					serviceReview && currentService ? h('section', { className: 'uc-setup-modal__section uc-wizard-services', key: screen }, [
+						h('h4', { className: 'uc-setup-modal__section-title', key: 'title' }, currentService.label),
+						h('p', { className: 'uc-support-modal__text', key: 'intro' }, __('Next saves edited connection settings and continues. Back keeps your current entries. Connection tests are optional.', 'ultracache')),
+						currentService.control,
+					]) : null,
+					h('details', { key: 'cookie-scan' }, [
+						h('summary', { key: 'heading' }, __('Optional Cookie Scan and policy review', 'ultracache')),
+						h(CookieDatabaseCard, { key: 'editor' }),
 					]),
 				]) : null,
 
@@ -772,6 +771,8 @@
 					})),
 				]) : null,
 
+				applying && analysisContent ? h('section', {className: 'uc-setup-modal__section', key: 'cache-analysis'}, analysisContent) : null,
+
 				applying && mediaStepActive ? h('div', { className: 'uc-setup-modal__actions', key: 'media-skip-actions' }, [
 					h(Button, { onClick: onSkipMedia, disabled: !!mediaSkipRequested, key: 'skip-media' }, mediaSkipRequested ? __('Skipping after current image…', 'ultracache') : __('Skip image conversion', 'ultracache')),
 				]) : null,
@@ -785,8 +786,18 @@
 				}) : null,
 
 				verify ? h('div', { className: 'uc-setup-modal__content', key: 'verify' }, [
+                    h('section', {className: 'uc-setup-modal__section', key: 'cache-findings'},
+                        [['cookie_analysis', 'Cookie Decisions', 'cookie-database-box'], ['part_analysis', 'Dynamic parts, ESI & Ajax', 'dynamic-parts-box']].map(([phase, label, anchor]) => {
+                            const step = wizardState.configuration_steps?.[phase];
+                            if (!step) { return null; }
+                            const target = new URL(window.location.href); target.searchParams.set('tab', 'cache'); target.hash = anchor;
+                            return h('div', {key: phase, className: 'uc-setup-modal__notice'}, [
+                                h('strong', {key: 'title'}, __(label, 'ultracache')),
+                                h('p', {key: 'result'}, step.message),
+                                h('a', {key: 'review', href: target.href, target: '_blank', rel: 'noopener noreferrer'}, __('Review findings', 'ultracache'))]);
+                        })),
 					h('div', { className: 'uc-setup-modal__notice', key: 'notice' }, [
-						h('strong', { key: 'title' }, javascriptNotice ? __('Automatic setup completed with a final browser check recommended.', 'ultracache') : __('Automated JavaScript checks are complete.', 'ultracache')),
+						h('strong', { key: 'title' }, javascriptVerificationTitle),
 						h('span', { key: 'text' }, javascriptNotice ? String(javascriptNotice) : __('UltraCache compared an unoptimized Runtime Scan baseline with the optimized frontend, repaired the new deterministic JavaScript errors it found, and reached zero new runtime errors. One visual check remains because automated diagnostics cannot prove that every interactive component looks and behaves correctly.', 'ultracache')),
 					]),
 					h('section', { className: 'uc-setup-modal__section', key: 'manual-check' }, [
@@ -809,8 +820,11 @@
 
 				h('div', { className: 'uc-setup-modal__actions', key: 'actions' }, [
 					welcome ? h(Button, { onClick: onStart, disabled: applying, variant: 'primary', key: 'start' }, __('Next', 'ultracache')) : null,
-					!welcome && !done && !verify && plan ? h(Button, { onClick: onApply, disabled: loading || applying || !setupChoicesReady, variant: 'primary', key: 'apply' }, applying ? (currentStep === 'prepare' ? __('Preparing website…', 'ultracache') : (currentStep === 'javascript' ? __('Checking JavaScript…', 'ultracache') : __('Configuring…', 'ultracache'))) : __('Next', 'ultracache')) : null,
+					serviceReview && screenIndex > 0 && !applying ? h(Button, { onClick: () => onServiceNavigate(screens[screenIndex - 1], false), disabled: serviceBusy, key: 'back' }, __('Back', 'ultracache')) : null,
+					!welcome && !done && !verify && plan ? h(Button, { onClick: serviceReview ? () => onServiceNavigate(screens[screenIndex + 1] || null, true) : onApply, disabled: loading || applying || !setupChoicesReady, variant: 'primary', key: 'apply' }, applying ? (currentStep === 'prepare' ? __('Preparing website…', 'ultracache') : (currentStep === 'javascript' ? __('Checking JavaScript…', 'ultracache') : __('Configuring…', 'ultracache'))) : applyLabel) : null,
 					verify ? h(Button, { onClick: () => window.open(frontendProbeUrl, '_blank', 'noopener,noreferrer'), key: 'open-site' }, __('Open website', 'ultracache')) : null,
+					verify && onRetryJavascript ? h(Button, { onClick: () => onRetryJavascript({ resume: javascriptPending }), disabled: loading || applying || !plan, key: 'retry-javascript' }, javascriptPending ? __('Resume JavaScript scan', 'ultracache') : __('Run JavaScript scan again', 'ultracache')) : null,
+					verify && onReviewServices ? h(Button, { onClick: onReviewServices, disabled: loading || applying || !plan, key: 'review-services' }, __('Review cache services', 'ultracache')) : null,
 					verify ? h(Button, { onClick: onFinish, variant: 'primary', key: 'verify-finish' }, __('Finish setup', 'ultracache')) : null,
 					done ? h(Button, { onClick: onFinish, variant: 'primary', key: 'finish' }, __('Finish', 'ultracache')) : null,
 				]),
@@ -824,22 +838,20 @@
 	}
 
 
-	function getEffectiveQueryAllowlistCount(value) {
+	function getEffectiveQueryAllowlistCount(value, exclusions) {
 		const unique = Object.create(null);
-		const reserved = { '__proto__': true, constructor: true, prototype: true };
+		const excluded = Object.create(null);
+		String(exclusions || '').split(/\r?\n/).forEach(line => { excluded[String(line).trim()] = true; });
 		const lines = String(value || '').split(/\r?\n/);
 		let count = 0;
 		for (let i = 0; i < lines.length; i += 1) {
-			const key = String(lines[i] || '').trim().toLowerCase();
-			if (!/^[a-z0-9_-]{1,64}$/.test(key) || reserved[key]) {
+			const key = String(lines[i] || '').trim();
+			if (!key || excluded[key]) {
 				continue;
 			}
 			if (!unique[key]) {
 				unique[key] = true;
 				count += 1;
-			}
-			if (count >= 200) {
-				break;
 			}
 		}
 		return count;
@@ -847,55 +859,48 @@
 
 	function getQueryCombinationDisplay(level, allowlistCount) {
 		const normalizedLevel = ['1', '2', '3', '4', 'all'].indexOf(String(level || '3')) !== -1 ? String(level || '3') : '3';
-		const fixed = { '1': 8, '2': 64, '3': 512, '4': 4096 };
-		if ('all' !== normalizedLevel) {
-			return { level: normalizedLevel, limitText: Number(fixed[normalizedLevel]).toLocaleString(), warning: '' };
+		const depth = 'all' === normalizedLevel ? Math.max(0, Number(allowlistCount || 0)) : Number(normalizedLevel);
+		const capacity = ultracache.queryCacheCapacity || {};
+		const genericEmpty = 'all' === normalizedLevel && depth < 1;
+		if (genericEmpty && !capacity.parameterMode) {
+			return { level: 'all', limitText: '0', warning: __('No effective query-string args are currently allowlisted, so query-string variants bypass cache.', 'ultracache') };
 		}
-
-		const depth = Math.max(0, Number(allowlistCount || 0));
-		if (depth < 1) {
-			return {
-				level: 'all',
-				limitText: '0',
-				warning: __('No effective query-string args are currently allowlisted, so query-string variants bypass cache.', 'ultracache'),
-			};
+		const integerMax = String(capacity.integerMax || '');
+		if (!integerMax) {
+			return { level: normalizedLevel, limitText: __('Unavailable', 'ultracache'), warning: __('Server query capacity information was not supplied. Cache operations are unaffected.', 'ultracache') };
 		}
-
-		if (depth <= 20 && typeof BigInt === 'function') {
-			const exact = BigInt(8) ** BigInt(depth);
-			return {
-				level: 'all',
-				limitText: exact.toLocaleString(),
-				warning: __('ALL is not recommended on faceted or filter-heavy sites.', 'ultracache'),
-			};
+		const maximum = Number(integerMax);
+		let limit = 1;
+		for (let i = 0; i < depth && limit < maximum; i += 1) {
+			limit = Math.min(maximum, limit * 8);
 		}
-
-		const log10 = depth * Math.log10(8);
-		const exponent = Math.floor(log10);
-		const mantissa = Math.pow(10, log10 - exponent);
+		limit = Math.min(maximum, limit * Math.max(1, Number(capacity.languageMultiplier || 1)));
+		// Powers of eight remain exactly representable; use the original server
+		// decimal at its integer maximum instead of rounding it through Number.
+		const exact = limit >= maximum ? integerMax : limit.toFixed(0);
 		return {
-			level: 'all',
-			limitText: '~' + mantissa.toFixed(2) + ' × 10^' + String(exponent),
-			warning: __('ALL is not recommended. The estimate is shown in bounded scientific notation to avoid large-number allocation.', 'ultracache'),
+			level: normalizedLevel,
+			limitText: typeof BigInt === 'function' ? BigInt(exact).toLocaleString() : exact,
+			warning: genericEmpty ? __('Only the configured language parameters are cacheable while the generic whitelist is empty.', 'ultracache') : ('all' === normalizedLevel ? __('ALL is not recommended on faceted or filter-heavy sites.', 'ultracache') : ''),
 		};
 	}
 
 	function App() {
+
 		const {
 			settings, setSettings,
 			stats, setStats,
 			mediaFileCounts, setMediaFileCounts,
 			diagnostics, setDiagnostics,
 			setCrawlScopeVersion,
-			browserCompressionProbe, setBrowserCompressionProbe,
-			compressionProbeBusy, setCompressionProbeBusy,
 			busy, setBusy,
 			mediaSupport, setMediaSupport,
 			asyncActions, setAsyncActions,
 			toasts,
 			isMobile, setIsMobile,
 			supportModalOpen, setSupportModalOpen,
-			infoAccordionsOpen, setInfoAccordionsOpen,
+			diagnosticsOpen, setDiagnosticsOpen,
+			activitySummaryOpen, setActivitySummaryOpen,
 			advancedForm, setAdvancedForm,
 			varnishForm, setVarnishForm,
 			redisForm, setRedisForm,
@@ -915,11 +920,12 @@
 			cancelRequestedRef,
 			manualMediaSessionTokenRef,
 			importFileInputRef,
-			statsRefreshInFlightRef,
+			statsRequestGenerationRef,
+			statsRequestSequenceRef,
 			settingsRef,
 			committedSettingsRef,
 			lastSettingsSavePromiseRef,
-			googleFontsAutoRebuildQueuedRef,
+			settingsSaveFailuresRef,
 			queuedActionKeysRef,
 			uiActionQueueRef,
 			uiActionQueueDepthRef,
@@ -939,6 +945,7 @@
 			initialStats,
 			initialMediaFileCounts,
 			initialDiagnostics,
+			initialPerformanceProfile: ultracache.performanceProfile || null,
 			initialMediaSupport: avifSupport,
 			initialWarmupGeneration,
 			frontendProbeUrl: (typeof ultracache !== 'undefined' && ultracache && ultracache.frontendProbeUrl) ? String(ultracache.frontendProbeUrl || '') : '',
@@ -974,30 +981,81 @@
 		const [lcpDiagnosticsBusyKey, setLcpDiagnosticsBusyKey] = useState('');
 		const [lcpDiagnosticsQueryBusy, setLcpDiagnosticsQueryBusy] = useState(false);
 		const [versionHelpModalOpen, setVersionHelpModalOpen] = useState(false);
+		const [taskHistoryBusy, setTaskHistoryBusy] = useState(false);
+		async function clearFinishedTaskHistory() {
+			setTaskHistoryBusy(true);
+			try {
+				const result = await apiRequest('queue_clear_history', {});
+				pushToast({ type: 'success', title: __('Dashboard task history', 'ultracache'), text: result.message });
+			} catch (error) {
+				pushToast({ type: 'error', title: __('Dashboard task history', 'ultracache'), text: error.message || String(error) });
+			} finally { setTaskHistoryBusy(false); }
+		}
 		const [setupMediaStepActive, setSetupMediaStepActive] = useState(false);
 		const [setupMediaSkipRequested, setSetupMediaSkipRequested] = useState(false);
 		const setupMediaSkipRequestedRef = useRef(false);
 		const [wizardJavascriptStrategyChoice, setWizardJavascriptStrategyChoice] = useState('user_experience');
+        const [wizardCompareFrontend, setWizardCompareFrontend] = useState(true);
+		const wizardChoicesChangedRef = useRef({ javascript: false, objectCache: false, varnish: false, liteSpeed: false });
+		const [wizardVarnishEnabled, setWizardVarnishEnabled] = useState(false);
+		const [wizardLiteSpeedEnabled, setWizardLiteSpeedEnabled] = useState(false);
+		const wizardVarnishVerificationRef = useRef(null);
 		const [wizardObjectCacheBackend, setWizardObjectCacheBackend] = useState('');
+		const [wizardServiceScreen, setWizardServiceScreen] = useState('choices');
+		const [wizardServiceSelection, setWizardServiceSelection] = useState({});
+		const [wizardNavigationBusy, setWizardNavigationBusy] = useState(false);
 		const [wizardWarmScope, setWizardWarmScope] = useState('homepage');
 		const [wizardMenuLocation, setWizardMenuLocation] = useState('');
 		const [wizardMenuDepth, setWizardMenuDepth] = useState('1');
 		const [wizardFullSiteSources, setWizardFullSiteSources] = useState('');
 		const [firstRunWizardOpen, setFirstRunWizardOpen] = useState(false);
-		const [firstRunWizardState, setFirstRunWizardState] = useState(null);
+		const [firstRunWizardStoredState, setFirstRunWizardState] = useState(null);
+		const [firstRunWizardExecutionState, setFirstRunWizardExecutionState] = useState(null);
+		const firstRunWizardCommandRef = useRef(null);
+		const firstRunWizardState = firstRunWizardExecutionState || firstRunWizardStoredState;
+		const wizardContinuationKey = 'ultracache.wizard.' + String(ultracache.restBase) + '|' + String(ultracache.userId);
+		function writeWizardContinuation(continuation) {
+			try {
+				if (continuation) { window.sessionStorage.setItem(wizardContinuationKey, JSON.stringify(continuation)); }
+				else { window.sessionStorage.removeItem(wizardContinuationKey); }
+			} catch (error) {
+				reportNonFatalAdminError('dashboard.wizard-continuation', error, { severity: 'warning', userVisible: true, pushToast,
+					dedupeKey: 'dashboard.wizard-continuation', dedupeWindowMs: 30000 });
+			}
+		}
+		useEffect(() => {
+			if (!firstRunWizardExecutionState || !firstRunWizardStoredState) { return; }
+			// Keep the selected tab's actual, unacknowledged execution through reload.
+			// A confirmed server checkpoint needs no browser copy.
+			const acknowledged = JSON.stringify(firstRunWizardExecutionState) === JSON.stringify(firstRunWizardStoredState);
+			const command = firstRunWizardCommandRef.current;
+			// Scan source text already acknowledged by the server needs no browser
+			// copy. Preserve only changed fields against that exact durable revision.
+			writeWizardContinuation(!acknowledged && command && command.applyRequested ? {
+				command: Object.assign({}, command),
+				baseRevision: firstRunWizardStoredState.revision,
+				changes: Object.fromEntries(Object.entries(firstRunWizardExecutionState).filter(([key, value]) =>
+					JSON.stringify(value) !== JSON.stringify(firstRunWizardStoredState[key]))),
+			} : null);
+		}, [firstRunWizardExecutionState, firstRunWizardStoredState]);
+
 		const [firstRunWizardPlan, setFirstRunWizardPlan] = useState(null);
 		const [firstRunWizardPlanBusy, setFirstRunWizardPlanBusy] = useState(false);
 		const [firstRunWizardPlanError, setFirstRunWizardPlanError] = useState('');
 		const [firstRunWizardApplying, setFirstRunWizardApplying] = useState(false);
 		const [firstRunWizardApplyComplete, setFirstRunWizardApplyComplete] = useState(false);
 		const [firstRunWizardProgress, setFirstRunWizardProgress] = useState([]);
+		const [wizardAnalysis, setWizardAnalysis] = useState(null);
 		const [firstRunWizardJavascriptNotice, setFirstRunWizardJavascriptNotice] = useState('');
+		const [wizardVarnishDialog, setWizardVarnishDialog] = useState({ open: false });
+		const [wizardRuntimeDialog, setWizardRuntimeDialog] = useState({ open: false, busy: false });
 		const setupWizardStatus = String(firstRunWizardState && firstRunWizardState.status || 'not_required');
 		const setupWizardCurrentStep = String(firstRunWizardState && firstRunWizardState.current_step || '');
 		const setupWizardHasState = !!firstRunWizardState && setupWizardStatus !== 'not_required';
 		const setupWizardCanResume = setupWizardHasState
-			&& ['pending', 'in_progress'].indexOf(setupWizardStatus) !== -1
-			&& setupWizardCurrentStep !== 'done';
+			&& (['pending', 'in_progress'].indexOf(setupWizardStatus) !== -1 || runtimeSiteScanHasPendingWork(firstRunWizardState.javascript_scan))
+			&& !(setupWizardStatus === 'pending' && setupWizardCurrentStep === 'welcome')
+			&& (setupWizardCurrentStep !== 'done' || runtimeSiteScanHasPendingWork(firstRunWizardState.javascript_scan));
 		const dashboardTabs = [
 			{ key: 'overview', label: __('Overview', 'ultracache') },
 			{ key: 'cache', label: __('Cache', 'ultracache') },
@@ -1026,7 +1084,9 @@
 			try {
 				const url = new URL(window.location.href);
 				url.searchParams.set('tab', normalized);
-				window.history.pushState({ ultracacheTab: normalized }, '', url.toString());
+				if (url.toString() !== window.location.href) {
+					window.history.pushState({ ultracacheTab: normalized }, '', url.toString());
+				}
 			} catch (error) {
 				// URL synchronization is optional; the in-page tab still changes.
 			}
@@ -1047,8 +1107,15 @@
 				// Load persisted state only so Overview can offer explicit Resume and Restart actions when appropriate.
 				// Never auto-open or auto-resume the Wizard on dashboard load.
 				setFirstRunWizardState(response.state);
-			}).catch(() => {
-				// Wizard state discovery is intentionally silent.
+				const continuation = JSON.parse(window.sessionStorage.getItem(wizardContinuationKey) || 'null');
+				if (continuation && continuation.baseRevision && continuation.baseRevision === response.state.revision) {
+					// Reuse only the actual execution based on this unchanged server state.
+					// A newer command or completed checkpoint from another tab wins.
+					firstRunWizardCommandRef.current = continuation.command;
+					setFirstRunWizardExecutionState(Object.assign({}, response.state, continuation.changes));
+				} else if (continuation) { writeWizardContinuation(null); }
+			}).catch((error) => {
+				reportNonFatalAdminError('dashboard.wizard-state-refresh', error, { severity: 'warning', dedupeKey: 'dashboard.wizard-state-refresh', dedupeWindowMs: 30000 });
 			});
 			return () => {
 				active = false;
@@ -1121,6 +1188,7 @@
 			settingsRef,
 			committedSettingsRef,
 			lastSettingsSavePromiseRef,
+			settingsSaveFailuresRef,
 			setSettings,
 			setAdvancedForm,
 			setRedisForm,
@@ -1152,6 +1220,7 @@
 			syncQueuedSettingsBeforeAction,
 			queueSettingsPatch,
 			applyOptimalSettings,
+			applyWizardChoices,
 			updateAdvancedField,
 			saveAdvancedSettings,
 			exportSettingsFile,
@@ -1160,15 +1229,60 @@
 			resetSettingsToDefaults,
 		} = dashboardSettingsActions;
 
+        async function refreshFrontendComparisonSettings(keys) {
+            const saved = await apiRequest('read_settings');
+            // A comparison owns only its declared frontend options. Preserve
+            // unrelated edits still present in the administrator's form.
+            if (Array.isArray(keys) && keys.length) applyServerSettings(saved, {keys});
+            admin.get('criticalCss').notifyCandidateChanged();
+        }
 
+
+
+		function createPreparationWorkId() {
+			return window.crypto && typeof window.crypto.randomUUID === 'function'
+				? window.crypto.randomUUID()
+				: Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+		}
 
 		async function persistFirstRunWizard(action, payload) {
 			const body = Object.assign({ action: action }, payload || {});
+			const command = firstRunWizardCommandRef.current;
+			if (command) {
+				if (body.preparationId) { command.preparationId = String(body.preparationId); }
+				else { body.preparationId = command.preparationId; }
+				// This checkpoint also records the selected new command if its initial save failed.
+				if (action === 'progress' && command.needsStart) { body.action = 'start'; }
+			}
+			const submittedId = String(body.preparationId || '');
+			if (['start', 'progress', 'fail'].indexOf(action) !== -1) {
+				// These checkpoints describe this execution's actual progress.
+				// Losing their durable write must not make Next repeat its work.
+				const checkpoint = { status: 'in_progress' };
+				if (submittedId) { checkpoint.preparation_id = submittedId; }
+				Object.entries({ currentStep: 'current_step', completedSteps: 'completed_steps', warmScope: 'warm_scope',
+					configurationSteps: 'configuration_steps',
+					configurationChoices: 'configuration_choices',
+					javascriptStatus: 'javascript_status', javascriptNotice: 'javascript_notice',
+					javascriptScanState: 'javascript_scan', warmCrawlerState: 'warm_crawler',
+					lastError: 'last_error', lastErrorPhase: 'last_error_phase' }).forEach(([field, stateField]) => {
+					if (Object.prototype.hasOwnProperty.call(body, field)) { checkpoint[stateField] = body[field]; }
+				});
+				if (body.lastError === '' && !Object.prototype.hasOwnProperty.call(body, 'lastErrorPhase')) { checkpoint.last_error_phase = ''; }
+				setFirstRunWizardExecutionState(current => firstRunWizardCommandRef.current === command && (!command || command.preparationId === submittedId)
+					? Object.assign({}, current || firstRunWizardStoredState || {}, checkpoint) : current);
+			}
 			const response = await apiRequest('setup_wizard_update', body);
 			if (!response || response.success !== true || !response.state) {
 				throw new Error(__('UltraCache could not save the setup wizard state.', 'ultracache'));
 			}
 			setFirstRunWizardState(response.state);
+			if (firstRunWizardCommandRef.current === command
+				&& (!command || command.preparationId === submittedId)
+				&& (!submittedId || response.state.preparation_id === submittedId)) {
+				if (command) { command.needsStart = false; }
+				setFirstRunWizardExecutionState(response.state);
+			}
 			return response.state;
 		}
 
@@ -1178,15 +1292,24 @@
 			try {
 				let externalCacheDetection = null;
 				let externalCacheDetectionWarning = '';
-				try {
-					externalCacheDetection = await apiRequest('external_caches_redetect', {});
-					if (externalCacheDetection && externalCacheDetection.success === false) {
-						externalCacheDetectionWarning = String(externalCacheDetection.message || __('Cache detection failed.', 'ultracache'));
+				const resumingAnalyzedRun = resumeState && Array.isArray(resumeState.completed_steps)
+					&& resumeState.completed_steps.indexOf('analyze') !== -1;
+				// Resume uses the saved analysis. Fresh analysis and an untouched
+				// welcome step still run discovery through the original endpoint.
+				if (!resumingAnalyzedRun) {
+					try {
+						externalCacheDetection = await apiRequest('external_caches_redetect', {});
+						if (externalCacheDetection && externalCacheDetection.layers) {
+							applyDashboardPayload({ externalCaches: externalCacheDetection });
+						}
+						if (externalCacheDetection && externalCacheDetection.success === false) {
+							externalCacheDetectionWarning = String(externalCacheDetection.message || __('Cache detection failed.', 'ultracache'));
+						}
+					} catch (detectionError) {
+						externalCacheDetectionWarning = detectionError && detectionError.message
+							? String(detectionError.message)
+							: __('Cache detection failed.', 'ultracache');
 					}
-				} catch (detectionError) {
-					externalCacheDetectionWarning = detectionError && detectionError.message
-						? String(detectionError.message)
-						: __('Cache detection failed.', 'ultracache');
 				}
 
 				const response = await apiRequest('setup_plan');
@@ -1199,10 +1322,20 @@
 				});
 				setFirstRunWizardPlan(response);
 				const currentSettings = settingsRef.current || {};
+				const savedChoices = resumeState && resumeState.configuration_choices || {};
+                setWizardCompareFrontend(savedChoices.compareFrontend !== false);
+				setWizardServiceScreen(savedChoices.serviceScreen || 'choices');
+				setWizardServiceSelection({ 'object-cache': !!savedChoices.setupObjectCache, varnish: !!savedChoices.setupVarnish, litespeed: !!savedChoices.setupLiteSpeed });
+				wizardChoicesChangedRef.current = { javascript: false, objectCache: false, varnish: false, liteSpeed: false };
 				if (resumeState) {
+					// Older saved runs did not record this choice; require a selection instead of guessing.
+					setWizardWarmScope(['homepage', 'homepage_menu', 'full_site'].indexOf(resumeState.warm_scope) !== -1 ? resumeState.warm_scope : '');
+					setFirstRunWizardJavascriptNotice(String(resumeState.javascript_notice || ''));
 					const resumeUsesSpeedStrategy = String(currentSettings.javascriptStrategy || '').toLowerCase() === 'delay'
 						&& String(currentSettings.delayedLocalJsAutoStart || '').toLowerCase() === 'infinite';
-					setWizardJavascriptStrategyChoice(resumeUsesSpeedStrategy ? 'speed' : 'user_experience');
+					const currentChoice = resumeUsesSpeedStrategy ? 'speed' : 'user_experience';
+					setWizardJavascriptStrategyChoice(savedChoices.javascriptStrategyChoice || currentChoice);
+					wizardChoicesChangedRef.current.javascript = !!savedChoices.javascriptStrategyChoice && savedChoices.javascriptStrategyChoice !== currentChoice;
 				}
 				const recommendations = response.recommendations && typeof response.recommendations === 'object' ? response.recommendations : {};
 				const objectCacheRecommendation = recommendations.objectCache && typeof recommendations.objectCache === 'object' ? recommendations.objectCache : {};
@@ -1211,39 +1344,54 @@
 				validBackends.push('external');
 				const currentBackend = String(currentSettings.objectCacheBackend || '').toLowerCase();
 				const recommendedBackend = String(objectCacheRecommendation.backend || '').toLowerCase();
-				const selectedBackend = validBackends.indexOf(currentBackend) !== -1 && !!currentSettings.objectCacheEnabled
-					? currentBackend
-					: (validBackends.indexOf(recommendedBackend) !== -1 ? recommendedBackend : (validBackends[0] || ''));
+				const selectedBackend = savedChoices.objectCacheBackend || (resumeState && !currentSettings.objectCacheEnabled
+					? 'external'
+					: (validBackends.indexOf(currentBackend) !== -1 && !!currentSettings.objectCacheEnabled
+						? currentBackend
+						: (validBackends.indexOf(recommendedBackend) !== -1 ? recommendedBackend : (validBackends[0] || ''))));
+				if (savedChoices.objectCacheBackend) {
+					wizardChoicesChangedRef.current.objectCache = selectedBackend !== (currentSettings.objectCacheEnabled ? currentBackend : 'external');
+				}
 				setWizardObjectCacheBackend(selectedBackend);
+				if (selectedBackend !== 'external') { setRedisForm(current => Object.assign({}, current, { objectCacheBackend: selectedBackend })); }
+				const external = response.capabilities && response.capabilities.externalCache || {};
+				const useVarnish = typeof savedChoices.varnishEnabled === 'boolean' ? savedChoices.varnishEnabled : (!!currentSettings.varnishCliEnabled || !!(external.varnish && external.varnish.detected));
+				const useLiteSpeed = typeof savedChoices.liteSpeedEnabled === 'boolean' ? savedChoices.liteSpeedEnabled : (!!currentSettings.liteSpeedCacheEnabled || !!(external.litespeed && external.litespeed.detected));
+				setWizardVarnishEnabled(useVarnish); setWizardLiteSpeedEnabled(useLiteSpeed);
+				setVarnishForm(current => Object.assign({}, current, { varnishCliEnabled: useVarnish }));
+				wizardChoicesChangedRef.current.varnish = useVarnish !== !!currentSettings.varnishCliEnabled;
+				wizardChoicesChangedRef.current.liteSpeed = useLiteSpeed !== !!currentSettings.liteSpeedCacheEnabled;
 				setWizardMenuLocation(String(currentSettings.warmMenuLocation || warmupRecommendation.menuLocation || ''));
 				setWizardMenuDepth(String(currentSettings.warmMenuDepth || warmupRecommendation.menuDepth || '1'));
-				setWizardFullSiteSources(String(currentSettings.warmFullSiteSources || (Array.isArray(warmupRecommendation.fullSiteSources) ? warmupRecommendation.fullSiteSources.join(',') : '')));
+				setWizardFullSiteSources(typeof currentSettings.warmFullSiteSources !== 'undefined'
+					? String(currentSettings.warmFullSiteSources || '')
+					: (Array.isArray(warmupRecommendation.fullSiteSources) ? warmupRecommendation.fullSiteSources.join(',') : ''));
 				try {
 					const resumeStep = resumeState ? String(resumeState.current_step || '') : '';
-					const staleJavascriptFailure = resumeStep === 'javascript' && !!String(resumeState && (resumeState.last_error || resumeState.last_error_phase) || '').trim();
-					const resumableStep = staleJavascriptFailure
-						? 'verify'
-						: (['prepare', 'javascript', 'verify'].indexOf(resumeStep) !== -1 ? resumeStep : 'configure');
-					const completedSteps = resumableStep === 'prepare'
-						? ['analyze', 'configure']
-						: (resumableStep === 'javascript' ? ['analyze', 'configure', 'prepare'] : (resumableStep === 'verify' ? ['analyze', 'configure', 'prepare', 'javascript'] : ['analyze']));
-					if (staleJavascriptFailure) {
-						const staleReason = String(resumeState && resumeState.last_error || '').trim();
-						setFirstRunWizardJavascriptNotice(
-							__('Previous automatic JavaScript verification did not complete. Setup advanced to Verify instead of retrying the JavaScript step.', 'ultracache') + (staleReason ? (' ' + staleReason) : '')
-						);
+					const resumableStep = ['prepare', 'javascript', 'verify'].indexOf(resumeStep) !== -1 ? resumeStep : 'configure';
+					// Independent phases can finish after an earlier phase failed.
+					// Preserve those actual results instead of recreating a prefix
+					// from current_step and losing completed work on every Resume.
+					const completedSteps = Array.from(new Set(['analyze'].concat(Array.isArray(resumeState && resumeState.completed_steps) ? resumeState.completed_steps : [])));
+					const command = firstRunWizardCommandRef.current;
+					if ((command && !command.applyRequested) || resumingAnalyzedRun) {
+						// Opening an analyzed run only restores its view; Finish records any missing checkpoint.
+						setFirstRunWizardExecutionState(current => firstRunWizardCommandRef.current === command
+							? Object.assign({}, current || resumeState, { current_step: resumableStep, completed_steps: completedSteps }) : current);
+					} else {
+						await persistFirstRunWizard('progress', {
+							currentStep: resumableStep,
+							completedSteps: completedSteps,
+							lastError: String(resumeState && resumeState.last_error || ''),
+						});
 					}
-					await persistFirstRunWizard('progress', {
-						currentStep: resumableStep,
-						completedSteps: completedSteps,
-						lastError: '',
-					});
 				} catch (stateError) {
-					// The plan remains usable; state persistence failure is surfaced only if Apply is attempted.
+					pushToast({ type: 'error', text: stateError && stateError.message ? stateError.message : __('Setup progress could not be saved.', 'ultracache') });
 				}
 				return response;
 			} catch (error) {
 				const message = error && error.message ? error.message : __('The website could not be analyzed.', 'ultracache');
+				reportNonFatalAdminError('wizard.analysis', error, { severity: 'error' });
 				setFirstRunWizardPlan(null);
 				setFirstRunWizardPlanError(message);
 				return null;
@@ -1253,6 +1401,8 @@
 		}
 
 		function resetFirstRunWizardTransientUi() {
+			wizardVarnishVerificationRef.current = null;
+			wizardChoicesChangedRef.current = { javascript: false, objectCache: false, varnish: false, liteSpeed: false };
 			setFirstRunWizardApplyComplete(false);
 			setFirstRunWizardProgress([]);
 			setFirstRunWizardJavascriptNotice('');
@@ -1260,7 +1410,9 @@
 			setSetupMediaSkipRequested(false);
 			setSetupMediaStepActive(false);
 			setWizardJavascriptStrategyChoice('user_experience');
+            setWizardCompareFrontend(true);
 			setWizardObjectCacheBackend('');
+			setWizardServiceScreen('choices'); setWizardServiceSelection({});
 			setWizardWarmScope('homepage');
 			setWizardMenuLocation('');
 			setWizardMenuDepth('1');
@@ -1274,12 +1426,18 @@
 				return;
 			}
 			resetFirstRunWizardTransientUi();
-			try {
-				await persistFirstRunWizard('start', {});
-				await loadFirstRunWizardPlan();
-			} catch (error) {
-				setFirstRunWizardPlanError(error && error.message ? error.message : __('The setup wizard could not be started.', 'ultracache'));
-			}
+			const preparationId = createPreparationWorkId();
+			firstRunWizardCommandRef.current = { preparationId, needsStart: true, applyRequested: false };
+			// This is the selected execution, kept distinct from the observed durable snapshot.
+			setFirstRunWizardExecutionState({
+				status: 'in_progress', current_step: 'analyze', completed_steps: [],
+				last_error: '', last_error_phase: '', warm_scope: 'homepage',
+				javascript_status: 'not_run', javascript_notice: '', javascript_scan: {}, warm_crawler: {},
+				preparation_id: preparationId, updated_at: '',
+			});
+			// Read-only analysis needs no state write. Next records the selected command
+			// together with its first real Apply checkpoint.
+			await loadFirstRunWizardPlan();
 		}
 
 		async function resumeFirstRunWizard() {
@@ -1287,7 +1445,14 @@
 				return;
 			}
 			const resumeState = Object.assign({}, firstRunWizardState || {});
+			if (!firstRunWizardCommandRef.current) {
+				firstRunWizardCommandRef.current = { preparationId: resumeState.preparation_id || createPreparationWorkId(), needsStart: false, applyRequested: false };
+			}
+			if (resumeState.status === 'completed' && runtimeSiteScanHasPendingWork(resumeState.javascript_scan)) {
+				resumeState.status = 'in_progress'; resumeState.current_step = 'verify';
+			}
 			resetFirstRunWizardTransientUi();
+			setFirstRunWizardExecutionState(resumeState);
 			try {
 				await loadFirstRunWizardPlan(resumeState);
 			} catch (error) {
@@ -1379,7 +1544,7 @@
 			return deduped.slice(0, maxItems);
 		}
 
-		async function applyAutomaticCssBundleExclusionsAfterInitialWarm(onProgress) {
+		async function applyAutomaticCssBundleExclusionsAfterInitialWarm(onProgress, workOptions = {}) {
 			const report = (phase, state, message) => {
 				if (typeof onProgress === 'function') {
 					onProgress({ phase, state, message });
@@ -1405,8 +1570,9 @@
 					success: __('CSS bundle source analysis completed.', 'ultracache'),
 					failed: __('CSS bundle source analysis failed.', 'ultracache'),
 					runningLabel: __('Analyzing CSS bundle sources…', 'ultracache'),
-				}, 'setup_auto_css_exclusions');
+				}, 'setup_auto_css_exclusions', undefined, Object.assign({}, workOptions, { propagateError: true }));
 			} catch (error) {
+				reportNonFatalAdminError('wizard.prepare_css_exclusions', error, { severity: 'error' });
 				report('prepare_css_exclusions', 'warning', __('CSS bundle source analysis was unavailable; existing CSS Bundle Exclusions were preserved.', 'ultracache'));
 				return { added: 0, selected: [] };
 			}
@@ -1454,12 +1620,12 @@
 				queued: __('CSS exclusion cache purge processing via dashboard…', 'ultracache'),
 				success: __('Cache cleared for CSS bundle rebuild.', 'ultracache'),
 				failed: __('Failed to clear cache for CSS bundle rebuild.', 'ultracache'),
-			}, 'setup_auto_css_exclusions_purge');
+			}, 'setup_auto_css_exclusions_purge', undefined, Object.assign({}, workOptions, { propagateError: true }));
 			if (!purgeJob || purgeJob.status !== 'done') {
 				throw new Error(__('Automatic CSS exclusion cache purge did not complete.', 'ultracache'));
 			}
 
-			const rewarmCompleted = await warmupController.warmFrontpageHtmlCss();
+			const rewarmCompleted = await warmupController.warmFrontpageHtmlCss(Object.assign({}, workOptions, { wizardWorkKey: 'setup_auto_css_exclusions_rewarm' }));
 			if (!rewarmCompleted) {
 				throw new Error(__('Homepage CSS bundle rebuild did not complete after automatic exclusions.', 'ultracache'));
 			}
@@ -1490,104 +1656,149 @@
 		}
 
 		async function prepareWebsiteAfterOptimalSettings(onProgress, options = {}) {
+			const failures = [];
+			const workOptions = { wizardWorkId: String(options.workId || ''), propagateError: true };
 			const report = (phase, state, message) => {
 				if (typeof onProgress === 'function') {
 					onProgress({ phase, state, message });
 				}
 			};
+			const attempt = async (phase, callback) => {
+				try { await runSetupWizardPhase(phase, callback); }
+				catch (error) {
+					failures.push({ phase, error });
+					if (typeof options.onFailure === 'function') { options.onFailure({ phase, error }); }
+					else { reportNonFatalAdminError('wizard.' + phase, error, { severity: 'error' }); }
+					report(phase, 'warning', String(error && error.message || error));
+				}
+			};
 
-			report('prepare_flush', 'running', __('Flushing all cache layers…', 'ultracache'));
-			await runSetupWizardPhase('prepare_flush', async function () {
+			report('prepare_flush', 'running', __('Checking the cache-clear step…', 'ultracache'));
+			await attempt('prepare_flush', async function () {
 				const purgeJob = await queueDashboardAction('purge_all', {}, {
-					queued: __('Full cache purge processing via dashboard…', 'ultracache'),
+					queued: __('Processing the setup cache-clear step…', 'ultracache'),
 					success: __('All cache layers cleared.', 'ultracache'),
+					reused: __('Previous cache clear retained. No new Flush was run.', 'ultracache'),
 					failed: __('Failed to flush all cache layers.', 'ultracache'),
-				}, 'setup_prepare_purge_all');
+				}, 'setup_prepare_purge_all', undefined, Object.assign({}, workOptions, { propagateError: true }));
 				if (!purgeJob || purgeJob.status !== 'done') {
 					throw new Error(__('Automatic cache flush did not complete.', 'ultracache'));
 				}
+				report('prepare_flush', 'done', purgeJob.reused
+					? __('Previous cache clear retained. No new Flush was run.', 'ultracache')
+					: __('All cache layers cleared.', 'ultracache'));
 			});
-			report('prepare_flush', 'done', __('All cache layers cleared.', 'ultracache'));
+
+			report('prepare_homepage', 'running', __('Warming the homepage…', 'ultracache'));
+			await attempt('prepare_homepage', async function () {
+				const useCssWarm = !!(settingsRef.current && settingsRef.current.warmCssBundlesEnabled);
+				const completed = useCssWarm
+					? await warmupController.warmFrontpageHtmlCss(workOptions)
+					: await warmupController.warmFrontpageHtml(workOptions);
+				if (!completed) {
+					throw new Error(__('Automatic homepage warm did not complete.', 'ultracache'));
+				}
+				report('prepare_homepage', 'done', __('Homepage warmed.', 'ultracache'));
+			});
+
+			await attempt('prepare_css_exclusions', async function () {
+				await applyAutomaticCssBundleExclusionsAfterInitialWarm(onProgress, workOptions);
+			});
 
 			let mediaSessionToken = '';
-			let mediaPausedByAdministrator = false;
 			try {
-				try {
-					mediaSessionToken = await beginManualMediaSession('');
-				} catch (error) {
-					if (isExplicitMediaBackgroundPauseError(error)) {
-						mediaPausedByAdministrator = true;
-					} else {
-						throw tagSetupWizardPhaseError(error, 'prepare_media');
+				await attempt('prepare_media', async function () {
+					try {
+						mediaSessionToken = await beginManualMediaSession('', String(options.workId || ''),
+							message => report('prepare_media', 'running', message));
+					} catch (error) {
+						if (!isExplicitMediaBackgroundPauseError(error)) { throw error; }
+						report('prepare_media', 'warning', __('Homepage image conversion skipped because media background work is paused by an administrator.', 'ultracache'));
+						return;
 					}
-				}
-
-				report('prepare_homepage', 'running', __('Warming the homepage…', 'ultracache'));
-				await runSetupWizardPhase('prepare_homepage', async function () {
-					const useCssWarm = !!(settingsRef.current && settingsRef.current.warmCssBundlesEnabled && settingsRef.current.homepageCssBundleEnabled);
-					const completed = useCssWarm
-						? await warmupController.warmFrontpageHtmlCss()
-						: await warmupController.warmFrontpageHtml();
-					if (!completed) {
-						throw new Error(__('Automatic homepage warm did not complete.', 'ultracache'));
-					}
-				});
-				report('prepare_homepage', 'done', __('Homepage warmed.', 'ultracache'));
-
-				await runSetupWizardPhase('prepare_css_exclusions', async function () {
-					await applyAutomaticCssBundleExclusionsAfterInitialWarm(onProgress);
-				});
-
-				if (mediaPausedByAdministrator) {
-					report('prepare_media', 'warning', __('Homepage image conversion skipped because media background work is paused by an administrator.', 'ultracache'));
-				} else {
 					report('prepare_media', 'running', __('Converting homepage images live…', 'ultracache'));
 					if (typeof options.onMediaStepState === 'function') {
 						options.onMediaStepState(true);
 					}
-					const homepageMedia = await runSetupWizardPhase('prepare_media', async function () {
-						return runHomepageMediaPhase({
-							manualSessionToken: mediaSessionToken,
-							shouldSkip: typeof options.shouldSkipMedia === 'function' ? options.shouldSkipMedia : function () { return false; },
-							onProgress: function (homepage) {
-								const total = Math.max(0, Number(homepage.total || 0));
-								const completed = Math.max(0, Number(homepage.completed || 0));
-								report('prepare_media', 'running', total > 0
-									? sprintfSetupMessage(__('Converting homepage images live… %1$d/%2$d', 'ultracache'), completed, total)
-									: __('Checking homepage images…', 'ultracache'));
-							},
-						});
+					const homepageMedia = await runHomepageMediaPhase({
+						manualSessionToken: mediaSessionToken,
+						shouldSkip: typeof options.shouldSkipMedia === 'function' ? options.shouldSkipMedia : function () { return false; },
+						onProgress: function (homepage) {
+							const total = Math.max(0, Number(homepage.total || 0));
+							const completed = Math.max(0, Number(homepage.completed || 0));
+							report('prepare_media', 'running', total > 0
+								? sprintfSetupMessage(__('Converting homepage images live… %1$d/%2$d', 'ultracache'), completed, total)
+								: __('Checking homepage images…', 'ultracache'));
+						},
 					});
 					if (homepageMedia && homepageMedia.skipped) {
 						report('prepare_media', 'done', __('Homepage image conversion skipped. Remaining media was left untouched.', 'ultracache'));
+					} else if (homepageMedia && homepageMedia.success === false) {
+						throw new Error(homepageMedia.message || __('Homepage media finished with failed files. See Error History and Retry failed media after repairing the source.', 'ultracache'));
 					} else {
-						report('prepare_media', 'done', __('Homepage images converted. Homepage media checkpoint reached.', 'ultracache'));
+						report('prepare_media', 'done', __('Homepage media check complete. No pending images remain.', 'ultracache'));
 					}
-				}
+				});
 			} finally {
 				if (mediaSessionToken) {
-					await endManualMediaSession(mediaSessionToken, false);
+					await attempt('prepare_media', () => endManualMediaSession(mediaSessionToken, false, (error) => { throw error; }));
 				}
 				if (typeof options.onMediaStepState === 'function') {
 					options.onMediaStepState(false);
 				}
 			}
 
+			return { success: !failures.length, failures };
+		}
+
+		async function finalizeWebsiteAfterOptimalSettings(onProgress, options = {}) {
+			const failures = [];
+			const report = (phase, state, message) => {
+				if (typeof onProgress === 'function') { onProgress({ phase, state, message }); }
+			};
+			const attempt = async (phase, operation) => {
+				try { await runSetupWizardPhase(phase, operation); }
+				catch (error) {
+					failures.push({ phase, error });
+					if (typeof options.onFailure === 'function') { options.onFailure({ phase, error }); }
+					else { reportNonFatalAdminError('wizard.' + phase, error, { severity: 'error' }); }
+					report(phase, 'warning', String(error && error.message || error));
+				}
+			};
+			// Media and scanner settings can clear the early discovery warm.
+			// Reuse its real output when present; otherwise execute the same warm
+			// after the last mutation. Menu/full-site warm belongs here as well.
+			report('prepare_homepage', 'running', __('Preparing homepage cache with the final settings…', 'ultracache'));
+			await attempt('prepare_homepage', async () => {
+				const workOptions = { wizardWorkId: String(options.workId || ''), propagateError: true };
+				const useCssWarm = !!(settingsRef.current && settingsRef.current.warmCssBundlesEnabled);
+				const completed = useCssWarm
+					? await warmupController.warmFrontpageHtmlCss(workOptions)
+					: await warmupController.warmFrontpageHtml(workOptions);
+				if (!completed) { throw new Error(__('Final homepage warm did not complete. Resume setup to retry.', 'ultracache')); }
+				report('prepare_homepage', 'done', __('Homepage cache prepared with the final settings.', 'ultracache'));
+			});
+
 			const warmScope = ['homepage', 'homepage_menu', 'full_site'].indexOf(String(options.warmScope || 'homepage')) !== -1
 				? String(options.warmScope || 'homepage')
 				: 'homepage';
+			const crawlerContinuation = { workId: String(options.workId || ''), resumeState: options.warmCrawlState, onCheckpoint: options.onWarmCrawlCheckpoint };
 
 			if (warmScope === 'homepage_menu') {
-				if (hasMenuWarmScope(settingsRef.current || {})) {
+				if (hasMenuWarmScope(Object.assign({}, settingsRef.current || {}, options.warmScopeSettings || {}))) {
 					report('prepare_menu', 'running', __('Warming the configured menu…', 'ultracache'));
-					await runSetupWizardPhase('prepare_menu', async function () {
-						if (settingsRef.current && settingsRef.current.warmCssBundlesEnabled && settingsRef.current.homepageCssBundleEnabled) {
-							await warmupController.startMenuWarmingWithFrontpageCss(false);
+					await attempt('prepare_menu', async function () {
+						let completed;
+						if (settingsRef.current && settingsRef.current.warmCssBundlesEnabled) {
+							completed = await warmupController.startMenuWarmingWithFrontpageCss(false, options.warmScopeSettings, crawlerContinuation);
 						} else {
-							await warmupController.startMenuWarming(false);
+							completed = await warmupController.startMenuWarming(false, options.warmScopeSettings, crawlerContinuation);
 						}
+						if (completed !== true) {
+							throw new Error(__('Configured menu warm did not complete. Resume setup to retry.', 'ultracache'));
+						}
+						report('prepare_menu', 'done', __('Configured menu warm completed.', 'ultracache'));
 					});
-					report('prepare_menu', 'done', __('Configured menu warm completed.', 'ultracache'));
 				} else {
 					report('prepare_menu', 'done', __('No configured menu scope was available; menu warm was skipped.', 'ultracache'));
 				}
@@ -1599,98 +1810,25 @@
 
 			if (warmScope === 'full_site') {
 				report('prepare_full_site', 'running', __('Starting or resuming the existing full-site warm-up…', 'ultracache'));
-				await runSetupWizardPhase('prepare_full_site', async function () {
-					if (settingsRef.current && settingsRef.current.warmCssBundlesEnabled && settingsRef.current.homepageCssBundleEnabled) {
-						await warmupController.startWarmingAllWithFrontpageCss(false);
+				await attempt('prepare_full_site', async function () {
+					let completed;
+					if (settingsRef.current && settingsRef.current.warmCssBundlesEnabled) {
+						completed = await warmupController.startWarmingAllWithFrontpageCss(false, options.warmScopeSettings, crawlerContinuation);
 					} else {
-						await warmupController.startWarming(false);
+						completed = await warmupController.startWarming(false, options.warmScopeSettings, crawlerContinuation);
 					}
+					if (completed !== true) {
+						throw new Error(__('Full-site warm-up did not complete. Resume setup to retry.', 'ultracache'));
+					}
+					report('prepare_full_site', 'done', __('Full-site warm-up completed.', 'ultracache'));
 				});
-				report('prepare_full_site', 'done', __('Full-site warm-up completed.', 'ultracache'));
 			} else {
 				report('prepare_full_site', 'done', __('Full-site warm-up skipped by Wizard selection.', 'ultracache'));
 			}
 
-			return true;
+			return { success: !failures.length, failures };
 		}
 
-
-		const RUNTIME_SCAN_JS_BASELINE_KEYS = [
-			'javascriptStrategy',
-			'deferJsEnabled',
-			'delayAllJsEnabled',
-			'firstPartyJsParallelExecutionEnabled',
-			'thirdPartyJsParallelExecutionEnabled',
-			'delaySafeThirdPartyJsEnabled',
-			'delayFunctionalThirdPartyJsEnabled',
-			'delayAllThirdPartyJsEnabled',
-			'lazyMailerliteNonceEnabled',
-			'asyncExternalScriptsEnabled',
-			'delayNonCriticalJsEnabled',
-			'lcpFrontendDiscoveryEnabled',
-			'lcpBoundaryDeferEnabled',
-			'mainThreadReliefEnabled',
-			'assetChainCleanupEnabled',
-			'assetCleanupWooProductAssetsEnabled',
-			'assetCleanupProductFilterAssetsEnabled',
-			'woocommerceCartFragmentsDelayEnabled',
-		];
-
-		function captureRuntimeScanJavascriptState() {
-			const current = settingsRef.current || {};
-			const snapshot = {};
-			RUNTIME_SCAN_JS_BASELINE_KEYS.forEach((key) => {
-				if (key === 'javascriptStrategy') {
-					snapshot[key] = String(current[key] || 'off');
-				} else {
-					snapshot[key] = !!current[key];
-				}
-			});
-			return snapshot;
-		}
-
-		async function beginRuntimeScanJavascriptBaseline() {
-			await syncQueuedSettingsBeforeAction();
-			const snapshot = captureRuntimeScanJavascriptState();
-			const disabledPatch = {
-				javascriptStrategy: 'off',
-				deferJsEnabled: false,
-				delayAllJsEnabled: false,
-				firstPartyJsParallelExecutionEnabled: false,
-				thirdPartyJsParallelExecutionEnabled: false,
-				delaySafeThirdPartyJsEnabled: false,
-				delayFunctionalThirdPartyJsEnabled: false,
-				delayAllThirdPartyJsEnabled: false,
-				lazyMailerliteNonceEnabled: false,
-				asyncExternalScriptsEnabled: false,
-				delayNonCriticalJsEnabled: false,
-				lcpFrontendDiscoveryEnabled: false,
-				lcpBoundaryDeferEnabled: false,
-				mainThreadReliefEnabled: false,
-				assetChainCleanupEnabled: false,
-				assetCleanupWooProductAssetsEnabled: false,
-				assetCleanupProductFilterAssetsEnabled: false,
-				woocommerceCartFragmentsDelayEnabled: false,
-			};
-			const response = await queueSettingsPatch(disabledPatch, { preserveConfiguredInfrastructure: true });
-			if (response && response.success === false) {
-				throw new Error(response.message ? String(response.message) : __('Could not disable JavaScript optimizations for the Runtime Scan baseline.', 'ultracache'));
-			}
-			await syncQueuedSettingsBeforeAction();
-			return snapshot;
-		}
-
-		async function restoreRuntimeScanJavascriptState(snapshot) {
-			if (!snapshot || typeof snapshot !== 'object') {
-				return null;
-			}
-			const response = await queueSettingsPatch(Object.assign({}, snapshot), { preserveConfiguredInfrastructure: true });
-			if (response && response.success === false) {
-				throw new Error(response.message ? String(response.message) : __('Could not restore JavaScript settings after the Runtime Scan baseline.', 'ultracache'));
-			}
-			await syncQueuedSettingsBeforeAction();
-			return response;
-		}
 
 		function sprintfSetupMessage(template, ...values) {
 			let sequentialIndex = 0;
@@ -1700,193 +1838,32 @@
 			});
 		}
 
-		async function refreshRuntimeScanTargetUrl(targetUrl, onProgress, options) {
-			const scanTarget = String(targetUrl || '').trim();
-			if (!scanTarget) {
-				throw new Error(__('Page URL to scan is empty.', 'ultracache'));
-			}
-			const report = (phase, state, message) => {
-				if (typeof onProgress === 'function') {
-					onProgress({ phase, state, message });
-				}
-			};
-			const label = __('Preparing the selected Runtime Scan URL…', 'ultracache');
-			const setRuntimeRefreshProcess = (current, stage, active = true) => {
-				setProcess({
-					type: 'runtime_scan_refresh',
-					active: !!active,
-					label,
-					current: Math.max(0, Math.min(2, Number(current || 0))),
-					total: 2,
-					queueBuilding: false,
-					logs: stage ? [String(stage)] : [],
-					startTime: Date.now(),
-					cancellable: false,
-					cancelRequested: false,
-					showWhenInactive: false,
-					complete: !active,
-					currentStageLabel: String(stage || ''),
-					currentItem: scanTarget,
-				});
-			};
-
-			report('runtime_scan_refresh', 'running', __('Invalidating and warming only the selected Runtime Scan URL…', 'ultracache'));
-			let runtimeWarmToken = '';
-			try {
-				// Runtime Scan must never Flush All. Acquire foreground ownership, then
-				// invalidate only the selected URL and run the ordinary page warm pipeline.
-				runtimeWarmToken = await beginManualWarmSession({ type: 'runtime_scan' }, '');
-
-				const warmMessage = __('Invalidating and warming only the selected Runtime Scan URL…', 'ultracache');
-				setRuntimeRefreshProcess(1, warmMessage);
-				report('runtime_scan_refresh', 'running', warmMessage);
-
-				const maxLockRetries = 3;
-				const maxOwnershipReacquireAttempts = 1;
-				let lockRetryCount = 0;
-				let ownershipReacquireCount = 0;
-				let warmResult = null;
-				do {
-					try {
-						warmResult = await apiRequest('crawl_page', {
-							url: scanTarget,
-							buildCssBundle: false,
-							manualToken: String(runtimeWarmToken || ''),
-							purgeTargetFirst: true,
-						});
-					} catch (warmError) {
-						const transientUrlLock = !!(
-							warmError
-							&& warmError.data
-							&& warmError.data.coalesced
-							&& warmError.data.retryable
-							&& !warmError.data.terminal
-							&& String(warmError.data.failureClass || '') === 'url-lock-busy'
-						);
-						if (transientUrlLock && lockRetryCount < maxLockRetries) {
-							lockRetryCount += 1;
-							const retryMessage = __('Another warm source owns this URL; waiting before retrying the same Runtime Scan target…', 'ultracache');
-							setRuntimeRefreshProcess(1, retryMessage);
-							report('runtime_scan_refresh', 'running', retryMessage);
-							await sleep(5000);
-							continue;
-						}
-
-						const ownershipLost = !!(
-							warmError
-							&& warmError.rest
-							&& Number(warmError.rest.status || 0) === 409
-							&& warmError.data
-							&& warmError.data.ownershipLost
-						);
-						if (!ownershipLost || ownershipReacquireCount >= maxOwnershipReacquireAttempts) {
-							throw warmError;
-						}
-
-						ownershipReacquireCount += 1;
-						const reacquireMessage = __('Runtime Scan warm-up ownership changed; reacquiring foreground ownership once…', 'ultracache');
-						setRuntimeRefreshProcess(1, reacquireMessage);
-						report('runtime_scan_refresh', 'running', reacquireMessage);
-						runtimeWarmToken = await beginManualWarmSession({ type: 'runtime_scan' }, runtimeWarmToken);
-						continue;
-					}
-
-					const transientUrlLock = !!(
-						warmResult
-						&& warmResult.coalesced
-						&& warmResult.retryable
-						&& !warmResult.terminal
-						&& String(warmResult.failureClass || '') === 'url-lock-busy'
-					);
-					if (!transientUrlLock || lockRetryCount >= maxLockRetries) {
-						break;
-					}
-
-					lockRetryCount += 1;
-					await sleep(5000);
-				} while (true);
-
-				if (!warmResult || (!warmResult.success && !warmResult.skipped)) {
-					throw new Error(warmResult && warmResult.message ? String(warmResult.message) : __('Selected Runtime Scan URL could not be warmed.', 'ultracache'));
-				}
-
-				const auxiliaryWarnings = warmResult && Array.isArray(warmResult.auxiliaryWarnings)
-					? warmResult.auxiliaryWarnings.filter((item) => item && typeof item === 'object')
-					: [];
-				if (auxiliaryWarnings.length > 0) {
-					const warningMessage = auxiliaryWarnings.map((item) => {
-						const stage = String(item.stage || 'refill');
-						const failureClass = String(item.failureClass || 'warning');
-						const message = String(item.message || '').trim();
-						return stage + ': ' + failureClass + (message ? ' — ' + message : '');
-					}).join(' | ');
-					report('runtime_scan_refresh', 'warning', warningMessage);
-				}
-
-				const readyMessage = __('Selected Runtime Scan URL is ready.', 'ultracache');
-				setRuntimeRefreshProcess(2, readyMessage, false);
-				report('runtime_scan_refresh', 'done', readyMessage);
-			} catch (error) {
-				setProcess((current) => Object.assign({}, current || {}, {
-					active: false,
-					cancellable: false,
-					showWhenInactive: false,
-					failed: true,
-				}));
-				throw error;
-			} finally {
-				if (runtimeWarmToken) {
-					try {
-						await endManualWarmSession(runtimeWarmToken);
-					} catch (warmSessionError) {
-						void warmSessionError;
-					}
-				}
-			}
-		}
-
 		async function prepareBrowserRuntimeScanStrategySafeguards() {
 			await syncQueuedSettingsBeforeAction();
-			const currentSettings = settingsRef.current || {};
-			const strategy = String(currentSettings.javascriptStrategy || 'off').trim().toLowerCase();
+			const strategy = normalizeJavascriptStrategy((settingsRef.current || {}).javascriptStrategy);
 			const state = await apiRequest('runtime_js_scan_strategy_state', {
 				javascriptStrategy: strategy,
 				commit: false,
 			});
 
-			let exclusionValue = String(currentSettings.deferJsExcludeList || '');
-			let forceValue = String(currentSettings.deferJsForceList || '');
-			let delayValue = String(currentSettings.delaySafeThirdPartyJsPatterns || '');
 			const changed = !!(state && state.changed);
-
-			if (changed) {
-				const defaultsPayload = initialDefaults && typeof initialDefaults === 'object' ? initialDefaults : {};
-				exclusionValue = Object.prototype.hasOwnProperty.call(defaultsPayload, 'deferJsExcludeList')
-					? String(defaultsPayload.deferJsExcludeList || '')
-					: '';
-				forceValue = Object.prototype.hasOwnProperty.call(defaultsPayload, 'deferJsForceList')
-					? String(defaultsPayload.deferJsForceList || '')
-					: '';
-				delayValue = Object.prototype.hasOwnProperty.call(defaultsPayload, 'delaySafeThirdPartyJsPatterns')
-					? String(defaultsPayload.delaySafeThirdPartyJsPatterns || '')
-					: '';
-
-				await queueSettingsPatch({
-					deferJsExcludeList: exclusionValue,
-					deferJsForceList: forceValue,
-					delaySafeThirdPartyJsPatterns: delayValue,
-				});
+			if (normalizeJavascriptStrategy((settingsRef.current || {}).javascriptStrategy) !== strategy) {
+				throw new Error('JavaScript Strategy changed while preparing Runtime Scan. Please retry the scan.');
 			}
 
 			await apiRequest('runtime_js_scan_strategy_state', {
 				javascriptStrategy: strategy,
 				commit: true,
 			});
+			const currentSettings = settingsRef.current || {};
+			if (normalizeJavascriptStrategy(currentSettings.javascriptStrategy) !== strategy) {
+				throw new Error('JavaScript Strategy changed while preparing Runtime Scan. Please retry the scan.');
+			}
 
 			if (changed) {
 				pushToast({
 					type: 'info',
-					text: 'JavaScript Strategy changed from ' + String(state.previous || 'unknown') + ' to ' + strategy + '. Runtime Scan restored the three JavaScript safeguard lists to their defaults before scanning.',
+					text: 'JavaScript Strategy changed from ' + String(state.previous || 'unknown') + ' to ' + strategy + '. Runtime Scan will use the currently saved JavaScript safeguard lists.',
 				});
 			}
 
@@ -1894,13 +1871,22 @@
 				changed: changed,
 				previousStrategy: state && state.previous ? String(state.previous) : '',
 				javascriptStrategy: strategy,
-				exclusionValue: exclusionValue,
-				forceValue: forceValue,
-				delayValue: delayValue,
+				exclusionValue: String(currentSettings.deferJsExcludeList || ''),
+				forceValue: String(currentSettings.deferJsForceList || ''),
+				delayValue: String(currentSettings.delaySafeThirdPartyJsPatterns || ''),
 			};
 		}
 
-		async function runJavascriptPostInstallAssistant(onProgress) {
+		async function readRuntimeScanSafeguards() {
+			const current = await apiRequest('read_settings');
+			return { exclusionValue: String(current.deferJsExcludeList || ''), forceValue: String(current.deferJsForceList || ''), delayValue: String(current.delaySafeThirdPartyJsPatterns || '') };
+		}
+
+		async function runJavascriptPostInstallAssistant(onProgress, continuation) {
+			const scanContinuation = continuation || {};
+			setWizardVarnishDialog(current => Object.assign({}, current, { open: false }));
+			setWizardRuntimeDialog({ open: true, busy: true, percent: 0, target: null, status: __('Preparing Runtime Scan…', 'ultracache') });
+			let settingsChanged = false;
 			const report = (phase, state, message) => {
 				if (typeof onProgress === 'function') {
 					onProgress({ phase, state, message });
@@ -1913,43 +1899,54 @@
 			let siteOutcome = null;
 			try {
 				siteOutcome = await runRuntimeSiteScanAction({
+					resumeState: scanContinuation.resumeState,
+					onCheckpoint: scanContinuation.onCheckpoint,
+					readSafeguards: readRuntimeScanSafeguards,
 					manualScanUrl: '',
 					defaultScanUrl,
 					scanContext: 'anonymous',
-					maxScans: 10,
 					preferDeferForAmbiguous: true,
 					exclusionValue: String(currentSettings.deferJsExcludeList || ''),
 					forceValue: String(currentSettings.deferJsForceList || ''),
 					delayValue: String(currentSettings.delaySafeThirdPartyJsPatterns || ''),
 					delayEnabled: !!currentSettings.delaySafeThirdPartyJsEnabled,
 					prepareStrategySafeguards: prepareBrowserRuntimeScanStrategySafeguards,
-					prepare: refreshRuntimeScanTargetUrl,
-					beginBaselineState: beginRuntimeScanJavascriptBaseline,
-					restoreBaselineState: restoreRuntimeScanJavascriptState,
 					scan: runBrowserRuntimeJsScanForUrl,
-					runFixer: async function(consoleText, scanUrl, scanContext, statusPrefix, runtimeScripts) {
-						const response = await requestRuntimeJsConsoleFixer(consoleText, scanUrl, scanContext, runtimeScripts || []);
+					runFixer: async function(consoleText, scanUrl, scanContext, statusPrefix, runtimeScripts, workId, onJob, sourceSearchId) {
+						const response = await requestRuntimeJsConsoleFixer(consoleText, scanUrl, scanContext, runtimeScripts || [], onJob, { workId, sourceSearchId });
 						const job = response && response.jsDiagnosticQueue ? response.jsDiagnosticQueue : null;
 						return job && job.result && job.result.dashboardScan ? job.result.dashboardScan : null;
 					},
 					saveSafeguards: async function(nextState) {
 						const state = nextState && typeof nextState === 'object' ? nextState : {};
-						return queueSettingsPatch({
+						const patch = {
 							deferJsExcludeList: String(state.exclusionValue || ''),
 							deferJsForceList: String(state.forceValue || ''),
 							delaySafeThirdPartyJsPatterns: String(state.delayValue || ''),
-						}, { preserveConfiguredInfrastructure: true, runtimeJsScanDecision: state.decision || null });
+						};
+						const changed = Object.keys(patch).some(key => String((settingsRef.current || {})[key] || '') !== patch[key]);
+						const result = await queueSettingsPatch(patch, { preserveConfiguredInfrastructure: true, runtimeJsScanDecision: state.decision || null });
+						settingsChanged = settingsChanged || changed;
+						return result;
 					},
 					onStatus: function(message) {
+						setWizardRuntimeDialog(current => Object.assign({}, current, { status: String(message || '') }));
 						report('js_runtime_scan', 'running', String(message || ''));
 					},
+					onProgress: progress => setWizardRuntimeDialog(current => Object.assign({}, current, { percent: progress.percent })),
+					onTargetStart: meta => setWizardRuntimeDialog(current => Object.assign({}, current, { target: {
+						label: meta.target.label, url: meta.target.url, number: meta.targetNumber, count: meta.targetCount,
+					} })),
 				});
 			} catch (error) {
 				const reason = error && error.message ? String(error.message) : __('Runtime Scanner was unavailable.', 'ultracache');
+				reportNonFatalAdminError('wizard.javascript-check', error, { severity: 'error' });
 				const notice = __('Runtime Scanner could not complete automatic verification. Setup continued.', 'ultracache') + ' ' + reason;
+				setWizardRuntimeDialog(current => Object.assign({}, current, { busy: false, status: notice }));
 				report('js_runtime_scan', 'warning', notice);
 				return {
 					available: false,
+					settingsChanged,
 					passes: 0,
 					totalAdded: 0,
 					residualRuntimeErrors: 0,
@@ -1985,8 +1982,10 @@
 				? String(siteOutcome.summaryMessage)
 				: __('Runtime Site Scan completed.', 'ultracache');
 			report('js_runtime_scan', notice ? 'warning' : 'done', summaryMessage);
+			setWizardRuntimeDialog(current => Object.assign({}, current, { busy: false, status: summaryMessage }));
 			return {
-				available: true,
+				available: !(siteOutcome && (siteOutcome.failedCount || siteOutcome.measurementFailureCount)),
+				settingsChanged,
 				passes: Math.max(0, Number(siteOutcome && siteOutcome.passes || 0)),
 				totalAdded: Math.max(0, Number(siteOutcome && siteOutcome.totalAdded || 0)),
 				residualRuntimeErrors: residual,
@@ -2001,10 +2000,60 @@
 		}
 
 
-		async function confirmFirstRunWizard() {
+		function getWizardConfigurationChoices() {
+			return { javascriptStrategyChoice: wizardJavascriptStrategyChoice, compareFrontend: wizardCompareFrontend, objectCacheBackend: wizardObjectCacheBackend,
+				varnishEnabled: wizardVarnishEnabled, liteSpeedEnabled: wizardLiteSpeedEnabled,
+				serviceScreen: wizardServiceScreen, setupObjectCache: !!wizardServiceSelection['object-cache'],
+				setupVarnish: !!wizardServiceSelection.varnish, setupLiteSpeed: !!wizardServiceSelection.litespeed };
+		}
+		function updateWizardObjectCacheField(key, value) {
+			wizardChoicesChangedRef.current.objectCache = true;
+			setRedisForm(current => Object.assign({}, current, { [key]: value }, key === 'clearRedisPassword' && value ? { redisPassword: '' } : {}));
+		}
+		async function saveWizardObjectCacheSettings() {
+			wizardChoicesChangedRef.current.objectCache = true;
+			return saveRedisSettings({ reload: false });
+		}
+		async function saveWizardVarnishSettings() {
+			wizardChoicesChangedRef.current.varnish = true;
+			if (isVarnishFormDirty(varnishForm, settingsRef.current || {})) { wizardVarnishVerificationRef.current = null; }
+			return saveVarnishSettings();
+		}
+		async function testWizardVarnish(options = {}) {
+			wizardVarnishVerificationRef.current = null;
+			return runVarnishTest(Object.assign({}, options, { onResult: result => {
+				wizardVarnishVerificationRef.current = result;
+				if (typeof options.onResult === 'function') { options.onResult(result); }
+			} }));
+		}
+
+		async function navigateWizardServiceScreen(next, forward) {
+			if (wizardNavigationBusy || firstRunWizardApplying) { return; }
+			setWizardNavigationBusy(true);
+			try {
+				if (forward && wizardServiceScreen === 'object-cache' && isObjectCacheConnectionDirty(redisForm, settingsRef.current || {})) {
+					wizardChoicesChangedRef.current.objectCache = true;
+					await saveRedisSettings({ reload: false, propagateError: true });
+				}
+				if (forward && wizardServiceScreen === 'varnish' && isVarnishFormDirty(varnishForm, settingsRef.current || {})) {
+					wizardChoicesChangedRef.current.varnish = true; wizardVarnishVerificationRef.current = null;
+					await saveVarnishSettings({ propagateError: true });
+				}
+				if (next === null) { await confirmFirstRunWizard(); return; }
+				setWizardServiceScreen(next);
+				try {
+					await persistFirstRunWizard('progress', { currentStep: 'configure', warmScope: wizardWarmScope,
+						configurationChoices: Object.assign({}, getWizardConfigurationChoices(), { serviceScreen: next }) });
+				} catch (error) { reportNonFatalAdminError('wizard.service-navigation', error, { severity: 'error', userVisible: true, pushToast }); }
+			} catch (error) { /* The existing settings action reports the real save failure. */ }
+			finally { setWizardNavigationBusy(false); }
+		}
+
+		async function confirmFirstRunWizard(options = {}) {
 			if (firstRunWizardApplying || firstRunWizardPlanBusy || !firstRunWizardPlan) {
 				return;
 			}
+			if (firstRunWizardCommandRef.current) { firstRunWizardCommandRef.current.applyRequested = true; }
 			setFirstRunWizardApplying(true);
 			setFirstRunWizardApplyComplete(false);
 			setFirstRunWizardProgress([]);
@@ -2013,24 +2062,110 @@
 			setSetupMediaSkipRequested(false);
 			setSetupMediaStepActive(false);
 			const currentWizardStep = firstRunWizardState ? String(firstRunWizardState.current_step || '') : '';
-			const resumePreparation = currentWizardStep === 'prepare';
-			const resumeJavascript = currentWizardStep === 'javascript';
-			let wizardFailureStep = resumeJavascript ? 'verify' : (resumePreparation ? 'prepare' : 'configure');
+			const explicitJavascriptRetry = !!(options && options.javascriptOnly === true && !options.resumeJavascript);
+			const resumePreparation = !explicitJavascriptRetry && currentWizardStep === 'prepare';
+			const resumeJavascript = !!options.javascriptOnly || currentWizardStep === 'javascript';
+			let wizardFailureStep = resumeJavascript ? 'javascript' : (resumePreparation ? 'prepare' : 'configure');
 			let wizardFailurePhase = resumeJavascript ? 'js_runtime_scan' : (resumePreparation ? 'prepare_homepage' : 'settings');
+			const wizardFailures = [];
 			const trackWizardProgress = (item) => {
 				if (item && item.phase && String(item.state || '') === 'running') {
 					wizardFailurePhase = String(item.phase);
 				}
+				if (item && ['done', 'complete'].includes(String(item.state || ''))) {
+					for (let index = wizardFailures.length - 1; index >= 0; --index) {
+						if (wizardFailures[index].phase === item.phase) { wizardFailures.splice(index, 1); }
+					}
+				}
 				updateSetupProgress(setFirstRunWizardProgress, item);
 			};
-			try {
-				if (!resumePreparation && !resumeJavascript) {
+			const completedWizardSteps = new Set(Array.isArray(firstRunWizardState && firstRunWizardState.completed_steps) ? firstRunWizardState.completed_steps : []);
+			let configurationSteps = Object.assign({}, firstRunWizardState && firstRunWizardState.configuration_steps || {});
+			completedWizardSteps.add('analyze');
+			if (completedWizardSteps.has('prepare')) { completedWizardSteps.add('prepare_initial'); }
+			let initialPreparationAttempted = false;
+			let preparationWorkId = String(firstRunWizardState && firstRunWizardState.preparation_id || '') || createPreparationWorkId();
+			const selectedWarmScopeSettings = {
+				warmMenuLocation: String(wizardMenuLocation || ''),
+				warmMenuDepth: String(wizardMenuDepth || '1'),
+				warmFullSiteSources: String(wizardFullSiteSources || ''),
+			};
+			let javascriptStatus = String(firstRunWizardState && firstRunWizardState.javascript_status || 'not_run');
+			let javascriptNotice = String(firstRunWizardState && firstRunWizardState.javascript_notice || '');
+			const recordWizardFailure = (step, phase, error) => {
+				const message = String(error && error.message || error || __('Setup Wizard failed.', 'ultracache'));
+				wizardFailures.push({ step, phase, message });
+				reportNonFatalAdminError('wizard.' + phase, error, { severity: 'error', userVisible: true, pushToast });
+				trackWizardProgress({ phase, state: 'warning', message });
+			};
+			const recordWizardDiagnostic = (phase, error) => {
+				const message = String(error && error.message || error);
+				reportNonFatalAdminError('wizard.' + phase, error, { severity: 'error', userVisible: true, pushToast, toastType: 'warning' });
+				trackWizardProgress({ phase, state: 'warning', message });
+			};
+			const persistWizardProgress = async (payload) => {
+				try { return await persistFirstRunWizard('progress', Object.assign({}, payload, { preparationId: preparationWorkId, configurationSteps,
+					configurationChoices: getWizardConfigurationChoices() })); }
+				catch (error) {
+					recordWizardDiagnostic('progress_state_' + String(payload.currentStep || ''), error);
+					return null;
+				}
+			};
+			const persistWizardFailures = async () => {
+				try {
 					await persistFirstRunWizard('progress', {
-						currentStep: 'configure',
-						completedSteps: ['analyze'],
-						lastError: '',
+						preparationId: preparationWorkId,
+						currentStep: wizardFailures[0].step,
+						completedSteps: Array.from(completedWizardSteps),
+						configurationSteps,
+						configurationChoices: getWizardConfigurationChoices(),
+						lastError: wizardFailures.map(failure => failure.message).join(' | '),
+						lastErrorPhase: wizardFailures[0].phase,
+						javascriptStatus, javascriptNotice,
 					});
-
+				} catch (stateError) {
+					reportNonFatalAdminError('wizard.failure-state', stateError, { severity: 'error', userVisible: true, pushToast });
+				}
+			};
+			try {
+				const currentSettings = settingsRef.current || {};
+				const objectConnectionDirty = wizardObjectCacheBackend !== 'external' && isObjectCacheConnectionDirty(redisForm, currentSettings);
+				const varnishConnectionDirty = wizardVarnishEnabled && isVarnishFormDirty(varnishForm, currentSettings);
+				const editedChoices = Object.assign({}, wizardChoicesChangedRef.current);
+				editedChoices.objectCache = editedChoices.objectCache || objectConnectionDirty;
+				editedChoices.varnish = editedChoices.varnish || varnishConnectionDirty;
+				const changedPreparedService = [['objectCache', 'object_cache'], ['varnish', 'varnish'], ['liteSpeed', 'page_delivery']]
+					.some(([choice, phase]) => editedChoices[choice] && !!configurationSteps[phase]);
+				let preparationChanged = false;
+				if (editedChoices.javascript && (completedWizardSteps.has('configure') || configurationSteps.settings)) {
+					wizardFailurePhase = 'settings';
+					const choices = await applyWizardChoices({ javascriptStrategyChoice: wizardJavascriptStrategyChoice,
+						applyJavascript: true, applyObjectCache: false });
+					(choices.failures || []).forEach(failure => recordWizardFailure('configure', failure.phase, failure.error));
+					if (choices.javascriptChanged) { completedWizardSteps.delete('javascript'); }
+					preparationChanged = !!choices.javascriptChanged;
+				}
+				for (const [choice, phase] of [['objectCache', 'object_cache'], ['varnish', 'varnish'], ['liteSpeed', 'page_delivery']]) {
+					if (editedChoices[choice]) { delete configurationSteps[phase]; completedWizardSteps.delete('configure'); }
+				}
+				let objectCacheConfigurationError = null, varnishConfigurationError = null;
+				if (objectConnectionDirty) {
+					try { await saveRedisSettings({ reload: false, propagateError: true }); }
+					catch (error) { objectCacheConfigurationError = error; }
+				}
+				if (varnishConnectionDirty) {
+					try { await saveVarnishSettings({ propagateError: true }); }
+					catch (error) { varnishConfigurationError = error; }
+				}
+				if (changedPreparedService && completedWizardSteps.has('prepare_initial')) {
+					// New service settings need a fresh final Warm, while completed
+					// media preparation and an unchanged JavaScript scan stay complete.
+					preparationWorkId = createPreparationWorkId(); completedWizardSteps.delete('prepare');
+				}
+				if (!resumeJavascript) {
+					if (['homepage', 'homepage_menu', 'full_site'].indexOf(wizardWarmScope) === -1) {
+						throw new Error(__('Select the warming scope before resuming setup.', 'ultracache'));
+					}
 					const warmPatch = {};
 					if (wizardWarmScope !== 'homepage') {
 						warmPatch.warmMenuLocation = String(wizardMenuLocation || '');
@@ -2040,66 +2175,177 @@
 						warmPatch.warmFullSiteSources = String(wizardFullSiteSources || '');
 					}
 					if (Object.keys(warmPatch).length) {
-						await queueSettingsPatch(warmPatch, { preserveConfiguredInfrastructure: true });
+						try { await queueSettingsPatch(warmPatch, { preserveConfiguredInfrastructure: true }); }
+						catch (error) {
+							completedWizardSteps.delete('configure');
+							recordWizardFailure('configure', 'warm_scope', error);
+						}
 					}
+				}
+				if (!completedWizardSteps.has('configure')) {
+					await persistWizardProgress({
+						currentStep: 'configure',
+						completedSteps: Array.from(completedWizardSteps),
+						warmScope: wizardWarmScope,
+						lastError: '',
+					});
 
 					const result = await applyOptimalSettings({
+						onVarnishDetection: state => setWizardVarnishDialog(current => Object.assign({}, state.starting ? { open: true } : current, state)),
+						verifiedVarnishResult: !varnishConnectionDirty ? wizardVarnishVerificationRef.current : null,
+						services: { varnishEnabled: wizardVarnishEnabled, liteSpeedEnabled: wizardLiteSpeedEnabled },
+						objectCacheConnectionSaved: !objectCacheConfigurationError, objectCacheConfigurationError, varnishConfigurationError,
+						configurationSteps,
+						onConfigurationCheckpoint: async steps => {
+							configurationSteps = steps;
+							await persistWizardProgress({ currentStep: 'configure', completedSteps: Array.from(completedWizardSteps) });
+						},
 						plan: firstRunWizardPlan,
 						javascriptStrategyChoice: wizardJavascriptStrategyChoice,
 						objectCacheBackend: wizardObjectCacheBackend,
 						preserveWarmScope: true,
+						onFailure: failure => recordWizardFailure('configure', failure.phase, failure.error),
+						onDiagnostic: diagnostic => recordWizardDiagnostic(diagnostic.phase, diagnostic.error),
 						onProgress: trackWizardProgress,
 					});
 					if (!result) {
 						throw new Error(__('Setup Wizard failed.', 'ultracache'));
 					}
+					if (result.success && !wizardFailures.some(failure => failure.step === 'configure')) { completedWizardSteps.add('configure'); }
+					// A settings mutation can invalidate the prepared HTML, but does not
+					// require another Flush, media pass or completed Runtime Scan.
+					if (result.configurationChanged) { completedWizardSteps.delete('prepare'); }
+				}
+				wizardChoicesChangedRef.current = { javascript: false, objectCache: false, varnish: false, liteSpeed: false };
+
+				if (!resumeJavascript && (!completedWizardSteps.has('prepare') || preparationChanged)) {
+					wizardFailureStep = 'prepare';
+					completedWizardSteps.delete('prepare');
+					// Work identity belongs to the selected preparation, even if progress cannot be saved.
+					// Start/Restart already selected a fresh command identity. A
+					// failed stage resumes that identity; only changed choices reset it.
+					const restartPreparation = preparationChanged;
+					if (restartPreparation) { preparationWorkId = createPreparationWorkId(); completedWizardSteps.delete('prepare_initial'); }
+					await persistWizardProgress({
+						currentStep: 'prepare',
+						completedSteps: Array.from(completedWizardSteps),
+						warmScope: wizardWarmScope,
+						lastError: '',
+						restartPreparation,
+					});
+					if (!completedWizardSteps.has('prepare_initial')) {
+						initialPreparationAttempted = true;
+						const preparation = await prepareWebsiteAfterOptimalSettings(trackWizardProgress, {
+							workId: preparationWorkId,
+							warmScope: wizardWarmScope,
+							warmScopeSettings: selectedWarmScopeSettings,
+							onFailure: failure => recordWizardFailure('prepare', failure.phase, failure.error),
+							shouldSkipMedia: () => !!setupMediaSkipRequestedRef.current,
+							onMediaStepState: (active) => setSetupMediaStepActive(!!active),
+						});
+						if (preparation.success) { completedWizardSteps.add('prepare_initial'); }
+					} else {
+						trackWizardProgress({ phase: 'prepare_initial', state: 'done', message: __('Initial homepage preparation retained. Continuing the remaining setup tasks.', 'ultracache') });
+					}
 				}
 
-				if (!resumeJavascript) {
-					wizardFailureStep = 'prepare';
-					await persistFirstRunWizard('progress', {
-						currentStep: 'prepare',
-						completedSteps: ['analyze', 'configure'],
+				if (resumeJavascript || !completedWizardSteps.has('javascript')) {
+					wizardFailureStep = 'javascript';
+					completedWizardSteps.delete('javascript');
+					wizardFailurePhase = 'js_runtime_scan';
+					await persistWizardProgress({
+						currentStep: 'javascript',
+						completedSteps: Array.from(completedWizardSteps),
+						javascriptStatus: 'not_run',
+						javascriptNotice: '',
 						lastError: '',
 					});
-					await prepareWebsiteAfterOptimalSettings(trackWizardProgress, {
-						warmScope: wizardWarmScope,
-						shouldSkipMedia: () => !!setupMediaSkipRequestedRef.current,
-						onMediaStepState: (active) => setSetupMediaStepActive(!!active),
+					const javascriptAssistantResult = await runJavascriptPostInstallAssistant(trackWizardProgress, {
+						resumeState: resumeJavascript && !explicitJavascriptRetry && !preparationChanged ? firstRunWizardState.javascript_scan : null,
+						onCheckpoint: scanState => persistWizardProgress({ javascriptScanState: scanState }),
 					});
+					setFirstRunWizardJavascriptNotice(javascriptAssistantResult && javascriptAssistantResult.notice ? String(javascriptAssistantResult.notice) : '');
+					preparationChanged = preparationChanged || !!(javascriptAssistantResult && javascriptAssistantResult.settingsChanged);
+					completedWizardSteps.add('javascript');
+					javascriptStatus = javascriptAssistantResult && javascriptAssistantResult.available === true ? (javascriptAssistantResult.notice ? 'warning' : 'verified') : 'unavailable';
+					javascriptNotice = String(javascriptAssistantResult && javascriptAssistantResult.notice || '');
+				} else {
+					setFirstRunWizardJavascriptNotice(javascriptNotice);
+					trackWizardProgress({ phase: 'js_runtime_scan', state: javascriptStatus === 'verified' ? 'done' : 'warning', message: __('Previous JavaScript scan result retained. Resume does not start a new scan.', 'ultracache') });
 				}
 
-				wizardFailureStep = 'verify';
-				await persistFirstRunWizard('progress', {
-					currentStep: 'javascript',
-					completedSteps: ['analyze', 'configure', 'prepare'],
-					lastError: '',
-				});
-				const javascriptAssistantResult = await runJavascriptPostInstallAssistant(trackWizardProgress);
-				setFirstRunWizardJavascriptNotice(javascriptAssistantResult && javascriptAssistantResult.notice ? String(javascriptAssistantResult.notice) : '');
-				await persistFirstRunWizard('progress', {
-					currentStep: 'verify',
-					completedSteps: ['analyze', 'configure', 'prepare', 'javascript'],
-					lastError: '',
-				});
-				wizardFailurePhase = 'settings';
-				await saveSettingsPatch({ warmUncachedUrlsOnFirstVisit: true }, { preserveConfiguredInfrastructure: true });
-				setFirstRunWizardApplyComplete(true);
+                // Scanners keep their existing SQL jobs and visible decisions.
+                // Run after JS repair so observations use the final execution policy.
+                for (const phase of ['cookie_analysis', 'part_analysis', ...(wizardCompareFrontend ? ['frontend_optimization'] : [])]) {
+                    let decisionContext = '';
+                    try {
+                        decisionContext = phase === 'frontend_optimization' && configurationSteps.part_analysis?.jobId
+                            ? (await apiRequest('part_scan_read', {jobId: configurationSteps.part_analysis.jobId})).work.frontendOptimizationContext
+                            : (await apiRequest('cookie_policy_editor')).policy.decisionContext;
+                        if (configurationSteps[phase]?.context === decisionContext) {
+                            trackWizardProgress({phase, state: configurationSteps[phase].state === 'complete' ? 'done' : 'warning', message: configurationSteps[phase].message});
+                            continue;
+                        }
+                        await persistWizardProgress({currentStep: 'prepare', completedSteps: Array.from(completedWizardSteps)});
+                        if (phase === 'frontend_optimization' && !configurationSteps.part_analysis?.jobId) {
+                            throw new Error('Frontend comparison needs a completed parts analysis. Current settings retained.');
+                        }
+                        const outcome = await new Promise(resolve => setWizardAnalysis({phase, jobId: configurationSteps.part_analysis?.jobId,
+                            onProgress: message => trackWizardProgress({phase, state: 'running', message}),
+                            onSettled: result => { setWizardAnalysis(null); resolve(result); }}));
+                        if (phase === 'frontend_optimization') {
+                            decisionContext = (await apiRequest('part_scan_read', {jobId: configurationSteps.part_analysis.jobId})).work.frontendOptimizationContext;
+                        }
+                        configurationSteps[phase] = {state: outcome.status === 'complete' ? 'complete' : 'warning',
+                            message: String(outcome.message || ''), context: decisionContext, jobId: outcome.jobId || ''};
+                    } catch (error) {
+                        setWizardAnalysis(null);
+                        configurationSteps[phase] = {state: 'warning', message: String(error.message || error), context: decisionContext};
+                    }
+                    trackWizardProgress({phase, state: configurationSteps[phase].state === 'complete' ? 'done' : 'warning', message: configurationSteps[phase].message});
+                    await persistWizardProgress({currentStep: 'prepare', completedSteps: Array.from(completedWizardSteps)});
+                }
+
+				if (!completedWizardSteps.has('prepare') || preparationChanged) {
+					wizardFailureStep = 'prepare';
+					wizardFailurePhase = 'prepare_homepage';
+					completedWizardSteps.delete('prepare');
+					const finalWarmState = await persistWizardProgress({
+						currentStep: 'prepare', completedSteps: Array.from(completedWizardSteps),
+						javascriptStatus, javascriptNotice, lastError: '',
+					});
+					const finalWarm = await finalizeWebsiteAfterOptimalSettings(trackWizardProgress, {
+						warmCrawlState: finalWarmState && finalWarmState.preparation_id === preparationWorkId
+							? finalWarmState.warm_crawler
+							: null,
+						onWarmCrawlCheckpoint: state => persistWizardProgress({ warmCrawlerState: state }),
+						workId: preparationWorkId,
+						warmScope: wizardWarmScope, warmScopeSettings: selectedWarmScopeSettings,
+						onFailure: failure => recordWizardFailure('prepare', failure.phase, failure.error),
+					});
+					if (initialPreparationAttempted && !wizardFailures.some(failure => failure.step === 'prepare'
+						&& ['prepare_flush', 'prepare_homepage', 'prepare_css_exclusions', 'prepare_media'].includes(failure.phase))) {
+						completedWizardSteps.add('prepare_initial');
+					}
+					if (completedWizardSteps.has('prepare_initial') && finalWarm.success) { completedWizardSteps.add('prepare'); }
+				} else {
+					trackWizardProgress({ phase: 'prepare_homepage', state: 'done', message: __('Previous website preparation retained. No new Flush, Warm or media processing was run.', 'ultracache') });
+				}
+				if (wizardFailures.length) { await persistWizardFailures(); }
+				else {
+					const savedProgress = await persistWizardProgress({
+						currentStep: completedWizardSteps.has('prepare') ? 'verify' : 'prepare',
+						completedSteps: Array.from(completedWizardSteps),
+						javascriptStatus,
+						javascriptNotice,
+						lastError: '',
+					});
+					if (savedProgress) { setFirstRunWizardApplyComplete(savedProgress.current_step === 'verify'); }
+				}
 			} catch (error) {
-				const message = error && error.message ? error.message : __('Setup Wizard failed.', 'ultracache');
-				if (error && error.ultracacheWizardPhase) {
-					wizardFailurePhase = String(error.ultracacheWizardPhase);
-				}
-				setFirstRunWizardProgress((current) => (Array.isArray(current) ? current : []).concat([{
-					phase: 'failed',
-					state: 'warning',
-					message: message,
-				}]));
-				try {
-					await persistFirstRunWizard('fail', { currentStep: wizardFailureStep, lastError: message, lastErrorPhase: wizardFailurePhase });
-				} catch (stateError) {
-					// Preserve the original setup error in the UI.
-				}
+				if (error && error.ultracacheWizardPhase) { wizardFailurePhase = String(error.ultracacheWizardPhase); }
+				recordWizardFailure(wizardFailureStep, wizardFailurePhase, error);
+				await persistWizardFailures();
 			} finally {
 				setSetupMediaStepActive(false);
 				setFirstRunWizardApplying(false);
@@ -2110,8 +2356,22 @@
 		async function finishFirstRunWizard() {
 			if (firstRunWizardState && firstRunWizardState.status === 'in_progress' && firstRunWizardState.current_step === 'verify') {
 				try {
+					const stored = firstRunWizardStoredState;
+					if (!stored || stored.status !== 'in_progress' || stored.current_step !== 'verify'
+						|| stored.preparation_id !== firstRunWizardState.preparation_id) {
+						// Work is already complete locally. Record the missing checkpoint
+						// with the same command before completing it; do not prepare again.
+						await persistFirstRunWizard('progress', {
+							preparationId: firstRunWizardState.preparation_id, currentStep: 'verify',
+							completedSteps: firstRunWizardState.completed_steps, warmScope: firstRunWizardState.warm_scope,
+							javascriptStatus: firstRunWizardState.javascript_status, javascriptNotice: firstRunWizardState.javascript_notice,
+							javascriptScanState: firstRunWizardState.javascript_scan, warmCrawlerState: firstRunWizardState.warm_crawler,
+							lastError: firstRunWizardState.last_error || '', lastErrorPhase: firstRunWizardState.last_error_phase || '',
+						});
+					}
 					await persistFirstRunWizard('complete', {});
 				} catch (error) {
+					pushToast({ type: 'error', text: error && error.message ? error.message : __('UltraCache could not mark setup as complete.', 'ultracache') });
 					setFirstRunWizardProgress((current) => (Array.isArray(current) ? current : []).concat([{
 						phase: 'failed',
 						state: 'warning',
@@ -2124,7 +2384,7 @@
 		}
 
 		function startSetupWizardFromDashboard() {
-			if (busy || !!asyncActions.apply_optimal_settings || firstRunWizardApplying || firstRunWizardPlanBusy) {
+			if (!!asyncActions.apply_optimal_settings || firstRunWizardApplying || firstRunWizardPlanBusy) {
 				return;
 			}
 			setFirstRunWizardOpen(true);
@@ -2132,7 +2392,7 @@
 		}
 
 		function resumeSetupWizardFromDashboard() {
-			if (busy || !!asyncActions.apply_optimal_settings || firstRunWizardApplying || firstRunWizardPlanBusy || !setupWizardCanResume) {
+			if (!!asyncActions.apply_optimal_settings || firstRunWizardApplying || firstRunWizardPlanBusy || !setupWizardCanResume) {
 				return;
 			}
 			setFirstRunWizardOpen(true);
@@ -2140,7 +2400,7 @@
 		}
 
 		function restartSetupWizardFromDashboard() {
-			if (busy || !!asyncActions.apply_optimal_settings || firstRunWizardApplying || firstRunWizardPlanBusy) {
+			if (!!asyncActions.apply_optimal_settings || firstRunWizardApplying || firstRunWizardPlanBusy) {
 				return;
 			}
 			setFirstRunWizardOpen(true);
@@ -2191,7 +2451,6 @@
 			saveRedisSettings,
 			testObjectCacheBackend,
 			flushObjectCache,
-			scrollToCacheConflictReview,
 			recheckCacheConflicts,
 			removeConflictingCacheDropins,
 			runFullObjectCount,
@@ -2204,7 +2463,6 @@
 			flushOpcache,
 			flushApcu,
 			flushLiteSpeed,
-			flushNginx,
 			redetectExternalCaches,
 			purgeCache,
 		} = cacheController;
@@ -2220,7 +2478,7 @@
 			isMobile,
 			settingsRef,
 			suppressBeforeUnloadRef,
-			statsRefreshInFlightRef,
+			statsRequestGenerationRef,
 			setStats,
 			setIsMobile,
 			setSupportModalOpen,
@@ -2232,16 +2490,13 @@
 			apiRequest,
 			applyDashboardPayload,
 			hasActiveQueuedDashboardAction,
-			scrollToCacheConflictReview,
 			refreshStats,
-			getStatsDisabledClientPayload,
 			isMobileViewport,
 			getDefaultScheduledWarmLimit,
 			getDefaultVarnishServersForMode,
 			clearNoticeDelay: CLEAR_NOTICE_DELAY,
 			systemNoticeDelay: SYSTEM_NOTICE_DELAY,
 			systemNoticeCooldown: SYSTEM_NOTICE_COOLDOWN,
-			statsRefreshInterval: STATS_REFRESH_INTERVAL,
 		});
 
 
@@ -2329,43 +2584,22 @@
 			return payload && typeof payload === 'object' ? payload : {};
 		}
 
-		function getStatsDisabledClientPayload() {
-			return {
-				success: true,
-				enabled: false,
-				disabled: true,
-				cacheStatsEnabled: false,
-				message: 'Cache stats are disabled.',
-				impact: 'off',
-				timestamp: Math.floor(Date.now() / 1000),
-				dashboardStatsDisabled: true,
-				dashboardStatsDisabledReason: 'Cache stats are disabled.',
-				dashboardStatsPollingDisabled: true,
-			};
-		}
-
-		function areStatsEnabledInClient() {
-			const currentSettings = settingsRef.current || settings || {};
-			return !!(currentSettings && currentSettings.cacheStatsEnabled);
-		}
-
 		async function refreshStats(options) {
+			const requestGeneration = statsRequestGenerationRef.current;
+			const requestSequence = ++statsRequestSequenceRef.current;
 			const force = !!(options && options.force);
-			if (!areStatsEnabledInClient()) {
-				const disabledStats = getStatsDisabledClientPayload();
-				setStats(function(current) { return Object.assign({}, current || {}, disabledStats); });
-				return disabledStats;
-			}
 
 			if (!force && typeof isDashboardQuietModeActive === 'function' && isDashboardQuietModeActive()) {
 				return null;
 			}
 
 			const response = await apiRequest('stats');
+			if (requestGeneration !== statsRequestGenerationRef.current || requestSequence !== statsRequestSequenceRef.current) {
+				return null;
+			}
 			const freshStats = normalizeStatsResponse(response);
 			const hasMeaningfulStats = freshStats && typeof freshStats === 'object' && (
 				typeof freshStats.pageCacheFiles !== 'undefined' ||
-				typeof freshStats.pageCacheHits !== 'undefined' ||
 				typeof freshStats.objectCacheEntries !== 'undefined' ||
 				typeof freshStats.cacheSizeBytes !== 'undefined' ||
 				typeof freshStats.cacheSizeHuman !== 'undefined' ||
@@ -2426,7 +2660,17 @@
 				return current || null;
 			}
 			const next = Object.assign({}, current || {});
-			['stats', 'diagnostics', 'settings', 'performanceProfile', 'opcache', 'apcu', 'externalCaches', 'mediaRuntime', 'crawlScopeSummary', 'warmupGeneration'].forEach((key) => {
+			if (Object.prototype.hasOwnProperty.call(payload, 'stats')) {
+				if (payload.statsScope === 'object-cache') {
+					const hasFullStats = !!next.stats && next.statsScope !== 'object-cache';
+					next.stats = Object.assign({}, next.stats || {}, payload.stats);
+					if (!hasFullStats) { next.statsScope = 'object-cache'; }
+				} else {
+					next.stats = payload.stats;
+					delete next.statsScope;
+				}
+			}
+			['diagnostics', 'settings', 'performanceProfile', 'opcache', 'apcu', 'externalCaches', 'mediaRuntime', 'crawlScopeSummary', 'warmupGeneration', 'varnishTestResult'].forEach((key) => {
 				if (Object.prototype.hasOwnProperty.call(payload, key)) {
 					next[key] = payload[key];
 				}
@@ -2461,7 +2705,17 @@
 
 			const responseStats = payload.stats || (payload.result && payload.result.stats);
 			if (responseStats) {
-				setStats(normalizeStatsResponse(responseStats));
+				const statsScope = payload.statsScope || (payload.result && payload.result.statsScope);
+				setStats(current => {
+					const next = statsScope === 'object-cache'
+						? Object.assign({}, current || {}, normalizeStatsResponse(responseStats))
+						: normalizeStatsResponse(responseStats);
+					return next;
+				});
+				if (statsScope === 'object-cache' && responseStats.objectCacheStatsPersistenceError) {
+					reportNonFatalAdminError('dashboard.object-count.snapshot', new Error('Object-cache count completed, but its dashboard snapshot could not be saved: ' + responseStats.objectCacheStatsPersistenceError),
+						{ severity: 'warning', userVisible: true, pushToast, toastType: 'warning' });
+				}
 			}
 
 			const responseExternalCaches = payload.externalCaches || (payload.result && payload.result.externalCaches);
@@ -2473,6 +2727,8 @@
 			if (responseDiagnostics) {
 				setDiagnostics(mergeManualObjectCacheTestIntoDiagnostics(responseDiagnostics));
 			}
+			const varnishTestResult = payload.varnishTestResult || (payload.result && payload.result.varnishTestResult);
+			if (varnishTestResult) { mergeVarnishTestResult(varnishTestResult); }
 
 			const responseCrawlScopeSummary = payload.crawlScopeSummary || (payload.result && payload.result.crawlScopeSummary);
 			if (responseCrawlScopeSummary && typeof responseCrawlScopeSummary === 'object') {
@@ -2557,12 +2813,13 @@
 			}
 
 			if (uiActionQueueDepthRef.current > 0) {
+				stageDashboardPayloadForQueue({ varnishTestResult: result });
 				return;
 			}
 
 			setDiagnostics((current) => {
 				const next = Object.assign({}, current || {});
-				const varnish = Object.assign({}, next.varnish || {});
+				const varnish = Object.assign({}, next.varnish || {}, result.varnishDiagnostics || {});
 				const responseBasicTest = result.diagnostics && result.diagnostics.varnish && result.diagnostics.varnish.basicTest
 					? result.diagnostics.varnish.basicTest
 					: result;
@@ -2570,7 +2827,9 @@
 				delete basicTest.diagnostics;
 				delete basicTest.settings;
 				delete basicTest.stats;
+				delete basicTest.varnishDiagnostics;
 				varnish.basicTest = basicTest;
+				if (result.endpointCapabilityRegistry) { varnish.endpointCapabilities = result.endpointCapabilityRegistry; }
 				next.varnish = varnish;
 				return next;
 			});
@@ -2618,9 +2877,21 @@
 				persistent: true,
 			});
 
+			let queueReleased = false;
+			let resolveQueueRelease;
+			const queueRelease = new Promise(resolve => { resolveQueueRelease = resolve; });
+			const releaseExecutionQueue = async () => {
+				if (queueReleased) { return; }
+				queueReleased = true;
+				uiActionQueueDepthRef.current = Math.max(0, uiActionQueueDepthRef.current - 1);
+				setUiActionQueueCount((count) => Math.max(0, count - 1));
+				try {
+					if (uiActionQueueDepthRef.current === 0) { await flushDeferredDashboardPayloadAfterQueue(); }
+				} finally { resolveQueueRelease(); }
+			};
 			const run = async () => {
 				try {
-					const result = await runner(toastId);
+					const result = await runner(toastId, releaseExecutionQueue);
 					const successText = typeof opts.successText === 'function' ? opts.successText(result) : opts.successText;
 					const resultType = typeof opts.resultType === 'function' ? opts.resultType(result) : (opts.resultType || 'success');
 					pushToast({
@@ -2637,26 +2908,27 @@
 						title: readableLabel,
 						text: error && error.message ? error.message : (opts.failedText || (readableLabel + ' failed.')),
 					});
+					if (opts.propagateError) { throw error; }
 					return null;
 				} finally {
-					uiActionQueueDepthRef.current = Math.max(0, uiActionQueueDepthRef.current - 1);
-					setUiActionQueueCount((count) => Math.max(0, count - 1));
-					if (uiActionQueueDepthRef.current === 0) {
-						await flushDeferredDashboardPayloadAfterQueue();
-					}
+					await releaseExecutionQueue();
 				}
 			};
 
 			const queued = (uiActionQueueRef.current || Promise.resolve()).catch(() => null).then(run);
-			uiActionQueueRef.current = queued;
+			// Native completion observation does not hold the primary execution queue.
+			// The caller still awaits the original operation's actual final outcome.
+			uiActionQueueRef.current = Promise.race([queued.catch(() => null), queueRelease]);
 			return queued;
 		}
 
 		function formatDashboardActionLabel(action) {
 			const labels = {
 				purge_all: 'Flush All Cache',
+                opcache_flush: 'Flush OPcache',
 				object_cache_flush: 'Flush Object Cache',
 				object_cache_full_count: 'Count Object Cache',
+				media_file_count: 'Refresh Optimized File Counts',
 				warm_frontpage_html: 'Warm Homepage HTML Cache',
 				warm_frontpage_html_css: 'Warm Homepage HTML Cache + CSS Bundle',
 				varnish_flush_all: 'Flush Varnish',
@@ -2667,25 +2939,51 @@
 			return labels[action] || String(action || 'Dashboard action').replace(/_/g, ' ');
 		}
 
-		async function pollQueuedAction(jobId, toastId, labels) {
+		async function pollQueuedAction(jobId, toastId, labels, onRestartObservation) {
 			let job = null;
 			let attempt = 0;
+			let observationOnly = false;
 			while (true) {
-				const shouldRun = !job || 'queued' === String(job.status || '');
-				const response = await apiRequest(shouldRun ? 'queue_run' : 'queue_status', { id: jobId });
+				const shouldRun = !observationOnly && (!job || 'queued' === String(job.status || '')
+					|| ('running' === String(job.status || '') && ['object_cache_full_count', 'media_file_count', 'js_dependency_scan'].indexOf(job.action) !== -1));
+				let response;
+				try {
+					response = await apiRequest(shouldRun ? 'queue_run' : 'queue_status', { id: jobId });
+				} catch (error) {
+					if (error && error.operationUnconfirmed) { throw error; }
+					const actual = error && error.data && error.data.job;
+					if (actual && ['done', 'failed'].includes(actual.status)) { return actual; }
+					if (shouldRun && error.rest && error.rest.status >= 400 && error.rest.status < 500) { throw error; }
+					// Lost execution replies and failed observations do not prove
+					// that the owned worker failed. Follow the SAME job before
+					// deciding whether it needs another resumable execution step.
+					observationOnly = true;
+					reportNonFatalAdminError(shouldRun ? 'dashboard.action.execution-response' : 'dashboard.action.result-read', error,
+						{ severity: 'error', dedupeKey: 'dashboard.action.response:' + jobId + ':' + String(error.message || error) });
+					await sleep(ACTION_QUEUE_POLL_DELAY);
+					continue;
+				}
 				job = response && response.job ? response.job : null;
+				observationOnly = !job;
 				if (job && ['done', 'failed'].indexOf(job.status) !== -1) {
 					return job;
 				}
 
-				if (job && toastId && attempt % 8 === 0) {
+				if (job && ['purge_all', 'opcache_flush'].includes(job.action)
+					&& job.result && job.result.pending && job.result.opcacheCompletion
+					&& typeof onRestartObservation === 'function') {
+					await onRestartObservation(job);
+				}
+
+				const warmCheckpoint = job && job.progress && ['warm_frontpage_html', 'warm_frontpage_html_css'].includes(job.action);
+				if (job && toastId && (attempt % 8 === 0 || warmCheckpoint)) {
 					const actionName = formatDashboardActionLabel(job.action);
 					const age = Number(job.age || 0);
 					const suffix = age > 0 ? ' · running for ' + age + 's' : '';
 					pushToast({
 						id: toastId,
 						type: 'info',
-						text: actionName + ' is still running' + suffix + '. This notice will stay open until it finishes.',
+						text: (warmCheckpoint || ['object_cache_full_count', 'media_file_count'].includes(job.action) || (job.result && job.result.pending)) && job.message ? job.message : actionName + ' is still running' + suffix + '. This notice will stay open until it finishes.',
 						persistent: true,
 					});
 				}
@@ -2695,40 +2993,65 @@
 			}
 		}
 
-		async function queueDashboardAction(action, params, labels, key, afterResult) {
+		async function queueDashboardAction(action, params, labels, key, afterResult, options = {}) {
 			const actionKey = key || action;
 			const readable = formatDashboardActionLabel(action);
-			return enqueueUiOperation(actionKey, readable, async (toastId) => {
-				await syncQueuedSettingsBeforeAction();
-				const queued = await apiRequest('queue_action', { action, params: params || {} });
+			const settingsBarrier = lastSettingsSavePromiseRef.current;
+			return enqueueUiOperation(actionKey, readable, async (toastId, releaseExecutionQueue) => {
+				await syncQueuedSettingsBeforeAction(settingsBarrier);
+				const request = { action, params: params || {}, prepareOnly: true,
+					work: { owner: 'dashboard', id: window.crypto && typeof window.crypto.randomUUID === 'function'
+						? window.crypto.randomUUID() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2), key: String(actionKey) } };
+				if (options.wizardWorkId) {
+					request.work = { owner: 'setup-wizard', id: String(options.wizardWorkId), key: String(options.wizardWorkKey || actionKey) };
+				}
+				const queued = await apiRequest('queue_action', request);
 				const job = queued && queued.job ? queued.job : null;
 				if (!job || !job.id) {
 					throw new Error('Dashboard processing action was not created.');
 				}
 
 				const isDirectTerminal = !!(job && job.direct && ['done', 'failed'].indexOf(job.status) !== -1);
-				const completed = isDirectTerminal ? job : await pollQueuedAction(job.id, toastId, labels);
-				const result = completed && completed.result ? completed.result : {};
-				applyDashboardPayload(result);
-				if (typeof afterResult === 'function') {
-					afterResult(result, completed);
-				}
-				if (!result.stats && !result.diagnostics && ['purge_all', 'object_cache_flush', 'object_cache_full_count', 'warm_frontpage_html', 'warm_frontpage_html_css', 'opcache_flush', 'apcu_flush', 'varnish_flush_all', 'google_fonts_rebuild_cache'].indexOf(action) !== -1) {
-					try {
-						await refreshStats();
-					} catch (error) {
-						reportNonFatalAdminError('dashboard.queued-action.stats-refresh', error, { severity: 'debug', dedupeKey: 'dashboard.queued-action.stats-refresh', dedupeWindowMs: 30000 });
+				let observingRestart = false;
+				const completed = isDirectTerminal ? job : await pollQueuedAction(job.id, toastId, labels, async (pendingJob) => {
+					if (!observingRestart) {
+						observingRestart = true;
+						if (!queued.reused) { applyDashboardPayload(pendingJob.result, { skipSettings: true }); }
+						const pendingOpcache = pendingJob.result.opcache || (pendingJob.result.externalFlush && pendingJob.result.externalFlush.results
+							&& pendingJob.result.externalFlush.results.opcache && pendingJob.result.externalFlush.results.opcache.opcache);
+						if (pendingOpcache) { setStats(current => Object.assign({}, current || {}, { opcache: pendingOpcache })); }
+						await releaseExecutionQueue();
 					}
+				});
+				const result = completed && completed.result ? completed.result : {};
+				if (observingRestart) {
+					// Other work may have finished during the restart. Do not apply
+					// an old whole-Flush snapshot over its newer dashboard results.
+					if (result.opcache) { setStats(current => Object.assign({}, current || {}, { opcache: result.opcache })); }
+				} else {
+					if (!queued.reused) { applyDashboardPayload(result); }
+					if (typeof afterResult === 'function') { afterResult(result, completed); }
+				}
+				if (!result.stats && !result.diagnostics && ['purge_all', 'object_cache_flush', 'warm_frontpage_html', 'warm_frontpage_html_css', 'opcache_flush', 'apcu_flush', 'varnish_flush_all', 'google_fonts_rebuild_cache'].indexOf(action) !== -1) {
+					// Refresh cards independently of the completed action and its queue.
+					refreshStats({ refreshRuntimeTools: true }).catch(error => {
+						reportNonFatalAdminError('dashboard.queued-action.stats-refresh', error, { severity: 'warning', dedupeKey: 'dashboard.queued-action.stats-refresh', dedupeWindowMs: 30000 });
+					});
 				}
 				const ok = completed && completed.status === 'done';
 				if (!ok) {
 					throw new Error((completed && completed.message) || ((labels && labels.failed) || 'Action failed.'));
 				}
-				return completed;
+				return Object.assign({}, completed, { reused: !!queued.reused && isDirectTerminal });
 			}, {
 				processingText: (labels && labels.queued) || (readable + ' processing…'),
-				successText: (labels && labels.success) || (readable + ' completed.'),
+				successText: completed => {
+					const message = completed && completed.reused && labels && labels.reused
+						? labels.reused : (labels && labels.success);
+					return (typeof message === 'function' ? message(completed) : message) || (readable + ' completed.');
+				},
 				failedText: (labels && labels.failed) || (readable + ' failed.'),
+				propagateError: !!options.propagateError,
 			});
 		}
 
@@ -2783,7 +3106,7 @@
 			}
 			setCssDiagnosticsBusy(true);
 			try {
-				return await queueDashboardAction('performance_profile', { mode: 'compact', url: targetUrl }, {
+				return await queueDashboardAction('performance_profile', { mode: 'compact', url: targetUrl, include_strong_scan: false }, {
 					queued: 'CSS diagnostics profile processing via dashboard…',
 					success: 'CSS diagnostics completed.',
 					failed: 'CSS diagnostics failed.',
@@ -2841,90 +3164,6 @@
 		}
 
 
-		async function probeHtmlCompressionOptions() {
-			setCompressionProbeBusy(true);
-			setBrowserCompressionProbe({
-				ready: false,
-				probed: false,
-				serverCompression: false,
-				serverGzip: false,
-				serverBrotli: false,
-				gzipAvailable: false,
-				brotliAvailable: false,
-				blocked: false,
-				brokenGzip: false,
-				brokenBrotli: false,
-				message: __('Please wait… Checking server compression support.', 'ultracache'),
-			});
-
-			try {
-				const result = await requestHtmlCompressionCapabilities();
-				setBrowserCompressionProbe(result);
-
-				const currentMode = getHtmlCompressionDeliveryValue(settingsRef.current || {});
-				const currentModeUnavailable =
-					('gzip' === currentMode && !result.gzipAvailable)
-					|| ('brotli' === currentMode && !result.brotliAvailable);
-				if ((result.serverCompression || result.blocked || currentModeUnavailable) && 'off' !== currentMode) {
-					await queueSettingsPatch(getHtmlCompressionDeliveryPatch('off'));
-					pushToast({
-						type: 'warning',
-						text: result.message || __('The selected HTML compression mode is not available and was switched off.', 'ultracache'),
-					});
-				}
-
-				return result;
-			} catch (error) {
-				const message = error && error.message ? error.message : __('Unable to check server compression support.', 'ultracache');
-				const failed = {
-					ready: true,
-					probed: true,
-					serverCompression: false,
-					serverGzip: false,
-					serverBrotli: false,
-					gzipAvailable: false,
-					brotliAvailable: false,
-					blocked: true,
-					brokenGzip: false,
-					brokenBrotli: false,
-					message,
-				};
-				setBrowserCompressionProbe(failed);
-				pushToast({ type: 'error', text: message });
-				return failed;
-			} finally {
-				setCompressionProbeBusy(false);
-			}
-		}
-
-		async function updateHtmlCompressionDelivery(value) {
-			const mode = normalizeHtmlCompressionDelivery(value);
-			if ('off' === mode) {
-				return queueSettingsPatch(getHtmlCompressionDeliveryPatch('off'));
-			}
-
-			let capabilities = browserCompressionProbe;
-			if (!capabilities || !capabilities.probed) {
-				capabilities = await probeHtmlCompressionOptions();
-			}
-
-			if (!capabilities || capabilities.serverCompression || capabilities.blocked) {
-				return queueSettingsPatch(getHtmlCompressionDeliveryPatch('off'));
-			}
-			if ('gzip' === mode && !capabilities.gzipAvailable) {
-				pushToast({ type: 'warning', text: __('Gzip compression is not available on this server.', 'ultracache') });
-				return null;
-			}
-			if ('brotli' === mode && !capabilities.brotliAvailable) {
-				pushToast({ type: 'warning', text: __('Brotli compression is not available on this server.', 'ultracache') });
-				return null;
-			}
-
-			return queueSettingsPatch(getHtmlCompressionDeliveryPatch(mode));
-		}
-
-
-
 		function updateSetting(key, value) {
 			if (key === 'liteSpeedCacheEnabled') {
 				queueSettingsPatch({
@@ -2949,7 +3188,7 @@
 					objectCacheEnabled: !!value,
 					objectCacheBackend: ['redis', 'apcu', 'sqlite', 'disk'].indexOf(backend) !== -1 ? backend : 'redis',
 					objectCacheFallbackBackend: ['none', 'runtime'].indexOf(fallback) !== -1 ? 'none' : (['apcu', 'sqlite', 'disk'].indexOf(fallback) !== -1 ? fallback : 'apcu'),
-				}, backend === 'apcu' ? { flushAllIncludeApcu: true } : {}));
+				}));
 				return;
 			}
 			if (key === 'mediaOutputMode') {
@@ -2966,15 +3205,12 @@
 				queueSettingsPatch({ mediaFallbackFormat: fallbackFormat });
 				return;
 			}
-			queueSettingsPatch({ [key]: value });
+			return queueSettingsPatch({ [key]: value });
 		}
 
 		async function runGoogleFontsLocalOptimizationEnableEffects(options = {}) {
-			const background = !!(options && options.background);
-			const saveSettled = await waitForSettingsSaveToSettle();
-			if (!saveSettled) {
-				throw new Error('Settings are still saving. Google Fonts rebuild was not queued yet.');
-			}
+			// Automatic enable supplies its own Save. Other callers already saved.
+			await options.savePromise;
 
 			const queued = await apiRequest('queue_action', {
 				action: 'google_fonts_rebuild_cache',
@@ -2992,12 +3228,7 @@
 				if (job.status !== 'done') {
 					throw new Error(job.message || 'Google Fonts rebuild failed.');
 				}
-				return { completed: true, background, direct: true, job };
-			}
-
-			if (background) {
-				const runPromise = apiRequest('queue_run', { id: job.id });
-				return { completed: false, background: true, direct: false, job, runPromise };
+				return { completed: true, direct: true, job };
 			}
 
 			const completed = await pollQueuedAction(job.id, '', { failed: 'Google Fonts URL scan failed.' });
@@ -3007,74 +3238,25 @@
 			if (!completed || completed.status !== 'done') {
 				throw new Error(completed && completed.message ? String(completed.message) : 'Google Fonts rebuild did not complete.');
 			}
-			return { completed: true, background: false, direct: false, job: completed };
-		}
-
-		function scheduleGoogleFontsAutoRebuildAfterSave() {
-			if (googleFontsAutoRebuildQueuedRef.current) {
-				return;
-			}
-			googleFontsAutoRebuildQueuedRef.current = true;
-			const toastId = 'ultracache-google-fonts-auto-rebuild';
-			pushToast({
-				id: toastId,
-				type: 'info',
-				title: 'Local Google Fonts',
-				text: 'Google Fonts rebuild will start automatically after settings save.',
-				persistent: true,
-			});
-			window.setTimeout(async () => {
-				try {
-					const outcome = await runGoogleFontsLocalOptimizationEnableEffects({ background: true });
-					if (outcome && outcome.direct) {
-						pushToast({
-							id: toastId,
-							type: 'success',
-							title: 'Local Google Fonts',
-							text: 'Google Fonts rebuild completed.',
-						});
-						return;
-					}
-					if (outcome && outcome.runPromise && typeof outcome.runPromise.catch === 'function') {
-						outcome.runPromise.catch((error) => {
-							pushToast({
-								id: toastId,
-								type: 'error',
-								title: 'Local Google Fonts',
-								text: error && error.message ? error.message : 'Google Fonts background rebuild failed to start.',
-							});
-						});
-					}
-					pushToast({
-						id: toastId,
-						type: 'success',
-						title: 'Local Google Fonts',
-						text: 'Google Fonts rebuild queued and started in the background.',
-					});
-				} catch (error) {
-					pushToast({
-						id: toastId,
-						type: 'error',
-						title: 'Local Google Fonts',
-						text: error && error.message ? error.message : 'Google Fonts rebuild could not be queued.',
-					});
-				} finally {
-					window.setTimeout(() => {
-						googleFontsAutoRebuildQueuedRef.current = false;
-					}, 10000);
-				}
-			}, 250);
+			return { completed: true, direct: false, job: completed };
 		}
 
 		function updateGoogleFontsLocalOptimization(value) {
-			queueSettingsPatch({ googleFontsLocalOptimizationEnabled: !!value });
-			if (!!value) {
-				scheduleGoogleFontsAutoRebuildAfterSave();
+			const save = queueSettingsPatch({ googleFontsLocalOptimizationEnabled: !!value });
+			if (value) {
+				enqueueUiOperation('google_fonts_rebuild_cache', 'Local Google Fonts', () => {
+					return runGoogleFontsLocalOptimizationEnableEffects({ savePromise: save });
+				}, {
+					processingText: 'Google Fonts rebuild will run after settings save…',
+					successText: 'Google Fonts rebuild completed.',
+					failedText: 'Google Fonts rebuild failed.',
+				});
 			}
+			return save;
 		}
 
 		async function saveGoogleFontsAdditionalScanUrls(value) {
-			queueSettingsPatch({ googleFontsAdditionalScanUrls: value });
+			await queueSettingsPatch({ googleFontsAdditionalScanUrls: value });
 			if (settingsRef.current && settingsRef.current.googleFontsLocalOptimizationEnabled) {
 				await queueDashboardAction('google_fonts_rebuild_cache', { clear: false }, {
 					queued: 'Google Fonts URL scan started…',
@@ -3087,19 +3269,7 @@
 		}
 
 		function updateJavascriptStrategy(value) {
-			const strategy = normalizeJavascriptStrategy(value);
-			queueSettingsPatch(getJavascriptStrategyPatch(strategy));
-			if (strategy !== 'defer') {
-				return;
-			}
-
-			window.setTimeout(async () => {
-				const current = settingsRef.current && typeof settingsRef.current.deferJsExcludeList !== 'undefined' ? settingsRef.current.deferJsExcludeList : '';
-				const merged = await populateDeferDelayExclusionDefaults(current, { silentWhenUnchanged: true });
-				if (merged !== null && String(merged || '') !== String(current || '')) {
-					queueSettingsPatch({ deferJsExcludeList: String(merged || '') });
-				}
-			}, 0);
+			return queueSettingsPatch(getJavascriptStrategyPatch(value));
 		}
 
 		async function runDelayIconFontsEnableEffects(options = {}) {
@@ -3111,7 +3281,7 @@
 			}
 			const response = await scanFrontpageFontPatterns();
 			if (!response || !Array.isArray(response.delayIconFontsList) || !response.delayIconFontsList.length) {
-				pushToast({ type: 'warning', text: __("Delay icon fonts is enabled, but no likely icon font patterns were detected on the front page.", 'ultracache') });
+				pushToast({ type: 'warning', text: __("No likely icon font patterns were detected on the front page.", 'ultracache') });
 				return { detected: 0, added: 0, value: String((settingsRef.current && settingsRef.current.delayIconFontsList) || '') };
 			}
 
@@ -3130,20 +3300,16 @@
 			return { detected: response.delayIconFontsList.length, added: merged.added, value: merged.value };
 		}
 
-		async function updateDelayIconFonts(value) {
+		function updateDelayIconFonts(value) {
 			const enabled = !!value;
 			queueSettingsPatch({
 				delayIconFontsEnabled: enabled,
 				delayIconFontsAutoDetectEnabled: false,
 			});
-			if (!enabled) {
-				return;
-			}
-			await runDelayIconFontsEnableEffects({ persistImmediately: false });
 		}
 
 		async function rebuildGoogleFontsCacheFromSettings(currentDraft) {
-			await queueDashboardAction('google_fonts_rebuild_cache', { clear: true }, {
+			await queueDashboardAction('google_fonts_rebuild_cache', { clear: true, googleFontsScanUrls: normalizeLineListItems(currentDraft) }, {
 				queued: 'Google Fonts cache rebuild started…',
 				runningLabel: 'Rebuilding Google Fonts cache…',
 				success: 'Google Fonts cache rebuilt.',
@@ -3161,8 +3327,10 @@
 					pushToast({ type: 'warning', text: __("No taxonomy/attribute query-string keys were detected.", 'ultracache') });
 					return String(currentDraft || '');
 				}
-				const merged = mergeLineListAppendOnly(currentDraft, items);
-				const addedCount = Math.max(0, normalizeLineListItems(merged).length - normalizeLineListItems(currentDraft).length);
+				const current = normalizeSettingListLines(currentDraft);
+				const mergedItems = Array.from(new Set(current.concat(items.map(item => String(item).trim()).filter(Boolean))));
+				const merged = mergedItems.join('\n');
+				const addedCount = mergedItems.length - new Set(current).size;
 				pushToast({ type: 'success', text: addedCount ? ('Appended ' + addedCount + ' detected taxonomy/attribute query-string key(s).') : 'Query-string whitelist already contains all detected taxonomy/attribute keys.' });
 				return merged;
 			} catch (error) {
@@ -3229,7 +3397,7 @@
 				try {
 					const response = await apiRequest('font_patterns_scan', {});
 					if (response && response.message) {
-						pushToast({ type: 'info', text: response.message });
+						pushToast({ type: response.complete === false ? 'warning' : 'info', text: response.message });
 					}
 					return response || {};
 				} catch (error) {
@@ -3269,6 +3437,26 @@
 			}
 
 
+
+		function runtimeJsScanResourceLooksLikeJavaScript(item) {
+			const source = String(item && item.source ? item.source : '').trim();
+			const detail = String(item && item.detail ? item.detail : '').trim().toLowerCase();
+			if (/^(?:script|pendingScript)(?:#|\s|$)/i.test(detail)) {
+				return true;
+			}
+			try {
+				const pathname = new URL(source, window.location.origin).pathname || '';
+				return /\.(?:m?js)$/i.test(pathname);
+			} catch (error) {
+				return /\.(?:m?js)(?:[?#]|$)/i.test(source);
+			}
+		}
+
+		function runtimeJsScanResourceLikelyClientBlocked(item) {
+			const message = String(item && item.message ? item.message : '').toLowerCase();
+			const detail = String(item && item.detail ? item.detail : '').toLowerCase();
+			return /\berr_blocked_by_client\b|blocked by client/i.test(message + ' ' + detail);
+		}
 
 		function browserRuntimeJsScanSupportsCredentialless() {
 			return !!(window.isSecureContext && typeof window.HTMLIFrameElement !== 'undefined' && 'credentialless' in window.HTMLIFrameElement.prototype);
@@ -3661,14 +3849,17 @@
 				}
 				frame.setAttribute('title', 'UltraCache Browser Runtime Scan');
 				frame.style.border = '0';
+				// Debug changes presentation, not the responsive page being measured.
+				frame.style.width = '1280px';
+				frame.style.height = '900px';
+				frame.style.position = 'fixed';
+				frame.style.right = '18px';
+				frame.style.bottom = '18px';
+				frame.style.transformOrigin = 'bottom right';
+				frame.style.transform = 'scale(' + Math.min(1, (window.innerWidth - 36) / 1280, (window.innerHeight * 0.7) / 900) + ')';
 
 				if (visible) {
 					frame.id = debugFrameId;
-					frame.style.position = 'fixed';
-					frame.style.right = '18px';
-					frame.style.bottom = '18px';
-					frame.style.width = 'min(1280px, calc(100vw - 36px))';
-					frame.style.height = '70vh';
 					frame.style.opacity = '1';
 					frame.style.pointerEvents = 'auto';
 					frame.style.zIndex = '10020';
@@ -3677,11 +3868,6 @@
 				} else {
 					frame.setAttribute('aria-hidden', 'true');
 					frame.setAttribute('tabindex', '-1');
-					frame.style.position = 'fixed';
-					frame.style.left = '0';
-					frame.style.top = '0';
-					frame.style.width = '1280px';
-					frame.style.height = '900px';
 					frame.style.opacity = '0';
 					frame.style.pointerEvents = 'none';
 					frame.style.zIndex = '-2147483647';
@@ -3696,6 +3882,8 @@
 			let scannerReady = false;
 			let settled = false;
 			let resolveReport = null;
+			let measurementTimer = null;
+			const measurementStartedAt = Date.now();
 			const reportPromise = new Promise((resolve) => {
 				resolveReport = resolve;
 			});
@@ -3705,6 +3893,7 @@
 					return;
 				}
 				settled = true;
+				if (measurementTimer !== null) { clearTimeout(measurementTimer); measurementTimer = null; }
 				resolveReport(report || null);
 			}
 
@@ -3808,6 +3997,7 @@
 				tokenResponse = await apiRequest('runtime_js_scan_token', {
 					scanId: scanId,
 					url: scanUrl,
+					measurementStage: scanOptions.measurementStage || 'manual',
 				});
 			} catch (error) {
 				const message = error && error.message ? String(error.message) : __('Could not resolve the Runtime Scan target and create its anonymous token.', 'ultracache');
@@ -3885,19 +4075,26 @@
 			setRuntimeStatus(useVisibleFrame
 				? 'Loading Runtime Scan in a fresh visible Browser Scanner measurement frame…'
 				: 'Loading Runtime Scan in a fresh isolated anonymous measurement frame…');
-			installFreshMeasurementFrame(runtimeUrl);
-			setRuntimeStatus('Collecting browser runtime errors…');
-
 			let rawReport = null;
 			try {
+				// Admin measurement only; no timer is installed on ordinary visits.
+				measurementTimer = setTimeout(() => {
+					const state = frameScannerState();
+					finish({ __ultracacheFailure: true, failureReason: 'runtime-measurement-timeout', url: frameHref() || runtimeUrl,
+						collectorLoaded: !!state.collectorLoaded, configPresent: !!state.config, scannerPresent: !!state.scanner,
+						elapsedMs: Date.now() - measurementStartedAt });
+				}, 60000);
+				installFreshMeasurementFrame(runtimeUrl);
+				setRuntimeStatus('Collecting browser runtime errors…');
 				rawReport = await reportPromise;
 			} finally {
+				if (measurementTimer !== null) { clearTimeout(measurementTimer); measurementTimer = null; }
 				window.removeEventListener('message', onRuntimeMessage, false);
 				if (iframe) {
 					iframe.removeEventListener('load', onFrameLoad, false);
 					iframe.removeEventListener('error', onFrameError, false);
 				}
-				if (!useVisibleFrame) {
+				if (!useVisibleFrame || (rawReport && rawReport.failureReason === 'runtime-measurement-timeout')) {
 					try {
 						if (iframe && iframe.parentNode) {
 							iframe.parentNode.removeChild(iframe);
@@ -3912,7 +4109,9 @@
 				const loadedUrl = sanitizeRuntimeJsScanDisplayUrl(rawReport.url || resolvedScanUrl || scanUrl);
 				const failureMessage = rawReport.failureReason === 'collector-not-injected'
 					? __('Runtime Scan loaded the pre-resolved anonymous frontend target, but the verified collector was not injected. No browser measurement is available for this target; the scanner will report this exact target failure without reusing the browser context.', 'ultracache')
-					: __('Runtime Scan could not load the isolated anonymous frontend frame.', 'ultracache');
+					: (rawReport.failureReason === 'runtime-measurement-timeout'
+						? __('Runtime Scan timed out before the browser completed its measurement. No clean result was recorded.', 'ultracache')
+						: __('Runtime Scan could not load the isolated anonymous frontend frame.', 'ultracache'));
 				setRuntimeStatus(failureMessage);
 				pushToast({ type: 'error', text: failureMessage });
 				return {
@@ -3932,6 +4131,7 @@
 						configPresent: !!rawReport.configPresent,
 						scannerPresent: !!rawReport.scannerPresent,
 						scannerReady: !!scannerReady,
+						elapsedMs: Math.max(0, Number(rawReport.elapsedMs || 0)),
 					},
 				};
 			}
@@ -3972,24 +4172,59 @@
 				};
 			}
 
+            try {
+                await apiRequest('runtime_js_scan_submit', Object.assign({}, rawReport, { measurementStage: scanOptions.measurementStage || 'manual' }));
+            } catch (error) {
+                pushToast({ type: 'error', text: 'Runtime scan finished but its report could not be saved: ' + String(error.message || error) });
+            }
 			const allErrors = Array.isArray(rawReport.errors) ? rawReport.errors : [];
+			const resourceErrors = allErrors
+				.filter((item) => item && String(item.kind || '').toLowerCase() === 'resource-error')
+				.map((item) => Object.assign({}, item, {
+					isJavaScript: runtimeJsScanResourceLooksLikeJavaScript(item),
+					likelyClientBlocked: runtimeJsScanResourceLikelyClientBlocked(item),
+				}));
 			const runtimeErrors = allErrors.filter((item) => item && String(item.kind || '').toLowerCase() !== 'resource-error');
+			const failedJavaScriptResources = resourceErrors.filter((item) => item && item.isJavaScript);
+			const likelyBlockedJavaScriptResources = failedJavaScriptResources.filter((item) => item && item.likelyClientBlocked);
+			// A completed collector is usable evidence even if another script did
+			// not load. Keep that resource's failure without cancelling independent
+			// exceptions, functional checks, repairs or subsequent site targets.
+			const resourceMessage = failedJavaScriptResources.length
+				? 'Runtime Scan completed with ' + failedJavaScriptResources.length + ' failed JavaScript resource(s); independent checks and error collection continued.' : '';
 			const result = {
 				available: true,
+				classificationAudit: rawReport.classificationAudit && typeof rawReport.classificationAudit === 'object' ? rawReport.classificationAudit : null,
+				classificationStatus: runtimeScanClassificationStatus(rawReport.classificationAudit),
 				source: useVisibleFrame ? 'browser-runtime-debug-frame' : 'browser-runtime-iframe',
 				runtimeErrorCount: runtimeErrors.length,
+				resourceErrorCount: resourceErrors.length,
+				javascriptResourceErrorCount: failedJavaScriptResources.length,
+				blockedResourceCount: likelyBlockedJavaScriptResources.length,
+				blockedResources: likelyBlockedJavaScriptResources,
+				scanContaminated: false,
+				failureReason: '',
+				resourceFailureReason: likelyBlockedJavaScriptResources.length ? 'client-script-blocked' : (failedJavaScriptResources.length ? 'javascript-resource-load-failed' : ''),
+				message: resourceMessage,
 				errors: runtimeErrors,
+				resourceErrors: resourceErrors,
+                    functionalChecks: Array.isArray(rawReport.functionalChecks) ? rawReport.functionalChecks : [],
 				scripts: Array.isArray(rawReport.scripts) ? rawReport.scripts : [],
 				scanContext: scanContext,
 				scannedUrl: sanitizeRuntimeJsScanDisplayUrl(rawReport.url || resolvedScanUrl || scanUrl),
 				completed: true,
-				rawReport: rawReport,
+				// The original report is already submitted to the scan queue.
+				// Keep one normalized result in repair and Wizard checkpoints.
 				isolationDiagnostics: isolationDiagnostics,
 				isolationWarnings: isolationWarnings.slice(),
 			};
 
-			if (runtimeErrors.length) {
+			if (result.classificationStatus === 'warning') {
+				setRuntimeStatus('Browser measurement completed, but UltraCache-owned runtime classification remains incomplete. Review the runtime registry diagnostics.');
+			} else if (runtimeErrors.length) {
 				setRuntimeStatus('Runtime Scan captured ' + runtimeErrors.length + ' browser error(s).');
+			} else if (resourceMessage) {
+				setRuntimeStatus(resourceMessage);
 			} else {
 				setRuntimeStatus('Runtime Scan completed with no browser JavaScript errors captured.');
 			}
@@ -4092,22 +4327,26 @@
 				try {
 					const statusResponse = await apiRequest('queue_status', { id: resumeHint.id });
 					resumeJob = statusResponse && statusResponse.job ? statusResponse.job : null;
+					if (!resumeJob || !resumeJob.id || resumeJob.action !== 'js_dependency_scan' || typeof resumeJob.status !== 'string' || !resumeJob.status.trim()) {
+						throw new Error('HTML JS dependency analysis did not return saved job progress.');
+					}
 				} catch (error) {
-					clearStoredJob(resumeHint.id);
-					return null;
-				}
-				if (!resumeJob || resumeJob.action !== 'js_dependency_scan') {
-					clearStoredJob(resumeHint.id);
+					if (error && error.rest && error.rest.status === 404 && error.rest.code === 'ultracache_action_job_not_found') {
+						clearStoredJob(resumeHint.id);
+					} else {
+						reportNonFatalAdminError('html.dependencies.resume', error, { severity: 'warning', userVisible: !options.silent, pushToast: pushToast, dedupeKey: 'html.dependencies.resume:' + resumeHint.id });
+					}
 					return null;
 				}
 			}
 
+			const settingsBarrier = lastSettingsSavePromiseRef.current;
 			const completed = await enqueueUiOperation('js_dependency_scan', 'HTML JS Dependency Scan', async (toastId) => {
 				let job = null;
 				if (options.resumeOnly) {
 					job = resumeJob;
 				} else {
-					await syncQueuedSettingsBeforeAction();
+					await syncQueuedSettingsBeforeAction(settingsBarrier);
 					const queued = await apiRequest('queue_action', { action: 'js_dependency_scan', params: { url: scanUrl } });
 					job = queued && queued.job ? queued.job : null;
 					if (!job || !job.id) {
@@ -4118,9 +4357,13 @@
 
 				publishProgress(job && job.progress ? job.progress : {}, job && job.message ? job.message : 'Preparing HTML JS dependency analysis…');
 
-				for (let batch = 0; batch < 256 && job && ['done', 'failed'].indexOf(job.status) === -1; batch++) {
+				while (['done', 'failed'].indexOf(job.status) === -1) {
 					const response = await apiRequest('queue_run', { id: job.id });
-					job = response && response.job ? response.job : job;
+					const nextJob = response && response.job;
+					if (!nextJob || !nextJob.id || typeof nextJob.status !== 'string' || !nextJob.status.trim()) {
+						throw new Error('HTML JS dependency analysis did not return saved job progress.');
+					}
+					job = nextJob;
 					publishProgress(job && job.progress ? job.progress : {}, job && job.message ? job.message : 'Analyzing HTML JS dependencies…');
 					if (job && job.status === 'running') {
 						await sleep(500);
@@ -4129,15 +4372,7 @@
 					}
 				}
 
-				if (!job) {
-					return null;
-				}
-				if (['done', 'failed'].indexOf(job.status) !== -1) {
-					clearStoredJob(job.id);
-				}
-				if (['done', 'failed'].indexOf(job.status) === -1) {
-					throw new Error('HTML JS dependency analysis did not reach a terminal state.');
-				}
+				clearStoredJob(job.id);
 				if (job.status !== 'done') {
 					throw new Error(job.message || 'HTML JS dependency analysis failed.');
 				}
@@ -4161,7 +4396,7 @@
 			projectProgressPopup(completed && completed.progress ? completed.progress : { phase: 'complete', progressPercent: 100 }, completed && completed.message ? completed.message : 'HTML JS dependency analysis completed.', false, false);
 			const result = completed && completed.result ? completed.result : {};
 			const profile = result && result.performanceProfile ? result.performanceProfile : null;
-			const scan = profile && profile.jsDelaySafetyScan ? profile.jsDelaySafetyScan : null;
+			const scan = result.jsDependencyScan || (profile && profile.jsDelaySafetyScan ? profile.jsDelaySafetyScan : null);
 			if (!scan || !scan.available) {
 				if (!options.resumeOnly && !options.silent) {
 					pushToast({ type: 'warning', text: __('HTML JS dependency analysis was not available for this URL.', 'ultracache') });
@@ -4178,7 +4413,7 @@
 				alreadySafeguardedCount: Number(scan.strongAlreadySafeguardedCount || 0),
 				otherHeuristicSuggestionCount: Number(scan.suggestionCount || 0),
 				scannedUrl: (profile && (profile.profileUrl || profile.url)) ? (profile.profileUrl || profile.url) : scanUrl,
-				scannedAt: profile && profile.scannedAt ? profile.scannedAt : '',
+				scannedAt: result.scannedAt || (profile && profile.scannedAt ? profile.scannedAt : ''),
 			});
 			if (!options.silent) {
 				pushToast({
@@ -4207,11 +4442,11 @@
 
 		function normalizeOptimalBackendProbeResult(backend, response, error) {
 			const source = response && typeof response === 'object' ? response : (error && error.data && typeof error.data === 'object' ? error.data : null);
-			const message = source && source.message ? String(source.message) : (error && error.message ? String(error.message) : '');
-			if (source && source.success) {
+			const message = error && error.message ? String(error.message) : (source && source.message ? String(source.message) : '');
+			if (!error && source && source.success) {
 				return { backend: backend, status: 'available', success: true, message: message || (backend.toUpperCase() + ' backend probe passed.'), response: source };
 			}
-			if (source) {
+			if (!error && source && source.success === false) {
 				return { backend: backend, status: 'unavailable', success: false, message: message || (backend.toUpperCase() + ' backend is unavailable.'), response: source };
 			}
 			return { backend: backend, status: 'indeterminate', success: false, message: message || ('Could not verify ' + backend.toUpperCase() + ' backend availability.'), response: null };
@@ -4235,43 +4470,38 @@
 			}
 		}
 
-		function assertOptimalProbeDeterminate(result) {
-			if (result && result.status !== 'indeterminate') {
-				return;
+		function warnIndeterminateOptimalProbe(result, optional = false) {
+			if (result && result.status === 'indeterminate') {
+				const backend = String(result.backend || '').toUpperCase();
+				const message = (optional ? 'Optional ' + backend + ' fallback' : backend + ' automatic candidate')
+					+ ' could not be checked. Continuing with other candidates. ' + String(result.message || '');
+				reportNonFatalAdminError('wizard.object-cache-probe.' + String(result.backend || 'unknown'), new Error(message), {
+					severity: 'error', userVisible: true, pushToast, toastType: 'warning',
+				});
 			}
-			const backend = result && result.backend ? result.backend.toUpperCase() : 'object cache';
-			const message = result && result.message ? result.message : 'The backend availability probe did not complete.';
-			throw new Error('Optimal settings object-cache detection stopped: ' + backend + ' availability is indeterminate. ' + message);
 		}
 
 		async function getOptimalDiskFallbackPatch() {
 			const diskResult = await probeObjectCacheBackendForOptimalSettings('disk', {});
-			assertOptimalProbeDeterminate(diskResult);
+			warnIndeterminateOptimalProbe(diskResult, true);
 			return diskResult.status === 'available' ? 'disk' : 'none';
 		}
 
 		async function getOptimalSqliteFallbackPatch(basePatch) {
 			const sqliteResult = await probeObjectCacheBackendForOptimalSettings('sqlite', basePatch || {});
-			assertOptimalProbeDeterminate(sqliteResult);
+			warnIndeterminateOptimalProbe(sqliteResult, true);
 			return sqliteResult.status === 'available' ? 'sqlite' : await getOptimalDiskFallbackPatch();
 		}
 
 		async function getOptimalObjectCachePatch(basePatch, preferredBackend = '') {
-			// Object Cache detection is part of the queued setup operation. When the Wizard
-			// supplies a backend, verify that exact backend through the same probe path used
-			// by the normal Object Cache setup. Without an explicit choice, keep the existing
-			// deterministic Redis > APCu > SQLite > Disk recommendation order.
+			// An explicit choice is applied and runtime-verified by the normal save path.
+			// A separate capability request must not veto that real activation attempt.
+			// Without a choice, discover candidates in Redis > APCu > SQLite > Disk order.
 			const selected = String(preferredBackend || '').trim().toLowerCase();
 			if (['redis', 'apcu', 'sqlite', 'disk'].indexOf(selected) !== -1) {
-				const selectedResult = await probeObjectCacheBackendForOptimalSettings(selected, basePatch);
-				assertOptimalProbeDeterminate(selectedResult);
-				if (selectedResult.status !== 'available') {
-					throw new Error('The Object Cache backend selected in the Setup Wizard is not available: ' + selected.toUpperCase() + '.');
-				}
-
 				if (selected === 'redis') {
 					const apcuFallbackResult = await probeObjectCacheBackendForOptimalSettings('apcu', basePatch);
-					assertOptimalProbeDeterminate(apcuFallbackResult);
+					warnIndeterminateOptimalProbe(apcuFallbackResult, true);
 					return {
 						objectCacheEnabled: true,
 						objectCacheBackend: 'redis',
@@ -4300,11 +4530,11 @@
 			}
 
 			const redisResult = await probeObjectCacheBackendForOptimalSettings('redis', basePatch);
-			assertOptimalProbeDeterminate(redisResult);
+			warnIndeterminateOptimalProbe(redisResult);
 
 			if (redisResult.status === 'available') {
 				const apcuFallbackResult = await probeObjectCacheBackendForOptimalSettings('apcu', basePatch);
-				assertOptimalProbeDeterminate(apcuFallbackResult);
+				warnIndeterminateOptimalProbe(apcuFallbackResult, true);
 				return {
 					objectCacheEnabled: true,
 					objectCacheBackend: 'redis',
@@ -4313,7 +4543,7 @@
 			}
 
 			const apcuResult = await probeObjectCacheBackendForOptimalSettings('apcu', basePatch);
-			assertOptimalProbeDeterminate(apcuResult);
+			warnIndeterminateOptimalProbe(apcuResult);
 
 			if (apcuResult.status === 'available') {
 				return {
@@ -4324,7 +4554,7 @@
 			}
 
 			const sqliteResult = await probeObjectCacheBackendForOptimalSettings('sqlite', basePatch);
-			assertOptimalProbeDeterminate(sqliteResult);
+			warnIndeterminateOptimalProbe(sqliteResult);
 			if (sqliteResult.status === 'available') {
 				return {
 					objectCacheEnabled: true,
@@ -4334,7 +4564,7 @@
 			}
 
 			const diskResult = await probeObjectCacheBackendForOptimalSettings('disk', basePatch);
-			assertOptimalProbeDeterminate(diskResult);
+			warnIndeterminateOptimalProbe(diskResult);
 			if (diskResult.status === 'available') {
 				return {
 					objectCacheEnabled: true,
@@ -4343,7 +4573,7 @@
 				};
 			}
 
-			throw new Error('Setup Wizard object-cache detection found no available persistent backend. Redis, APCu, SQLite and Disk probes were unavailable.');
+			throw new Error('No persistent Object Cache backend could be selected automatically. Review the probe results or choose a backend explicitly.');
 		}
 
 
@@ -4369,22 +4599,25 @@
 
 
 
-		async function beginManualMediaSession(preferredToken = '') {
+		async function beginManualMediaSession(preferredToken = '', workId = '', onWaiting = null) {
 			return beginMediaManualSession({
 				mediaFormat: getSelectedMediaQueueFormat(),
 				preferredToken: String(preferredToken || manualMediaSessionTokenRef.current || ''),
+				workId: String(workId || ''),
+				onWaiting,
 				setToken: (token) => {
 					manualMediaSessionTokenRef.current = token;
 				},
 			});
 		}
 
-		async function endManualMediaSession(token, resumeBackground = true) {
+		async function endManualMediaSession(token, resumeBackground = true, onFailure) {
 			return endMediaManualSession({
 				mediaFormat: getSelectedMediaQueueFormat(),
 				token: String(token || ''),
 				currentToken: String(manualMediaSessionTokenRef.current || ''),
 				resumeBackground: resumeBackground !== false,
+				onFailure,
 				clearToken: (ownerToken) => {
 					if (manualMediaSessionTokenRef.current === ownerToken) {
 						manualMediaSessionTokenRef.current = '';
@@ -4395,15 +4628,23 @@
 
 
 		async function beginManualWarmSession(state, preferredToken) {
-			const result = await apiRequest('manual_warm_session', {
-				action: 'begin',
-				token: String(preferredToken || ''),
-				jobType: String(state && state.type ? state.type : 'warm'),
-			});
-			if (!result || !result.success || !result.token) {
-				throw new Error(result && result.message ? result.message : __('Could not acquire manual warm-up priority.', 'ultracache'));
+			try {
+				const result = await apiRequest('manual_warm_session', {
+					action: 'begin',
+					token: String(preferredToken || ''),
+					jobType: String(state && state.type ? state.type : 'warm'),
+				});
+				if (!result || !result.success || !result.token) {
+					throw new Error(result && result.message ? result.message : __('Could not update manual warm-up priority.', 'ultracache'));
+				}
+				return String(result.token);
+			} catch (error) {
+				// Authentication still belongs to the actual REST permission check.
+				if (error && error.rest && [401, 403].includes(Number(error.rest.status))) { throw error; }
+				reportNonFatalAdminError('warmup.priority.begin', error, { severity: 'error', dedupeWindowMs: 0, userVisible: false });
+				pushToast({ type: 'error', text: __('Warm-up priority could not be updated. The selected warm-up will continue.', 'ultracache') + ' ' + (error && error.message ? error.message : '') });
+				return '';
 			}
-			return String(result.token);
 		}
 
 		async function pauseManualWarmSession(token) {
@@ -4471,7 +4712,7 @@
 		}
 
 
-		async function runJob(job, forceRestart, existingManualSessionToken = '') {
+		async function runJob(job, forceRestart, existingManualSessionToken = '', continuation = null) {
 			const runner = createJobRunner({
 				isWarmJobType,
 				getWarmScopeForType,
@@ -4482,7 +4723,16 @@
 				},
 				setBusy,
 				updateProcessState,
-				persistJobState,
+				persistJobState: async state => {
+					persistJobState(state);
+					if (state && continuation && typeof continuation.onCheckpoint === 'function') {
+						try { await continuation.onCheckpoint(state); }
+						catch (error) {
+							try { reportNonFatalAdminError('wizard.warm_progress', error, {severity: 'error', userVisible: true, pushToast}); }
+							catch (_) { /* Keep the selected crawl independent of diagnostic transport. */ }
+						}
+					}
+				},
 				fetchBatch: fetchJobBatch,
 				processItem: processJobItem,
 				pushToast,
@@ -4504,13 +4754,20 @@
 					const mediaQueueCompleted = state.type === 'media' ? Math.max(0, Number(batch.queueCompleted || 0)) : 0;
 					return {
 						total: Math.max(Number(state.total || 0), Number(batch.total || 0), mediaQueueCompleted),
-						processed: state.type === 'media' ? Math.max(Number(state.processed || 0), mediaQueueCompleted) : Number(state.processed || 0),
+						processed: state.type === 'media' ? Math.max(Number(state.processed || 0) - Number(batch.outputRequeued || 0), mediaQueueCompleted) : Number(state.processed || 0),
 						queueBuilding: state.type === 'media' ? !!batch.queueBuilding : false,
+						queueStatusErrorCount: Number(state.queueStatusErrorCount || 0) + (batch.queueStatusErrors || []).length,
+						outputDiscoveryCursor: state.type === 'media' ? Number(batch.outputDiscoveryCursor || 0) : state.outputDiscoveryCursor,
+						outputDiscoveryComplete: state.type === 'media' ? !!batch.outputDiscoveryComplete : state.outputDiscoveryComplete,
+						outputDiscoveryState: state.type === 'media' ? batch.outputDiscoveryState : state.outputDiscoveryState,
+						outputDiscoveryErrors: Number(state.outputDiscoveryErrors || 0) + (batch.outputDiscoveryFailures || []).length,
+						outputDiscoveryIncomplete: !!state.outputDiscoveryIncomplete || (batch.outputDiscoveryFailures || []).length > 0,
+						preparationRetry: (batch.outputDiscoveryFailures || []).length ? { phase: 'preflight', requeued: 0 } : state.preparationRetry,
 					};
 				},
 				shouldMeasureEta: (type) => type === 'media',
 				decorateStateAfterItem: (state, result) => ({
-					label: state.type === 'media' && (result.avifIncrement > 0 || result.webpIncrement > 0) ? 'Optimizing Media' : state.label,
+					label: state.type === 'media' && (Number(state.avifCount || 0) + Number(state.webpCount || 0) + result.avifIncrement + result.webpIncrement > 0) ? 'Optimizing Media' : state.label,
 				}),
 				buildCompletionNotice: (state) => {
 					const languageSuffix = state && state.language ? ' [' + String(state.language) + ']' : '';
@@ -4541,6 +4798,14 @@
 						} else {
 							finalNotice = { type: 'success', text: subject + ' complete: ' + successCount + ' cached.' };
 						}
+						if (state.cssPreparationFailed) {
+							finalNotice.type = 'warning';
+							finalNotice.text = 'HTML crawl' + languageSuffix + ' completed: ' + successCount + ' cached, ' + skippedCount + ' skipped, ' + failedCount + ' failed URL(s). CSS preparation failed; review the recorded error.';
+						}
+						if (Number(state.discoveryErrorCount || 0) > 0) {
+							finalNotice.type = 'warning';
+							finalNotice.text += ' URL discovery reported ' + Number(state.discoveryErrorCount) + ' failure(s); some sources could not be included. Use Dashboard messages to review and retry them.';
+						}
 						if (varnishSummary) {
 							finalNotice.text += varnishSummary;
 						}
@@ -4550,13 +4815,25 @@
 					} else if (failedCount > 0) {
 						finalNotice = { type: 'warning', text: 'Media optimization completed with ' + failedCount + ' failed item' + (failedCount === 1 ? '' : 's') + '.' };
 					}
+					if (state.type === 'media' && Number(state.outputDiscoveryErrors || 0) > 0) {
+						finalNotice.type = 'warning';
+						if (state.outputDiscoveryIncomplete) {
+							finalNotice.text = 'Known media work finished' + (failedCount > 0 ? ' with ' + failedCount + ' failed item(s)' : '')
+								+ '; output discovery reported ' + Number(state.outputDiscoveryErrors) + ' failure(s). Resume to retry discovery and continue the selected conversion.';
+						} else {
+							finalNotice.text += ' Earlier discovery errors were recovered; see Dashboard messages.';
+						}
+					}
+					if (state.type === 'media' && Number(state.queueStatusErrorCount || 0) > 0) {
+						finalNotice.type = 'warning';
+						finalNotice.text += ' Queue totals could not be verified during this run; available conversions continued. See Dashboard messages for the measurement errors.';
+					}
 					return finalNotice;
 				},
-				onCompleted: async (state) => {
-					if (state.type === 'media') {
-						await refreshMediaQueueStatus(false);
-					}
-					await refreshStats();
+				onCompleted: (state) => {
+					const displays = { 'stats-refresh': () => refreshStats() };
+					if (state.type === 'media') { displays['media-queue-refresh'] = () => refreshMediaQueueStatus(false); }
+					refreshAfterCompletedWork('dashboard.job', displays);
 				},
 				markProcessComplete: () => {
 					setProcess((prev) => Object.assign({}, prev, { active: false, cancellable: false, cancelRequested: false }));
@@ -4571,11 +4848,17 @@
 					});
 				},
 				onPaused: (state) => {
+					const warm = isWarmJobType(state && state.type);
+					const cancelledByUser = !!(state && state.cancelRequested);
+					const unconfirmed = warm && !cancelledByUser && !!(state && state.currentWarmOperation);
 					pushToast({
-						type: 'success',
-						text: isWarmJobType(state && state.type)
-							? __("Warm-up cancelled. Background automation may continue.", 'ultracache')
-							: __("Job paused. You can resume it later.", 'ultracache'),
+						type: warm && !cancelledByUser ? 'warning' : 'success',
+						text: unconfirmed
+							? __("Warm-up observation paused: the original page result is unconfirmed. Resume checks the same operation.", 'ultracache')
+							: (warm
+								? (cancelledByUser ? __("Warm-up cancelled. Background automation may continue.", 'ultracache')
+									: __("Warm-up paused. You can resume the remaining work.", 'ultracache'))
+								: __("Job paused. You can resume it later.", 'ultracache')),
 					});
 				},
 			});
@@ -4606,6 +4889,19 @@
 		}
 
 
+		async function prepareHomepageMediaDiscovery(manualSessionToken, forceRegenerateExisting = false) {
+			const results = [];
+			for (const language of getDashboardManualWarmLanguages('homepage')) {
+				if (cancelRequestedRef.current) { break; }
+				try {
+					results.push(Object.assign({ language }, await apiRequest('media_homepage_discover', { manual_token: manualSessionToken, language, force_regenerate: !!forceRegenerateExisting })));
+				} catch (error) {
+					results.push(Object.assign({}, error && error.data || {}, { language, success: false, message: error.message }));
+				}
+			}
+			return results;
+		}
+
 		const warmupController = createWarmupController({
 			getSettings: () => settingsRef.current || {},
 			syncQueuedSettingsBeforeAction,
@@ -4621,23 +4917,7 @@
 			runJob,
 			getWarmupGeneration: () => Number(warmupGenerationRef.current || 0),
 			getManualWarmLanguages: getDashboardManualWarmLanguages,
-			hasFullSiteWarmScope,
 			hasMenuWarmScope,
-			prepareHomepageDiscovery: async () => {
-				const action = settingsRef.current && settingsRef.current.warmCssBundlesEnabled && settingsRef.current.homepageCssBundleEnabled ? 'warm_frontpage_html_css' : 'warm_frontpage_html';
-				const languages = getDashboardManualWarmLanguages('homepage');
-				for (let index = 0; index < languages.length; index += 1) {
-					const language = String(languages[index] || '');
-					const job = await queueDashboardAction(action, language ? { language } : {}, {
-						queued: __('Homepage media discovery processing…', 'ultracache'),
-						success: __('Homepage media discovery refreshed.', 'ultracache'),
-						failed: __('Homepage media discovery failed.', 'ultracache'),
-					}, 'media_homepage_discovery' + (language ? '_' + language : ''));
-					if (!job || job.status !== 'done') {
-						throw new Error(__('Homepage media discovery did not complete.', 'ultracache'));
-					}
-				}
-			},
 			defaultBatchSize: DEFAULT_QUEUE_BATCH_SIZE,
 		});
 		const {
@@ -4650,6 +4930,9 @@
 		} = warmupController;
 
 		const mediaController = createMediaController({
+			prepareHomepageDiscovery: prepareHomepageMediaDiscovery,
+			syncBeforeAction: syncQueuedSettingsBeforeAction,
+			getHomepageLanguages: () => getDashboardManualWarmLanguages('homepage'),
 			getJobControls,
 			getSavedJob: () => savedJob,
 			isBusy: () => busy,
@@ -4679,13 +4962,25 @@
 		});
 		const {
 			startMediaOptimization,
+			optimizeFrontpageImagesOnly,
 			rebuildMediaQueue,
 			toggleMediaBackgroundWork,
-			recountOptimizedImageFiles,
 			retryFailedMediaQueue,
 			clearCompletedMediaQueue,
 		} = mediaController;
 
+
+		async function recountOptimizedImageFiles() {
+			if (busy) { return; }
+			setBusy(true);
+			try {
+				await queueDashboardAction('media_file_count', {}, {
+					queued: 'Counting optimized image files…',
+					success: (job) => job.message,
+					failed: 'Optimized image file count failed.',
+				}, 'media_file_count', (result) => { if (result.mediaFileCounts) { setMediaFileCounts(result.mediaFileCounts); } });
+			} finally { setBusy(false); }
+		}
 
 		function hasSavedMediaRegenerationJob() {
 			return !!(savedJob && savedJob.type === 'media' && savedJob.forceRegenerateExisting && getJobControls('media').canResume);
@@ -4695,9 +4990,6 @@
 			if (mediaBackgroundPaused) {
 				return 'Media Background Work Paused';
 			}
-			if (mediaBackgroundCoolingDown) {
-				return 'Media Worker Cooldown';
-			}
 			if (busy) {
 				return 'Engine Busy';
 			}
@@ -4705,9 +4997,9 @@
 				return 'Resume Media Regeneration';
 			}
 			if (getJobControls('media').canResume) {
-				return 'Resume Media Conversion';
+				return 'Resume Media Optimization';
 			}
-			return 'Start / Resume Conversion';
+			return 'Start / Resume Optimization';
 		}
 
 		function getMediaStartHelpText() {
@@ -4715,7 +5007,7 @@
 				return __('An interrupted regeneration job is saved. Resume will continue overwriting existing AVIF/WebP files for that job.', 'ultracache');
 			}
 			return mediaRegenerateExistingEnabled
-				? __('Start will requeue completed media and overwrite existing AVIF/WebP files. Original uploads are not changed.', 'ultracache')
+				? __('Rebuilds already optimized images in the selected formats using the current conversion settings. Original uploads are preserved.', 'ultracache')
 				: __('Processes the next pending media items. Existing optimized files are checked and marked already optimized.', 'ultracache');
 		}
 
@@ -4869,6 +5161,10 @@
 				});
 				setMediaConversionTestResult(response || null);
 				setMediaConversionTestRevision((revision) => revision + 1);
+				if (response && response.applicable === false) {
+					pushToast({ type: 'info', text: response.message });
+					return;
+				}
 				pushToast({
 					type: 'success',
 					text: 'Image conversion test complete: ' + formatNumber(response && response.total ? response.total : 0) + ' image' + (Number(response && response.total ? response.total : 0) === 1 ? '' : 's') + '.',
@@ -5042,7 +5338,9 @@
 				if (response && response.diagnostics) {
 					setDiagnostics(mergeManualObjectCacheTestIntoDiagnostics(response.diagnostics));
 				}
-				pushToast({ type: 'success', text: __("Storage diagnostics refreshed.", 'ultracache') });
+				const headerCheck = response && response.diagnostics && response.diagnostics.browserCache && response.diagnostics.browserCache.http;
+				const headerWarning = headerCheck && ['not_applied', 'request_failed'].includes(headerCheck.status);
+				pushToast({ type: headerWarning ? 'warning' : 'success', text: headerWarning ? headerCheck.message : __("Storage and browser-header diagnostics refreshed.", 'ultracache') });
 			} catch (error) {
 				pushToast({ type: 'error', text: error && error.message ? error.message : 'Storage diagnostics refresh failed.' });
 			} finally {
@@ -5144,15 +5442,39 @@ async function deleteAllPluginDataAndDeactivate() {
 			}, 0);
 		}
 
+		const [compressionProbe, setCompressionProbe] = useState(null);
+		const [compressionChecking, setCompressionChecking] = useState(false);
+		const [compressionError, setCompressionError] = useState('');
+		useEffect(() => {
+			if (activeTab !== 'cache') { return; }
+			const controller = new AbortController();
+			setCompressionChecking(true); setCompressionError('');
+			apiRequest('compression_capabilities', {}, { signal: controller.signal }).then(response => {
+				if (controller.signal.aborted) { return; }
+				const capability = response && response.capabilities;
+				if (!response || !response.success || !capability) { throw new Error(__('Compression detection did not return a result.', 'ultracache')); }
+				setCompressionProbe(capability);
+				if (capability.serverManaged && (settingsRef.current.gzipEnabled || settingsRef.current.brotliEnabled)) {
+					queueSettingsPatch({ gzipEnabled: false, brotliEnabled: false });
+				}
+			}).catch(error => { if (!controller.signal.aborted) { setCompressionError(error.message || String(error)); } })
+				.finally(() => { if (!controller.signal.aborted) { setCompressionChecking(false); } });
+			return () => controller.abort();
+		}, [activeTab]);
+		const compressionSupport = compressionProbe ? {
+			gzip: { available: compressionProbe.gzipAvailable }, brotli: { available: compressionProbe.brotliAvailable },
+			serverDefault: { gzip: compressionProbe.serverGzip, brotli: compressionProbe.serverBrotli, message: compressionProbe.message },
+		} : (diagnostics && diagnostics.compression ? diagnostics.compression : {});
+		const serverManagedCompression = !!(compressionSupport.serverDefault && (compressionSupport.serverDefault.gzip || compressionSupport.serverDefault.brotli));
 		const mediaOptimizationEnabled = !!settings.mediaOptimizationEnabled;
 		const pageCacheReady = !!settings.pageCacheEnabled;
 		const warmCssBundlesEnabled = !!settings.warmCssBundlesEnabled;
-		const warmCssModeReady = !warmCssBundlesEnabled || !!settings.homepageCssBundleEnabled;
+		const includeCssInManualWarm = warmCssBundlesEnabled;
 		const cssWarmScope = normalizeCssBundleScopeValue(settings.cssBundleScope || 'homepage');
 		const menuCssWarmJobType = getCssWarmJobType('menu', cssWarmScope);
 		const fullCssWarmJobType = getCssWarmJobType('full', cssWarmScope);
-		const selectedMenuWarmJobType = warmCssBundlesEnabled ? menuCssWarmJobType : 'warm_menu';
-		const selectedFullWarmJobType = warmCssBundlesEnabled ? fullCssWarmJobType : 'warm';
+		const selectedMenuWarmJobType = includeCssInManualWarm ? menuCssWarmJobType : 'warm_menu';
+		const selectedFullWarmJobType = includeCssInManualWarm ? fullCssWarmJobType : 'warm';
 		const cssBundleSummaryDiag = diagnostics && diagnostics.cssBundleSummary ? diagnostics.cssBundleSummary : {};
 		const cssBundleSummaryLastWarm = cssBundleSummaryDiag && cssBundleSummaryDiag.lastWarm ? cssBundleSummaryDiag.lastWarm : null;
 		const statsCssLastWarm = stats.lastFrontpageCssWarm || null;
@@ -5180,63 +5502,27 @@ async function deleteAllPluginDataAndDeactivate() {
 			? ('Last scan: ' + formatNumber(googleFontsDiag.lastScanScannedUrls || 0) + ' URL(s) · ' + formatNumber(googleFontsDiag.lastScanGoogleFontsUrls || 0) + ' remote Google Fonts stylesheet(s) · ' + formatNumber(googleFontsDiag.lastScanBuilt || 0) + ' built · ' + formatNumber(googleFontsDiag.lastScanFailed || 0) + ' failed')
 			: '';
 		const warmBusy = busy || process.active || homepageHtmlBusy || homepageHtmlCssBusy || menuUrlsCssBusy || allUrlsCssBusy;
-		const warmDisabledMessage = !pageCacheReady
-			? 'Please enable Page Caching first or apply Optimal Settings before warming cache.'
-			: (warmCssBundlesEnabled && !settings.homepageCssBundleEnabled
-				? 'Also warm CSS bundles is enabled, but CSS Bundling is disabled. Enable CSS Bundling or turn this option off to warm HTML only.'
-				: '');
+		const warmConfigurationMessage = [
+			!pageCacheReady ? 'Automatic page-cache delivery is off. Manual warm-up can still prepare HTML files.' : '',
+		].filter(Boolean).join(' ');
 		const menuWarmScopeReady = hasMenuWarmScope(settings);
-		const fullSiteWarmScopeReady = hasFullSiteWarmScope(settings);
 		const menuWarmScopeMessage = menuWarmScopeReady ? '' : 'Select a frontend menu and depth before using menu warm-up.';
-		const fullSiteWarmScopeMessage = fullSiteWarmScopeReady ? '' : 'Select at least one full-site warm source before using full-site warm-up.';
 		const effectiveMediaQueueStatus = mediaQueueStatus || ((diagnostics && diagnostics.mediaRuntime && diagnostics.mediaRuntime.queue) ? diagnostics.mediaRuntime.queue : {});
 		const mediaBackgroundPaused = !!effectiveMediaQueueStatus.backgroundPaused;
 		const mediaBackgroundPauseMessage = effectiveMediaQueueStatus.backgroundPauseMessage
 			? String(effectiveMediaQueueStatus.backgroundPauseMessage)
 			: '';
-		const mediaBackgroundCooldownRemaining = Math.max(0, Number(effectiveMediaQueueStatus.backgroundCooldownRemaining || 0));
-		const mediaBackgroundCoolingDown = !mediaBackgroundPaused && mediaBackgroundCooldownRemaining > 0;
-		const mediaBackgroundStaleCount = Math.max(0, Number(effectiveMediaQueueStatus.backgroundStaleCount || 0));
-		const mediaBackgroundStaleThreshold = Math.max(1, Number(settings.mediaStaleWorkerThreshold || effectiveMediaQueueStatus.backgroundStaleThreshold || 3));
-		const mediaBackgroundStaleWindowSeconds = Math.max(0, Number(effectiveMediaQueueStatus.backgroundStaleWindowSeconds || 0));
-		const mediaBackgroundStaleItems = Array.isArray(effectiveMediaQueueStatus.backgroundStaleItems)
-			? effectiveMediaQueueStatus.backgroundStaleItems
-			: [];
-		const mediaBackgroundLastStaleItem = mediaBackgroundStaleItems.length > 0
-			? mediaBackgroundStaleItems[mediaBackgroundStaleItems.length - 1]
-			: null;
-		const mediaBackgroundLastStaleAttachmentId = mediaBackgroundLastStaleItem
-			? Math.max(0, Number(mediaBackgroundLastStaleItem.attachmentId || 0))
-			: 0;
-		const mediaBackgroundLastStaleAt = mediaBackgroundLastStaleItem
-			? Math.max(0, Number(mediaBackgroundLastStaleItem.at || 0))
-			: 0;
-		const mediaBackgroundLastStaleLabel = mediaBackgroundLastStaleItem
-			? ((mediaBackgroundLastStaleAttachmentId > 0 ? ('Attachment #' + mediaBackgroundLastStaleAttachmentId) : 'Queue item')
-				+ (mediaBackgroundLastStaleAt > 0 ? (' · ' + new Date(mediaBackgroundLastStaleAt * 1000).toLocaleString()) : ''))
-			: 'None';
-		const mediaBackgroundSafetyStatus = mediaBackgroundPaused
-			? 'Paused'
-			: (mediaBackgroundCoolingDown ? 'Cooldown' : 'Ready');
-		const mediaBackgroundSafetyStatusClass = mediaBackgroundPaused
-			? 'text-red-300'
-			: (mediaBackgroundCoolingDown ? 'text-amber-400' : 'text-emerald-300');
-		const mediaBackgroundAutomaticAction = mediaBackgroundPaused
-			? 'Global breaker open · explicit resume required'
-			: (mediaBackgroundCoolingDown ? 'Queue resumes automatically after cooldown' : 'Queue continues normally');
 		const optimizedImagesTotal = Math.max(0, Number(mediaFileCounts.total || 0));
 		const optimizedAvifTotal = Math.max(0, Number(mediaFileCounts.avif || 0));
 		const optimizedWebpTotal = Math.max(0, Number(mediaFileCounts.webp || 0));
+		const formatOptimizedImageCount = (value) => mediaFileCounts.initialized ? formatNumber(value) : __('Not measured', 'ultracache');
 		const mediaQueueTotal = Math.max(0, Number(effectiveMediaQueueStatus.total || 0));
+		const formatMediaQueueCount = (value) => effectiveMediaQueueStatus.queueStatusAvailable === false ? '—' : formatNumber(value);
+		const mediaQueueMeasurementsFailed = Array.isArray(effectiveMediaQueueStatus.statusErrors) && effectiveMediaQueueStatus.statusErrors.length > 0;
 		const mediaQueuePending = Math.max(0, Number(effectiveMediaQueueStatus.pending || 0));
 		const mediaQueueProcessing = Math.max(0, Number(effectiveMediaQueueStatus.processing || 0));
 		const mediaQueueDone = Math.max(0, Number(effectiveMediaQueueStatus.done || 0));
 		const mediaQueueFailed = Math.max(0, Number(effectiveMediaQueueStatus.failed || 0));
-		const mediaQueueRetryable = Math.max(0, Number(
-			undefined !== effectiveMediaQueueStatus.retryable
-				? effectiveMediaQueueStatus.retryable
-				: mediaQueueFailed
-		));
 		const mediaQueueAlreadyOptimized = Math.max(0, Number(effectiveMediaQueueStatus.alreadyOptimized || effectiveMediaQueueStatus.skipped || 0));
 		const mediaQueueCompleted = Math.max(0, Number(effectiveMediaQueueStatus.completed || (mediaQueueDone + mediaQueueAlreadyOptimized)));
 		const mediaQueueNeedsRepair = !!effectiveMediaQueueStatus.needsRepair;
@@ -5261,15 +5547,16 @@ async function deleteAllPluginDataAndDeactivate() {
 		const showVarnishCard = !!((varnishLayer && varnishLayer.detected) || reverseProxyLooksLikeVarnish || varnishConfigured);
 		const liteSpeedLayer = getExternalCacheLayer(stats, 'litespeed');
 		const liteSpeedDiagnostic = diagnostics && diagnostics.liteSpeed ? diagnostics.liteSpeed : {};
+		// The current detection snapshot supersedes diagnostics captured when
+		// this dashboard opened, including a newly confirmed negative result.
+		const liteSpeedDetected = typeof liteSpeedLayer.detected === 'boolean'
+			? liteSpeedLayer.detected
+			: !!(liteSpeedDiagnostic.detected || liteSpeedDiagnostic.serverDetected);
 		const liteSpeedConfigured = !!(settings && (
 			settings.liteSpeedCacheEnabled ||
 			settings.flushAllIncludeLiteSpeed
 		));
-		const showLiteSpeedCard = !!(
-			(liteSpeedLayer && liteSpeedLayer.detected) ||
-			(liteSpeedDiagnostic && (liteSpeedDiagnostic.detected || liteSpeedDiagnostic.serverDetected || liteSpeedDiagnostic.nativeEnabled)) ||
-			liteSpeedConfigured
-		);
+		const showLiteSpeedCard = liteSpeedDetected || liteSpeedConfigured;
 		const cronWarmStatus = diagnostics && diagnostics.cronWarm && typeof diagnostics.cronWarm === 'object'
 			? diagnostics.cronWarm
 			: {};
@@ -5308,7 +5595,7 @@ async function deleteAllPluginDataAndDeactivate() {
 		const automationWorkerNextAt = Math.max(0, Number(automationWorker.nextScheduledAt || cronWarmStatus.nextScheduledAt || 0));
 		const automationWorkerNextRetryAt = Math.max(0, Number(automationWorker.nextRetryAt || 0));
 		const automationWorkerQueueText = __('Queue', 'ultracache') + ': '
-			+ formatNumber(automationWorkerPendingUrls) + ' ' + __('URLs pending', 'ultracache')
+			+ formatNumber(automationWorkerPendingUrls) + ' ' + __('cache targets pending', 'ultracache')
 			+ ' · ' + formatNumber(automationWorkerProcessingUrls) + ' ' + __('processing', 'ultracache')
 			+ ' · ' + formatNumber(automationWorkerOpenStages) + ' ' + __('stages open', 'ultracache');
 		const automationWorkerNextText = automationWorkerNextRetryAt > 0 && automationWorkerStatus === 'waiting-retry'
@@ -5427,6 +5714,7 @@ async function deleteAllPluginDataAndDeactivate() {
 			none: __('None detected', 'ultracache'),
 			wpml: 'WPML',
 			translatepress: 'TranslatePress',
+			polylang: 'Polylang',
 			ambiguous: __('Multiple providers detected', 'ultracache'),
 		};
 		const multilingualModeLabels = {
@@ -5535,7 +5823,7 @@ async function deleteAllPluginDataAndDeactivate() {
 
 		function saveMultilingualLanguagePolicy(language, nextPolicy) {
 			const code = String(language && language.code || '');
-			if (!code || ['wpml', 'translatepress'].indexOf(multilingualProvider) === -1) {
+			if (!code || ['wpml', 'translatepress', 'polylang'].indexOf(multilingualProvider) === -1) {
 				return;
 			}
 			const currentStore = settingsRef.current && settingsRef.current.multilingualWarmPolicyV1 && typeof settingsRef.current.multilingualWarmPolicyV1 === 'object'
@@ -5596,6 +5884,25 @@ async function deleteAllPluginDataAndDeactivate() {
 			}));
 		}
 
+		const wizardServiceSetupVisible = firstRunWizardOpen && !!firstRunWizardPlan && !firstRunWizardPlanBusy && !firstRunWizardApplying
+			&& !['verify', 'done'].includes(setupWizardCurrentStep);
+		const wizardServiceBusy = ['object_cache_settings_save', 'object_cache_test', 'varnish_settings_save', 'varnish_test', 'varnish_discovery', 'external_caches_redetect']
+			.some(key => !!asyncActions[key]) || wizardNavigationBusy;
+		const wizardServiceSection = (key, label, control) => ({ key, label, control });
+		const wizardServiceControls = wizardServiceSetupVisible ? [
+			wizardObjectCacheBackend !== 'external' ? wizardServiceSection('object-cache', __('Setup Object Cache', 'ultracache'), h(RedisCard, { setupMode: true, form: redisForm, diagnostics, busy: wizardServiceBusy, canManageInfrastructure,
+				objectCacheEnabled: settings.objectCacheEnabled, onFieldChange: updateWizardObjectCacheField,
+				onSave: saveWizardObjectCacheSettings, onTest: testObjectCacheBackend, onRemoveConflictingDropins: removeConflictingCacheDropins,
+				onRecheckConflicts: recheckCacheConflicts, key: 'object-cache' })) : null,
+			wizardServiceSection('varnish', __('Setup Varnish', 'ultracache'), h(VarnishCard, { setupMode: true, form: Object.assign({}, varnishForm, { varnishCliEnabled: wizardVarnishEnabled }), savedSettings: settings, diagnostics,
+				busy: wizardServiceBusy, canManageInfrastructure, onEnabledChange: value => { wizardChoicesChangedRef.current.varnish = true; wizardVarnishVerificationRef.current = null; setWizardVarnishEnabled(value); setVarnishForm(current => Object.assign({}, current, { varnishCliEnabled: value })); },
+				onFieldChange: (key, value) => { wizardChoicesChangedRef.current.varnish = true; wizardVarnishVerificationRef.current = null; updateVarnishField(key, value); }, onSave: saveWizardVarnishSettings,
+				onDetect: runVarnishDiscovery, onTest: testWizardVarnish, onRemoveConflictingDropins: removeConflictingCacheDropins, onRecheckConflicts: recheckCacheConflicts, key: 'varnish' })),
+			liteSpeedDetected ? wizardServiceSection('litespeed', __('Setup LiteSpeed', 'ultracache'), h(LiteSpeedCard, { setupMode: true, layer: liteSpeedLayer, diagnostics, settings: Object.assign({}, settings, { liteSpeedCacheEnabled: wizardLiteSpeedEnabled }), busy: wizardServiceBusy,
+				onSettingChange: (key, value) => { if (key === 'liteSpeedCacheEnabled') { wizardChoicesChangedRef.current.liteSpeed = true; setWizardLiteSpeedEnabled(value); } else { return updateSetting(key, value); } },
+				onRedetect: redetectExternalCaches, key: 'litespeed' })) : null,
+		].filter(Boolean) : [];
+
 		return h('div', { className: 'uc-dashboard-shell max-w-6xl p-6 space-y-8', 'data-active-tab': activeTab }, [
 			h('header', { className: 'uc-dashboard-header flex flex-col gap-4 md:flex-row md:justify-between md:items-end', key: 'header' }, [
 				h('div', { key: 'title' }, [
@@ -5617,8 +5924,7 @@ async function deleteAllPluginDataAndDeactivate() {
 					}),
 					h(Button, {
 						onClick: purgeCache,
-						disabled: busy || !!asyncActions.purge_all || (!canManageInfrastructure && !!settings.flushAllIncludeVarnish && !!settings.varnishCliEnabled && !!settings.varnishConnectionConfigured),
-						title: (!canManageInfrastructure && !!settings.flushAllIncludeVarnish && !!settings.varnishCliEnabled && !!settings.varnishConnectionConfigured) ? 'Flush All Cache includes Varnish and requires plugin activation or network plugin management permission.' : '',
+						disabled: busy || !!asyncActions.purge_all,
 						variant: 'primary'
 					}, asyncActions.purge_all ? 'Processing via dashboard…' : (busy ? 'Working…' : 'Flush All Cache')),
 				]),
@@ -5635,6 +5941,10 @@ async function deleteAllPluginDataAndDeactivate() {
 			),
 
 			h(ToastViewport, { toasts, onDismiss: dismissToast, key: 'toast-viewport' }),
+			h(VarnishCapabilityDialog, { open: wizardVarnishDialog.open, state: wizardVarnishDialog,
+				onClose: () => setWizardVarnishDialog(current => Object.assign({}, current, { open: false })), key: 'wizard-varnish-dialog' }),
+			h(RuntimeScanProgressDialog, Object.assign({}, wizardRuntimeDialog, {
+				onClose: () => setWizardRuntimeDialog(current => Object.assign({}, current, { open: false })), key: 'wizard-runtime-dialog' })),
 			h(SupportModal, {
 				open: supportModalOpen,
 				isMobile,
@@ -5650,6 +5960,9 @@ async function deleteAllPluginDataAndDeactivate() {
 			}),
 			h(FirstRunSetupWizard, {
 				open: firstRunWizardOpen,
+				serviceControls: wizardServiceControls, serviceBusy: wizardServiceBusy, serviceScreen: wizardServiceScreen, serviceSelection: wizardServiceSelection,
+				onServiceSelectionChange: (key, value) => setWizardServiceSelection(current => Object.assign({}, current, { [key]: value })),
+				onServiceNavigate: navigateWizardServiceScreen, onRefreshServices: redetectExternalCaches,
 				state: firstRunWizardState,
 				plan: firstRunWizardPlan,
 				loading: firstRunWizardPlanBusy,
@@ -5657,10 +5970,17 @@ async function deleteAllPluginDataAndDeactivate() {
 				applying: firstRunWizardApplying,
 				applyComplete: firstRunWizardApplyComplete,
 				progress: firstRunWizardProgress,
+                analysisContent: wizardAnalysis ? h(wizardAnalysis.phase === 'cookie_analysis' ? CookieScan : wizardAnalysis.phase === 'frontend_optimization' ? FrontendOptimization : PartScan, {
+                    key: wizardAnalysis.phase, autoStart: true, embedded: true, anonymousOnly: true,
+                    jobId: wizardAnalysis.jobId,
+                    onSettingsChanged: refreshFrontendComparisonSettings,
+                    settings: settingsRef.current || {}, components: settingsRef.current?.fragmentComponents || [],
+                    onProgress: wizardAnalysis.onProgress, onSettled: wizardAnalysis.onSettled}) : null,
 				process,
 				etaText,
 				javascriptNotice: firstRunWizardJavascriptNotice,
 				javascriptStrategyChoice: wizardJavascriptStrategyChoice,
+                compareFrontend: wizardCompareFrontend, onCompareFrontendChange: setWizardCompareFrontend,
 				objectCacheBackend: wizardObjectCacheBackend,
 				objectCacheOptions: (typeof getObjectCacheBackendChoices === 'function' ? getObjectCacheBackendChoices() : []).map((choice) => ({ value: choice.value, label: choice.label })).concat([
 					{ value: 'external', label: __('Do not manage Object Cache with UltraCache', 'ultracache') },
@@ -5674,8 +5994,8 @@ async function deleteAllPluginDataAndDeactivate() {
 				fullSiteSourceOptions: getFullSiteSourceOptions(),
 				mediaStepActive: setupMediaStepActive,
 				mediaSkipRequested: setupMediaSkipRequested,
-				onJavascriptStrategyChoiceChange: setWizardJavascriptStrategyChoice,
-				onObjectCacheBackendChange: setWizardObjectCacheBackend,
+				onJavascriptStrategyChoiceChange: value => { wizardChoicesChangedRef.current.javascript = true; setWizardJavascriptStrategyChoice(value); },
+				onObjectCacheBackendChange: value => { wizardChoicesChangedRef.current.objectCache = true; setWizardObjectCacheBackend(value); if (value !== 'external') { setRedisForm(current => Object.assign({}, current, { objectCacheBackend: value })); } },
 				onWarmScopeChange: setWizardWarmScope,
 				onMenuLocationChange: setWizardMenuLocation,
 				onMenuDepthChange: setWizardMenuDepth,
@@ -5683,7 +6003,9 @@ async function deleteAllPluginDataAndDeactivate() {
 				onSkipMedia: requestSetupMediaSkip,
 				onClose: closeFirstRunWizard,
 				onStart: startFirstRunWizard,
-				onRetry: loadFirstRunWizardPlan,
+				onRetry: () => loadFirstRunWizardPlan(firstRunWizardState),
+				onRetryJavascript: options => confirmFirstRunWizard({ javascriptOnly: true, resumeJavascript: !!(options && options.resume) }),
+				onReviewServices: () => { setFirstRunWizardExecutionState(current => Object.assign({}, current || firstRunWizardState, { current_step: 'configure' })); setFirstRunWizardApplyComplete(false); setWizardServiceScreen('choices'); },
 				onApply: confirmFirstRunWizard,
 				onFinish: finishFirstRunWizard,
 				key: 'setup-wizard',
@@ -5696,18 +6018,6 @@ async function deleteAllPluginDataAndDeactivate() {
 			renderMediaLibraryReplacementBlockersModal(),
 			renderMediaLibraryReplacementCleanupPreviewModal(),
 
-			h(TabGate, { visible: activeTab === 'advanced', className: 'uc-dashboard-section-spacing', key: 'cache-statistics-tab-gate' },
-				h(CacheStatisticsPanel, {
-					settings,
-					stats,
-					diagnostics,
-					busy,
-					asyncActions,
-					onToggleStats: (value) => updateSetting('cacheStatsEnabled', value),
-					onFullObjectCount: runFullObjectCount,
-					key: 'cache-statistics-panel',
-				})
-			),
 			h(
 				Card,
 				{
@@ -5718,11 +6028,15 @@ async function deleteAllPluginDataAndDeactivate() {
 				},
 				[
 					h('div', { className: 'flex flex-col gap-4', key: 'optimal-settings-content' }, [
+						h('p', { className: 'text-sm text-zinc-400 m-0 max-w-3xl', key: 'storage-upgrade-note' }, [
+							h('strong', { key: 'title' }, __('Upgrading from dev.1295 or earlier:', 'ultracache')), ' ',
+							__('UltraCache starts with fresh settings and generated caches. Use Start Wizard or configure the plugin manually. WordPress content, original media and media replacement/restore data are kept.', 'ultracache'),
+						]),
 						h('p', { className: 'text-sm text-zinc-400 m-0 max-w-3xl', key: 'optimal-settings-note' }, __('You can still adjust every setting manually after running the wizard.', 'ultracache')),
 						h('div', { className: 'flex flex-wrap gap-3', key: 'overview-quick-actions' }, [
 							h(Button, {
 								onClick: setupWizardCanResume ? resumeSetupWizardFromDashboard : startSetupWizardFromDashboard,
-								disabled: busy || !!asyncActions.apply_optimal_settings || firstRunWizardApplying || firstRunWizardPlanBusy,
+								disabled: !!asyncActions.apply_optimal_settings || firstRunWizardApplying || firstRunWizardPlanBusy,
 								variant: 'primary',
 								key: 'start-or-resume-setup-wizard',
 							}, (firstRunWizardApplying || firstRunWizardPlanBusy || !!asyncActions.apply_optimal_settings)
@@ -5730,13 +6044,16 @@ async function deleteAllPluginDataAndDeactivate() {
 								: (setupWizardCanResume ? __('Resume Wizard', 'ultracache') : __('Start Wizard', 'ultracache'))),
 							setupWizardCanResume ? h(Button, {
 								onClick: restartSetupWizardFromDashboard,
-								disabled: busy || !!asyncActions.apply_optimal_settings || firstRunWizardApplying || firstRunWizardPlanBusy,
+								disabled: !!asyncActions.apply_optimal_settings || firstRunWizardApplying || firstRunWizardPlanBusy,
 								key: 'restart-setup-wizard',
 							}, __('Restart Wizard', 'ultracache')) : null,
 						]),
 					]),
 				]
 			),
+
+			activeTab === 'overview' ? h(ErrorHistoryCard, { key: 'error-history', settings, onSettingChange: updateSetting, busy }) : null,
+
 
 			h('div', { className: 'grid grid-cols-1 md:grid-cols-2 gap-4', hidden: activeTab !== 'cache', key: 'jobs' }, [
 			h(
@@ -5749,48 +6066,28 @@ async function deleteAllPluginDataAndDeactivate() {
 					},
 					[
 						h(ToggleRow, {
-							label: __("Page Caching", 'ultracache'),
-							description: __("Store public pages as static HTML files.", 'ultracache'),
+							label: __("Serve cached pages", 'ultracache'),
+							description: __("Serve eligible public requests from existing HTML cache. Manual warm-up can prepare files independently.", 'ultracache'),
 							checked: settings.pageCacheEnabled,
 							onChange: (value) => updateSetting('pageCacheEnabled', value),
 							disabled: busy,
 							key: 'page',
 						}),
+                        h(ToggleRow, {
+                            label: __('Build cache on visit', 'ultracache'),
+                            description: __('Automatically build missing or expired public HTML cache when an eligible page is visited.', 'ultracache'),
+                            checked: !!settings.buildCacheOnVisit,
+                            onChange: (value) => updateSetting('buildCacheOnVisit', value),
+                            disabled: busy,
+                            key: 'build-cache-on-visit',
+                        }),
+                        !settings.pageCacheEnabled && settings.frontendOptimizationsActive
+                            ? h('div', { className: 'uc-inline-diagnostic is-disabled', role: 'status', key: 'optimization-without-html-cache' },
+                                __('UltraCache HTML cache delivery is off, while optimizations remain active. Requests handled dynamically by WordPress process the page again, which may significantly increase server processing and time to first byte (TTFB).', 'ultracache'))
+                            : null,
 						h(ToggleRow, {
-							label: __("Purge after WordPress core updates", 'ultracache'),
-							description: __("Clear page cache and generated frontend assets after a successful WordPress version update. Object cache and optimized images are not cleared.", 'ultracache'),
-							checked: !!settings.purgeAfterCoreUpdatesEnabled,
-							onChange: (value) => updateSetting('purgeAfterCoreUpdatesEnabled', value),
-							disabled: busy,
-							key: 'purge-after-core-updates',
-						}),
-						h(ToggleRow, {
-							label: __("Purge after active plugin updates", 'ultracache'),
-							description: __("Clear page cache and generated frontend assets once after successful updates that include an active or network-active plugin. Inactive plugin updates are ignored.", 'ultracache'),
-							checked: !!settings.purgeAfterPluginUpdatesEnabled,
-							onChange: (value) => updateSetting('purgeAfterPluginUpdatesEnabled', value),
-							disabled: busy,
-							key: 'purge-after-plugin-updates',
-						}),
-						h(ToggleRow, {
-							label: __("Purge after active theme updates", 'ultracache'),
-							description: __("Clear page cache and generated frontend assets once after successful updates to the active child theme or its active parent theme. Inactive theme updates are ignored.", 'ultracache'),
-							checked: !!settings.purgeAfterThemeUpdatesEnabled,
-							onChange: (value) => updateSetting('purgeAfterThemeUpdatesEnabled', value),
-							disabled: busy,
-							key: 'purge-after-theme-updates',
-						}),
-h(ToggleRow, {
-							label: __("Warm affected pages after save", 'ultracache'),
-							description: __("Automatically rebuild affected public HTML pages after real content changes. The shared queue warms active HTML variants and configured CSS bundles; when Varnish is enabled, it also invalidates and refills the same URLs. Autosaves, revisions, and feeds are excluded from warm processing.", 'ultracache'),
-							checked: settings.preRenderOnSave,
-							onChange: (value) => updateSetting('preRenderOnSave', value),
-							disabled: busy,
-							key: 'preload',
-						}),
-h(ToggleRow, {
 							label: __('Browser Cache Headers', 'ultracache') + ' (.htaccess)',
-							description: __("Write browser cache headers for static assets, manifests, WASM, media, fonts, CSS, and JS on Apache-compatible hosts while keeping HTML, JSON, and XML revalidation-oriented.", 'ultracache'),
+							description: __("Write browser cache headers for static assets while keeping HTML, JSON, and XML revalidation-oriented. Requires .htaccess processing with mod_headers and/or mod_expires on Apache-compatible hosts. Use Advanced diagnostics to check the actual public response headers, including server/CDN overrides.", 'ultracache'),
 							checked: settings.browserCacheRulesEnabled,
 							onChange: (value) => updateSetting('browserCacheRulesEnabled', value),
 							disabled: busy,
@@ -5812,30 +6109,28 @@ h(ToggleRow, {
 								h('div', { className: 'uc-field-wrap' }, [
 									h('label', { className: 'block text-sm font-medium text-white' }, renderLabelWithHelp(
 										__('HTML Compression', 'ultracache'),
-										getHtmlCompressionDeliveryDescription(browserCompressionProbe)
+										getHtmlCompressionDeliveryDescription(compressionSupport)
 									)),
-									h('div', { className: 'text-xs text-zinc-500 mt-1 mb-2' }, getHtmlCompressionDeliveryDescription(browserCompressionProbe)),
+									h('div', { className: 'text-xs text-zinc-500 mt-1 mb-2', role: 'status' }, compressionChecking ? __('Checking server compression…', 'ultracache') : getHtmlCompressionDeliveryDescription(compressionSupport)),
+									compressionError ? h('p', { role: 'alert' }, compressionError) : null,
 									h(CustomSelect, {
-										value: browserCompressionProbe.serverCompression ? 'off' : getHtmlCompressionDeliveryValue(settings),
-										onChange: (value) => updateHtmlCompressionDelivery(value),
-										disabled: busy,
-										loading: compressionProbeBusy,
-										loadingLabel: __('Please wait…', 'ultracache'),
-										onBeforeOpen: probeHtmlCompressionOptions,
+										value: serverManagedCompression ? 'off' : getHtmlCompressionDeliveryValue(settings),
+										onChange: (value) => queueSettingsPatch(getHtmlCompressionDeliveryPatch(value)),
+										disabled: busy || compressionChecking,
 										options: [
 											{
 												value: 'off',
-												label: browserCompressionProbe.serverCompression ? __('Server managed', 'ultracache') : __('Off', 'ultracache'),
+												label: serverManagedCompression ? __('Server managed', 'ultracache') : __('Off', 'ultracache'),
 											},
 											{
 												value: 'gzip',
 												label: __('Gzip compression', 'ultracache'),
-												disabled: !browserCompressionProbe.probed || browserCompressionProbe.serverCompression || browserCompressionProbe.blocked || !browserCompressionProbe.gzipAvailable,
+												disabled: serverManagedCompression || (compressionSupport.gzip && compressionSupport.gzip.available === false),
 											},
 											{
 												value: 'brotli',
 												label: __('Brotli compression', 'ultracache'),
-												disabled: !browserCompressionProbe.probed || browserCompressionProbe.serverCompression || browserCompressionProbe.blocked || !browserCompressionProbe.brotliAvailable,
+												disabled: serverManagedCompression || (compressionSupport.brotli && compressionSupport.brotli.available === false),
 											},
 										],
 									}),
@@ -5843,19 +6138,11 @@ h(ToggleRow, {
 							]),
 							h(ToggleRow, {
 								label: __("Speculation Rules Prefetch", 'ultracache'),
-								description: __("Enable safe prefetch-only speculative loading for likely next-page internal navigations through WordPress Core. Logged-in users, query-string links, WooCommerce flows, admin-like paths, nofollow links, and visible excluded paths stay excluded.", 'ultracache'),
+								description: __("Enable safe prefetch-only speculative loading for likely next-page internal navigations through WordPress Core. Off disables WordPress Core speculation rules. Logged-in users, query-string links, WooCommerce flows, admin-like paths, nofollow links, and visible excluded paths stay excluded.", 'ultracache'),
 								checked: settings.speculationRulesEnabled,
 								onChange: (value) => updateSetting('speculationRulesEnabled', value),
 								disabled: busy,
 								key: 'cache-engine-speculation-rules',
-							}),
-h(ToggleRow, {
-								label: __("Cache Public Pages with Response Cookies", 'ultracache'),
-								description: __("Allow public HTML cache storage when a response creates cookies that are not known private/auth/cart state. PHPSESSID alone no longer proves that HTML is personalized. Incoming sensitive cookies still bypass through Never Cache When These Cookies Exist. UltraCache stores only the HTML body and never stores or replays Set-Cookie headers. Disable for strict mode where any response Set-Cookie must skip storage.", 'ultracache'),
-								checked: !!settings.cacheSafeTrackingCookiesEnabled,
-								onChange: (value) => updateSetting('cacheSafeTrackingCookiesEnabled', value),
-								disabled: busy,
-								key: 'cache-safe-tracking-cookies-enabled',
 							}),
 
 					]
@@ -5869,18 +6156,11 @@ h(ToggleRow, {
 						hidden: activeTab !== 'cache',
 					},
 					[
-						warmDisabledMessage ? h('div', { className: 'mt-4 text-xs text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-xl px-3 py-2', key: 'warm-disabled-message' }, warmDisabledMessage) : null,
+						warmConfigurationMessage ? h('div', { className: 'mt-4 text-xs text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-xl px-3 py-2', key: 'warm-disabled-message' }, warmConfigurationMessage) : null,
+						h('p', { className: 'mt-4 text-sm text-slate-300', key: 'cold-optimization-behavior' }, __("Uncached public pages are served immediately and optimized automatically in the background. Manual Warm prepares the complete page before it finishes.", 'ultracache')),
 						h(ToggleRow, {
-							label: __("Warm uncached URLs after first visit", 'ultracache'),
-							description: __("When an uncached public URL is first visited, UltraCache queues that URL for background warming through the shared warm pipeline. Processing follows the Background warm pages per minute limit.", 'ultracache'),
-							checked: !!settings.warmUncachedUrlsOnFirstVisit,
-							onChange: (value) => updateSetting('warmUncachedUrlsOnFirstVisit', value),
-							disabled: busy || !pageCacheReady,
-							key: 'warm-uncached-first-visit',
-						}),
-						h(ToggleRow, {
-							label: __("Also warm CSS bundles", 'ultracache'),
-							description: __("When enabled, the three manual warm actions build the configured UltraCache CSS bundle scope together with HTML. Disable to warm HTML only.", 'ultracache'),
+							label: __("Also prepare CSS bundles", 'ultracache'),
+							description: __("Manual Warm completes the selected page optimizations. Enable this option to also prepare the configured CSS bundle when its frontend delivery is disabled.", 'ultracache'),
 							checked: !!settings.warmCssBundlesEnabled,
 							onChange: (value) => updateSetting('warmCssBundlesEnabled', value),
 							disabled: warmBusy,
@@ -5891,10 +6171,10 @@ h(ToggleRow, {
 								'button',
 								{
 									className: 'uc-btn uc-btn--primary flex-1 min-w-[220px] text-white py-3 font-bold',
-									onClick: () => (warmCssBundlesEnabled ? warmFrontpageHtmlCss() : warmFrontpageHtml()),
-									disabled: !pageCacheReady || !warmCssModeReady || warmBusy,
+									onClick: () => (includeCssInManualWarm ? warmFrontpageHtmlCss() : warmFrontpageHtml()),
+									disabled: warmBusy,
 								},
-								!pageCacheReady ? 'Enable Page Cache First' : (!warmCssModeReady ? 'Enable CSS Bundling First' : (warmBusy ? 'Engine Busy' : 'Warm Up Homepage'))
+								warmBusy ? 'Engine Busy' : 'Warm Up Homepage'
 							),
 						]),
 						h('div', { className: 'mt-5 grid grid-cols-1 gap-4', key: 'warm-menu-scope-controls' }, [
@@ -5921,10 +6201,10 @@ h(ToggleRow, {
 								'button',
 								{
 									className: 'uc-btn uc-btn--primary flex-1 min-w-[220px] text-white py-3 font-bold',
-									onClick: () => (warmCssBundlesEnabled ? startMenuWarmingWithFrontpageCss(false) : startMenuWarming(false)),
-									disabled: !pageCacheReady || !warmCssModeReady || warmBusy || !menuWarmScopeReady,
+									onClick: () => (includeCssInManualWarm ? startMenuWarmingWithFrontpageCss(false) : startMenuWarming(false)),
+									disabled: warmBusy || !menuWarmScopeReady,
 								},
-								!pageCacheReady ? 'Enable Page Cache First' : (!warmCssModeReady ? 'Enable CSS Bundling First' : (!menuWarmScopeReady ? 'Select Menu + Depth First' : (warmBusy ? 'Engine Busy' : (getJobControls(selectedMenuWarmJobType).canResume ? 'Resume Warm Up Configured Menu' : 'Warm Up Configured Menu'))))
+								!menuWarmScopeReady ? 'Select Menu + Depth First' : (warmBusy ? 'Engine Busy' : (getJobControls(selectedMenuWarmJobType).canResume ? 'Resume Warm Up Configured Menu' : 'Warm Up Configured Menu'))
 							),
 						]),
 
@@ -5938,16 +6218,15 @@ h(ToggleRow, {
 								options: getFullSiteSourceOptions(),
 							}),
 						]),
-						fullSiteWarmScopeMessage ? h('div', { className: 'mt-2 text-xs text-zinc-500', key: 'warm-full-scope-hint' }, fullSiteWarmScopeMessage) : null,
 						h('div', { className: 'mt-4 uc-warm-cache-actions', style: { display: 'flex', flexDirection: 'column', gap: '12px' }, key: 'warm-full-actions' }, [
 							h(
 								'button',
 								{
 									className: 'uc-btn uc-btn--primary flex-1 min-w-[220px] text-white py-3 font-bold',
-									onClick: () => (warmCssBundlesEnabled ? startWarmingAllWithFrontpageCss(false) : startWarming(false)),
-									disabled: !pageCacheReady || !warmCssModeReady || warmBusy || !fullSiteWarmScopeReady,
+									onClick: () => (includeCssInManualWarm ? startWarmingAllWithFrontpageCss(false) : startWarming(false)),
+									disabled: warmBusy,
 								},
-								!pageCacheReady ? 'Enable Page Cache First' : (!warmCssModeReady ? 'Enable CSS Bundling First' : (!fullSiteWarmScopeReady ? 'Select Full-Site Sources First' : (warmBusy ? 'Engine Busy' : (getJobControls(selectedFullWarmJobType).canResume ? 'Resume Warm Up Full Site' : 'Warm Up Full Site'))))
+								warmBusy ? 'Engine Busy' : (getJobControls(selectedFullWarmJobType).canResume ? 'Resume Warm Up Full Site' : 'Warm Up Full Site')
 							),
 						]),
 
@@ -5956,11 +6235,53 @@ h(ToggleRow, {
 
 			]),
 
+            SettingsAccordionCard({ keyName: 'cookie-database-box', hidden: activeTab !== 'cache', defaultOpen: false,
+                title: __('Cookie Decisions', 'ultracache'), children: [
+                    h(TabGate, { visible: activeTab === 'cache', key: 'cookie-database-tab-gate' },
+                        h(CookieDatabaseCard))],
+            }),
+
+            SettingsAccordionCard({
+                title: __('Dynamic parts, ESI & Ajax', 'ultracache'),
+                description: __('Choose delivery independently from content scope. Public fragments share the existing default lifetime; declared personal fragments keep their owner isolation.', 'ultracache'),
+                hidden: activeTab !== 'cache', keyName: 'dynamic-parts-box', defaultOpen: false,
+                children: [
+                        h(ToggleRow, {
+                            label: __('Cache dynamic fragments', 'ultracache'),
+                            description: __('Reuse supported fragment output within its actual lifetime. When off, fragment delivery remains active and renders again for each request. Public HTML caching is independent.', 'ultracache'),
+                            checked: settings.fragmentCacheEnabled !== false,
+                            onChange: (value) => updateSetting('fragmentCacheEnabled', value),
+                            disabled: busy,
+                            key: 'fragment-cache',
+                        }),
+                h(SelectField, {
+                    label: __('Dynamic parts delivery', 'ultracache'), value: settings.fragmentDeliveryDefault || 'native',
+                    options: [{value: 'native', label: __('Native', 'ultracache')}, {value: 'ajax', label: __('Ajax + ESI cache', 'ultracache')}, {value: 'esi', label: __('ESI', 'ultracache')}],
+                    description: __('Choose how dynamic parts are delivered across the site. Individual part settings override this default. Delivery does not change a part\'s public or private cache scope.', 'ultracache'),
+                    onChange: value => updateSetting('fragmentDeliveryDefault', value), disabled: busy, key: 'fragment-delivery-default',
+                }),
+                h('div', {className: 'text-xs text-zinc-500 mt-1 mb-2', role: 'status', 'aria-live': 'polite', key: 'fragment-delivery-explanation'}, [
+                    ...getFragmentDeliveryDescription(settings.fragmentDeliveryDefault || 'native').map((text, index) => h('p', {key: index}, text)),
+                    settings.fragmentDeliveryDefault === 'ajax' || settings.fragmentDeliveryDefault === 'esi'
+                        ? h('p', {key: 'retention'}, __('Cache dynamic fragments controls reuse of saved output. When off, each fragment request renders again. Public and private parts keep their respective cache scope.', 'ultracache'))
+                        : null,
+                ]),
+                h(NumberRow, {label: __('Default fragment lifetime', 'ultracache'), value: Number.isInteger(settings.fragmentLifetime) ? settings.fragmentLifetime : '',
+                    description: __('Leave empty to follow the HTML cache Fresh TTL. Enter seconds for a custom lifetime; zero disables retention. Per-part custom lifetimes override this value. Authentication, sessions and nonces keep their own expiration.', 'ultracache'),
+                    min: 0, max: 2147483647, commitOnBlur: true, allowEmpty: true,
+                    onChange: value => { if (value === '' || Number.isInteger(Number(value))) { updateSetting('fragmentLifetime', value === '' ? 'html' : Number(value)); } },
+                    disabled: busy, key: 'fragment-lifetime'}),
+                h(PartScan, {key: 'part-analysis', components: settings.fragmentComponents || [], settings, onSetting: updateSetting, disabled: busy,
+                    onBeforeCompare: syncQueuedSettingsBeforeAction,
+                    onBusyChange: setBusy, onSettingsChanged: refreshFrontendComparisonSettings}),
+                ],
+            }),
+
 			SettingsAccordionCard({
 						keyName: 'query-string-args-caching-box',
-						defaultOpen: true,
+						defaultOpen: false,
 						hidden: activeTab !== 'cache',
-						title: __("Query-string args caching", 'ultracache'),
+						title: __("Query strings caching", 'ultracache'),
 						description: __("Control which query-string URL variants are eligible for public HTML cache.", 'ultracache'),
 						children: [
 							h(ToggleRow, {
@@ -5972,10 +6293,10 @@ h(ToggleRow, {
 															key: 'query-string-caching',
 														}),
 							(() => {
-								const allowlistCount = getEffectiveQueryAllowlistCount(settings.cacheQueryStringAllowlist || '');
-								const selectedLevel = ['1', '2', '3', '4', 'all'].indexOf(String(settings.cacheQueryCombinationLevel || '3')) !== -1
-									? String(settings.cacheQueryCombinationLevel || '3')
-									: '3';
+								const allowlistCount = getEffectiveQueryAllowlistCount(settings.cacheQueryStringAllowlist || '', settings.cacheExceptionQueryArgs || '');
+								const selectedLevel = ['1', '2', '3', '4', 'all'].indexOf(String(settings.cacheQueryCombinationLevel || '2')) !== -1
+									? String(settings.cacheQueryCombinationLevel || '2')
+									: '2';
 								const calculation = getQueryCombinationDisplay(selectedLevel, allowlistCount);
 								return h('div', { className: 'grid grid-cols-1 md:grid-cols-2 gap-4', key: 'query-combination-level-wrap' }, [
 									h(SelectField, {
@@ -5986,8 +6307,8 @@ h(ToggleRow, {
 										disabled: busy,
 										options: [
 											{ value: '1', label: __('1 — 8 variants per URL', 'ultracache') },
-											{ value: '2', label: __('2 — 64 variants per URL', 'ultracache') },
-											{ value: '3', label: __('3 — 512 variants per URL (Default)', 'ultracache') },
+											{ value: '2', label: __('2 — 64 variants per URL (Default)', 'ultracache') },
+											{ value: '3', label: __('3 — 512 variants per URL', 'ultracache') },
 											{ value: '4', label: __('4 — 4,096 variants per URL', 'ultracache') },
 											{ value: 'all', label: __('ALL — NOT RECOMMENDED', 'ultracache') },
 										],
@@ -5995,7 +6316,7 @@ h(ToggleRow, {
 									}),
 									h('div', { className: 'uc-field-wrap', key: 'query-cache-combination-calculator' }, [
 										h('div', { className: 'block text-sm font-medium text-white' }, __('Current combination limit', 'ultracache')),
-										h('div', { className: 'text-xs text-zinc-500 mt-1 mb-2' }, __('Calculated immediately from the selected level. ALL uses the effective unique allowlist count and switches to bounded scientific notation for very large lists.', 'ultracache')),
+										h('div', { className: 'text-xs text-zinc-500 mt-1 mb-2' }, __('Calculated from the selected level and saved exclusions. ALL uses every effective unique allowlisted arg. The shown capacity includes parameter-language variants and the existing numeric maximum of this server.', 'ultracache')),
 										h('div', { className: 'uc-field-input min-h-[42px] flex items-center' }, calculation.limitText + ' ' + __('cached query variants per URL', 'ultracache')),
 										h('div', { className: 'text-xs text-zinc-500 mt-2' }, __('Effective allowlisted query args', 'ultracache') + ': ' + String(allowlistCount)),
 										calculation.warning ? h('div', { className: 'text-xs text-amber-400 mt-2' }, calculation.warning) : null,
@@ -6018,15 +6339,17 @@ h(ToggleRow, {
 																										}),
 															h(SaveableTextAreaField, {
 																											label: __("Excluded query-string args from Caching", 'ultracache'),
-																											description: __("One query key per line. This is the visible/editable unsafe query-arg safeguard list. Reset restores defaults; Populate re-adds recommended defaults without resetting all settings.", 'ultracache'),
+																											description: __("One query key per line. This is the visible/editable query-arg exclusion list. Empty means no configured query exclusions. Reset Defaults replaces this draft; Populate Defaults appends recommended entries. Save to apply either change.", 'ultracache'),
 																											value: settings.cacheExceptionQueryArgs || '',
 																											onSave: (value) => updateSetting('cacheExceptionQueryArgs', value),
 																											disabled: busy,
 																											placeholder: 'preview\nadd-to-cart\nwc-ajax',
 																											saveLabel: 'Save Excluded Query-string Args',
 																											populateLabel: __("Populate Defaults", 'ultracache'),
-																											populateWarning: 'Your current excluded query-string args will be replaced with the recommended defaults.',
-																											onPopulate: () => populateDefaultSettingList('cacheExceptionQueryArgs', 'excluded query-string args'),
+																											populateWarning: 'Missing recommended query-string exclusions will be appended to this draft. Your custom entries are preserved. Save to apply.',
+																											onPopulate: async (currentDraft) => Array.from(new Set(normalizeSettingListLines(currentDraft).concat(normalizeSettingListLines(await populateDefaultSettingList('cacheExceptionQueryArgs', 'excluded query-string args'))))).join('\n'),
+											resetValue: String((initialDefaults || {}).cacheExceptionQueryArgs || ''),
+											resetLabel: __('Reset Defaults', 'ultracache'),
 																											key: 'excluded-query-string-args-from-caching',
 																										}),
 														]),
@@ -6040,7 +6363,7 @@ h(ToggleRow, {
 				key: 'job-progress-after-jobs',
 			}) : null,
 
-			
+
 			h('div', { className: 'grid grid-cols-1 md:grid-cols-2 gap-4', hidden: ['media', 'javascript', 'fonts-css'].indexOf(activeTab) === -1, key: 'settings' }, [
 
 				h(
@@ -6065,7 +6388,7 @@ h(ToggleRow, {
 						description: __("When enabled, newly uploaded images and their registered thumbnail sizes are queued for next-gen conversion.", 'ultracache'),
 						checked: !!settings.mediaGenerateOnUploadEnabled,
 						onChange: (value) => updateSetting('mediaGenerateOnUploadEnabled', value),
-						disabled: busy || !mediaOptimizationEnabled,
+						disabled: busy,
 						key: 'media-generate-upload',
 					}),
 					h('div', { key: 'media-generate-demand-safety' }, [
@@ -6077,38 +6400,7 @@ h(ToggleRow, {
 							disabled: busy || !mediaOptimizationEnabled,
 							key: 'media-generate-demand',
 						}),
-						h(NumberRow, {
-							label: __("Pause after stale workers", 'ultracache'),
-							description: __("Pause automatic media generation after this many stale worker incidents are detected within the rolling safety window.", 'ultracache'),
-							value: Math.max(1, Number(settings.mediaStaleWorkerThreshold || 3)),
-							onChange: (value) => updateSetting('mediaStaleWorkerThreshold', value),
-							disabled: busy || !mediaOptimizationEnabled,
-							min: 1,
-							step: 1,
-							key: 'media-stale-worker-threshold',
-						}),
-						h('div', { className: 'text-xs pb-4', key: 'media-worker-safety-summary' }, [
-							h('div', { className: 'flex flex-wrap items-center justify-between gap-x-4 gap-y-1 py-1', key: 'media-safety-status' }, [
-								h('span', { className: 'text-zinc-500' }, __('Media worker safety', 'ultracache')),
-								h('span', { className: 'font-bold ' + mediaBackgroundSafetyStatusClass }, mediaBackgroundSafetyStatus),
-							]),
-							h('div', { className: 'flex flex-wrap items-center justify-between gap-x-4 gap-y-1 py-1', key: 'media-safety-incidents' }, [
-								h('span', { className: 'text-zinc-500' }, __('Recent stale workers', 'ultracache')),
-								h('span', { className: mediaBackgroundStaleCount > 0 ? 'font-semibold text-amber-300' : 'text-zinc-300' }, mediaBackgroundStaleCount + '/' + mediaBackgroundStaleThreshold + (mediaBackgroundStaleWindowSeconds > 0 ? (' in ' + formatDurationSeconds(mediaBackgroundStaleWindowSeconds)) : '')),
-							]),
-							h('div', { className: 'flex flex-wrap items-center justify-between gap-x-4 gap-y-1 py-1', key: 'media-safety-cooldown' }, [
-								h('span', { className: 'text-zinc-500' }, __('Cooldown', 'ultracache')),
-								h('span', { className: mediaBackgroundCoolingDown ? 'font-semibold text-amber-300' : 'text-zinc-300' }, mediaBackgroundCoolingDown ? formatDurationSeconds(mediaBackgroundCooldownRemaining) + ' remaining' : 'None'),
-							]),
-							h('div', { className: 'flex flex-wrap items-center justify-between gap-x-4 gap-y-1 py-1', key: 'media-safety-last-quarantine' }, [
-								h('span', { className: 'text-zinc-500' }, __('Last quarantine', 'ultracache')),
-								h('span', { className: mediaBackgroundLastStaleItem ? 'font-semibold text-amber-300 text-right' : 'text-zinc-300' }, mediaBackgroundLastStaleLabel),
-							]),
-							h('div', { className: 'flex flex-wrap items-center justify-between gap-x-4 gap-y-1 py-1', key: 'media-safety-action' }, [
-								h('span', { className: 'text-zinc-500' }, __('Automatic action', 'ultracache')),
-								h('span', { className: mediaBackgroundPaused ? 'font-semibold text-red-300 text-right' : (mediaBackgroundCoolingDown ? 'font-semibold text-amber-300 text-right' : 'text-zinc-300 text-right') }, mediaBackgroundAutomaticAction),
-							]),
-						]),
+
 					]),
 					h(ToggleRow, {
 						label: __("Safe CLS Dimensions", 'ultracache'),
@@ -6117,6 +6409,14 @@ h(ToggleRow, {
 						onChange: (value) => updateSetting('clsDimensionsEnabled', value),
 						disabled: busy,
 						key: 'media-cls-dimensions',
+					}),
+					h(ToggleRow, {
+						label: __('Responsive image delivery', 'ultracache'),
+						description: __('Build missing responsive image choices from existing WordPress attachment sizes, including when a theme or plugin disables native srcset. Preserve authored responsive markup. No image resizing or regeneration.', 'ultracache'),
+						checked: !!settings.mediaResponsiveImagesEnabled,
+						onChange: value => updateSetting('mediaResponsiveImagesEnabled', value),
+						disabled: busy,
+						key: 'media-responsive-image-delivery',
 					}),
 					h(ToggleRow, {
 						label: __("LCP Image Priority", 'ultracache'),
@@ -6136,7 +6436,7 @@ h(ToggleRow, {
 					}),
 					h(ToggleRow, {
 						label: __("Lazy load & async images", 'ultracache'),
-						description: __("Adds native loading=\"lazy\" and decoding=\"async\" to eligible images. If LCP Image Priority is enabled, UltraCache only lazy-loads images printed after the detected LCP image.", 'ultracache'),
+						description: __("Adds native loading=\"lazy\" and decoding=\"async\" without image-count or keyword exclusions. Keeps authored eager/high-priority images and explicit no-lazy attributes/classes. With LCP Image Priority, starts after a detected LCP boundary; otherwise processes all eligible images.", 'ultracache'),
 						checked: !!settings.lazyLoadImagesEnabled,
 						onChange: (value) => updateSetting('lazyLoadImagesEnabled', value),
 						disabled: busy,
@@ -6144,7 +6444,7 @@ h(ToggleRow, {
 					}),
 					h(ToggleRow, {
 						label: __("Lazy load third-party iframes", 'ultracache'),
-						description: __("Delays eligible offscreen third-party embeds, such as Google Maps and videos, until they are within 400 pixels of the viewport. Payment, authentication, CAPTCHA, hidden or functional frames, and critical checkout/account pages remain unchanged.", 'ultracache'),
+						description: __("Delays offscreen third-party embeds until they are within 400 pixels of the viewport. Use Advanced → General Exclusions for embeds or pages that should keep their original loading. Explicit loading=eager and no-lazy HTML attributes are respected. HTML retains native lazy loading when the runtime cannot execute; without scripting the browser loads the embed normally.", 'ultracache'),
 						checked: !!settings.lazyLoadThirdPartyIframesEnabled,
 						onChange: (value) => updateSetting('lazyLoadThirdPartyIframesEnabled', value),
 						disabled: busy,
@@ -6157,7 +6457,7 @@ h(ToggleRow, {
 								className:
 									'mt-4 p-3 bg-rose-500/10 border border-rose-500/20 rounded text-rose-400 text-xs',
 							},
-							__("This server cannot generate AVIF or WebP yet. Install Imagick with AVIF/WebP support or a GD build that includes imageavif()/imagewebp().", 'ultracache')
+							__("No native AVIF/WebP encoder was detected. You can still start optimization; unavailable conversions will be listed in Dashboard messages.", 'ultracache')
 						 )
 						: null,
 				]
@@ -6166,35 +6466,37 @@ h(ToggleRow, {
 								h(
 				Card,
 				{
-					title: __("AVIF / WebP Batch Conversion", 'ultracache'),
-					description: __("Queue-based conversion and maintenance for existing uploads.", 'ultracache'),
+					title: __("AVIF / WebP Batch Optimization", 'ultracache'),
+					description: __("This will not replace your actual library. It will optimize the images served by UltraCache. Your actual library images will remain untouched.", 'ultracache'),
 					key: 'batch-media-conversion',
 					hidden: activeTab !== 'media',
 				},
 				[
-					h('div', { className: 'text-xs text-zinc-500 mt-1', key: 'media-batch-support-summary' }, 'Conversion support: Imagick installed ' + (mediaSupport.imagick ? 'Yes' : 'No') + ' · Imagick AVIF test ' + (mediaSupport.imagick_avif ? 'Passed' : 'Failed') + ' · Imagick WebP available ' + (mediaSupport.imagick_webp ? 'Yes' : 'No') + ' · GD AVIF test ' + (mediaSupport.gd_avif ? 'Passed' : 'Failed') + ' · GD WebP available ' + (mediaSupport.gd_webp ? 'Yes' : 'No')),
+					h('div', { className: 'text-xs text-zinc-500 mt-1', key: 'media-batch-support-summary' }, 'Optimization support: Imagick installed ' + (mediaSupport.imagick ? 'Yes' : 'No') + ' · Imagick AVIF test ' + (mediaSupport.imagick_avif ? 'Passed' : 'Failed') + ' · Imagick WebP available ' + (mediaSupport.imagick_webp ? 'Yes' : 'No') + ' · GD AVIF test ' + (mediaSupport.gd_avif ? 'Passed' : 'Failed') + ' · GD WebP available ' + (mediaSupport.gd_webp ? 'Yes' : 'No')),
 					h('div', { className: 'grid grid-cols-1 md:grid-cols-3 gap-4 mt-4', key: 'media-batch-summary' }, [
 						h('div', { className: 'rounded-xl bg-white/5 px-4 py-3', key: 'optimized-files' }, [
 							h('div', { className: 'text-[10px] uppercase tracking-widest text-zinc-500' }, __("Optimized image files", 'ultracache')),
-							h('div', { className: 'text-2xl font-black text-white mt-1' }, formatNumber(optimizedImagesTotal || 0)),
+							h('div', { className: 'text-2xl font-black text-white mt-1' }, formatOptimizedImageCount(optimizedImagesTotal)),
 							h('div', { className: 'text-xs text-zinc-500 mt-1' }, [
-								h('div', { key: 'optimized-avif' }, formatNumber(optimizedAvifTotal || 0) + ' AVIF'),
-								h('div', { key: 'optimized-webp' }, formatNumber(optimizedWebpTotal || 0) + ' WebP'),
+								h('div', { key: 'optimized-avif' }, formatOptimizedImageCount(optimizedAvifTotal) + ' AVIF'),
+								h('div', { key: 'optimized-webp' }, formatOptimizedImageCount(optimizedWebpTotal) + ' WebP'),
 							]),
+							!mediaFileCounts.initialized ? h('div', { className: 'text-xs text-zinc-500 mt-1', key: 'unmeasured-files' }, __('Use Refresh Optimized File Counts to count existing AVIF/WebP files.', 'ultracache')) : null,
 						]),
 						h('div', { className: 'rounded-xl bg-white/5 px-4 py-3', key: 'queue-status' }, [
 							h('div', { className: 'text-[10px] uppercase tracking-widest text-zinc-500' }, __("Media queue items", 'ultracache')),
-							h('div', { className: 'text-2xl font-black text-white mt-1' }, formatNumber(mediaQueueTotal)),
+							h('div', { className: 'text-2xl font-black text-white mt-1' }, formatMediaQueueCount(mediaQueueTotal)),
 							h('div', { className: 'text-xs text-zinc-500 mt-1' }, [
-								h('div', { key: 'queue-completed' }, formatNumber(mediaQueueCompleted) + ' completed'),
-								h('div', { key: 'queue-pending' }, formatNumber(mediaQueuePending) + ' pending'),
-								h('div', { key: 'queue-processing' }, formatNumber(mediaQueueProcessing) + ' processing'),
-								h('div', { key: 'queue-failed' }, formatNumber(mediaQueueFailed) + ' failed'),
+								h('div', { key: 'queue-completed' }, formatMediaQueueCount(mediaQueueCompleted) + ' completed'),
+								h('div', { key: 'queue-pending' }, formatMediaQueueCount(mediaQueuePending) + ' pending'),
+								h('div', { key: 'queue-processing' }, formatMediaQueueCount(mediaQueueProcessing) + ' processing'),
+								h('div', { key: 'queue-failed' }, formatMediaQueueCount(mediaQueueFailed) + ' failed'),
 								]),
 						]),
 						h('div', { className: 'rounded-xl bg-white/5 px-4 py-3', key: 'queue-health' }, [
 							h('div', { className: 'text-[10px] uppercase tracking-widest text-zinc-500' }, __("Queue health", 'ultracache')),
-							h('div', { className: mediaQueueNeedsRepair ? 'text-lg font-black text-amber-300 mt-1' : 'text-lg font-black text-emerald-300 mt-1' }, mediaQueueNeedsRepair ? 'Needs repair' : (mediaQueueIsComplete ? 'Complete' : 'Ready')),
+							h('div', { className: mediaQueueMeasurementsFailed || mediaQueueNeedsRepair || mediaQueueFailed > 0 ? 'text-lg font-black text-amber-300 mt-1' : 'text-lg font-black text-emerald-300 mt-1' }, mediaQueueMeasurementsFailed ? 'Measurements unavailable' : (mediaQueueNeedsRepair ? 'Needs repair' : (mediaQueueFailed > 0 ? 'Needs retry' : (mediaQueueIsComplete ? 'Complete' : 'Ready')))),
+							mediaQueueMeasurementsFailed ? h('div', { className: 'text-xs text-zinc-500 mt-1', key: 'queue-measurement-error' }, 'See Dashboard messages. Available conversions can continue.') : null,
 							h('div', { className: 'text-xs text-zinc-500 mt-1' }, [
 								h('div', { key: 'queue-policy' }, 'Target policy: ' + (('avif' === settings.mediaOutputMode) ? 'AVIF' : 'WebP')),
 								h('div', { key: 'queue-fallback' }, 'Fallback: ' + (('avif' === settings.mediaOutputMode) ? (('webp' === settings.mediaFallbackFormat) ? 'WebP' : 'Original') : 'Original')),
@@ -6204,43 +6506,39 @@ h(ToggleRow, {
 					]),
 
 					h('div', { className: 'mt-5 uc-media-batch-actions', style: { display: 'flex', flexDirection: 'column', gap: '12px' }, key: 'media-batch-actions' }, [
+						h('div', { className: 'uc-media-regenerate-existing', key: 'regenerate-existing' }, h(ToggleRow, {
+							label: __('Regenerate existing optimized images', 'ultracache'),
+							description: __('Applies to the conversion actions below, including homepage-only optimization.', 'ultracache'),
+							tooltip: __('ON: Rebuild the AVIF/WebP versions needed by the selected conversion, even if they already exist, using the current Image Rewrite Format, Image Rewrite Fallback Format and Image compression level. OFF: Reuse current optimized images; generate missing or outdated conversions. Original uploads are preserved. Homepage-only conversion stays limited to its discovered images. Saved jobs resume in their original mode. Scans, counts, Retry failed media and history actions do not regenerate completed images.', 'ultracache'),
+							checked: !!mediaRegenerateExistingEnabled,
+							onChange: setMediaRegenerateExistingEnabled,
+							disabled: busy,
+						})),
 						h('div', { key: 'start' }, [
-							h('div', { className: 'uc-media-start-row', key: 'start-row' }, [
 								h('button', {
-									className: 'uc-btn uc-btn--primary text-white py-3 font-bold uc-media-start-row__item',
+									className: 'uc-btn uc-btn--primary text-white py-3 font-bold w-full',
 									onClick: startMediaOptimizationFromDashboard,
-									disabled: busy || mediaBackgroundPaused || mediaBackgroundCoolingDown || !mediaOptimizationEnabled || !mediaSupport.supported,
+									disabled: busy || mediaBackgroundPaused,
 								}, getMediaStartButtonLabel()),
-								h('div', { className: 'uc-media-regenerate-existing uc-media-start-row__item', key: 'regenerate-existing' }, [
-									h('span', { className: 'uc-media-regenerate-existing__copy', key: 'regenerate-copy' }, [
-										h('span', { className: 'uc-media-regenerate-existing__title' }, __('Regen. existing', 'ultracache')),
-									]),
-									h('label', { className: classNames('uc-toggle', 'uc-media-regenerate-existing__toggle', busy ? 'opacity-60 pointer-events-none' : ''), key: 'regenerate-toggle' }, [
-										h('input', {
-											type: 'checkbox',
-											checked: !!mediaRegenerateExistingEnabled,
-											disabled: busy,
-											onChange: (event) => setMediaRegenerateExistingEnabled(event.target.checked),
-										}),
-										h('span', { className: 'slider' }),
-									]),
-								]),
-							]),
 							h('div', { className: (mediaRegenerateExistingEnabled || hasSavedMediaRegenerationJob()) ? 'text-xs text-amber-300 mt-2' : 'text-xs text-zinc-500 mt-2' }, getMediaStartHelpText()),
 						]),
+						h('div', { key: 'homepage-only' }, h('button', {
+							className: 'uc-btn !bg-zinc-800 !text-white !border-white/10 w-full text-white py-3 font-bold',
+							onClick: () => optimizeFrontpageImagesOnly(!!mediaRegenerateExistingEnabled), disabled: busy || mediaBackgroundPaused,
+						}, __('Optimize frontpage images only', 'ultracache'))),
 						h('div', { key: 'rebuild' }, [
 							h('button', {
 								className: 'uc-btn w-full text-white py-3 font-bold',
 								onClick: () => rebuildMediaQueue(false),
-								disabled: busy || !mediaOptimizationEnabled || !mediaSupport.supported,
+								disabled: busy,
 							}, busy ? 'Engine Busy' : (getJobControls('media_rebuild').canResume ? 'Resume Scan Media Library & Repair Status' : 'Scan Media Library & Repair Status')),
-							h('div', { className: 'text-xs text-zinc-500 mt-2' }, __("Scans the Media Library, adds missing queue rows, and requeues attachments whose required optimized files are missing or older than their source images.", 'ultracache')),
+							h('div', { className: 'text-xs text-zinc-500 mt-2' }, __("Scans the Media Library, adds missing queue rows, and requeues attachments whose required optimized files are missing or older than their source images. Scanning does not convert images or enable automatic optimization.", 'ultracache')),
 						]),
 						getJobControls('media_rebuild').canRestart ? h('div', { key: 'rebuild-restart' }, [
 								h('button', {
 									className: 'uc-btn w-full text-white py-3 font-bold',
 									onClick: () => rebuildMediaQueue(true),
-									disabled: busy || !mediaOptimizationEnabled || !mediaSupport.supported,
+									disabled: busy,
 								}, busy ? 'Engine Busy' : 'Restart Scan Media Library & Repair Status'),
 								h('div', { className: 'text-xs text-zinc-500 mt-2' }, __("Starts the rebuild and repair scan from the beginning instead of resuming the saved offset.", 'ultracache')),
 							]) : null,
@@ -6256,7 +6554,7 @@ h(ToggleRow, {
 							h('button', {
 								className: 'uc-btn w-full text-white py-3 font-bold',
 								onClick: retryFailedMediaQueue,
-								disabled: busy || !mediaOptimizationEnabled || !mediaSupport.supported || mediaQueueRetryable <= 0,
+								disabled: busy,
 							}, busy ? 'Engine Busy' : 'Retry failed media'),
 							h('div', { className: 'text-xs text-zinc-500 mt-2' }, __('Failed media: ', 'ultracache') + formatNumber(mediaQueueFailed)),
 						]),
@@ -6264,7 +6562,7 @@ h(ToggleRow, {
 							h('button', {
 								className: 'uc-btn !bg-zinc-800 !text-white !border-white/10 w-full text-white py-3 font-bold',
 								onClick: clearCompletedMediaQueue,
-								disabled: busy || !mediaOptimizationEnabled || mediaQueueAlreadyOptimized <= 0,
+								disabled: busy,
 							}, busy ? 'Engine Busy' : 'Clear Completed Queue History'),
 							h('div', { className: 'text-xs text-zinc-500 mt-2' }, __("Removes completed queue history only. It does not delete AVIF/WebP files.", 'ultracache')),
 						]),
@@ -6276,11 +6574,9 @@ h(ToggleRow, {
 							}, mediaBackgroundControlBusy
 								? 'Updating Media Background State…'
 								: (mediaBackgroundPaused ? 'Resume All Media Background Work' : 'Stop All Media Background Work')),
-							h('div', { className: (mediaBackgroundPaused || mediaBackgroundCoolingDown) ? 'text-xs text-amber-300 mt-2' : 'text-xs text-zinc-500 mt-2' }, mediaBackgroundPaused
+							h('div', { className: mediaBackgroundPaused ? 'text-xs text-amber-300 mt-2' : 'text-xs text-zinc-500 mt-2' }, mediaBackgroundPaused
 								? (mediaBackgroundPauseMessage || __("Media generation is stopped. Pending queue rows and existing optimized files are preserved.", 'ultracache'))
-								: (mediaBackgroundCoolingDown
-									? __("Automatic media work is temporarily waiting for the worker safety cooldown.", 'ultracache')
-									: __("Stops upload, page-generation, cron, immediate-worker, and dashboard media conversion after the current physical file finishes.", 'ultracache'))),
+								: __("Stops upload, page-generation, cron, immediate-worker, and dashboard media conversion after the current physical file finishes.", 'ultracache')),
 						]),
 					]),
 				]
@@ -6317,12 +6613,12 @@ h(ToggleRow, {
 								}),
 								h(NumberRow, {
 									label: __("Maximum upload image side", 'ultracache'),
-									description: __("Maximum width or height for newly converted uploads. Smaller images keep their original dimensions and are only converted to the selected upload format.", 'ultracache'),
-									value: Math.max(1, Number(settings.imageUploadMaxSide || 1920)),
+									description: __("Maximum width or height for newly converted uploads. Smaller images keep their original dimensions and are only converted to the selected upload format. Changes save when you leave the field or press Enter.", 'ultracache'),
+									value: settings.imageUploadMaxSide ?? 1920,
 									onChange: (value) => updateSetting('imageUploadMaxSide', value),
+									commitOnBlur: true,
 									disabled: busy,
 									min: 1,
-									max: 8192,
 									step: 1,
 									key: 'media-upload-max-side',
 								}),
@@ -6339,7 +6635,7 @@ h(ToggleRow, {
 								})),
 								h(ToggleRow, {
 									label: __("Ignore color profile preservation", 'ultracache'),
-									description: __("Allow AVIF/WebP conversion when an embedded ICC/ICM profile cannot be verified or preserved. Converted colors may differ slightly; Convert new uploads and Media Library Replacement still change attachment files when their workflows run.", 'ultracache'),
+									description: __("Allow conversion without preserving embedded ICC/ICM profiles or AVIF color signaling. Converted colors may differ; Convert new uploads and Media Library Replacement still change attachment files when their workflows run.", 'ultracache'),
 									checked: !!settings.mediaIgnoreColorProfilePreservation,
 									onChange: (value) => updateSetting('mediaIgnoreColorProfilePreservation', value),
 									disabled: busy,
@@ -6350,7 +6646,7 @@ h(ToggleRow, {
 									description: __("Choose the primary format used for generated variants and frontend rewrites. Older Automatic settings are migrated to WebP.", 'ultracache'),
 									value: ('avif' === settings.mediaOutputMode) ? 'avif' : 'webp',
 									onChange: (value) => updateSetting('mediaOutputMode', value),
-									disabled: busy || !mediaOptimizationEnabled,
+									disabled: busy,
 									options: [
 										{ value: 'avif', label: (mediaSupport.imagick_avif || mediaSupport.gd_avif) ? __("AVIF Format", 'ultracache') : __("AVIF Format (Self-Test Failed)", 'ultracache') },
 										{ value: 'webp', label: __("WebP Format", 'ultracache') },
@@ -6363,7 +6659,7 @@ h(ToggleRow, {
 										: __("WebP output falls back to the original attachment file.", 'ultracache'),
 									value: ('avif' === settings.mediaOutputMode && 'webp' === settings.mediaFallbackFormat) ? 'webp' : 'original',
 									onChange: (value) => updateSetting('mediaFallbackFormat', value),
-									disabled: busy || !mediaOptimizationEnabled || 'avif' !== settings.mediaOutputMode,
+									disabled: busy || 'avif' !== settings.mediaOutputMode,
 									options: ('avif' === settings.mediaOutputMode) ? [
 										{ value: 'webp', label: __("WebP fallback", 'ultracache') },
 										{ value: 'original', label: __("Original file fallback", 'ultracache') },
@@ -6381,7 +6677,7 @@ h(ToggleRow, {
 								h('div', { className: 'uc-media-quality-field', key: 'media-quality-wrap' }, h(SelectField, {
 									label: __("Image compression level", 'ultracache'),
 									description: __("Choose the shared quality/file-size target used for generated AVIF/WebP variants, converted uploads, and Media Library Replacement files.", 'ultracache'),
-									value: settings.mediaQuality || 'balanced',
+									value: settings.mediaQuality || 'compact',
 									id: 'ultracache-media-quality-select',
 									name: 'ultracache-media-quality-select',
 									dataSettingKey: 'mediaQuality',
@@ -6390,9 +6686,11 @@ h(ToggleRow, {
 									options: [
 										{ value: 'original', label: __("Original-like quality — minimal loss, largest files", 'ultracache') },
 										{ value: 'high', label: __("High quality — slight loss, smaller files", 'ultracache') },
-										{ value: 'balanced', label: __("Balanced — default quality and file-size tradeoff", 'ultracache') },
-										{ value: 'compact', label: __("Compact — visible compression, smaller files", 'ultracache') },
-										{ value: 'smallest', label: __("Smallest files — strongest compression loss", 'ultracache') },
+										{ value: 'balanced', label: __("Balanced — quality and file-size tradeoff", 'ultracache') },
+										{ value: 'compact', label: __("Compact — near-original appearance (default)", 'ultracache') },
+										{ value: 'smallest', label: __("Small files — slight visible loss", 'ultracache') },
+										{ value: 'smaller', label: __("Very small files — stronger compression", 'ultracache') },
+										{ value: 'minimum', label: __("Minimum size — strongest compression", 'ultracache') },
 									],
 								})),
 								h('div', { className: 'text-xs text-zinc-500 mt-2', key: 'media-quality-description' },
@@ -6400,11 +6698,15 @@ h(ToggleRow, {
 										? __("Closest visual match to the source image; expect the largest generated files.", 'ultracache')
 										: ('high' === settings.mediaQuality)
 											? __("Small visual loss with better file savings than original-like quality.", 'ultracache')
-											: ('compact' === settings.mediaQuality)
-												? __("Smaller files with visible compression on detailed images.", 'ultracache')
+											: ('compact' === (settings.mediaQuality || 'compact'))
+												? __("Recommended default: near-original appearance for typical website images, with strong file-size savings. Fine detail may benefit from a higher setting.", 'ultracache')
 												: ('smallest' === settings.mediaQuality)
-													? __("Maximum size reduction; use only when file size matters more than image fidelity.", 'ultracache')
-													: __("Balanced keeps the previous UltraCache defaults: AVIF 60 and WebP 82.", 'ultracache')
+													? __("Small files with slight visible loss; detailed textures may show compression.", 'ultracache')
+													: ('smaller' === settings.mediaQuality)
+														? __("Stronger compression for very small files; fine details may soften.", 'ultracache')
+														: ('minimum' === settings.mediaQuality)
+															? __("Strongest compression and the smallest size target; visible detail loss is more likely.", 'ultracache')
+															: __("Balanced quality and file-size tradeoff: AVIF 60 and WebP 82.", 'ultracache')
 								),
 								renderMediaConversionTestControls(),
 							]),
@@ -6475,39 +6777,23 @@ h(ToggleRow, {
 									}),
 
 h('div', { className: 'mt-4 pt-4 border-t border-white/5', key: 'delayed-js-auto-start-controls' }, [
-										h('div', { className: 'text-sm font-medium text-white' }, renderLabelWithHelp(__('Delayed JS auto-start', 'ultracache'), __("What it does: controls when all delayed JavaScript queues are allowed to run.\n\nWhy it helps: delayed scripts stay out of the first loading rush, then release by visitor interaction or by the fallback timer.\n\nWatch for: Do not autostart JS disables the fallback timer completely. If it is selected with no event triggers, UltraCache automatically enables Mouse move, Keyboard, Touch / pointer, and Click.", 'ultracache'))),
+										h('div', { className: 'text-sm font-medium text-white' }, renderLabelWithHelp(__('Delayed JS auto-start', 'ultracache'), __("What it does: controls when all delayed JavaScript queues are allowed to run.\n\nWhy it helps: delayed scripts stay out of the first loading rush, then release by visitor interaction or by the fallback timer.\n\nWatch for: Do not autostart JS disables the fallback timer completely. With every event trigger OFF, delayed scripts remain paused until an explicit release.", 'ultracache'))),
 										h('div', { className: 'text-xs text-zinc-500 mt-1 mb-3' }, __('Controls when all delayed JavaScript queues are released. Applies to Delay all JS, Delay non-critical/local JS, LCP Boundary Delay, Delay third-party JS, known functional third-party delay, and all third-party delay.', 'ultracache')),
 										h(DelayedJsAutostartEventsField, {
 											label: __('Event triggers', 'ultracache'),
-											description: __('Optional for timed release. With Do not autostart JS selected, at least one event trigger is required; if none is selected, Mouse move, Keyboard, Touch / pointer, and Click are enabled automatically.', 'ultracache'),
+											description: __('Optional release triggers. With Do not autostart JS selected and every trigger OFF, delayed scripts remain paused until an explicit release.', 'ultracache'),
 											settings: settings,
 											onChange: (key, value) => updateSetting(key, value),
 											disabled: busy,
 											key: 'delayed-js-autostart-events-dropdown',
 										}),
 										h(SelectField, {
-											label: __('If no event happens, autostart JS after', 'ultracache'),
-											description: __('Fallback timer for all delayed JavaScript queues.', 'ultracache'),
+											label: __('After the page is ready, autostart JS in', 'ultracache'),
+											description: __('The fallback countdown begins once the DOM is ready and the loader is available. This is not a deadline measured from navigation; the minimum-release gate and required script loading can add time.', 'ultracache'),
 											value: String(settings.delayedLocalJsAutoStart === 'infinite' ? 'infinite' : (typeof settings.delayedLocalJsAutoStartSeconds !== 'undefined' ? settings.delayedLocalJsAutoStartSeconds : 0.05)),
 											onChange: (value) => {
 												if (value === 'infinite') {
-													const hasEventTrigger = !!(
-														settings.delayedJsAutostartAfterLoadEnabled ||
-														settings.delayedJsAutostartMousemoveEnabled ||
-														settings.delayedJsAutostartClickEnabled ||
-														settings.delayedJsAutostartTouchPointerEnabled ||
-														settings.delayedJsAutostartKeyboardEnabled
-													);
-													const patch = { delayedLocalJsAutoStart: 'infinite' };
-													if (!hasEventTrigger) {
-														Object.assign(patch, {
-															delayedJsAutostartMousemoveEnabled: true,
-															delayedJsAutostartClickEnabled: true,
-															delayedJsAutostartTouchPointerEnabled: true,
-															delayedJsAutostartKeyboardEnabled: true,
-														});
-													}
-													queueSettingsPatch(patch);
+													queueSettingsPatch({ delayedLocalJsAutoStart: 'infinite' });
 													return;
 												}
 												queueSettingsPatch({ delayedLocalJsAutoStart: 'custom', delayedLocalJsAutoStartSeconds: Number(value) });
@@ -6545,6 +6831,7 @@ h('div', { className: 'mt-4 pt-4 border-t border-white/5', key: 'delayed-js-auto
 
 					]
 				),
+activeTab === 'fonts-css' ? h(CriticalCssCard, {settings, busy, onSettingsChange: queueSettingsPatch, waitForSettingsSave: waitForSettingsSaveToSettle, key: 'critical-css'}) : null,
 h(
 					Card,
 					{
@@ -6555,9 +6842,33 @@ h(
 						className: 'uc-fonts-css-delivery-card',
 					},
 					[
+                        h(ToggleRow, {
+                            label: __('CSS minification', 'ultracache'),
+                            description: __('Reduce whitespace in local stylesheet links found in page HTML and generated CSS bundles. Selectors, values, custom properties and license comments are preserved. Original files remain unchanged.', 'ultracache'),
+                            checked: !!settings.cssMinificationEnabled,
+                            onChange: value => updateSetting('cssMinificationEnabled', value), disabled: busy, key: 'css-minification',
+                        }),
+                        h(SaveableTextAreaField, {
+                            label: __('CSS minification exclusions', 'ultracache'),
+                            description: __('One stylesheet URL fragment per line. A bundle containing an excluded source skips this minification pass.', 'ultracache'),
+                            value: settings.cssMinificationExcludeList || '',
+                            onSave: value => updateSetting('cssMinificationExcludeList', value), disabled: busy || !settings.cssMinificationEnabled, key: 'css-minification-exclusions',
+                        }),
+                        h(ToggleRow, {
+                            label: __('Remove unused static CSS', 'ultracache'),
+                            description: __('Remove simple class and ID rules that cannot match a complete static page. Pages with scripts, embedded documents or dynamic fragments keep their full CSS. Responsive, interactive and complex selectors stay unchanged.', 'ultracache'),
+                            checked: !!settings.removeUnusedStaticCssEnabled,
+                            onChange: value => updateSetting('removeUnusedStaticCssEnabled', value), disabled: busy, key: 'unused-static-css',
+                        }),
+                        h(SaveableTextAreaField, {
+                            label: __('Unused static CSS exclusions', 'ultracache'),
+                            description: __('One stylesheet URL fragment per line. Generated bundles keep their full CSS when exclusions are configured.', 'ultracache'),
+                            value: settings.removeUnusedStaticCssExcludeList || '',
+                            onSave: value => updateSetting('removeUnusedStaticCssExcludeList', value), disabled: busy || !settings.removeUnusedStaticCssEnabled, key: 'unused-static-css-exclusions',
+                        }),
 						h(ToggleRow, {
 							label: __("CSS Bundling", 'ultracache'),
-                                description: __("Create local UltraCache CSS bundles for eligible stylesheet links. Safe mode is the public default. Aggressive and Full CSS Bundle are experimental and should be enabled only after visual testing.", 'ultracache'),
+                                description: __("Combine eligible local stylesheet links and inline CSS in their original order. Excluded stylesheets stay in place and separate the bundles. Safe mode is the public default. Aggressive and Full CSS Bundle are experimental and should be enabled only after visual testing.", 'ultracache'),
 							checked: settings.homepageCssBundleEnabled,
 							onChange: (value) => updateSetting('homepageCssBundleEnabled', value),
 							disabled: busy,
@@ -6590,15 +6901,17 @@ h(
 
 h(ToggleRow, {
 							label: __("Consolidate Remaining CSS", 'ultracache'),
-							description: __("After the main CSS bundle is injected, combine eligible leftover non-protected local stylesheet links into one extra CSS file. SR7/Revolution/Swiper/Slick hero CSS remains protected; this targets small leftover plugin/theme CSS calls that still block rendering.", 'ultracache'),
+							description: __("After the main CSS bundle is placed, combine eligible leftover local stylesheets and inline CSS in their original order. Exclusions stay in place and divide the remaining sources into separate bundles. SR7/Revolution/Swiper/Slick hero CSS remains protected; this targets small leftover plugin/theme CSS calls that still block rendering.", 'ultracache'),
 							checked: !!settings.leftoverCssBundleEnabled,
 							onChange: (value) => updateSetting('leftoverCssBundleEnabled', value),
 							disabled: busy || !settings.homepageCssBundleEnabled,
 							key: 'leftover-css-bundle',
 						}),
-h('div', { className: 'uc-css-bundle-first-visit-field', key: 'css-bundle-first-visit-wrap' }, h(SelectField, {
+h('div', { className: 'uc-css-bundle-first-visit-field', key: 'css-bundle-first-visit-wrap' }, settings.pageCacheEnabled
+	? h('p', { className: 'text-xs text-zinc-400' }, __('CSS bundles for cached public pages are prepared in the background. Run Warmup to prepare them before visitors arrive.', 'ultracache'))
+	: h(SelectField, {
 							label: __("First Visit CSS Bundle Handling", 'ultracache'),
-							description: __("Choose what happens when a visitor opens a page before its CSS bundle exists.", 'ultracache'),
+							description: __("Choose how missing CSS bundles are prepared when page caching is disabled. Async keeps bundle generation out of the first visitor response.", 'ultracache'),
 							value: getFirstVisitCssBundleHandling(settings),
 							onChange: (value) => queueSettingsPatch(getFirstVisitCssBundlePatch(value)),
 							disabled: busy || !settings.homepageCssBundleEnabled,
@@ -6616,17 +6929,9 @@ h(ToggleRow, {
 							disabled: busy,
 							key: 'async-external-css',
 						}),
-h(ToggleRow, {
-							label: __("Async Consent Banner CSS", 'ultracache'),
-							description: __("Manual mode for recognized consent/banner stylesheets already present in the final HTML. Keeps the existing always-ready async CSS runtime behavior while enabled. Late-injected CMP CSS stays under the CMP's native runtime timing.", 'ultracache'),
-							checked: !!settings.asyncConsentCssEnabled,
-							onChange: (value) => updateSetting('asyncConsentCssEnabled', value),
-							disabled: busy,
-							key: 'async-consent-css',
-						}),
  h(ToggleRow, {
-							label: __("Auto-detect static Consent CSS", 'ultracache'),
-							description: __("Automatically applies Async Consent Banner CSS only when a recognized static CMP stylesheet is actually found in the final HTML. With no match, Auto mode adds no frontend runtime. Manual Async Consent Banner CSS takes precedence when both are enabled.", 'ultracache'),
+							label: __("Async Consent Banner CSS", 'ultracache'),
+							description: __("Asynchronously loads recognized consent/banner stylesheets found in the final HTML, respecting CSS exclusions. With no match, adds no helper. Stylesheets inserted later by the consent plugin keep its native timing.", 'ultracache'),
 							checked: !!settings.asyncConsentCssAutoEnabled,
 							onChange: (value) => updateSetting('asyncConsentCssAutoEnabled', value),
 							disabled: busy,
@@ -6641,6 +6946,7 @@ SettingsAccordionCard({
 						description: __("Speed-first defer-instead safeguards, compatibility exclusions, third-party delay patterns, and runtime diagnostics.", 'ultracache'),
 						children: [
 							h(DeferDelayExclusionsField, {
+                                onNotice: pushToast,
 																		value: settings.deferJsExcludeList || '',
 																		onSave: (value) => updateSetting('deferJsExcludeList', value),
 																		forceDeferValue: settings.deferJsForceList || '',
@@ -6669,11 +6975,9 @@ SettingsAccordionCard({
 																		onPopulateDefaults: populateDeferDelayExclusionDefaults,
 																		onScan: runJsDelaySafetyScanForUrl,
 																		onRuntimeScan: runBrowserRuntimeJsScanForUrl,
+                                                        onRuntimeSafeguardsRead: readRuntimeScanSafeguards,
 																		onRuntimeWindowPrepare: prepareBrowserRuntimeJsScanWindow,
 																						onRuntimeStrategyPrepare: prepareBrowserRuntimeScanStrategySafeguards,
-																						onRuntimeCyclePrepare: refreshRuntimeScanTargetUrl,
-																						onRuntimeBaselineBegin: beginRuntimeScanJavascriptBaseline,
-																						onRuntimeBaselineRestore: restoreRuntimeScanJavascriptState,
 												debugBrowserScannerEnabled: !!settings.openBrowserScannerInNewWindowEnabled,
 																		key: 'defer-stages-exclude-list-final',
 																	}),
@@ -6690,7 +6994,7 @@ SettingsAccordionCard({
 							h(CssBundleExclusionsDiagnosticsField, {
 																		value: settings.homepageCssBundleExcludeList || '',
 																		onSave: (value) => updateSetting('homepageCssBundleExcludeList', value),
-																		disabled: busy || !settings.homepageCssBundleEnabled,
+																		disabled: busy,
 																		placeholder: `${joinPublicPath(pluginsPublicPath, 'plugin-name/assets/style.css')}\n${joinPublicPath(themesPublicPaths[0] || '', 'theme-name/assets/critical.css')}`,
 																		onPopulateDefaults: populateCssBundleExclusionDefaults,
 																		onRunDiagnostics: runCssDiagnosticsForUrl,
@@ -6703,7 +7007,7 @@ SettingsAccordionCard({
 							h('div', { className: 'grid grid-cols-1 md:grid-cols-2 gap-4 uc-exclusions-grid', key: 'css-exclusions-grid' }, [
 															h(SaveableTextAreaField, {
 																											label: __("Async CSS Exclude List", 'ultracache'),
-																											description: __("Optional newline-separated handle or URL fragments. Matching stylesheets stay in the normal blocking flow for both Enable Async CSS and Aggressive Async CSS. This is the single visible/editable Async CSS safeguard list.", 'ultracache'),
+																											description: __("Optional newline-separated handle or original/generated URL fragments. Matching stylesheets stay blocking and separate from asynchronous bundles when Aggressive Async CSS, Async Generated Font-Mix CSS Bundle, or the existing standalone async mode is selected. Critical CSS has its own Keep stylesheets blocking list. Keep styles needed for the initial layout here.", 'ultracache'),
 																											value: settings.asyncCssExcludeList || '',
 																											onSave: (value) => updateSetting('asyncCssExcludeList', value),
 																											disabled: busy,
@@ -6713,7 +7017,7 @@ SettingsAccordionCard({
 																										}),
 															h(SaveableTextAreaField, {
 																										label: __("Delay These Fonts / Icon Font", 'ultracache'),
-																										description: __("Newline-separated font-family, filename, or URL fragments. Matching @font-face blocks from bundled or standalone CSS are moved into the delayed font stylesheet. Commonly used for icon fonts, but it can match any font you choose to delay.", 'ultracache'),
+																										description: __("Newline-separated font-family, filename, or URL fragments. Matching @font-face declarations in bundled or standalone CSS are delayed in place; excluded fonts keep their normal loading. Commonly used for icon fonts, but it can match any font you choose to delay.", 'ultracache'),
 																										value: settings.delayIconFontsList || '',
 																										onSave: (value) => updateSetting('delayIconFontsList', value),
 																										disabled: busy,
@@ -6765,7 +7069,7 @@ h(
 					[
 						h(ToggleRow, {
 							label: __("Font Display Optimization", 'ultracache'),
-							description: __("Adds font-display: swap to local @font-face declarations when missing and appends display=swap to remote Google Fonts requests. Uses the existing Google Fonts Swap setting internally for backward compatibility.", 'ultracache'),
+								description: __("Uses font-display: swap for missing, auto or block values in local @font-face declarations, including delayed fonts. Preserves swap, optional and fallback. Appends display=swap to remote Google Fonts requests. Uses the existing Google Fonts Swap setting internally for backward compatibility.", 'ultracache'),
 							checked: settings.googleFontsSwapEnabled,
 							onChange: (value) => updateSetting('googleFontsSwapEnabled', value),
 							disabled: busy,
@@ -6785,7 +7089,7 @@ h('div', { className: 'uc-muted mt-2 text-xs', key: 'google-fonts-cache-status' 
 						]),
 h(ToggleRow, {
 							label: __("Optimize Self-Hosted Font CSS", 'ultracache'),
-							description: __("Rewrite local and inline @font-face CSS to add font-display: swap, prefer matching WOFF2 sources when available, normalize font URLs, and preload up to two likely first-paint WOFF2 files.", 'ultracache'),
+							description: __("Add missing font-display: swap to local and inline @font-face CSS. Reuse linked WOFF2 sources for the same family and matching weights, retaining language subsets; losslessly compress remaining local TTF fonts to WOFF in the background. Preserve working font URLs when CSS is relocated. Does not automatically preload fonts; use Priority Preloads for explicit selections.", 'ultracache'),
 							checked: settings.selfHostedFontCssOptimizationEnabled,
 							onChange: (value) => updateSetting('selfHostedFontCssOptimizationEnabled', value),
 							disabled: busy,
@@ -6793,16 +7097,16 @@ h(ToggleRow, {
 						}),
 h(ToggleRow, {
 							label: __("Bundle Generated Font-Mix CSS", 'ultracache'),
-							description: __("Consolidate UltraCache-generated optimized-css/css-font-mix stylesheets into one ordered blocking CSS file. This reduces render-blocking request count without asyncing layout-risk CSS.", 'ultracache'),
+							description: __("Consolidate ordered groups of local font-mix stylesheets processed by UltraCache, including sources that are already optimized. CSS Bundle Exclusions keep their source positions. Delivery is blocking unless an async CSS option is enabled.", 'ultracache'),
 							checked: !!settings.fontMixCssBundleEnabled,
 							onChange: (value) => queueSettingsPatch({ fontMixCssBundleEnabled: value, fontMixCssBundleAsyncEnabled: value ? !!settings.fontMixCssBundleAsyncEnabled : false }),
 							disabled: busy,
-							tooltip: __("What it does: combines UltraCache-generated font-mix CSS files into one ordered stylesheet.\n\nWhy it helps: the browser has one font CSS request to handle instead of many small blocking requests.\n\nWatch for: this bundle stays blocking on purpose because font CSS can change text size, icon display, and first-view layout.", 'ultracache'),
+							tooltip: __("What it does: combines ordered groups of font-mix CSS processed by UltraCache, including already optimized sources and intervening inline rules. CSS Bundle Exclusions keep their source positions between bundles.\n\nWhy it helps: fewer stylesheet requests.\n\nDelivery: blocking by default. Aggressive Async CSS or Async Generated Font-Mix CSS Bundle can select asynchronous loading. Critical CSS can deliver its extracted remainder asynchronously.", 'ultracache'),
 							key: 'font-mix-css-bundle',
 						}),
 h(ToggleRow, {
 							label: __("Delay icon fonts", 'ultracache'),
-							description: __("Moves only matching entries from the visible font pattern list into a non-render-blocking delayed font stylesheet. Use the scanner to append detected icon-font patterns, then save the visible list.", 'ultracache'),
+							description: __("Defers font loading for entries matching the visible pattern list while keeping the surrounding CSS rules in place. This does not make the whole stylesheet asynchronous. Use the scanner to append detected icon-font patterns, then save the visible list.", 'ultracache'),
 							checked: !!settings.delayIconFontsEnabled,
 							onChange: updateDelayIconFonts,
 							disabled: busy,
@@ -6821,8 +7125,8 @@ h(
 					},
 					[
 						h(ToggleRow, {
-							label: __("WooCommerce Safe Mode", 'ultracache'),
-							description: __("Bypass cart, checkout, account, order endpoints, and cart-changing requests.", 'ultracache'),
+							label: __("Exclude WooCommerce endpoints from cache", 'ultracache'),
+								description: __("Add route exclusions for cart, checkout, account and order pages. WooCommerce's own no-cache rules, private sessions and cart-changing actions still bypass cache when off.", 'ultracache'),
 							checked: settings.woocommerceSafeModeEnabled,
 							onChange: (value) => updateSetting('woocommerceSafeModeEnabled', value),
 							disabled: busy,
@@ -6839,33 +7143,11 @@ h(
 							key: 'woo-js-compatibility',
 						}),
 						h(SelectField, {
-							label: __("WooCommerce frontend strategy", 'ultracache'),
-							description: __("Choose a preset for cart-fragments timing and WooCommerce asset cleanup. Custom appears when the individual controls no longer match a preset.", 'ultracache'),
-							value: getWooCommerceFrontendStrategyValue(settings),
-							onChange: (value) => {
-								const patch = getWooCommerceFrontendStrategyPatch(value);
-								if (Object.keys(patch).length) {
-									queueSettingsPatch(patch);
-								}
-							},
-							disabled: busy,
-							hideDescription: true,
-							tooltip: __("What it does: applies a WooCommerce preset. Off disables UltraCache Woo timing and cleanup. Safe delays cart fragments only. Balanced also enables general Woo asset cleanup and removes Woo Blocks CSS when no Woo blocks are found. Aggressive adds product/gallery cleanup outside product pages and product-filter cleanup when no filter is found. Custom means the small switches no longer match a preset.\n\nWhy it helps: WooCommerce often loads cart and shop helpers before the visitor needs them.\n\nWatch for: test homepage, shop, product, cart, checkout, account, mini-cart, add-to-cart, search, and filters after changing this.", 'ultracache'),
-							options: [
-								{ value: 'off', label: __("Off", 'ultracache') },
-								{ value: 'safe', label: __("Safe", 'ultracache') },
-								{ value: 'balanced', label: __("Balanced", 'ultracache') },
-								{ value: 'aggressive', label: __("Aggressive", 'ultracache') },
-								{ value: 'custom', label: __("Custom", 'ultracache') },
-							],
-							key: 'woocommerce-frontend-strategy',
-						}),
-						h(SelectField, {
 							label: __("Cart fragments behavior", 'ultracache'),
-							description: __("Choose whether WooCommerce cart fragments stay off, are delayed, or are suppressed on anonymous empty-cart cacheable pages. Cart, checkout, account, logged-in, and active cart/session-cookie contexts keep normal WooCommerce behavior.", 'ultracache'),
+							description: __("Off leaves WooCommerce unchanged. Delay request postpones cart-fragment requests; Suppress empty-cart execution stops them on anonymous empty-cart cacheable pages. Cart, checkout, account, logged-in, and active cart/session-cookie contexts keep normal WooCommerce behavior.", 'ultracache'),
 							value: getWooCommerceCartFragmentsBehaviorValue(settings),
 							onChange: (value) => queueSettingsPatch(getWooCommerceCartFragmentsBehaviorPatch(value)),
-							disabled: busy,
+							disabled: busy || (settings.fragmentDeliveryModes || {})['woocommerce-mini-cart'] === 'ajax',
 							hideDescription: true,
 							options: [
 								{ value: 'off', label: __("Off", 'ultracache') },
@@ -6892,14 +7174,19 @@ h(
 							key: 'woocommerce-cart-fragments-delay-timing',
 						}),
 						h('div', { className: 'mt-3 pt-3 border-t border-white/5', key: 'woocommerce-asset-cleanup-divider' }),
-						h(ToggleRow, { label: __("Enable WooCommerce asset cleanup", 'ultracache'), description: __("Cleans selected unnecessary WooCommerce frontend assets from cached HTML and late WordPress queues. Test homepage, shop, product, cart, checkout, and header search after enabling.", 'ultracache'), checked: settings.assetChainCleanupEnabled, onChange: (value) => updateSetting('assetChainCleanupEnabled', value), disabled: busy, hideDescription: true, key: 'asset-chain-cleanup-enabled' }),
-h(ToggleRow, { label: __("Clean WooCommerce product/gallery assets outside product pages", 'ultracache'), description: __("Removes zoom, flexslider, PhotoSwipe, variation, and single-product assets when the cached HTML is not a single product page.", 'ultracache'), checked: settings.assetCleanupWooProductAssetsEnabled, onChange: (value) => updateSetting('assetCleanupWooProductAssetsEnabled', value), disabled: busy || !settings.assetChainCleanupEnabled, hideDescription: true, key: 'asset-cleanup-woo-product-assets' }),
-h(ToggleRow, { label: __("Clean product filter assets when no filter is detected", 'ultracache'), description: __("Removes WOOF/filter scripts and styles when UltraCache cannot detect filter markup in the generated HTML.", 'ultracache'), checked: settings.assetCleanupProductFilterAssetsEnabled, onChange: (value) => updateSetting('assetCleanupProductFilterAssetsEnabled', value), disabled: busy || !settings.assetChainCleanupEnabled, hideDescription: true, key: 'asset-cleanup-product-filter-assets' }),
-h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are detected", 'ultracache'), description: __("Removes wc-blocks.css from cached HTML when no WooCommerce block markup is present.", 'ultracache'), checked: settings.assetCleanupWooBlocksCssEnabled, onChange: (value) => updateSetting('assetCleanupWooBlocksCssEnabled', value), disabled: busy || !settings.assetChainCleanupEnabled, hideDescription: true, key: 'asset-cleanup-woo-blocks-css' })
+h(ToggleRow, { label: __("Clean WooCommerce product/gallery assets outside product pages", 'ultracache'), description: __("Removes unused zoom, flexslider, PhotoSwipe, variation, and single-product assets outside rendered product content. Retained scripts and styles keep their declared WordPress dependencies.", 'ultracache'), checked: settings.assetCleanupWooProductAssetsEnabled, onChange: (value) => updateSetting('assetCleanupWooProductAssetsEnabled', value), disabled: busy, hideDescription: true, key: 'asset-cleanup-woo-product-assets' }),
+h(ToggleRow, { label: __("Clean product filter assets when no filter is detected", 'ultracache'), description: __("Removes WOOF/filter scripts and styles when UltraCache cannot detect filter markup in the generated HTML.", 'ultracache'), checked: settings.assetCleanupProductFilterAssetsEnabled, onChange: (value) => updateSetting('assetCleanupProductFilterAssetsEnabled', value), disabled: busy, hideDescription: true, key: 'asset-cleanup-product-filter-assets' }),
+h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are detected", 'ultracache'), description: __("Removes unused wc-blocks.css. Keeps styles for rendered WooCommerce blocks and active block-based notice containers, including notices inserted by cart or coupon Ajax actions. Classic cart, checkout, or account page identity alone does not retain Blocks CSS.", 'ultracache'), checked: settings.assetCleanupWooBlocksCssEnabled, onChange: (value) => updateSetting('assetCleanupWooBlocksCssEnabled', value), disabled: busy, hideDescription: true, key: 'asset-cleanup-woo-blocks-css' })
 					]
 				),
 			]),
 
+
+
+			SettingsAccordionCard({ keyName: 'page-optimization-progress-box', hidden: activeTab !== 'advanced', defaultOpen: false,
+				title: __('Page optimization progress', 'ultracache'),
+				children: activeTab === 'advanced' ? h(PageOptimizationProgress, { key: 'page-optimization-progress' }) : null,
+			}),
 
 				SettingsAccordionCard({
 					keyName: 'advanced-frontend-javascript-manipulation',
@@ -6909,7 +7196,7 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 					children: [
 						h(ToggleRow, {
 							label: __("First-party parallel execution", 'ultracache'),
-							description: __("Applies parallel execution to eligible same-origin frontend JavaScript in Defer and Delay modes.", 'ultracache'),
+							description: __("In Defer mode, independent same-origin scripts can run asynchronously; WordPress dependencies and inline companions keep ordered Defer. In Delay mode, independent same-origin groups can run in parallel while preserving declared dependencies. Explicit exclusions still apply.", 'ultracache'),
 							checked: !!settings.firstPartyJsParallelExecutionEnabled,
 							onChange: (value) => updateSetting('firstPartyJsParallelExecutionEnabled', value),
 							disabled: busy,
@@ -6941,7 +7228,7 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 						}),
 						h(ToggleRow, {
 							label: __("Protect WPBakery animations", 'ultracache'),
-							description: __("Keeps lifecycle-critical WPBakery/Visual Composer frontend JavaScript out of UltraCache Delay queues while still allowing normal defer optimization, protecting animations, carousels, legacy sliders, tabs, accordions, and isotope grids from broken one-shot initialization.", 'ultracache'),
+							description: __("Keeps lifecycle-critical WPBakery/Visual Composer frontend JavaScript out of UltraCache Delay queues while still allowing normal defer optimization, protecting animations, carousels, legacy sliders, tabs, accordions, and isotope grids from broken one-shot initialization. Stabilizes the initial layout of horizontal single-slide auto-height image carousels before their native initialization.", 'ultracache'),
 							checked: !!settings.protectWpBakeryAnimationsEnabled,
 							onChange: (value) => updateSetting('protectWpBakeryAnimationsEnabled', value),
 							disabled: busy,
@@ -6949,7 +7236,7 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 						}),
 						h(ToggleRow, {
 							label: __("Debug Browser Scanner", 'ultracache'),
-							description: __("Diagnostic debug mode. Shows the same isolated anonymous Browser Runtime Scan frame on screen so you can inspect the live page and DevTools. It also enables the temporary Runtime Scan Comparison diagnostics. When disabled, Runtime Scan uses the same credentialless frame hidden from view and comparison diagnostics stay off.", 'ultracache'),
+							description: __("Diagnostic debug mode. Shows the same isolated anonymous 1280×900 Browser Runtime Scan frame, scaled to fit when it opens, so you can inspect the live page and DevTools. It also enables the temporary Runtime Scan Comparison diagnostics. When disabled, Runtime Scan uses the same credentialless frame hidden from view and comparison diagnostics stay off.", 'ultracache'),
 							checked: !!settings.openBrowserScannerInNewWindowEnabled,
 							onChange: (value) => updateSetting('openBrowserScannerInNewWindowEnabled', value),
 							disabled: busy,
@@ -6966,19 +7253,11 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 					children: [
 						h(ToggleRow, {
 							label: __("Inline CSS Bundling", 'ultracache'),
-							description: __("Inline the generated page CSS bundle directly into the document head. This is user-controlled and can greatly increase cached HTML size when the generated bundle is large; STORE profiler now shows final HTML size, inline CSS bytes, and fallback counts.", 'ultracache'),
+							description: __("Inline each generated page CSS bundle at its original source position in the document head. This is user-controlled and can greatly increase cached HTML size when the generated bundle is large; STORE profiler now shows final HTML size, inline CSS bytes, and fallback counts.", 'ultracache'),
 							checked: settings.homepageCssBundleInlineEnabled,
 							onChange: (value) => updateSetting('homepageCssBundleInlineEnabled', value),
 							disabled: busy || !settings.homepageCssBundleEnabled,
 							key: 'homepage-css-bundle-inline',
-						}),
-						h(ToggleRow, {
-							label: __("Async Remaining CSS", 'ultracache'),
-							description: __("Rewrite low-risk local stylesheet links and UltraCache-generated external CSS bundles/optimized CSS to non-blocking print+onload loading with a noscript fallback. This complements CSS Bundling.", 'ultracache'),
-							checked: settings.asyncCssEnabled,
-							onChange: (value) => updateSetting('asyncCssEnabled', value),
-							disabled: busy,
-							key: 'async-css',
 						}),
 						h(ToggleRow, {
 							label: __("Aggressive Async CSS", 'ultracache'),
@@ -7008,10 +7287,10 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 						}),
 						h(ToggleRow, {
 							label: __("Advanced Runtime Font CSS Rewrite", 'ultracache'),
-							description: __("Advanced opt-in / experimental. Uses a MutationObserver to rewrite late-injected local font stylesheet links. Keep off unless a site specifically needs runtime font-link rewriting.", 'ultracache'),
+							description: __("Advanced opt-in / experimental. Prepares late-added local font CSS for subsequent links. Already loaded stylesheets and widget CSSOM edits are preserved. Updating fonts in a first unknown cross-origin local stylesheet depends on browser support; Firefox keeps their original display value until a prepared stylesheet is used. Keep off unless a site specifically needs runtime font-link rewriting.", 'ultracache'),
 							checked: settings.selfHostedFontRuntimeRewriteEnabled,
 							onChange: (value) => updateSetting('selfHostedFontRuntimeRewriteEnabled', value),
-							disabled: busy || !settings.selfHostedFontCssOptimizationEnabled,
+							disabled: busy,
 							key: 'self-hosted-fonts-runtime-rewrite',
 						}),
 					],
@@ -7024,9 +7303,25 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 						description: __("General advanced controls kept separate from exclusion lists.", 'ultracache'),
 						children: [
 							h('div', { className: 'grid grid-cols-1 md:grid-cols-2 gap-4 uc-exclusions-grid', key: 'advanced-settings-grid' }, [
+								h(ToggleRow, {
+									label: __('Separate server-cookie delivery', 'ultracache'),
+									description: __('Off by default. Plugins create cookies through their normal responses and browser requests. Enable only for extra server initialization explicitly selected in Cookie Decisions or declared by an application integration. This does not enable public HTML caching or change its cookie rules.', 'ultracache'),
+									checked: !!settings.independentCookieDeliveryEnabled,
+									onChange: (value) => updateSetting('independentCookieDeliveryEnabled', value),
+									disabled: busy,
+									key: 'independent-cookie-delivery',
+								}),
+								h(ToggleRow, {
+									label: __("Cache public HTML with unused PHP sessions", 'ultracache'),
+									description: __("Opt in to per-page investigation of unnecessary native PHP sessions. Public HTML requires source, session lifecycle, independent-render and privacy evidence, followed by a current session-state check before each session HIT. Turning this off stops investigation and use of existing approvals. Personal sessions and application privacy rules keep their normal behavior.", 'ultracache'),
+									checked: !!settings.unusedPhpSessionCacheEnabled,
+									onChange: (value) => updateSetting('unusedPhpSessionCacheEnabled', value),
+									disabled: busy,
+									key: 'unused-php-session-cache',
+								}),
 															h(ToggleRow, {
 																					label: __("Real Cookie Banner Compatibility", 'ultracache'),
-																					description: __("Keeps Real Cookie Banner controller, blocker, vendor chunks, and TCF bootstrap on their native lifecycle. Runtime Scan clears only its isolated real_cookie_banner* consent state before each measured lifecycle, and RCB configuration/revision changes invalidate UltraCache. Service scripts released after consent still follow your visible Do Not Defer / Defer Instead / Delay policy.", 'ultracache'),
+																					description: __("Keeps Real Cookie Banner controller, blocker, vendor chunks, and TCF bootstrap on their native lifecycle. Visible JavaScript lists take priority for controller scripts. Runtime Scan clears only its isolated real_cookie_banner* consent state before each measured lifecycle, and RCB configuration/revision changes invalidate UltraCache. Complete inert RCB templates and coherent consent-owned WordPress families keep provider release timing after permission. Unrelated executable scripts still follow your visible JavaScript policy.", 'ultracache'),
 																					checked: !!settings.realCookieBannerCompatibilityEnabled,
 																					onChange: (value) => updateSetting('realCookieBannerCompatibilityEnabled', value),
 																					disabled: busy,
@@ -7034,7 +7329,7 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 																				}),
 															h(ToggleRow, {
 																					label: __("Complianz Compatibility", 'ultracache'),
-																					description: __("Keeps only Complianz cookie-banner, TCF, router, and postscribe infrastructure on its native lifecycle. Runtime Scan clears only isolated Complianz consent state, and real Complianz settings/banner changes invalidate UltraCache. Scripts released by Complianz after consent still follow your visible Do Not Defer / Defer Instead / Delay policy. Async Consent Banner CSS remains an independent setting.", 'ultracache'),
+																					description: __("Keeps Complianz cookie-banner, TCF, router, and postscribe infrastructure on its native lifecycle. Visible JavaScript lists take priority for controller scripts. Scripts copied from Complianz inert templates after current category/service permission keep the CMP release timing without a second UltraCache delay. Unrelated dynamic scripts follow your visible JavaScript policy. Runtime Scan clears only isolated Complianz consent state, and real Complianz settings/banner changes invalidate UltraCache. Async Consent Banner CSS remains an independent setting.", 'ultracache'),
 																					checked: !!settings.complianzCompatibilityEnabled,
 																					onChange: (value) => updateSetting('complianzCompatibilityEnabled', value),
 																					disabled: busy,
@@ -7042,7 +7337,7 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 																				}),
 													h(ToggleRow, {
 																							label: __("Lazy MailerLite nonce refresh", 'ultracache'),
-																							description: 'Prevents MailerLite forms from calling the WordPress Ajax endpoint on page load for ml_create_nonce. The nonce is refreshed on first form interaction or before submit, so cached pages avoid the load-time Ajax request.',
+																							description: 'Keeps the rendered MailerLite form startup and its validation data Native before page load, including when Defer or Delay is selected. Reuses a cached nonce on load and refreshes it on first form interaction or before submit.',
 																							checked: !!settings.lazyMailerliteNonceEnabled,
 																							onChange: (value) => updateSetting('lazyMailerliteNonceEnabled', value),
 																							disabled: busy,
@@ -7050,7 +7345,7 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 																						}),
 															h(ToggleRow, {
 																							label: __("Main Thread Relief", 'ultracache'),
-																							description: __("Load delayed scripts gradually during browser idle time instead of releasing the full delayed queue at once. Works with Stage two and Stage three delayed scripts.", 'ultracache'),
+																								description: __("Give each delayed script its own browser idle opportunity and yield between releases. In background tabs, yield through browser tasks so loading can continue. Independent parallel downloads can still overlap.", 'ultracache'),
 																							checked: settings.mainThreadReliefEnabled,
 																							onChange: (value) => updateSetting('mainThreadReliefEnabled', value),
 																							disabled: busy,
@@ -7058,7 +7353,7 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 																						}),
 															h(ToggleRow, {
 																							label: __("Critical Request Chain Relief", 'ultracache'),
-																							description: __("Preload known critical requests and let selected non-critical chained assets be delayed so the browser has a shorter critical network chain.", 'ultracache'),
+																							description: __("Preload discovered SR7 slider fetch requests. Manual Priority Preloads and the JavaScript/CSS file selections work independently.", 'ultracache'),
 																							checked: settings.criticalRequestChainReliefEnabled,
 																							onChange: (value) => updateSetting('criticalRequestChainReliefEnabled', value),
 																							disabled: busy,
@@ -7066,7 +7361,7 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 																						}),
 															h(ToggleRow, {
 																										label: __("Fix sliders / hero sections", 'ultracache'),
-																										description: __("When Revolution Slider, SR7, Swiper, Slick, or similar hero/slider markup is detected, UltraCache protects slider/runtime assets, skips risky structural rewrites, and keeps SR7 first-slide LCP priority on the lifecycle-safe path when LCP Image Priority is enabled.", 'ultracache'),
+																										description: __("When Revolution Slider, SR7, Swiper, Slick, or similar hero/slider markup is detected, UltraCache protects slider/runtime assets, skips risky structural rewrites, and keeps SR7 first-slide LCP priority on the lifecycle-safe path when LCP Image Priority is enabled. SR7 stylesheet preloads remain fetch hints; the slider still applies its CSS in its native order.", 'ultracache'),
 																										checked: !!settings.sliderSafeModeEnabled,
 																										onChange: (value) => updateSliderSafeModeSetting(value),
 																										disabled: busy,
@@ -7074,7 +7369,7 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 																									}),
 															h(ToggleRow, {
 																										label: __("Enable Debug", 'ultracache'),
-																										description: __("Allow request-triggered UltraCache debug/source headers such as X-Ultra-Cache-Source when X-UltraCache-Debug: 1 is sent. Keep OFF on production unless actively debugging.", 'ultracache'),
+																										description: __("Enable diagnostics for UltraCache runtimes, frontend error reporting, timing/counters, and Varnish/LiteSpeed operation metrics. Only UltraCache-managed frontend failures are collected. Also allows source headers when X-UltraCache-Debug: 1 is sent. Server task failures remain recorded when OFF.", 'ultracache'),
 																										checked: !!settings.debugHeadersEnabled,
 																										onChange: (value) => updateSetting('debugHeadersEnabled', value),
 																										disabled: busy,
@@ -7101,8 +7396,31 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 						keyName: 'general-exclusions-box',
 						hidden: activeTab !== 'advanced',
 						title: __("General Exclusions", 'ultracache'),
-						description: __("General cache, cookie, asset-cleanup, LCP, and request-chain safeguards.", 'ultracache'),
+						description: __("General cache, iframe and asset-cleanup exclusions, plus manual LCP hints.", 'ultracache'),
 						children: [
+					h('div', { className: 'grid grid-cols-1 md:grid-cols-2 gap-4 uc-exclusions-grid', key: 'iframe-exclusions-grid' }, [
+						h(SaveableTextAreaField, {
+							id: 'uc-iframe-url-exclusions',
+							label: __('Iframe URL Exclusions', 'ultracache'),
+							description: __('One case-insensitive iframe source URL fragment per line. Matching embeds keep their original loading. Empty means no source URL exclusions; providers and URL keywords are not added automatically.', 'ultracache'),
+							value: settings.lazyLoadThirdPartyIframeExcludeList || '',
+							onSave: (value) => updateSetting('lazyLoadThirdPartyIframeExcludeList', value),
+							disabled: busy,
+							saveLabel: 'Save Iframe URL Exclusions',
+							key: 'iframe-url-exclusions',
+						}),
+						h(SaveableTextAreaField, {
+							id: 'uc-iframe-page-exclusions',
+							label: __('Iframe Page Exclusions', 'ultracache'),
+							description: __('One case-insensitive page URL or path fragment per line. Matching pages keep all iframe loading unchanged. Empty means no page exclusions; checkout, account and authentication paths are not added automatically.', 'ultracache'),
+							value: settings.lazyLoadThirdPartyIframePageExcludeList || '',
+							onSave: (value) => updateSetting('lazyLoadThirdPartyIframePageExcludeList', value),
+							disabled: busy,
+							saveLabel: 'Save Iframe Page Exclusions',
+							key: 'iframe-page-exclusions',
+						}),
+					]),
+
 							h('div', { className: 'grid grid-cols-1 md:grid-cols-2 gap-4 uc-exclusions-grid', key: 'general-exclusions-grid' }, [
 															h(SaveableTextAreaField, {
 																											label: __("Exclude Paths From Caching", 'ultracache'),
@@ -7117,38 +7435,14 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 																											onPopulate: () => populateDefaultSettingList('cacheExceptionPaths', 'excluded paths'),
 																											key: 'exclude-paths-from-caching',
 																										}),
-															h(SaveableTextAreaField, {
-																										label: __("Safe Tracking Cookies", 'ultracache'),
-																										description: __("Known harmless analytics/marketing response-cookie names used to classify diagnostics. Cacheability Policy v2 no longer requires every allowed response cookie to appear here; unknown response cookies can still store public HTML unless they match a private-response safeguard. UltraCache never stores or replays Set-Cookie headers.", 'ultracache'),
-																										value: settings.safeTrackingCookieList || '',
-																										onSave: (value) => updateSetting('safeTrackingCookieList', value),
-																										disabled: busy,
-																										placeholder: '_fbp\n_fbc\n_ga\n_gid\n_clck\n_clsk',
-																										saveLabel: 'Save Safe Tracking Cookies',
-																										populateLabel: __("Populate Defaults", 'ultracache'),
-																										populateWarning: 'Your current safe tracking cookie list will be replaced with the recommended defaults.',
-																										onPopulate: () => populateDefaultSettingList('safeTrackingCookieList', 'safe tracking cookies'),
-																										key: 'safe-tracking-cookie-list',
-																									}),
-															h(SaveableTextAreaField, {
-																										label: __("Never Cache When These Cookies Exist", 'ultracache'),
-																										description: __("Cookie names or fragments that can change visible HTML, cart/session/account state, prices, wishlist, compare, checkout, protected content, or comment forms. Matching requests bypass public HTML cache.", 'ultracache'),
-																										value: settings.unsafeCacheCookieList || '',
-																										onSave: (value) => updateSetting('unsafeCacheCookieList', value),
-																										disabled: busy,
-																										placeholder: 'wordpress_logged_in_\nwp_woocommerce_session_\nwoocommerce_items_in_cart\nwoocommerce_cart_hash',
-																										saveLabel: 'Save Unsafe Cookies',
-																										populateLabel: __("Populate Defaults", 'ultracache'),
-																										populateWarning: 'Your current unsafe cookie list will be replaced with the recommended defaults.',
-																										onPopulate: () => populateDefaultSettingList('unsafeCacheCookieList', 'unsafe cache cookies'),
-																										key: 'unsafe-cache-cookie-list',
-																									}),
+
+
 															h(SaveableTextAreaField, {
 																											label: __("Asset Cleanup Exclusions", 'ultracache'),
-																											description: __("Optional newline-separated handle, URL, or HTML fragments. This is the visible/editable Asset Cleanup safeguard list for builders, search, carts, checkout, and custom widgets.", 'ultracache'),
+																					description: __("One handle, URL, or HTML fragment per line. An asset handle/source match keeps that asset, its inline family and declared dependencies. A matching page URL or an HTML/code marker that does not identify an asset skips cleanup for that page.", 'ultracache'),
 																											value: settings.assetCleanupExcludeList || '',
 																											onSave: (value) => updateSetting('assetCleanupExcludeList', value),
-																											disabled: busy || !settings.assetChainCleanupEnabled,
+																											disabled: busy,
 																											placeholder: 'elementor\nrevslider\nfibosearch\ncart\ncheckout',
 																											saveLabel: 'Save Asset Exclusions',
 																											populateLabel: __("Populate Defaults", 'ultracache'),
@@ -7163,7 +7457,7 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 						keyName: 'general-inclusions-box',
 						hidden: activeTab !== 'advanced',
 						title: __("General Inclusions", 'ultracache'),
-						description: __("Manual LCP targets, priority preloads, and request-chain delay entries.", 'ultracache'),
+						description: __("Manual LCP targets, priority preloads, and specific JavaScript/CSS loading selections.", 'ultracache'),
 						children: [
 							h('div', { className: 'grid grid-cols-1 md:grid-cols-2 gap-4 uc-inclusions-grid', key: 'general-inclusions-grid' }, [
 								h(SaveableTextAreaField, {
@@ -7187,15 +7481,18 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 									key: 'critical-resource-preload-list',
 								}),
 								h(SaveableTextAreaField, {
-									label: __("Delay Non-Critical Request Chains", 'ultracache'),
-									description: __("Optional newline-separated handle or URL fragments. Matching local scripts are delayed and matching stylesheets are converted to async print/onload loading.", 'ultracache'),
-									value: settings.criticalRequestChainDelayList || '',
-									onSave: (value) => updateSetting('criticalRequestChainDelayList', value),
-									disabled: busy,
-									placeholder: 'tooltipster\nplainoverlay\nion.rangeSlider\nsourcebuster',
-									saveLabel: 'Save Chain Delay List',
-									key: 'critical-request-chain-delay-list',
+									label: __('Delay Specific Scripts', 'ultracache'),
+									description: __('One same-host script handle or URL fragment per line. Matching scripts use the normal Delay runtime and release timer, independently of the automatic local-script selection. Existing JavaScript exclusions, dependencies and compatibility controls apply. Empty means no manual selection.', 'ultracache'),
+									value: settings.delayJsIncludeList || '', onSave: value => updateSetting('delayJsIncludeList', value),
+									disabled: busy, saveLabel: 'Save Script Delay List', key: 'delay-js-include-list',
 								}),
+								h(SaveableTextAreaField, {
+									label: __('Async Specific Stylesheets', 'ultracache'),
+									description: __('One stylesheet handle or URL fragment per line. Matching files use the normal async CSS loader, preserving authored media, callbacks and noscript fallback. Local and external Async CSS exclusions still apply. Empty means no manual selection.', 'ultracache'),
+									value: settings.asyncCssIncludeList || '', onSave: value => updateSetting('asyncCssIncludeList', value),
+									disabled: busy, saveLabel: 'Save Async Stylesheet List', key: 'async-css-include-list',
+								}),
+
 							]),
 						],
 					}),
@@ -7369,8 +7666,8 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 										key: code + '-warm-after-cleanup',
 									}),
 									h(ToggleRow, {
-										label: __('Warm affected pages after save', 'ultracache'),
-										description: __('After correctness invalidation, proactively rewarm affected URLs for this language when the global Warm affected pages after save setting is enabled.', 'ultracache'),
+										label: __('Warm after content changes for this language', 'ultracache'),
+										description: __('Allow this language in the global Warm after content changes mode and selected Full-site warm-up sources.', 'ultracache'),
 										checked: !!policy.warmAffectedSave,
 										onChange: (value) => updateMultilingualWarmSwitch(language, 'warmAffectedSave', value),
 										disabled: warmBusy,
@@ -7441,7 +7738,7 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 				]
 			),
 
-			h(TabGate, { visible: activeTab === 'server', className: 'uc-server-section uc-server-section--object-cache', key: 'redis-tab-gate' }, h(RedisCard, { form: redisForm, diagnostics, busy: hasDashboardWorkInProgress(), canManageInfrastructure, objectCacheEnabled: settings.objectCacheEnabled, onObjectCacheEnabledChange: (value) => updateSetting('objectCacheEnabled', value), onFieldChange: updateRedisField, onSave: saveRedisSettings, onTest: testObjectCacheBackend, onFlush: flushObjectCache, onRemoveConflictingDropins: removeConflictingCacheDropins, onRecheckConflicts: recheckCacheConflicts, key: 'redis-card' })),
+			!wizardServiceSetupVisible ? h(TabGate, { visible: activeTab === 'server', className: 'uc-server-section uc-server-section--object-cache', key: 'redis-tab-gate' }, h(RedisCard, { form: redisForm, diagnostics, stats, objectEntriesSummary: getObjectEntriesHint(stats), measuringObjectCache: !!asyncActions.object_cache_full_count, onMeasureObjectCache: runFullObjectCount, busy: hasDashboardWorkInProgress(), canManageInfrastructure, objectCacheEnabled: settings.objectCacheEnabled, onObjectCacheEnabledChange: (value) => updateSetting('objectCacheEnabled', value), onFieldChange: updateRedisField, onSave: saveRedisSettings, onTest: testObjectCacheBackend, onFlush: flushObjectCache, onRemoveConflictingDropins: removeConflictingCacheDropins, onRecheckConflicts: recheckCacheConflicts, key: 'redis-card' })) : null,
 
 			h(
 				Card,
@@ -7472,10 +7769,59 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 							? h('div', { className: 'uc-inline-diagnostic-copy' }, automationWorkerNextText)
 							: null,
 					]),
-					h('div', { className: 'grid grid-cols-1 md:grid-cols-2 gap-4' }, [
+					h(ToggleRow, {
+							label: __("Purge after WordPress core updates", 'ultracache'),
+							description: __("Clear page cache and generated frontend assets after a successful WordPress version update. Object cache and optimized images are not cleared.", 'ultracache'),
+							checked: !!settings.purgeAfterCoreUpdatesEnabled,
+							onChange: (value) => updateSetting('purgeAfterCoreUpdatesEnabled', value),
+							disabled: busy,
+							key: 'purge-after-core-updates',
+						}),
+						h(ToggleRow, {
+							label: __("Purge after active plugin updates", 'ultracache'),
+							description: __("Clear page cache and generated frontend assets once after successful updates that include an active or network-active plugin. Inactive plugin updates are ignored.", 'ultracache'),
+							checked: !!settings.purgeAfterPluginUpdatesEnabled,
+							onChange: (value) => updateSetting('purgeAfterPluginUpdatesEnabled', value),
+							disabled: busy,
+							key: 'purge-after-plugin-updates',
+						}),
+						h(ToggleRow, {
+							label: __("Purge after active theme updates", 'ultracache'),
+							description: __("Clear page cache and generated frontend assets once after successful updates to the active child theme or its active parent theme. Inactive theme updates are ignored.", 'ultracache'),
+							checked: !!settings.purgeAfterThemeUpdatesEnabled,
+							onChange: (value) => updateSetting('purgeAfterThemeUpdatesEnabled', value),
+							disabled: busy,
+							key: 'purge-after-theme-updates',
+						}),
+h(ToggleRow, {
+                        label: __('Purge affected pages after save', 'ultracache'),
+                        description: __('Automatically purge affected public HTML pages after real content changes. Includes the saved URL and related home, listing and archive URLs from the existing relationship rules. Changes are batched approximately every five minutes.', 'ultracache'),
+                        checked: !!settings.purgeAfterSaveEnabled,
+                        onChange: (value) => updateSetting('purgeAfterSaveEnabled', value),
+                        disabled: busy,
+                        key: 'purge-after-content-save',
+                    }),
+                    h(SelectField, {
+                        label: __('Warm after content changes', 'ultracache'),
+                        description: __('Automatically warm only sources selected in Full-site warm-up sources. Changes are grouped into five-minute batches.', 'ultracache'),
+                        value: settings.warmAfterSave || 'off',
+                        onChange: (value) => updateSetting('warmAfterSave', value),
+                        options: [
+                            { value: 'off', label: __('Off', 'ultracache') },
+                            { value: 'saved', label: __('Warm saved page only', 'ultracache') },
+                            { value: 'related', label: __('Warm saved page and related pages', 'ultracache') },
+                        ],
+                        disabled: busy,
+                        key: 'warm-after-content-save',
+                    }),
+                    settings.warmAfterSave === 'related'
+                        ? h('p', { className: 'uc-field-description text-amber-300', key: 'related-warm-processing-warning' },
+                            __('Caution: rebuilding related pages can significantly increase processing on stores and large websites.', 'ultracache'))
+                        : null,
+                    h('div', { className: 'grid grid-cols-1 md:grid-cols-2 gap-4' }, [
 						h(ToggleRow, {
 							label: __("Scheduled Cache Cleanup", 'ultracache'),
-							description: __("Run an automatic full cache purge using the interval below.", 'ultracache'),
+							description: __("Run an automatic full cache purge using the interval below. An active manual warm-up delays cleanup; pending cleanup is retried automatically.", 'ultracache'),
 							checked: settings.cacheCleanupEnabled,
 							onChange: (value) => updateSetting('cacheCleanupEnabled', value),
 							disabled: busy,
@@ -7544,7 +7890,7 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 						}),
 						h(NumberRow, {
 							label: __("Max stale window (minutes)", 'ultracache'),
-							description: __("Maximum total age at which expired HTML may still be served while UltraCache refreshes it. Stale serving starts after Fresh TTL expires. Default: 2880 minutes (48 hours).", 'ultracache'),
+							description: __("Maximum total age at which expired HTML may still be served while UltraCache refreshes it. Stale serving starts after Fresh TTL expires. A value at or below Fresh TTL adds no stale-serving time and is kept as entered. Default: 2880 minutes (48 hours).", 'ultracache'),
 							value: advancedForm.cacheMaxStaleMinutes,
 							onChange: (value) => updateAdvancedField('cacheMaxStaleMinutes', value),
 							disabled: busy || !settings.staleWhileRevalidateEnabled,
@@ -7552,25 +7898,35 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 							max: 525600,
 							key: 'max-stale',
 						}),
-						h(NumberRow, {
-							label: __("CSS bundle cleanup grace window (hours)", 'ultracache'),
-							description: __("How long orphan-like CSS bundle files stay protected before cleanup may delete them. This helps stale HTML from Varnish, browser cache, or page cache keep valid CSS references. Default: 48 hours. Range: 1–168.", 'ultracache'),
+						h(SelectField, {
+							label: __("Old CSS retention", 'ultracache'),
+							description: __("Automatic follows the HTML cache lifetime, including enabled stale serving and shared-cache windows. The clock starts when a bundle is retired, not when it was created. Storage diagnostics show the effective duration. Choose Custom for an external HTML cache with a different lifetime.", 'ultracache'),
+							value: advancedForm.cssBundleCleanupGraceMode || 'automatic',
+							onChange: (value) => updateAdvancedField('cssBundleCleanupGraceMode', value),
+							options: [
+								{ value: 'automatic', label: __("Automatic — use HTML cache lifetime", 'ultracache') },
+								{ value: 'custom', label: __("Custom duration", 'ultracache') },
+							],
+							disabled: busy,
+							key: 'css-cleanup-grace-mode',
+						}),
+						(advancedForm.cssBundleCleanupGraceMode === 'custom') ? h(NumberRow, {
+							label: __("Custom old CSS retention (hours)", 'ultracache'),
+							description: __("How long retired CSS files remain available to older HTML, in whole hours. Zero adds no custom grace. Already-retired files keep their recorded expiry; cached HTML references remain protected.", 'ultracache'),
 							value: advancedForm.cssBundleCleanupGraceHours,
 							onChange: (value) => updateAdvancedField('cssBundleCleanupGraceHours', value),
 							disabled: busy,
-							min: 1,
-							max: 168,
+							min: 0,
 							step: 1,
 							key: 'css-cleanup-grace-hours',
-						}),
+						}) : null,
 						h(NumberRow, {
 							label: __("CSS bundle cleanup delete limit", 'ultracache'),
-							description: __("Maximum orphan-like CSS bundle files to delete per cleanup run. Lower values are safer on shared hosting; higher values clear test/build leftovers faster. Default: 60. Range: 5–500.", 'ultracache'),
+							description: __("Maximum orphan-like CSS bundle files to delete per cleanup run. Zero keeps retired CSS files without deleting them. Larger values process more files in one run. Default: 60.", 'ultracache'),
 							value: advancedForm.cssBundleCleanupDeleteLimit,
 							onChange: (value) => updateAdvancedField('cssBundleCleanupDeleteLimit', value),
 							disabled: busy,
-							min: 5,
-							max: 500,
+							min: 0,
 							step: 1,
 							key: 'css-cleanup-delete-limit',
 						}),
@@ -7581,18 +7937,17 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 				]
 			),
 
-			showVarnishCard ? h(TabGate, { visible: activeTab === 'server', className: 'uc-server-section uc-server-section--varnish', key: 'varnish-tab-gate' }, h(VarnishCard, { form: varnishForm, savedSettings: settings, diagnostics, busy: false, canManageInfrastructure, onEnabledChange: updateVarnishEnabled, onFieldChange: updateVarnishField, onSave: saveVarnishSettings, onDetect: runVarnishDiscovery, onTest: runVarnishTest, onMeasurePerformance: runVarnishPerformanceSnapshot, onFlushAll: runVarnishFlushAll, onFlushEntireHost: runVarnishFlushEntireHost, onRemoveConflictingDropins: removeConflictingCacheDropins, onRecheckConflicts: recheckCacheConflicts, key: 'varnish-card' })) : null,
-			showLiteSpeedCard ? h(TabGate, { visible: activeTab === 'server', className: 'uc-server-section uc-server-section--litespeed', key: 'litespeed-tab-gate' }, h(LiteSpeedCard, { layer: liteSpeedLayer, diagnostics, settings, busy, onSettingChange: updateSetting, onRedetect: redetectExternalCaches, onFlush: flushLiteSpeed, key: 'litespeed-cache-card' })) : null,
+			showVarnishCard && !wizardServiceSetupVisible ? h(TabGate, { visible: activeTab === 'server', className: 'uc-server-section uc-server-section--varnish', key: 'varnish-tab-gate' }, h(VarnishCard, { form: varnishForm, savedSettings: settings, diagnostics, busy: false, canManageInfrastructure, onEnabledChange: updateVarnishEnabled, onFieldChange: updateVarnishField, onSave: saveVarnishSettings, onDetect: runVarnishDiscovery, onTest: runVarnishTest, onMeasurePerformance: runVarnishPerformanceSnapshot, onFlushAll: runVarnishFlushAll, onFlushEntireHost: runVarnishFlushEntireHost, onRemoveConflictingDropins: removeConflictingCacheDropins, onRecheckConflicts: recheckCacheConflicts, key: 'varnish-card' })) : null,
+			showLiteSpeedCard && !wizardServiceSetupVisible ? h(TabGate, { visible: activeTab === 'server', className: 'uc-server-section uc-server-section--litespeed', key: 'litespeed-tab-gate' }, h(LiteSpeedCard, { layer: liteSpeedLayer, diagnostics, settings, busy, onSettingChange: updateSetting, onRedetect: redetectExternalCaches, onFlush: flushLiteSpeed, key: 'litespeed-cache-card' })) : null,
 			h('div', { className: 'uc-info-grid uc-server-section uc-server-section--php-caches', hidden: activeTab !== 'server', key: 'php-cache-cards' }, [
 			h(OPcacheCard, { stats, busy: false, onFlush: flushOpcache, key: 'opcache-card' }),
 			h(APCuCard, { stats, settings, busy: false, onFlush: flushApcu, onToggleScheduledCleanup: (value) => updateSetting('apcuFlushOnScheduledCleanup', value), key: 'apcu-card' }),
-			h(ExternalCacheCard, { title: __("Nginx Cache", 'ultracache'), description: __("Detected Nginx cache integration. UltraCache flushes Nginx only when a safe WordPress purge hook/integration is available.", 'ultracache'), layer: getExternalCacheLayer(stats, 'nginx'), busy: false, onFlush: flushNginx, key: 'nginx-cache-card' }),
 			]),
 			h(TabGate, { visible: activeTab === 'server', className: 'uc-server-section uc-server-section--external-flush', key: 'external-cache-flush-tab-gate' }, h(ExternalCacheFlushSettingsCard, { stats, diagnostics, settings, busy: false, canManageInfrastructure, onRedetect: redetectExternalCaches, onToggle: (key, value) => updateSetting(key, value), key: 'external-cache-flush-settings' })),
 
 				h('div', { className: 'uc-info-grid uc-advanced-diagnostics-grid', hidden: activeTab !== 'advanced', key: 'info-cards' }, [
-					h(TabGate, { visible: activeTab === 'advanced', key: 'activity-summary-tab-gate' }, h(ActivitySummaryCard, { stats, cssBundleDiagnostics, open: infoAccordionsOpen, onToggle: function() { setInfoAccordionsOpen(function(current) { return !current; }); }, key: 'activity-summary' })),
-					h(TabGate, { visible: activeTab === 'advanced', key: 'diagnostics-tab-gate' }, h(DiagnosticsCard, { diagnostics, stats, open: infoAccordionsOpen, onToggle: function() { setInfoAccordionsOpen(function(current) { return !current; }); }, busy, onRefreshStorageDiagnostics: refreshStorageDiagnostics, key: 'diagnostics' })),
+					h(TabGate, { visible: activeTab === 'advanced', key: 'activity-summary-tab-gate' }, h(ActivitySummaryCard, { stats, cssBundleDiagnostics, open: activitySummaryOpen, onToggle: function() { setActivitySummaryOpen(function(current) { return !current; }); }, key: 'activity-summary' })),
+					h(TabGate, { visible: activeTab === 'advanced', key: 'diagnostics-tab-gate' }, h(DiagnosticsCard, { diagnostics, stats, open: diagnosticsOpen, onToggle: function() { setDiagnosticsOpen(function(current) { return !current; }); }, busy, onRefreshStorageDiagnostics: refreshStorageDiagnostics, key: 'diagnostics' })),
 				]),
 				h(TabGate, { visible: activeTab === 'advanced', key: 'performance-profiler-tab-gate' },
 					h(PerformanceProfilerCard, {
@@ -7672,6 +8027,12 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 				]
 			),
 
+			h(Card, {
+				title: __('Dashboard task history', 'ultracache'),
+				description: __('Finished task records remain available until you clear them here. Removes completed and failed dashboard task records; keeps unfinished tasks and results used by the current Setup Wizard. Caches, settings, scan reports and Dashboard messages are preserved.', 'ultracache'),
+				key: 'task-history', hidden: activeTab !== 'advanced',
+			}, h(Button, { onClick: clearFinishedTaskHistory, disabled: taskHistoryBusy, variant: 'light' }, taskHistoryBusy ? __('Clearing…', 'ultracache') : __('Clear finished task history', 'ultracache'))),
+
 			h(
 				Card,
 				{
@@ -7690,8 +8051,8 @@ h(ToggleRow, { label: __("Clean WooCommerce Blocks CSS when no Woo blocks are de
 						key: 'file-input',
 					}),
 					h('div', { className: 'space-y-3', key: 'copy' }, [
-						h('div', { className: 'text-sm text-white' }, __("Export creates a portable JSON file from the current UltraCache dashboard settings.", 'ultracache')),
-						h('div', { className: 'text-xs text-zinc-500' }, __("Import applies only supported dashboard options. Generated cache files, drop-ins, and runtime state are rebuilt by the existing save flow.", 'ultracache')),
+						h('div', { className: 'text-sm text-white' }, __("Export creates a portable JSON file from the current dashboard settings, including the uninstall cleanup policy. Redis passwords and Varnish CLI keys are excluded.", 'ultracache')),
+						h('div', { className: 'text-xs text-zinc-500' }, __("Import applies supported dashboard options, including the uninstall cleanup policy, and keeps credentials on this site. Generated cache files, drop-ins, connection status, and runtime state are rebuilt by the existing save flow.", 'ultracache')),
 					]),
 					h('div', { className: 'mt-4 grid grid-cols-1 md:grid-cols-2 gap-4 items-start', key: 'uninstall-policy' }, [
 						h('div', { key: 'label' }, [

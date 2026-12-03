@@ -49,15 +49,52 @@ final class Ultra_Cache_Object_Cache_Redis_Backend extends Ultra_Cache_Object_Ca
 		return $this->context->read_redis_payload($key, $group);
 	}
 
+	public function get_multiple($keys, $group = 'default', $force = false) {
+		$group = $this->context->normalize_group($group);
+		if ($this->context->is_non_persistent_group($group)) {
+			return parent::get_multiple($keys, $group, $force);
+		}
+		$pending = array();
+		foreach ((array) $keys as $key) {
+			$key = $this->context->normalize_key($key);
+			if ($force || !$this->context->runtime_has($key, $group)) {
+				$pending[$key] = $key;
+			}
+		}
+		$payloads = $pending ? $this->context->read_redis_payloads(array_values($pending), $group) : array();
+		if (!is_array($payloads)) {
+			// A real MGET failure (for example an existing GET-only ACL) must not
+			// cancel the requested reads. Perform their original native GETs.
+			return parent::get_multiple($keys, $group, $force);
+		}
+		$values = array();
+		foreach ((array) $keys as $key) {
+			$normalized = $this->context->normalize_key($key);
+			$found = false;
+			if ((!$force && $this->context->runtime_has($normalized, $group)) || !array_key_exists($normalized, $payloads)) {
+				$values[$key] = $this->get($key, $group, $force, $found);
+			} else {
+				$values[$key] = $this->get_persistent_result($normalized, $group, $force, $payloads[$normalized], $found);
+			}
+		}
+		return $values;
+	}
+
+	protected function preserve_runtime_on_forced_miss($key, $group) {
+		return $this->is_runtime_dirty($key, $group) || parent::preserve_runtime_on_forced_miss($key, $group);
+	}
+
 	protected function write_persistent_payload($key, $group, $payload, $expire) {
 		if ($this->context->write_redis_payload($key, $group, $payload, (int) $expire)) {
 			$this->clear_runtime_dirty($key, $group);
 			return true;
 		}
-		$this->context->delete_redis_payload($key, $group);
-		$this->mark_runtime_dirty($key, $group);
-		// Preserve the existing runtime-only success fallback after Redis write failure.
-		return true;
+		$invalidated = $this->context->delete_redis_payload($key, $group);
+		if ($invalidated) {
+			$this->mark_runtime_dirty($key, $group);
+		}
+		// Request-only fallback is successful only if no old remote value survives.
+		return $invalidated;
 	}
 
 	public function add($key, $data, $group = 'default', $expire = 0) {
@@ -162,8 +199,7 @@ final class Ultra_Cache_Object_Cache_Redis_Backend extends Ultra_Cache_Object_Ca
 		// Prevent a stale persistent value when the replacement cannot be stored in Redis.
 		$this->mark_runtime_dirty($key, $group);
 		$this->context->runtime_set($key, $group, $data);
-		$this->context->delete_redis_payload($key, $group);
-		return true;
+		return $this->context->delete_redis_payload($key, $group);
 	}
 
 	private function mutate_numeric($key, $offset, $group, $decrement) {
@@ -227,9 +263,9 @@ final class Ultra_Cache_Object_Cache_Redis_Backend extends Ultra_Cache_Object_Ca
 		return parent::flush();
 	}
 
-	public function flush_runtime() {
+	public function flush_runtime($persistent_only = false) {
 		$this->runtime_dirty = array();
-		return parent::flush_runtime();
+		return parent::flush_runtime($persistent_only);
 	}
 
 	public function reset_runtime() {

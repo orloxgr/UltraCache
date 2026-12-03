@@ -7,12 +7,14 @@ defined('ABSPATH') || exit;
 
 require_once ultracache_plugin_dir('includes/media/class-media-replacement-trait.php');
 
+class Ultra_Cache_Media_Replacement_Storage_Exception extends RuntimeException {}
+
 final class Ultra_Cache_Media_Replacement_Manager {
 
 	use Ultra_Cache_Media_Replacement_Trait;
 
 	/** Persistent Media Library replacement table version. */
-	const MEDIA_REPLACEMENT_DB_VERSION = '15';
+	const MEDIA_REPLACEMENT_DB_VERSION = '16';
 
 	/** Media Library replacement orchestration contract version. */
 	const MEDIA_REPLACEMENT_ORCHESTRATION_VERSION = 9;
@@ -20,17 +22,11 @@ final class Ultra_Cache_Media_Replacement_Manager {
 	/** Short-lived lock protecting readiness inventory cursor and counters from concurrent chunks. */
 	const MEDIA_REPLACEMENT_READINESS_LOCK = 'ultracache_media_replacement_readiness_lock_v1';
 
-	/** Lifetime of a destructive Media Replacement start-confirmation token. */
-	const MEDIA_REPLACEMENT_CONFIRMATION_TTL = 600;
-
 	/** Token-owned dashboard lease for the resumable Media Library replacement workflow. */
 	const MEDIA_REPLACEMENT_MANUAL_SESSION_LOCK = 'ultracache_media_replacement_manual_session_v1';
 
 	/** Dashboard replacement lease lifetime. Each successful chunk renews it. */
 	const MEDIA_REPLACEMENT_MANUAL_SESSION_TTL = 120;
-
-	/** Backward-compatible name for the shared destructive confirmation TTL. */
-	const MEDIA_REPLACEMENT_DELETE_CONFIRMATION_TTL = self::MEDIA_REPLACEMENT_CONFIRMATION_TTL;
 
 	/** Persistent Media Library replacement database version option. */
 	const MEDIA_REPLACEMENT_DB_VERSION_OPTION = 'ultracache_media_replacement_db_version';
@@ -70,6 +66,8 @@ final class Ultra_Cache_Media_Replacement_Manager {
 		'path_is_within_root',
 		'reconcile_media_queue_units_for_attachment',
 		'get_media_queue_readiness_diagnostics',
+		'upsert_media_queue_item',
+		'process_media_queue_batch',
 	);
 
 	/**
@@ -204,5 +202,15 @@ final class Ultra_Cache_Media_Replacement_Manager {
 	 */
 	private function get_media_queue_readiness_diagnostics(array $attachment_ids, $format) {
 		return ($this->dependencies['get_media_queue_readiness_diagnostics'])($attachment_ids, $format);
+	}
+
+	/** Enqueue the actual missing target files through the shared converter queue. */
+	private function upsert_media_queue_item($attachment_id, $format, $status, $last_error, $attempts, $force_pending) {
+		return ($this->dependencies['upsert_media_queue_item'])($attachment_id, $format, $status, $last_error, $attempts, $force_pending);
+	}
+
+	/** Run the scoped queue batch selected by replacement readiness. */
+	private function process_media_queue_batch(array $args) {
+		return ($this->dependencies['process_media_queue_batch'])($args);
 	}
 }

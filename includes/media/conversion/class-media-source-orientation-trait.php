@@ -89,11 +89,7 @@ trait Ultra_Cache_Media_Source_Orientation_Trait
         }
 
         $offset = 2;
-        $segments = 0;
-        $max_segments = (int) apply_filters('ultracache_media_orientation_max_jpeg_segments', 256, $source_file, $file_size);
-        $max_segments = max(16, min(2048, $max_segments));
-
-        while ($offset < $file_size && ++$segments <= $max_segments) {
+        while ($offset < $file_size) {
             $marker_read = ultracache_safe_stream_read_chunk($source_file, $offset, 2, 'media_orientation_jpeg_marker');
             $marker_bytes = is_array($marker_read) ? (string) ($marker_read['data'] ?? '') : '';
             if (2 !== strlen($marker_bytes) || "\xFF" !== $marker_bytes[0]) {
@@ -189,7 +185,7 @@ trait Ultra_Cache_Media_Source_Orientation_Trait
         }
 
         $entry_count = $this->read_media_tiff_uint16($tiff, $ifd_offset, $little_endian);
-        if ($entry_count < 0 || $entry_count > 1024) {
+        if ($entry_count < 0) {
             return 0;
         }
 

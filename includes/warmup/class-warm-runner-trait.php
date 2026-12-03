@@ -11,15 +11,50 @@ if (!defined('ABSPATH')) {
 
 trait Ultra_Cache_Engine_Warm_Runner_Trait
 {
+        private $editor_meta_invalidations = array();
+        private $terms_before_update = array();
+        private $woocommerce_stock_before_update = array();
+
+        /** Coalesce editor/import meta-only changes into the normal post purge plan. */
+        public function handle_editor_post_meta_update($meta_ids, $post_id, $meta_key, $meta_value = null)
+        {
+            if (!$this->content_change_automation_enabled()) { return; }
+            unset($meta_ids, $meta_value);
+            $post_id = (int) $post_id;
+            $meta_key = (string) $meta_key;
+            if ($post_id < 1 || isset($this->editor_meta_invalidations[$post_id])
+                || in_array($meta_key, array('_edit_lock', '_edit_last'), true)
+                || 0 === strpos(ltrim($meta_key, '_'), 'ultracache_')) {
+                return;
+            }
+            // Public frontend view/session counters must not evict a hot page.
+            // is_admin() also includes anonymous admin-AJAX requests. Both admin
+            // and REST writes need actual edit rights; CLI is an explicit backend.
+            $editor_context = (defined('WP_CLI') && WP_CLI)
+                || ((is_admin() || (defined('REST_REQUEST') && REST_REQUEST)) && current_user_can('edit_post', $post_id));
+            if (!$editor_context || wp_is_post_revision($post_id) || wp_is_post_autosave($post_id)) {
+                return;
+            }
+            $post = get_post($post_id);
+            $type = $post ? get_post_type_object($post->post_type) : null;
+            if (!$post || 'publish' !== $post->post_status || 'attachment' === $post->post_type
+                || !$type || (empty($type->public) && empty($type->publicly_queryable))) {
+                return;
+            }
+            $this->editor_meta_invalidations[$post_id] = true;
+            $settings = $this->get_settings();
+            $warm = $this->content_change_warm_requested();
+            $this->record_affected_post_change($post_id, 'post-meta', $warm);
+        }
         private function queue_affected_url_plan_rebuild(array $affected_plan, $reason)
         {
             $settings = $this->get_settings();
-            if (empty($settings['preload_on_save'])) {
+            if (!$this->content_change_warm_requested()) {
                 return array(
                     'success' => true,
                     'queued' => false,
                     'queuedUrlCount' => 0,
-                    'message' => __('Warm affected pages after save is disabled.', 'ultracache'),
+                    'message' => __('Automatic warming after content changes is disabled.', 'ultracache'),
                 );
             }
 
@@ -54,6 +89,34 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                 false,
                 substr($reason, 0, 32)
             );
+        }
+
+        /** Saved-only mode resolves one native object, without archive discovery. */
+        private function get_saved_object_warm_plan($object_id, $taxonomy = '', $language_code = '')
+        {
+            $plan = $this->run_warm_language_context($language_code, function () use ($object_id, $taxonomy) {
+                $urls = array();
+                if ('' !== $taxonomy) {
+                    $term = get_term($object_id, $taxonomy);
+                    $url = $term && !is_wp_error($term) ? get_term_link($term) : false;
+                    if (is_string($url)) { $this->append_related_url($urls, $url, $this->affected_taxonomy_source_key($taxonomy)); }
+                } else {
+                    $post = get_post($object_id);
+                    if ($post && 'publish' === $post->post_status) {
+                        $url = $this->safe_get_permalink($object_id);
+                        if (is_string($url)) {
+                            $this->append_related_url($urls, $url, $this->affected_post_source_key($post->post_type));
+                            if ((int) get_option('page_on_front') === (int) $object_id || (int) get_option('page_for_posts') === (int) $object_id) {
+                                $this->append_related_url($urls, $url, 'homepage');
+                            }
+                        }
+                    }
+                }
+                return $this->filter_automatic_warm_plan_sources($this->build_affected_url_plan(array_values($urls)));
+            });
+            return function_exists('ultracache_multilingual_get_provider') && in_array(ultracache_multilingual_get_provider(), array('wpml', 'polylang'), true)
+                ? $this->filter_wpml_affected_plan_warm_by_policy($plan, $language_code)
+                : $this->expand_affected_url_plan_for_shared_object_renderings($plan);
         }
         private function exclude_post_permalink_from_affected_url_plan(array $affected_plan, $post_id, $language_code = '')
         {
@@ -146,8 +209,17 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
             return $affected_plan;
         }
 
-        public function handle_woocommerce_object_update($object)
+        /** Native Woo passes its already-loaded product before its stock SQL. */
+        public function capture_woocommerce_stock_before_update($object)
         {
+            if (!$this->content_change_automation_enabled() || !is_object($object)
+                || !method_exists($object, 'get_id') || !method_exists($object, 'get_stock_quantity')) { return; }
+            $this->woocommerce_stock_before_update[(int) $object->get_id()] = array('quantity' => $object->get_stock_quantity());
+        }
+
+        public function handle_woocommerce_object_update($object, $changed_props = null)
+        {
+            if (!$this->content_change_automation_enabled() || (is_array($changed_props) && !$changed_props)) { return; }
             $post_id = 0;
 
             if (is_numeric($object)) {
@@ -159,6 +231,12 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
             if ($post_id <= 0) {
                 return;
             }
+            if (null === $changed_props && isset($this->woocommerce_stock_before_update[$post_id])
+                && is_object($object) && method_exists($object, 'get_stock_quantity')) {
+                $before = $this->woocommerce_stock_before_update[$post_id]['quantity'];
+                unset($this->woocommerce_stock_before_update[$post_id]);
+                if ((string) $before === (string) $object->get_stock_quantity()) { return; }
+            }
 
             $this->handle_post_update($post_id);
 
@@ -169,8 +247,26 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                 }
             }
         }
-        public function handle_post_update($post_id)
+        /** Comment visibility/count changes retire the existing related HTML,
+         * without resetting media/LCP discovery or scheduling a new warm.
+         */
+        public function handle_comment_update($post_id)
         {
+            $this->record_affected_post_change((int) $post_id, 'comment-change', false);
+        }
+
+        public function handle_post_update($post_id, $post_after = null, $update = true, $post_before = null)
+        {
+            if (!$this->content_change_automation_enabled()) { return; }
+            if ($update && $post_after instanceof WP_Post && $post_before instanceof WP_Post) {
+                $changed = false;
+                foreach (array('post_title', 'post_content', 'post_excerpt', 'post_status', 'post_name',
+                    'post_parent', 'menu_order', 'post_password', 'post_author', 'post_type',
+                    'post_date', 'post_date_gmt', 'comment_status', 'ping_status') as $field) {
+                    if ((string) $post_before->$field !== (string) $post_after->$field) { $changed = true; break; }
+                }
+                if (!$changed) { return; }
+            }
             $post_id = (int) $post_id;
             if ($post_id <= 0 || wp_is_post_revision($post_id) || wp_is_post_autosave($post_id)) {
                 return;
@@ -184,14 +280,17 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
             if (!$post || 'auto-draft' === $post->post_status || 'revision' === $post->post_type) {
                 return;
             }
+            if ('publish' !== $post->post_status && !($post_before instanceof WP_Post && 'publish' === $post_before->post_status)) {
+                return;
+            }
 
             if (method_exists($this, 'ultracache_reset_lcp_observation_lifecycle_for_post')) {
                 $this->ultracache_reset_lcp_observation_lifecycle_for_post($post_id);
             }
 
             $settings = $this->get_settings();
-            $warm = !empty($settings['preload_on_save'])
-                && $this->acquire_post_save_warm_cooldown($post_id);
+            $warm = $this->content_change_warm_requested();
+            if ('publish' === $post->post_status) { unset($this->affected_url_request_batch['posts'][(string) $post_id]['resolvedPlan']); }
             $this->record_affected_post_change(
                 $post_id,
                 'publish' === $post->post_status ? 'post-save' : 'post-status',
@@ -205,8 +304,19 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
          * updates the coalesced record with the finalized language code and does
          * not create a sibling-translation purge fan-out.
          */
+        public function handle_polylang_after_save_post($post_id)
+        {
+            $this->handle_wpml_after_save_post($post_id, 0, $this->get_wpml_post_language_code($post_id));
+        }
+
+        public function handle_polylang_after_save_term($term_id, $taxonomy)
+        {
+            $this->handle_term_update($term_id, 0, $taxonomy);
+        }
+
         public function handle_wpml_after_save_post($post_id, $trid = 0, $language_code = '', $source_language = '')
         {
+            if (!$this->content_change_automation_enabled() || !isset($this->affected_url_request_batch['posts'][(string) $post_id])) { return; }
             $post_id = absint($post_id);
             if ($post_id < 1 || wp_is_post_revision($post_id) || wp_is_post_autosave($post_id)) {
                 return;
@@ -217,16 +327,15 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                 return;
             }
 
-            $language_code = function_exists('ultracache_wpml_normalize_language_code')
-                ? ultracache_wpml_normalize_language_code($language_code)
+            $language_code = function_exists('ultracache_multilingual_normalize_language_code')
+                ? ultracache_multilingual_normalize_language_code($language_code)
                 : '';
             if ('' === $language_code && method_exists($this, 'get_wpml_post_language_code')) {
                 $language_code = $this->get_wpml_post_language_code($post_id);
             }
 
             $settings = $this->get_settings();
-            $warm = !empty($settings['preload_on_save'])
-                && $this->acquire_post_save_warm_cooldown($post_id);
+            $warm = $this->content_change_warm_requested();
             $this->record_affected_post_change(
                 $post_id,
                 'wpml-post-save',
@@ -237,85 +346,75 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
 
         public function handle_post_deletion($post_id)
         {
+            if (!$this->content_change_automation_enabled()) { return; }
             $post_id = (int) $post_id;
-            if ($post_id <= 0 || wp_is_post_revision($post_id)) {
-                return;
+            if ($post_id <= 0 || wp_is_post_revision($post_id)) { return; }
+            $warm = 'related' === ($this->get_settings()['warm_after_save'] ?? 'off');
+            if (empty($this->get_settings()['purge_after_save']) && !$warm) { return; }
+            $language = $this->get_wpml_post_language_code($post_id);
+            $plan = $this->exclude_post_permalink_from_affected_url_plan(
+                $this->get_affected_url_plan_for_post($post_id, $language), $post_id, $language);
+            $tags = !empty($this->get_settings()['purge_after_save']) ? $this->get_litespeed_semantic_invalidation_tags_for_post($post_id) : array();
+            if ($this->record_affected_post_change($post_id, 'post-delete', $warm, $language)) {
+                $this->affected_url_request_batch['posts'][(string) $post_id]['resolvedPlan'] = $this->resolved_affected_plan($plan, $tags);
             }
-
-            $semantic_tags = method_exists($this, 'get_litespeed_semantic_invalidation_tags_for_post')
-                ? $this->get_litespeed_semantic_invalidation_tags_for_post($post_id)
-                : array();
-            if (!empty($semantic_tags) && method_exists($this, 'queue_litespeed_semantic_invalidation_tags')) {
-                $this->queue_litespeed_semantic_invalidation_tags($semantic_tags, 'post-delete');
-            }
-
-            $language_code = method_exists($this, 'get_wpml_post_language_code')
-                ? $this->get_wpml_post_language_code($post_id)
-                : '';
-            $affected_plan = $this->exclude_post_permalink_from_affected_url_plan(
-                $this->get_affected_url_plan_for_post($post_id, $language_code),
-                $post_id,
-                $language_code
-            );
-            $this->purge_urls(
-                $affected_plan['purgeUrls'],
-                'related-post-delete',
-                array(
-                    'post_id' => $post_id,
-                    'language' => $language_code,
-                    'warm_url_count' => count($affected_plan['warmUrls']),
-                )
-            );
-            $this->queue_affected_url_plan_rebuild($affected_plan, 'post-delete');
         }
+        public function capture_term_before_update($term_id, $taxonomy)
+        {
+            if (!$this->content_change_automation_enabled()) { return; }
+            $term = get_term($term_id, $taxonomy);
+            if ($term && !is_wp_error($term)) { $this->terms_before_update[$taxonomy . ':' . $term_id] = clone $term; }
+        }
+
         public function handle_term_update($term_id, $tt_id = 0, $taxonomy = '')
         {
+            if (!$this->content_change_automation_enabled()) { return; }
             $term_id = (int) $term_id;
             $taxonomy = is_string($taxonomy) ? $taxonomy : '';
             if ($term_id <= 0 || '' === $taxonomy) {
                 return;
             }
 
+            $key = $taxonomy . ':' . $term_id;
+            if (isset($this->terms_before_update[$key])) {
+                $before = $this->terms_before_update[$key];
+                unset($this->terms_before_update[$key]);
+                $after = get_term($term_id, $taxonomy);
+                if ($after && !is_wp_error($after)) {
+                    $changed = false;
+                    foreach (array('name', 'slug', 'description', 'parent') as $field) {
+                        if ((string) $before->$field !== (string) $after->$field) { $changed = true; break; }
+                    }
+                    if (!$changed) { return; }
+                }
+            }
+
             $this->record_affected_term_change($term_id, $taxonomy, 'term-update', true);
         }
         public function handle_term_deletion($term_id, $taxonomy)
         {
-            $term_id = absint($term_id);
-            $taxonomy = sanitize_key((string) $taxonomy);
-            if ($term_id < 1 || '' === $taxonomy) {
-                return;
+            if (!$this->content_change_automation_enabled()) { return; }
+            $term_id = absint($term_id); $taxonomy = sanitize_key((string) $taxonomy);
+            $object = get_taxonomy($taxonomy);
+            if ($term_id < 1 || !$object || empty($object->public)) { return; }
+            $warm = 'related' === ($this->get_settings()['warm_after_save'] ?? 'off');
+            if (empty($this->get_settings()['purge_after_save']) && !$warm) { return; }
+            $language = $this->get_wpml_term_language_code($term_id, $taxonomy);
+            $plan = $this->exclude_term_permalink_from_affected_url_plan(
+                $this->get_affected_url_plan_for_term($term_id, $taxonomy, $language), $term_id, $taxonomy, $language);
+            $tags = !empty($this->get_settings()['purge_after_save']) ? $this->get_litespeed_semantic_invalidation_tags_for_term($term_id, $taxonomy) : array();
+            if ($this->record_affected_term_change($term_id, $taxonomy, 'term-delete', $warm, $language)) {
+                $this->affected_url_request_batch['terms'][$taxonomy . ':' . $term_id]['resolvedPlan'] = $this->resolved_affected_plan($plan, $tags);
             }
-
-            $taxonomy_object = get_taxonomy($taxonomy);
-            if (!$taxonomy_object || empty($taxonomy_object->public)) {
-                return;
-            }
-
-            $language_code = method_exists($this, 'get_wpml_term_language_code')
-                ? $this->get_wpml_term_language_code($term_id, $taxonomy)
-                : '';
-            $affected_plan = $this->exclude_term_permalink_from_affected_url_plan(
-                $this->get_affected_url_plan_for_term($term_id, $taxonomy, $language_code),
-                $term_id,
-                $taxonomy,
-                $language_code
-            );
-
-            $this->purge_urls(
-                $affected_plan['purgeUrls'],
-                'related-term-delete',
-                array(
-                    'term_id' => $term_id,
-                    'taxonomy' => $taxonomy,
-                    'language' => $language_code,
-                    'warm_url_count' => count($affected_plan['warmUrls']),
-                )
-            );
-            $this->queue_affected_url_plan_rebuild($affected_plan, 'term-delete');
         }
 
         public function handle_object_terms_set($object_id, $terms, $tt_ids, $taxonomy, $append, $old_tt_ids = array())
         {
+            if (!$this->content_change_automation_enabled()) { return; }
+            $previous = array_values(array_unique(array_map('intval', (array) $old_tt_ids)));
+            $current = array_values(array_unique(array_map('intval', $append ? array_merge((array) $old_tt_ids, (array) $tt_ids) : (array) $tt_ids)));
+            sort($previous); sort($current);
+            if ($previous === $current) { return; }
             $object_id = (int) $object_id;
             $taxonomy = is_string($taxonomy) ? $taxonomy : '';
             if ($object_id <= 0 || '' === $taxonomy || wp_is_post_revision($object_id)) {
@@ -464,12 +563,9 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
 
             $reason = $this->get_loopback_cache_reason($response);
 
-            if ('set-cookie-woocommerce_recently_viewed' === $reason) {
-                // The authenticated internal warm request stores only the response body.
-                // WooCommerce's visitor-only recently-viewed cookie must not reject the
-                // page cache warm when older WooCommerce versions do not expose the
-                // woocommerce_set_cookie_enabled filter.
-                return '';
+            if (0 === strpos($reason, 'session-bound-nonce-')) {
+                /* translators: %s: WordPress nonce action. */
+                return sprintf(__('The page generated a visitor-specific nonce (%s). Its HTML cannot be shared between sessions.', 'ultracache'), substr($reason, strlen('session-bound-nonce-')));
             }
 
             if ('write-failed' === $reason) {
@@ -510,145 +606,175 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
             $base = basename($file);
             return (bool) preg_match('/^(?:purge-all|page-cache-write-[a-f0-9]{32}|page-cache-build-(?:[a-f0-9]{32}|slot-[0-9]+)|css-(?:bundle|entry)-[a-f0-9]{32})\.lock$/i', $base);
         }
-        private function delete_runtime_lock_file($file, $context = 'runtime_lock_release')
+        /** Open a native mutex without requiring writable diagnostic payloads. */
+        private function acquire_runtime_lock_handle($file, $mode, &$busy = null, $deadline = 0, $context = 'runtime-lock')
+        {
+            $busy = false;
+            while (true) {
+                $cause = '';
+                $target = $this->resolve_runtime_lock_target($file, $cause);
+                if ('' === $target) {
+                    $this->set_cache_write_error('runtime_lock_path_failed', $cause,
+                        array('file' => $file, 'stage' => 'lock-target', 'context' => $context));
+                    return false;
+                }
+                $handle = $this->page_cache_file_operation(static fn() => fopen($target, 'c'), $cause);
+                if (!$handle) {
+                    $handle = $this->page_cache_file_operation(static fn() => fopen($target, 'rb'), $cause);
+                }
+                if (!$handle) {
+                    $this->set_cache_write_error('runtime_lock_open_failed', 'Could not open native cache coordination: ' . $cause,
+                        array('file' => $file, 'stage' => 'lock-open', 'context' => $context, 'nativeCause' => $cause));
+                    return false;
+                }
+                do {
+                    $would_block = 0;
+                    $locked = $this->page_cache_file_operation(static function () use ($handle, $mode, &$would_block) {
+                        return flock($handle, $mode, $would_block);
+                    }, $cause);
+                    if ($locked || !$would_block || $deadline <= 0 || microtime(true) >= $deadline) { break; }
+                    usleep(10000);
+                } while (true);
+                if (!$locked) {
+                    @fclose($handle); $busy = (bool) $would_block;
+                    if (!$busy) {
+                        $this->set_cache_write_error('runtime_lock_failed', 'Could not acquire native cache coordination: ' . $cause,
+                            array('file' => $file, 'stage' => 'lock-acquire', 'context' => $context, 'nativeCause' => $cause));
+                    }
+                    return false;
+                }
+                if ($this->runtime_lock_handle_names_path($handle, $file, $cause)) { return $handle; }
+                @flock($handle, LOCK_UN); @fclose($handle);
+                if ('' !== $cause) {
+                    $this->set_cache_write_error('runtime_lock_identity_failed', 'Could not observe the owned cache coordination file: ' . $cause,
+                        array('file' => $file, 'stage' => 'lock-identity', 'context' => $context, 'nativeCause' => $cause));
+                    return false;
+                }
+                // A real owner removed/replaced the entry while this FD was
+                // queued. Reopen the named resource instead of owning an orphan.
+            }
+        }
+
+        /** Resolve the actual mutex target before a create-capable native open. */
+        private function resolve_runtime_lock_target($file, &$cause)
+        {
+            $cause = ''; $target = wp_normalize_path((string) $file); $seen = array();
+            clearstatcache(true, $target);
+            while (is_link($target)) {
+                if (isset($seen[$target])) { $cause = 'The cache coordination link contains a cycle.'; return ''; }
+                $seen[$target] = true;
+                $link = $this->page_cache_file_operation(static fn() => readlink($target), $cause);
+                if (!is_string($link) || '' === $link) { return ''; }
+                $link = wp_normalize_path($link);
+                $target = preg_match('#^(?:[a-zA-Z]:/|/)#', $link) ? $link : dirname($target) . '/' . $link;
+                $target = ultracache_normalize_filesystem_path_for_guard($target);
+                clearstatcache(true, $target);
+            }
+            $target = ultracache_normalize_filesystem_path_for_guard($target);
+            if (!ultracache_is_allowed_writable_path($target, 'runtime-lock')) {
+                $cause = 'The cache coordination target is outside trusted writable storage.';
+                return '';
+            }
+            return $target;
+        }
+
+        private function runtime_lock_handle_names_path($handle, $file, &$cause)
+        {
+            $cause = ''; clearstatcache(true, $file);
+            $opened = $this->page_cache_file_operation(static fn() => fstat($handle), $cause);
+            if (!is_array($opened)) { return false; }
+            $named = $this->page_cache_file_operation(static fn() => stat($file), $cause);
+            if (!is_array($named)) {
+                $observation = '';
+                if ($this->page_cache_data_path_is_absent($file, $observation)) { $cause = ''; return false; }
+                // The name can be recreated between stat and the parent listing.
+                // Compare that current inode before treating the earlier absence
+                // as a storage failure. A replacement makes the caller reopen it.
+                clearstatcache(true, $file);
+                $retry_cause = '';
+                $named = $this->page_cache_file_operation(static fn() => stat($file), $retry_cause);
+                if (!is_array($named)) {
+                    $cause .= '' !== $observation ? ' | ' . $observation : '';
+                    $cause .= '' !== $retry_cause ? ' | ' . $retry_cause : '';
+                    return false;
+                }
+            }
+            $cause = '';
+            if (0100000 !== ($named['mode'] & 0170000)) {
+                $cause = 'The named coordination entry is not a regular file.';
+                return false;
+            }
+            return $opened['dev'] === $named['dev'] && $opened['ino'] === $named['ino'];
+        }
+
+        private function delete_runtime_lock_file($file, $context = 'runtime_lock_release', $owned_handle = null)
         {
             $file = wp_normalize_path((string) $file);
-            if ('' === $file || !$this->is_runtime_lock_file_path($file)) {
-                if (function_exists('ultracache_debug_log')) {
-                    ultracache_debug_log('runtime lock delete blocked: invalid path', array(
-                        'path' => $file,
-                        'context' => (string) $context,
-                    ));
+            if ('' === $file || !$this->is_runtime_lock_file_path($file)) { return false; }
+            $temporary = !is_resource($owned_handle); $busy = false;
+            $handle = $temporary ? $this->acquire_runtime_lock_handle($file, LOCK_EX | LOCK_NB, $busy, 0, $context) : $owned_handle;
+            if (!$handle) { return false; }
+            try {
+                $cause = '';
+                if (!$this->runtime_lock_handle_names_path($handle, $file, $cause)) {
+                    if ('' === $cause) { return true; } // This owner's entry is already gone; do not delete its replacement.
+                    $this->set_cache_write_error('runtime_lock_identity_failed', $cause, array('file' => $file, 'stage' => 'lock-delete', 'context' => $context));
+                    return false;
                 }
-                return false;
+                return $this->delete_page_cache_data_path($file, false, $context);
+            } finally {
+                if ($temporary) { @flock($handle, LOCK_UN); @fclose($handle); }
             }
-
-            if (!file_exists($file)) {
-                return true;
-            }
-
-            $deleted = ultracache_safe_unlink($file, (string) $context);
-            clearstatcache(true, $file);
-            if (!$deleted && file_exists($file)) {
-                $dir = dirname($file);
-                $this->record_cache_event('runtime-lock-delete-failed', array(
-                    'context' => (string) $context,
-                    'file' => basename($file),
-                    'path' => $file,
-                    'dirWritable' => function_exists('ultracache_path_is_writable') ? (ultracache_path_is_writable($dir) ? 'yes' : 'no') : 'unknown',
-                ));
-                if (function_exists('ultracache_debug_log')) {
-                    ultracache_debug_log('runtime lock delete failed', array(
-                        'path' => $file,
-                        'context' => (string) $context,
-                    ));
-                }
-                return false;
-            }
-
-            return true;
         }
+
         private function is_runtime_lock_active($name)
         {
+            if ('' === (string) $name) { return false; }
+            $busy = false;
+            // Admission readers are not purges. Probe only for the exclusive
+            // purge owner without conflicting with those short shared entries.
+            $mode = 'purge-all' === (string) $name ? LOCK_SH | LOCK_NB : LOCK_EX | LOCK_NB;
+            $handle = $this->acquire_runtime_lock_handle($this->get_runtime_lock_file($name), $mode, $busy, 0, 'runtime-owner-probe');
+            if (!$handle) { return $busy ? true : null; }
+            @flock($handle, LOCK_UN); @fclose($handle);
+            return false;
+        }
+
+        private function acquire_runtime_lock($name, $ttl = 180, &$busy = null, $blocking = false)
+        {
+            $busy = false;
             $name = (string) $name;
             if ('' === $name) {
                 return false;
             }
 
-            $file = $this->get_runtime_lock_file($name);
-            if (!file_exists($file)) {
+            if (isset($this->runtime_locks[$name]) || ('purge-all' === $name
+                && (!empty($this->page_cache_mutation_locks) || $this->has_page_cache_publication_readers()))) {
+                // Preserve the existing reentrant rejection; do not wait on our own FD.
                 return false;
             }
 
-            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Native flock probing is required for UltraCache runtime lock ownership.
-            $handle = @fopen($file, 'c+');
-            if (!$handle) {
-                return true;
-            }
-
-            $active = !@flock($handle, LOCK_EX | LOCK_NB);
-            if (!$active) {
-                @flock($handle, LOCK_UN);
-            }
-            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closing native flock probe handle.
-            @fclose($handle);
-            return $active;
-        }
-
-        /**
-         * Wait until cache mutation locks owned before Flush All have drained.
-         *
-         * The active purge-all lock prevents new mutation locks from being
-         * acquired while this method waits for existing page/CSS owners.
-         *
-         * @return bool
-         */
-        private function wait_for_cache_mutation_locks_to_drain()
-        {
-            $dir = $this->get_runtime_locks_dir();
-            if (!is_dir($dir)) {
-                return true;
-            }
-
-            $files = (array) glob(trailingslashit($dir) . '*.lock');
-            foreach ($files as $file) {
-                $file = wp_normalize_path((string) $file);
-                $base = basename($file);
-                if (!preg_match('/^(?:page-cache-write-[a-f0-9]{32}|page-cache-build-(?:[a-f0-9]{32}|slot-[0-9]+)|css-(?:bundle|entry)-[a-f0-9]{32})\.lock$/i', $base)) {
-                    continue;
-                }
-
-                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Blocking flock is required to establish the Flush All cache-mutation barrier.
-                $handle = @fopen($file, 'c+');
-                if (!$handle) {
-                    return false;
-                }
-                if (!@flock($handle, LOCK_EX)) {
-                    // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closing native lock handle after failed barrier acquisition.
-                    @fclose($handle);
-                    return false;
-                }
-                @flock($handle, LOCK_UN);
-                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closing native lock barrier handle.
-                @fclose($handle);
-            }
-
-            return true;
-        }
-
-        private function acquire_runtime_lock($name, $ttl = 180)
-        {
-            $name = (string) $name;
-            if ('' === $name) {
-                return false;
-            }
-
-            if ('purge-all' !== $name && $this->is_runtime_lock_active('purge-all')) {
+            if ('purge-all' !== $name && false !== $this->is_runtime_lock_active('purge-all')) {
                 return false;
             }
 
             $this->maybe_cleanup_stale_runtime_locks();
 
             $file = $this->get_runtime_lock_file($name);
-            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Runtime lock requires native fopen/flock semantics and is limited to UltraCache cache storage.
-            $handle = @fopen($file, 'c+');
-            if (!$handle) {
-                return false;
+            $handle = $this->acquire_runtime_lock_handle($file, ('purge-all' === $name || $blocking) ? LOCK_EX : LOCK_EX | LOCK_NB, $busy);
+            if (!$handle) { return false; }
+
+            if ('purge-all' === $name) {
+                $path = $this->get_runtime_lock_file('page-cache-publication');
+                $barrier_busy = false;
+                $barrier = $this->acquire_runtime_lock_handle($path, LOCK_EX, $barrier_busy, 0, 'purge-publication');
+                if (!$barrier) {
+                    @flock($handle, LOCK_UN); @fclose($handle);
+                    return false;
+                }
+                $this->runtime_publication_barriers[$name] = $barrier;
             }
 
-            if (!@flock($handle, LOCK_EX | LOCK_NB)) {
-                // Do not refresh the marker mtime for locks we do not own. Touching
-                // another worker's marker made old page-cache-build locks look new
-                // during diagnostics and could delay stale-lock maintenance.
-                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closing native lock handle.
-                @fclose($handle);
-                return false;
-            }
-
-            @ftruncate($handle, 0);
-            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- Writes only to a path-guarded UltraCache runtime lock file.
-            @fwrite($handle, (string) time());
-            @fflush($handle);
             $this->runtime_locks[$name] = $handle;
             return true;
         }
@@ -686,31 +812,10 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                 if (!$this->is_runtime_lock_file_path($file) || !is_file($file)) {
                     continue;
                 }
-                $mtime = ultracache_safe_filemtime($file, 'runtime_lock_cleanup');
+                if ('purge-all.lock' === basename($file)) { continue; }
+                $mtime = $this->page_cache_data_file_mtime($file, 'runtime_lock_cleanup');
                 if (!$mtime || ($now - (int) $mtime) < $age_seconds) {
                     continue;
-                }
-
-                $handle = false;
-                $locked = true;
-                // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Native flock probe is required to avoid deleting active runtime lock markers. Path is restricted to UltraCache locks/.
-                $handle = @fopen($file, 'c+');
-                if ($handle) {
-                    $locked = !@flock($handle, LOCK_EX | LOCK_NB);
-                }
-
-                if ($locked) {
-                    if ($handle) {
-                        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closing native flock probe handle.
-                        @fclose($handle);
-                    }
-                    continue;
-                }
-
-                if ($handle) {
-                    @flock($handle, LOCK_UN);
-                    // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closing native flock probe handle before WP-safe deletion.
-                    @fclose($handle);
                 }
 
                 if ($this->delete_runtime_lock_file($file, 'runtime_lock_cleanup')) {
@@ -738,16 +843,18 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
             }
 
             $handle = $this->runtime_locks[$name];
-            $file = $delete_file ? $this->get_runtime_lock_file($name) : '';
-
-            @fflush($handle);
-            @flock($handle, LOCK_UN);
-            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Closing native lock handle before WP-safe marker deletion.
-            @fclose($handle);
-            unset($this->runtime_locks[$name]);
+            $file = $delete_file && 'purge-all' !== $name ? $this->get_runtime_lock_file($name) : '';
 
             if ($delete_file && '' !== $file && is_string($file)) {
-                $this->delete_runtime_lock_file($file, 'runtime_lock_release');
+                $this->delete_runtime_lock_file($file, 'runtime_lock_release', $handle);
+            }
+            @flock($handle, LOCK_UN); @fclose($handle);
+            unset($this->runtime_locks[$name]);
+
+            if (isset($this->runtime_publication_barriers[$name])) {
+                $barrier = $this->runtime_publication_barriers[$name];
+                unset($this->runtime_publication_barriers[$name]);
+                @flock($barrier, LOCK_UN); @fclose($barrier);
             }
         }
         private function is_authenticated_ultracache_internal_warm_request()
@@ -756,60 +863,18 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                 && ultracache_is_authenticated_internal_request('warm');
         }
 
-        /**
-         * Prevent WooCommerce's recently-viewed response cookie from making an
-         * authenticated internal warm response uncacheable.
-         *
-         * @param bool   $enabled Whether WooCommerce may set the cookie.
-         * @param string $name    Cookie name.
-         * @return bool
-         */
-        public function filter_internal_warm_woocommerce_cookie($enabled, $name = '')
-        {
-            if (!$enabled || 'woocommerce_recently_viewed' !== (string) $name) {
-                return (bool) $enabled;
-            }
-
-            return $this->is_authenticated_ultracache_internal_warm_request() ? false : (bool) $enabled;
-        }
-
         private function is_ultracache_internal_loopback_request()
         {
             return function_exists('ultracache_is_authenticated_internal_request')
                 && ultracache_is_authenticated_internal_request();
-        }
-        private function get_allowed_warm_buckets(array $settings = array())
-        {
-            $settings = is_array($settings) ? $settings : array();
-            $media_rewrite_enabled = !empty($settings['media_optimization_enabled']);
-            $mode = isset($settings['media_output_mode']) ? strtolower(trim((string) $settings['media_output_mode'])) : 'webp';
-            $mode = in_array($mode, array('avif', 'webp'), true) ? $mode : 'webp';
-            $fallback = isset($settings['media_fallback_format']) ? strtolower(trim((string) $settings['media_fallback_format'])) : 'original';
-            $fallback = ('avif' === $mode && 'webp' === $fallback) ? 'webp' : 'original';
-
-            $buckets = array('orig');
-            if (!$media_rewrite_enabled) {
-                return $buckets;
-            }
-
-            if ('avif' === $mode) {
-                $buckets[] = 'avif';
-                if ('webp' === $fallback) {
-                    $buckets[] = 'webp';
-                }
-            } elseif ('webp' === $mode) {
-                $buckets[] = 'webp';
-            }
-
-            return $buckets;
         }
         public function warm_url($url, array $args = array())
         {
             $args = is_array($args) ? $args : array();
 
             // A direct caller that requests targeted invalidation must enter the
-            // shared page pipeline first so purge and rebuild are protected by the
-            // same per-URL ownership lock. The pipeline removes this flag before
+            // shared page pipeline first; its purge and writers coordinate at
+            // their actual cache resources. The pipeline removes this flag before
             // delegating back to warm_url(), preventing recursion.
             if (!empty($args['purge_target_first']) && method_exists($this, 'warm_page_pipeline')) {
                 if (empty($args['warm_context'])) {
@@ -818,6 +883,38 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                 return $this->warm_page_pipeline($url, $args);
             }
 
+            if (isset($args['_warm_public_contexts'])) {
+                return $this->warm_selected_public_contexts($url, $args);
+            }
+
+            // A requested warm remains requested after an actual purge: read a
+            // fresh source instead of publishing the response that preceded it.
+            do {
+                $source = $this->capture_page_cache_source($url);
+                $invalidated = false;
+                $previous_esi = $this->collector_esi_provenance();
+                try { $result = $this->warm_url_from_source($url, $args, $source, $invalidated); }
+                finally {
+                    $this->ultracache_issued_esi_directives = $previous_esi['varnish'];
+                    $this->litespeed_esi_issued_blocks = $previous_esi['litespeed'];
+                    $this->release_page_cache_source($source);
+                }
+                if ($invalidated) {
+                    $this->record_cache_event('warm-source-invalidated-by-purge', array('url' => $url));
+                }
+            } while ($invalidated);
+            return $result;
+        }
+
+        private function warm_url_from_source($url, array $args, array $source, &$invalidated)
+        {
+            return $this->with_collector_operation(function () use ($url,$args,$source,&$invalidated) {
+                return $this->warm_url_from_owned_source($url,$args,$source,$invalidated);
+            });
+        }
+
+        private function warm_url_from_owned_source($url, array $args, array $source, &$invalidated)
+        {
             $heartbeat = isset($args['_warm_pipeline_heartbeat']) && is_callable($args['_warm_pipeline_heartbeat'])
                 ? $args['_warm_pipeline_heartbeat']
                 : null;
@@ -851,28 +948,17 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
             $ignore_runtime_bypass = !empty($args['ignore_runtime_bypass']);
             $force_refresh = !empty($args['force_refresh']);
             $force_apache_static_alias = !empty($args['force_apache_static_alias']);
-            $execution_profile = sanitize_key((string) ($args['execution_profile'] ?? 'default'));
-            $php_max_execution = function_exists('ultracache_get_php_max_execution_time_seconds')
-                ? ultracache_get_php_max_execution_time_seconds()
-                : max(0, (int) ini_get('max_execution_time'));
-            $profile_hard_caps = array(
-                'cron' => $php_max_execution,
-                'ui' => $php_max_execution,
-                'cli' => $php_max_execution,
-                'visit' => $php_max_execution,
-                'default' => $php_max_execution,
-            );
-            if (!isset($profile_hard_caps[$execution_profile])) {
-                $execution_profile = 'default';
-            }
             $settings_for_warm = $this->get_settings();
-            $operation_budget = function_exists('ultracache_get_safe_operation_budget')
-                ? ultracache_get_safe_operation_budget(
-                    'warm_url_' . $execution_profile,
-                    $args['time_budget'] ?? null,
-                    $profile_hard_caps[$execution_profile]
-                )
-                : array();
+            $requested_public_cookies = null;
+            if (array_key_exists('public_cookies', $args)) {
+                $requested_public_cookies = is_array($args['public_cookies'])
+                    ? $this->normalize_warm_public_cookies($args['public_cookies']) : false;
+                if (false === $requested_public_cookies) {
+                    return array('success' => false, 'cached' => false, 'terminal' => true,
+                        'failureClass' => 'warm-public-context-invalid', 'message' => __('The public warm context is invalid.', 'ultracache'));
+                }
+            }
+            $warm_esi_enabled = ultracache_litespeed_esi_is_enabled() || ultracache_varnish_esi_is_enabled();
             $url = esc_url_raw((string) $url);
             if (!$this->is_cacheable_local_url($url)) {
                 $result = array(
@@ -882,7 +968,7 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                     'message' => __('Only local site URLs can be warmed.', 'ultracache'),
                     'files'   => array(),
                 );
-                $this->record_analytics_warm($url, $result);
+
                 return $result;
             }
 
@@ -900,40 +986,30 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                     'message' => $bypass_message,
                     'files'   => array(),
                 );
-                $this->record_analytics_warm($url, $result);
+
                 return $result;
             }
 
-            $bucket_priority = $this->get_allowed_warm_buckets($settings_for_warm);
-            $requested_buckets = isset($args['buckets']) && is_array($args['buckets']) ? $args['buckets'] : $bucket_priority;
-            $buckets = array_values(array_unique(array_intersect($bucket_priority, array_map('strval', $requested_buckets))));
-            if (empty($buckets)) {
-                $buckets = array('orig');
-            }
-
-            // Warm loopbacks explicitly request a raw rendered source document. The
-            // public cache transformer is owned by this runner, so one WordPress render can
-            // be finalized exactly once for each orig/WebP/AVIF storage bucket.
-            $shared_source_render = count($buckets) > 1 && in_array('orig', $buckets, true);
-            $request_buckets = $shared_source_render ? array('orig') : $buckets;
+            // An upgrade changes the guest declaration. Waiting for shutdown
+            // would send this first loopback with the old native policy.
+            Ultra_Cache_Public_Selection_Registration::prepare_warm();
+            // One authenticated source render and one final publication for this
+            // selected cookie context. Image support is negotiated in the markup.
+            $buckets = array('html');
 
             $skip_css_bundle = !empty($args['skip_css_bundle']);
             $css_bundle_requested = !$skip_css_bundle && !empty($args['build_css_bundle']);
-            $css_bundle_auto_warm = !$skip_css_bundle
-                && !$css_bundle_requested
-                && !empty($settings_for_warm['homepage_css_bundle']);
             $css_bundle_result = array();
-            $css_bundle_build_attempted = false;
-            $css_bundle_build_required = $css_bundle_requested || $css_bundle_auto_warm;
 
             $cached_files = array();
+            $completed_public_cookies = null;
             $cached_buckets = array();
             $failed_buckets = array();
             $bucket_errors = array();
+            $dependency_warnings = array();
             $response_cookie_names_observed = array();
             $response_cookie_policies_observed = array();
             $last_error = '';
-            $operation_pause_reason = '';
             $retryable_failure = false;
             $terminal_failure = false;
             $internal_request_token = function_exists('ultracache_create_runtime_control_token')
@@ -950,13 +1026,13 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                     'files'   => array(),
                     'buckets' => $buckets,
                 );
-                $this->record_analytics_warm($url, $result);
+
                 return $result;
             }
 
-            foreach ($request_buckets as $request_bucket) {
+            foreach ($buckets as $request_bucket) {
                 $request_url = $url;
-                if ($force_refresh) {
+                if ($force_refresh && empty($settings_for_warm['unused_php_session_cache_enabled'])) {
                     $request_nonce = function_exists('wp_generate_uuid4')
                         ? str_replace('-', '', wp_generate_uuid4())
                         : wp_generate_password(24, false, false);
@@ -965,7 +1041,6 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                             'ultracache_revalidate' => '1',
                             'ultracache_rt'         => $internal_request_token,
                             'ultracache_rv'         => substr((string) $request_nonce, 0, 32),
-                            'ultracache_bucket'     => sanitize_key((string) $request_bucket),
                         ),
                         $url
                     );
@@ -973,15 +1048,10 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                 if (!$run_heartbeat('html-bucket-' . sanitize_key((string) $request_bucket) . '-before')) {
                     return $ownership_lost_result($url, $buckets, $cached_files);
                 }
-                $pause_reason = function_exists('ultracache_operation_pause_reason') ? ultracache_operation_pause_reason($operation_budget) : '';
-                if ('' !== $pause_reason) {
-                    $operation_pause_reason = sanitize_key((string) $pause_reason);
-                    $last_error = 'Warm paused by ' . $operation_pause_reason . '.';
-                    $retryable_failure = true;
-                    break;
-                }
-                $accept_header = $this->get_accept_header_for_bucket($request_bucket);
-                $request_timeout = $php_max_execution > 0 ? $php_max_execution : 0;
+                $accept_header = ultracache_get_html_request_accept();
+                $php_session_admission = array();
+                $native_session_source = null;
+                $request_timeout = 0; // The server owns execution limits.
                 $request_args = array(
                     'method'      => 'GET',
                     'timeout'     => $request_timeout,
@@ -996,20 +1066,33 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                             'X-UltraCache-Warm'               => '1',
                             'X-UltraCache-Internal-Request'   => '1',
                             'X-UltraCache-Warm-Source'        => 'raw-v1',
+                            'X-UltraCache-Warm-Registry'      => '1',
                             'X-UltraCache-Force-Refresh'      => $force_refresh ? '1' : '',
                             'X-UltraCache-Revalidate'         => $force_refresh ? '1' : '',
-                            'X-UltraCache-Token'              => $internal_request_token,
+                            'X-UltraCache-Runtime-Token'              => $internal_request_token,
                             'X-UltraCache-VCL-Signature'      => $force_refresh && function_exists('ultracache_get_varnish_revalidation_vcl_signature') ? ultracache_get_varnish_revalidation_vcl_signature() : '',
                             'Cache-Control'                   => 'no-cache, no-store, must-revalidate, max-age=0',
                             'Pragma'                          => 'no-cache',
                         )
                     ),
                 );
-                $response = ultracache_safe_loopback_remote_request(
-                    $request_url,
-                    $request_args,
-                    'warm_url'
-                );
+                if ($requested_public_cookies) {
+                    $request_args['headers']['Cookie'] = ultracache_page_cache_public_cookie_header($requested_public_cookies);
+                }
+                if (!empty($settings_for_warm['unused_php_session_cache_enabled'])) {
+                    require_once __DIR__.'/../session/class-php-session-source.php';
+                    $native_session_source = Ultra_Cache_Collector_Store::create_session_observation($url,$this->collector_settings_identity(),'native');
+                    if (is_wp_error($native_session_source)) {
+                        return array('success'=>false,'cached'=>false,'url'=>$url,'message'=>$native_session_source->get_error_message(),
+                            'failureClass'=>'session-source-unavailable','retryable'=>false,'terminal'=>true);
+                    }
+                    // A fresh native control is the normal Warm source GET,
+                    // with one-use provenance. It reaches origin even when a
+                    // previous public proxy object exists, without cache-busting.
+                    $request_args['headers'] = array_merge($request_args['headers'],
+                        Ultra_Cache_PHP_Session_Source::request_headers($native_session_source,$accept_header));
+                }
+                $response = ultracache_safe_loopback_remote_request($request_url, $request_args, 'warm_url');
 
                 if (is_wp_error($response)) {
                     $last_error = $response->get_error_message();
@@ -1025,6 +1108,7 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                 }
                 $code = (int) wp_remote_retrieve_response_code($response);
                 $html = wp_remote_retrieve_body($response);
+                $response_headers = wp_remote_retrieve_headers($response);
                 $warm_body_contract = strtolower(trim((string) wp_remote_retrieve_header($response, 'x-ultracache-warm-body-contract')));
                 $response_body_is_raw = 'raw-v1' === $warm_body_contract;
                 $litespeed_semantic_tags = null;
@@ -1033,7 +1117,7 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                     $candidate_litespeed_tags = preg_split('/\s*,\s*/', $litespeed_tag_header);
                     $candidate_litespeed_tags = is_array($candidate_litespeed_tags) ? $candidate_litespeed_tags : array();
                     $litespeed_semantic_tags = function_exists('ultracache_normalize_litespeed_cache_tags')
-                        ? ultracache_normalize_litespeed_cache_tags($candidate_litespeed_tags, 48)
+                        ? ultracache_normalize_litespeed_cache_tags($candidate_litespeed_tags, 0)
                         : array_values(array_unique(array_filter(array_map('strval', $candidate_litespeed_tags))));
                 }
                 $response_cookie_diagnostics = $this->get_loopback_response_cookie_diagnostics($response);
@@ -1048,7 +1132,7 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                     $force_refresh_marker = trim((string) wp_remote_retrieve_header($response, 'x-ultra-cache-force-refresh'));
                     $reached_origin = 'wp-engine' === strtolower($force_refresh_marker);
                     if ($reached_origin) {
-                        $force_refresh_reached_bucket_count += $shared_source_render ? count($buckets) : 1;
+                        ++$force_refresh_reached_bucket_count;
                     }
                     $force_refresh_details[] = array(
                         'bucket' => (string) $request_bucket,
@@ -1057,9 +1141,7 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                         'marker' => sanitize_text_field($force_refresh_marker),
                         'bodyContract' => sanitize_key($warm_body_contract),
                         'responseBodyRaw' => $response_body_is_raw,
-                        'transport' => $shared_source_render ? 'shared-source-render' : 'public-route',
-                        'sharedSourceRender' => $shared_source_render,
-                        'derivedBuckets' => $shared_source_render ? array_values($buckets) : array((string) $request_bucket),
+                        'transport' => 'public-route',
                         'headers' => array(
                             'via' => sanitize_text_field((string) wp_remote_retrieve_header($response, 'via')),
                             'server' => sanitize_text_field((string) wp_remote_retrieve_header($response, 'server')),
@@ -1079,9 +1161,14 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                 }
                 if (200 !== $code || empty($html)) {
                     $is_redirect = in_array($code, array(301, 302, 303, 307, 308), true);
+                    $delivery_error = (string) wp_remote_retrieve_header($response, 'x-ultracache-delivery-error');
+                    $delivery_error = preg_match('/\A[a-z][a-z0-9-]{0,95}\z/D', $delivery_error) ? $delivery_error : '';
                     $last_error = $is_redirect
                         ? 'Remote page redirected; the exact queued URL was not warmed.'
-                        : (200 !== $code ? 'Remote page did not return HTTP 200.' : 'Remote page returned an empty body.');
+                        : (200 !== $code ? sprintf('Remote page returned HTTP %d instead of HTTP 200.', $code) : 'Remote page returned an empty body.');
+                    if ('' !== $delivery_error) {
+                        $last_error .= ' UltraCache delivery: ' . $delivery_error . '.';
+                    }
                     $http_retryable = 0 === $code || 408 === $code || 425 === $code || 429 === $code || $code >= 500 || (200 === $code && empty($html));
                     $retryable_failure = $retryable_failure || $http_retryable;
                     $terminal_failure = $terminal_failure || !$http_retryable;
@@ -1105,7 +1192,9 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                     $result = array(
                         'success'  => false,
                         'cached'   => false,
-                        'skipped'  => !$request_retryable,
+                        // A terminal HTTP rejection is still a failed warm,
+                        // not an intentional cache-policy exclusion.
+                        'skipped'  => false,
                         'retryable' => $request_retryable,
                         'terminal' => !$request_retryable,
                         'failureClass' => $is_redirect ? 'canonical-redirect' : ($request_retryable ? 'http-transient' : (200 === $code ? 'empty-response' : 'http-terminal')),
@@ -1115,11 +1204,17 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                         'files'    => $cached_files,
                         'buckets'  => $buckets,
                         'httpCode' => $code,
+                        'deliveryError' => $delivery_error,
                     );
-                    if ($css_bundle_requested) {
-                        $result['cssBundle'] = array('success' => false, 'skipped' => true, 'outcome' => 'dependency-skipped', 'message' => __('CSS bundle skipped because the page was not eligible for HTML cache warm-up.', 'ultracache'));
+                    if ($force_refresh) {
+                        $result['forceRefreshRequested'] = true;
+                        $result['forceRefreshReachedOrigin'] = false;
+                        $result['forceRefreshDetails'] = $force_refresh_details;
                     }
-                    $this->record_analytics_warm($url, $result);
+                    if ($css_bundle_requested) {
+                        $result['cssBundle'] = array('success' => false, 'skipped' => true, 'outcome' => 'dependency-skipped', 'message' => __('CSS bundle was not built because the page request failed.', 'ultracache'));
+                    }
+
                     return $result;
                 }
 
@@ -1140,11 +1235,46 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                     if ($css_bundle_requested) {
                         $result['cssBundle'] = array('success' => false, 'skipped' => true, 'outcome' => 'dependency-skipped', 'message' => __('CSS bundle skipped because the remote response was not HTML.', 'ultracache'));
                     }
-                    $this->record_analytics_warm($url, $result);
+
                     return $result;
                 }
 
                 $cache_rejection_message = $this->get_loopback_cache_rejection_message($response);
+                $native_source_facts = array();
+                if ($native_session_source !== null) {
+                    $observed = Ultra_Cache_Collector_Store::read_session_observation($native_session_source['observation_key']);
+                    $native_source_facts = is_wp_error($observed) ? null : json_decode($observed['body_facts'],true);
+                    if (!is_array($native_source_facts) || ($native_source_facts['sourceKind'] ?? '') !== 'native'
+                        || ($native_source_facts['bodyHash'] ?? '') !== hash('sha256',$html)
+                        || empty($native_source_facts['settingsCurrent']) || !empty($native_source_facts['reason'])
+                        || !empty($native_source_facts['partialOutput']) || !empty($native_source_facts['headersAlreadySent'])
+                        || wp_remote_retrieve_header($response,'x-ultracache-session-source') !== 'observed') {
+                        $cache_rejection_message = 'The private native Warm source did not return complete current provenance.';
+                        $native_source_facts = array();
+                    } elseif (empty($native_source_facts['nativeSessionPresent'])
+                        && (!empty($native_source_facts['applicationPrivacy']) || !empty($native_source_facts['donotcachepage'])
+                            || !empty($native_source_facts['sessionBoundNonce']) || !empty($native_source_facts['storeReason'])
+                            || empty($native_source_facts['eligibility']['cacheable']))) {
+                        $cache_rejection_message = 'The native Warm source retained a private application policy: '
+                            .($native_source_facts['storeReason'] ?: ($native_source_facts['eligibility']['reason'] ?? 'application-private')).'.';
+                    }
+                }
+                if (!empty($settings_for_warm['unused_php_session_cache_enabled'])
+                    && !empty($native_source_facts['nativeSessionPresent'])) {
+                    require_once __DIR__.'/../session/class-php-session-probe.php';
+                    $session_source = Ultra_Cache_PHP_Session_Probe::run($url,$accept_header,$run_heartbeat,
+                        static fn($body,$registry,$approval,$proof)=>array('body'=>$body,'registry'=>$registry,'approval'=>$approval,'proof'=>$proof));
+                    if (!is_wp_error($session_source)) {
+                        $html = $session_source['body']; $php_session_admission = $session_source['approval'];
+                        // This is an internal public-source result, not a copy of
+                        // any probe visitor's response cookies or transport policy.
+                        $response = array('response'=>array('code'=>200),'body'=>$html,
+                            'headers'=>array('x-ultracache-warm-registry'=>$session_source['registry']));
+                        $cache_rejection_message = '';
+                    } else {
+                        $cache_rejection_message .= ' '.$session_source->get_error_message();
+                    }
+                }
                 if ('' !== $cache_rejection_message) {
                     $last_error = $cache_rejection_message;
                     $result = array(
@@ -1164,107 +1294,126 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                     if ($css_bundle_requested) {
                         $result['cssBundle'] = array('success' => false, 'skipped' => true, 'outcome' => 'dependency-skipped', 'message' => __('CSS bundle skipped because the page rejected cache storage.', 'ultracache'));
                     }
-                    $this->record_analytics_warm($url, $result);
+
                     return $result;
                 }
 
-                if ($css_bundle_build_required && !$css_bundle_build_attempted) {
-                    $css_bundle_build_attempted = true;
-                    $bundle_scope = $this->get_css_bundle_scope($settings_for_warm);
-                    $css_bundle_result = array('success' => false, 'skipped' => true, 'outcome' => 'scope-skipped', 'message' => __('CSS bundle skipped for this URL by the selected CSS Bundling Scope.', 'ultracache'));
-                    $should_build_bundle_for_url = ('per-page' === $bundle_scope || $this->is_frontpage_request_url($url));
-                    if ($should_build_bundle_for_url && empty($this->get_frontpage_css_manifest_entry($url))) {
-                        if (!$run_heartbeat('css-before')) {
-                            return $ownership_lost_result($url, $buckets, $cached_files);
-                        }
-                        // Build the CSS bundle only after the warm loopback proved that the
-                        // public page returns cacheable HTML. This keeps manual warm-up progress
-                        // aligned with the actual work and prevents CSS scans for 404/feed/non-HTML URLs.
-                        $css_bundle_result = $this->build_frontpage_css_bundle($url, array(
-                            'skip_final_warm' => true,
-                            'request_timeout' => $request_timeout,
-                            'source_html' => (string) $html,
-                            '_warm_pipeline_heartbeat' => $heartbeat,
-                        ));
-                        if (!isset($css_bundle_result['outcome'])) {
-                            $css_bundle_result['outcome'] = !empty($css_bundle_result['success'])
-                                ? 'built'
-                                : (!empty($css_bundle_result['skipped']) ? 'skipped' : 'failed');
-                        }
-                        if (!empty($css_bundle_result['ownershipLost'])) {
-                            return $ownership_lost_result($url, $buckets, $cached_files);
-                        }
-                        if (!$run_heartbeat('css-after')) {
-                            return $ownership_lost_result($url, $buckets, $cached_files);
-                        }
-                    } elseif ($should_build_bundle_for_url) {
-                        $css_bundle_result = array('success' => true, 'skipped' => true, 'outcome' => 'reused', 'message' => __('Existing CSS bundle manifest entry found for this URL.', 'ultracache'));
-                    }
-                }
-
                 $source_html = (string) $html;
-                $storage_buckets = $shared_source_render ? $buckets : array($request_bucket);
+                $bucket = $request_bucket;
 
-                foreach ($storage_buckets as $bucket) {
+                do {
                     if (!$run_heartbeat('html-bucket-' . sanitize_key((string) $bucket) . '-storage-before')) {
                         return $ownership_lost_result($url, $buckets, $cached_files);
                     }
 
                     $bucket_html = $source_html;
-                    $bucket_accept_header = $this->get_accept_header_for_bucket($bucket);
-                    if (method_exists($this, 'process_final_html_for_cache_storage')) {
-                        // warm_url() can execute inside an authenticated admin/REST
-                        // request, but $bucket_html came from the authenticated raw-v1
-                        // loopback whose WordPress render is anonymous frontend output.
-                        // Scope the logged-in optimization bypass off only while this
-                        // public cache document is finalized, then restore the caller.
-                        $had_public_transform_scope = array_key_exists('ultracache_anonymous_public_cache_transform', $GLOBALS);
-                        $previous_public_transform_scope = $had_public_transform_scope
-                            ? $GLOBALS['ultracache_anonymous_public_cache_transform']
-                            : null;
-                        $GLOBALS['ultracache_anonymous_public_cache_transform'] = true;
+                    $committed_snapshot = null;
+                    $collector_result = null;
+                    $registry = null;
+                    $public_cookies = array();
+                    // Every real source may issue a public Variant, including
+                    // generic names outside the installed-provider Actions map.
+                    // Use that same captured context for storage AND verification.
+                    {
                         try {
-                            $processed_html = $this->process_final_html_for_cache_storage($bucket_html, false, array(
-                                'accept'               => $bucket_accept_header,
-                                'bucket'               => (string) $bucket,
-                                'source'               => $shared_source_render ? 'warm_url_shared_source' : 'warm_url',
-                                'url'                  => $url,
-                                'request_url'          => $url,
-                                'public_cache_storage' => true,
-                            ));
-                        } finally {
-                            if ($had_public_transform_scope) {
-                                $GLOBALS['ultracache_anonymous_public_cache_transform'] = $previous_public_transform_scope;
+                            $registry_error = (string) wp_remote_retrieve_header($response, 'x-ultracache-warm-registry-error');
+                            if ('' !== $registry_error) { throw new RuntimeException(rawurldecode($registry_error)); }
+                            $registry = $this->read_warm_collector_registry($url,
+                                (string) wp_remote_retrieve_header($response, 'x-ultracache-warm-registry'));
+                            $public_cookies = $registry['public_cookies'] ?? array();
+                            // The signed source registry owns the actual issuer-resolved
+                            // context. Incoming values need not survive an issuer update;
+                            // every representation must still describe the same result.
+                            if (null !== $completed_public_cookies && $completed_public_cookies !== $public_cookies) {
+                                throw new RuntimeException('The provider selected different public cookie contexts across Warm representations.');
+                            }
+                        } catch (Throwable $failure) {
+                            $last_error = $failure->getMessage();
+                            $failed_buckets[] = (string) $bucket; $terminal_failure = true;
+                            $bucket_errors[] = array('bucket' => (string) $bucket, 'code' => 'warm_source_capture_failed',
+                                'message' => $last_error, 'stage' => 'source-capture');
+                            Ultra_Cache_Error_History::record('warm', 'warm_source_capture_failed', $last_error,
+                                array('url' => $url, 'stage' => 'source-capture', 'bucket' => (string) $bucket));
+                            continue;
+                        }
+                    }
+                    $selected_subsystems = $this->collector_selected_subsystems($settings_for_warm, $url);
+                    if ($selected_subsystems || $css_bundle_requested || $php_session_admission) {
+                        $registry_key = (string) wp_remote_retrieve_header($response, 'x-ultracache-warm-registry');
+                        $registry_error = (string) wp_remote_retrieve_header($response, 'x-ultracache-warm-registry-error');
+                        $collector_result = '' !== $registry_error
+                            ? new WP_Error('warm_source_capture_failed', rawurldecode($registry_error), array('stage' => 'source-capture'))
+                            : $this->process_warm_collector_page($bucket_html, $url,
+                                $registry_key, $source, $run_heartbeat, $css_bundle_requested, $force_apache_static_alias, $php_session_admission, $registry);
+                        if (is_wp_error($collector_result)) {
+                            if ('render_invalidated_by_purge' === ($this->get_last_cache_write_error()['code'] ?? '')) {
+                                $invalidated = true;
+                                return array('success' => false, 'cached' => false, 'url' => $url);
+                            }
+                            $last_error = $collector_result->get_error_message();
+                            $failed_buckets[] = (string) $bucket;
+                            $failure_data = $collector_result->get_error_data();
+                            $notices = is_array($failure_data) ? ($failure_data['sourceNotices'] ?? array()) : array();
+                            if ($notices) {
+                                $messages = array();
+                                foreach ($notices as $notice) {
+                                    $coverage = $notice['coverage'] ?? 'analysis-failed';
+                                    $message = 'JavaScript ' . ($notice['source'] ?: __('inline script', 'ultracache')) . ': '
+                                        . ($notice['detail'] ?? $coverage);
+                                    $messages[] = $message;
+                                    $bucket_errors[] = array('bucket' => (string) $bucket, 'code' => 'javascript-' . $coverage,
+                                        'message' => $message, 'stage' => 'javascript', 'source' => $notice['source'] ?? '');
+                                    if ('analysis-failed' === $coverage) { $terminal_failure = true; }
+                                    else { $retryable_failure = true; }
+                                }
+                                $last_error = implode('; ', $messages);
                             } else {
-                                unset($GLOBALS['ultracache_anonymous_public_cache_transform']);
+                                $terminal_failure = true;
+                                $bucket_errors[] = array('bucket' => (string) $bucket, 'code' => $collector_result->get_error_code(),
+                                    'message' => $last_error, 'stage' => $failure_data['stage'] ?? 'subsystems');
+                            }
+                            Ultra_Cache_Error_History::record('warm', 'warm_subsystem_failed', $last_error,
+                                array('url' => $url, 'stage' => 'subsystems', 'bucket' => (string) $bucket));
+                            continue;
+                        }
+                        $bucket_html = $collector_result['html'];
+                        $committed_snapshot = $collector_result['snapshot'];
+                        if (is_array($collector_result['cssBundle'] ?? null)) {
+                            $css_bundle_result = $collector_result['cssBundle'];
+                        }
+                        if ($css_bundle_requested) {
+                            $css_bundle_result = $collector_result['cssBundle'] ?? array('success' => false, 'skipped' => true,
+                                'outcome' => 'scope-skipped', 'message' => __('CSS bundle skipped for this URL by the selected CSS Bundling Scope.', 'ultracache'));
+                            if (!isset($css_bundle_result['outcome'])) {
+                                $css_bundle_result['outcome'] = !empty($css_bundle_result['success']) ? 'built' : 'skipped';
                             }
                         }
-                        if (is_string($processed_html) && '' !== $processed_html) {
-                            $bucket_html = $processed_html;
+                    } else {
+                        // No selected optimization depends on processing tables.
+                        if ($warm_esi_enabled) {
+                            try {
+                                $registry_error = (string) wp_remote_retrieve_header($response, 'x-ultracache-warm-registry-error');
+                                if ('' !== $registry_error) { throw new RuntimeException(rawurldecode($registry_error)); }
+                                $registry = $registry ?? $this->read_warm_collector_registry($url,
+                                    (string) wp_remote_retrieve_header($response, 'x-ultracache-warm-registry'));
+                                $this->ultracache_issued_esi_directives = $registry['esi_provenance']['varnish'] ?? array();
+                                $this->litespeed_esi_issued_blocks = $registry['esi_provenance']['litespeed'] ?? array();
+                            } catch (Throwable $failure) {
+                                $last_error = $failure->getMessage();
+                                $failed_buckets[] = (string) $bucket;
+                                $terminal_failure = true;
+                                $bucket_errors[] = array('bucket' => (string) $bucket, 'code' => 'warm_source_capture_failed',
+                                    'message' => $last_error, 'stage' => 'source-capture');
+                                Ultra_Cache_Error_History::record('warm', 'warm_source_capture_failed', $last_error,
+                                    array('url' => $url, 'stage' => 'source-capture', 'bucket' => (string) $bucket));
+                                continue;
+                            }
                         }
+                        $bucket_html = $this->normalize_protocol_relative_urls_in_html($bucket_html);
+                        $bucket_html = ultracache_rewrite_final_html_structure($bucket_html, array('url' => $url), $settings_for_warm);
                     }
 
-                    $elementor_dependency_error = method_exists($this, 'get_elementor_page_css_dependency_error')
-                        ? (string) $this->get_elementor_page_css_dependency_error()
-                        : '';
-                    if ('' !== $elementor_dependency_error) {
-                        $last_error = $elementor_dependency_error;
-                        $failed_buckets[] = (string) $bucket;
-                        $bucket_errors[(string) $bucket] = array(
-                            'bucket' => (string) $bucket,
-                            'code' => 'elementor-css-dependency-unresolved',
-                            'message' => $elementor_dependency_error,
-                            'file' => '',
-                            'rotationFailedHash' => '',
-                        );
-                        $terminal_failure = true;
-                        if (!$run_heartbeat('html-bucket-' . sanitize_key((string) $bucket) . '-after')) {
-                            return $ownership_lost_result($url, $buckets, $cached_files);
-                        }
-                        continue;
-                    }
-
-                    $file_path = $this->get_cache_path($url, $bucket);
+                    $file_path = $this->get_cache_path($url, $public_cookies);
                     if (empty($file_path)) {
                         $last_error = 'Could not determine cache path.';
                         $terminal_failure = true;
@@ -1274,13 +1423,27 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                         continue;
                     }
 
-                    $wrote = $this->write_cache_file($file_path, $bucket_html, $url, $litespeed_semantic_tags, $force_apache_static_alias);
+                    $wrote = is_array($committed_snapshot) || $this->write_cache_file($file_path, $bucket_html, $url, $litespeed_semantic_tags,
+                        $force_apache_static_alias, $committed_snapshot, $response_headers, $source, false,
+                        array('public_cookies' => $public_cookies,
+                            'locale' => $registry['locale'] ?? ultracache_varnish_esi_get_current_locale(),
+                            'language' => $registry['language'] ?? ultracache_varnish_esi_get_current_language(),
+                            'source_form_nonces' => $registry['source_form_nonces'] ?? array(),
+                            'guest_cookie_runtime' => !empty($registry['guest_cookie_runtime']),
+                            'cookie_vary_owned' => $response_body_is_raw
+                            && 'policy-only' === trim((string) wp_remote_retrieve_header($response, 'x-ultracache-cookie-vary'))
+                            && hash_equals((string) ($settings_for_warm['cookie_policy_digest'] ?? ''),
+                                trim((string) wp_remote_retrieve_header($response, 'x-ultracache-cookie-settings')))));
                     if (!$wrote || !file_exists($file_path)) {
                         $write_error_details = method_exists($this, 'get_last_cache_write_error')
                             ? $this->get_last_cache_write_error()
                             : array();
                         $write_error = method_exists($this, 'get_last_cache_write_error_message') ? $this->get_last_cache_write_error_message() : '';
                         $write_error_code = sanitize_key((string) ($write_error_details['code'] ?? 'cache-write-failed'));
+                        if ('render_invalidated_by_purge' === $write_error_code) {
+                            $invalidated = true;
+                            return array('success' => false, 'cached' => false, 'url' => $url);
+                        }
                         $last_error = '' !== (string) $write_error ? 'Failed to write cache file: ' . (string) $write_error : 'Failed to write cache file.';
                         $failed_buckets[] = (string) $bucket;
                         $bucket_errors[(string) $bucket] = array(
@@ -1302,15 +1465,15 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                     }
 
                     $cached_files[] = $file_path;
+                    $completed_public_cookies = $public_cookies;
                     $cached_buckets[] = (string) $bucket;
                     if (!$run_heartbeat('html-bucket-' . sanitize_key((string) $bucket) . '-after')) {
                         return $ownership_lost_result($url, $buckets, $cached_files);
                     }
-                }
+                } while (false);
             }
 
             $success = !empty($buckets) && count($cached_files) === count($buckets);
-            $partial = !empty($cached_files) && count($cached_files) < count($buckets);
             $failed_buckets = array_values(array_unique(array_map('strval', $failed_buckets)));
             $cached_buckets = array_values(array_unique(array_map('strval', $cached_buckets)));
             $query_variant_limit_skipped = !$success && empty($cached_files) && !empty($bucket_errors);
@@ -1322,17 +1485,6 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                     }
                 }
             }
-            $partial_message = __('Only some requested HTML variants were cached.', 'ultracache');
-            if ($partial && !empty($failed_buckets)) {
-                $failed_labels = array();
-                foreach ($failed_buckets as $failed_bucket) {
-                    $failed_code = sanitize_key((string) ($bucket_errors[$failed_bucket]['code'] ?? ''));
-                    $failed_labels[] = '' !== $failed_code
-                        ? $failed_bucket . ' [' . $failed_code . ']'
-                        : $failed_bucket;
-                }
-                $partial_message .= ' Failed buckets: ' . implode(', ', $failed_labels) . '.';
-            }
             if ($success) {
                 $this->record_cache_event('warm', array('url' => $url, 'files' => $cached_files, 'cached_buckets' => $cached_buckets));
             }
@@ -1343,26 +1495,22 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
             } elseif (!$success) {
                 $html_failure_class = $terminal_failure ? 'html-terminal' : ($retryable_failure ? 'html-transient' : 'cache-write-failed');
             }
-            if ($partial) {
-                $html_failure_class = 'partial-html-variants';
-                foreach ($bucket_errors as $bucket_error) {
-                    if ('query_variant_limit_reached' === sanitize_key((string) ($bucket_error['code'] ?? ''))) {
-                        $html_failure_class = 'query-variant-limit-reached';
-                        break;
-                    }
-                }
+            $cached_message = __('Cached.', 'ultracache');
+            if ($css_bundle_requested && !empty($css_bundle_result['success'])) {
+                $cached_message = __('Cached + CSS.', 'ultracache');
+            } elseif ($css_bundle_requested && !empty($css_bundle_result['skipped']) && !empty($css_bundle_result['message'])) {
+                $cached_message .= ' ' . $css_bundle_result['message'];
             }
-
             $result = array(
                 'success' => $success,
                 'cached'  => $success,
                 'skipped' => $query_variant_limit_skipped,
                 'url'     => $url,
                 'message' => $success
-                    ? ($css_bundle_requested ? __('Cached + CSS.', 'ultracache') : __('Cached.', 'ultracache'))
+                    ? $cached_message
                     : ($query_variant_limit_skipped
-                        ? self::maybe_translate('Query cache combination limit reached; this new query variant intentionally bypassed cache.')
-                        : ($partial ? $partial_message : ('' !== $last_error ? $last_error : __('Cache write failed.', 'ultracache')))),
+                        ? __('Query cache combination limit reached; this new query variant intentionally bypassed cache.', 'ultracache')
+                        : ('' !== $last_error ? $last_error : __('Cache write failed.', 'ultracache'))),
                 'files'   => $cached_files,
                 'buckets' => $buckets,
                 'cachedBuckets' => $cached_buckets,
@@ -1370,16 +1518,19 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                 'bucketErrors' => $bucket_errors,
                 'responseCookieNames' => array_values($response_cookie_names_observed),
                 'responseCookiePolicies' => array_values($response_cookie_policies_observed),
-                'sharedSourceRender' => $shared_source_render,
-                'sourceRenderCount' => count($request_buckets),
+                'public_cookies' => $completed_public_cookies ?? array(),
+                'sourceRenderCount' => 1,
                 'retryable' => !$success && !$query_variant_limit_skipped && $retryable_failure && !$terminal_failure,
                 'terminal' => !$success && ($query_variant_limit_skipped || !$retryable_failure || $terminal_failure),
-                'deferred' => !$success && '' !== $operation_pause_reason,
-                'pauseReason' => $operation_pause_reason,
-                'failureClass' => '' !== $operation_pause_reason
-                    ? 'operation-budget'
-                    : $html_failure_class,
+                'deferred' => false,
+                'pauseReason' => '',
+                'failureClass' => $html_failure_class,
             );
+
+            if ($dependency_warnings) {
+                $result['dependencyWarnings'] = array_values($dependency_warnings);
+                if ($success) { $result['message'] = __('HTML cache saved; source dependencies need attention. ', 'ultracache') . implode('; ', $dependency_warnings); }
+            }
 
             if ($force_refresh) {
                 $expected_bucket_count = count($buckets);
@@ -1391,52 +1542,16 @@ trait Ultra_Cache_Engine_Warm_Runner_Trait
                 $result['forceRefreshDetails'] = $force_refresh_details;
             }
 
-            if ($css_bundle_requested) {
+            if ($css_bundle_requested || !empty($css_bundle_result)) {
                 $result['cssBundle'] = is_array($css_bundle_result) ? $css_bundle_result : array();
                 if (!$success && !empty($css_bundle_result['message'])) {
                     $result['message'] = '' !== (string) $last_error ? (string) $last_error : (string) $css_bundle_result['message'];
                 }
             }
 
-            $this->record_analytics_warm($url, $result);
+
 
             return $result;
         }
-        private function get_accept_header_for_bucket($bucket)
-        {
-            if (function_exists('ultracache_get_accept_header_for_html_bucket')) {
-                return ultracache_get_accept_header_for_html_bucket($bucket);
-            }
 
-            return 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
-        }
-        private function acquire_post_save_warm_cooldown($post_id)
-        {
-            $post_id = (int) $post_id;
-            if ($post_id <= 0) {
-                return false;
-            }
-
-            $cooldown = (int) apply_filters('ultracache_post_save_warm_cooldown_seconds', 180, $post_id);
-            if ($cooldown < 1) {
-                return true;
-            }
-
-            if (!function_exists('ultracache_acquire_lock')) {
-                return false;
-            }
-
-            $lock_name = 'ultracache_post_save_warm_cooldown_' . $post_id;
-            $lock_token = 'post-save-warm-' . $post_id . '-' . wp_generate_password(20, false, false);
-            return ultracache_acquire_lock(
-                $lock_name,
-                $lock_token,
-                $cooldown,
-                array(
-                    'postId' => $post_id,
-                    'acquiredAt' => time(),
-                    'cooldownSeconds' => $cooldown,
-                )
-            );
-        }
 }

@@ -176,6 +176,7 @@ trait ULTRACACHE_CLI_Media_Trait
             if ('retry-failed' === $action) {
                 $result = $media->retry_failed_media_queue_items($format);
                 $print_result($result);
+                $this->check_media_cli_result($result, $output_format);
                 if ('json' !== $output_format) {
                     WP_CLI::success(sprintf('Failed media queue rows reset to pending: %d.', (int) ($result['retried'] ?? 0)));
                 }
@@ -185,6 +186,7 @@ trait ULTRACACHE_CLI_Media_Trait
             if ('clear-completed' === $action) {
                 $result = $media->clear_completed_media_queue_items($format);
                 $print_result($result);
+                $this->check_media_cli_result($result, $output_format);
                 if ('json' !== $output_format) {
                     WP_CLI::success(sprintf('Completed media queue rows cleared: %d.', (int) ($result['cleared'] ?? 0)));
                 }
@@ -260,6 +262,9 @@ trait ULTRACACHE_CLI_Media_Trait
                     $this->end_media_cli_interrupt_handling();
                 }
                 $print_result($result);
+                if (empty($result['cancelled'])) {
+                    $this->check_media_cli_result($result, $output_format);
+                }
                 if (!empty($result['cancelled']) && 'json' !== $output_format) {
                     WP_CLI::warning(sprintf('Media queue batch cancelled cleanly. Touched %d parent request(s), attempted %d physical unit(s), and completed %d attachment(s). Remaining attachments: %d.', (int) ($result['parentsTouchedThisRun'] ?? $result['processed'] ?? 0), (int) ($result['unitAttemptsThisRun'] ?? $result['unitsProcessed'] ?? 0), (int) ($result['attachmentsCompletedThisRun'] ?? 0), (int) ($result['remaining'] ?? 0)));
                 } elseif ('json' !== $output_format) {
@@ -314,8 +319,8 @@ trait ULTRACACHE_CLI_Media_Trait
         $last_result = array();
         $pause_reason = '';
         $cancelled = false;
-        $previous_persisted_signature = '';
-        $unchanged_persisted_batches = 0;
+        $item_failures = array();
+        $batch_error = array();
 
         $this->begin_media_cli_interrupt_handling();
         try {
@@ -327,15 +332,37 @@ trait ULTRACACHE_CLI_Media_Trait
                 }
 
                 $batches++;
-                $last_result = $media->process_media_queue_batch(array(
-                    'limit' => $batch_limit,
-                    'format' => $format,
-                    'only_missing' => $only_missing,
-                    'time_budget' => $time_budget,
-                    'should_cancel' => function() {
-                        return $this->is_media_cli_interrupt_requested();
-                    },
-                ));
+                try {
+                    $last_result = $media->process_media_queue_batch(array(
+                        'limit' => $batch_limit,
+                        'format' => $format,
+                        'only_missing' => $only_missing,
+                        'time_budget' => $time_budget,
+                        'should_cancel' => function() {
+                            return $this->is_media_cli_interrupt_requested();
+                        },
+                    ));
+                } catch (Throwable $error) {
+                    $batch_error = array('code' => 'media_queue_batch_exception', 'stage' => 'batch', 'message' => $error->getMessage());
+                    $pause_reason = 'media_queue_batch_exception';
+                    try { Ultra_Cache_Error_History::record('media_queue', 'cli_batch_failed', $error->getMessage(), array('stage' => 'batch')); }
+                    catch (Throwable $ignored) { /* Reporting does not replace the actual operation cause. */ }
+                    break;
+                }
+                foreach ((array) ($last_result['itemFailures'] ?? array()) as $failure) {
+                    $item_failures[] = $failure;
+                    if ('json' !== $output_format) {
+                        WP_CLI::warning(sprintf('Media item %d / attachment %d / %s [%s, %s, %s, attempt %d/%d]: %s%s',
+                            (int) ($failure['unitId'] ?? 0), (int) ($failure['attachmentId'] ?? 0), (string) ($failure['sourceFile'] ?? ''),
+                            (string) ($failure['format'] ?? ''), (string) ($failure['code'] ?? ''), (string) ($failure['stage'] ?? ''),
+                            (int) ($failure['attempt'] ?? 0), (int) ($failure['retryLimit'] ?? 0), (string) ($failure['message'] ?? ''),
+                            empty($failure['encoderAttempts']) ? '' : ' Encoder attempts: ' . wp_json_encode($failure['encoderAttempts'])));
+                    }
+                }
+                if (!empty($last_result['batchError'])) {
+                    $batch_error = (array) $last_result['batchError'];
+                    if ('json' !== $output_format) { WP_CLI::warning((string) ($batch_error['code'] ?? 'media_queue_error') . ': ' . (string) ($batch_error['message'] ?? 'The media queue operation failed.')); }
+                }
 
                 $parent_touches = max(0, (int) ($last_result['parentsTouchedThisRun'] ?? $last_result['processed'] ?? 0));
                 $attachment_touches = max(0, (int) ($last_result['attachmentsTouchedThisRun'] ?? 0));
@@ -387,30 +414,19 @@ trait ULTRACACHE_CLI_Media_Trait
                     $pause_reason = 'lease_lost';
                     break;
                 }
-
-                $persisted_signature_values = array(
-                    max(0, (int) ($last_result['remaining'] ?? 0)),
-                    max(0, (int) ($last_result['unitOutstanding'] ?? 0)),
-                    max(0, (int) ($last_result['unitPending'] ?? 0)),
-                    max(0, (int) ($last_result['unitProcessing'] ?? 0)),
-                    max(0, (int) ($last_result['unitDone'] ?? 0)),
-                    max(0, (int) ($last_result['unitSkipped'] ?? 0)),
-                    max(0, (int) ($last_result['unitFailed'] ?? 0)),
-                    max(0, (int) ($last_result['unitUnmaterializedParents'] ?? 0)),
-                    max(0, (int) ($last_result['attachmentPending'] ?? 0)),
-                    max(0, (int) ($last_result['localAssetPending'] ?? 0)),
-                );
-                $persisted_signature = implode(':', array_map('strval', $persisted_signature_values));
-                $signature_has_outstanding = $persisted_signature_values[0] > 0
-                    || $persisted_signature_values[1] > 0
-                    || $persisted_signature_values[7] > 0;
-                if ($signature_has_outstanding && '' !== $previous_persisted_signature && hash_equals($previous_persisted_signature, $persisted_signature)) {
-                    $unchanged_persisted_batches++;
-                } else {
-                    $unchanged_persisted_batches = 0;
+                if (!empty($batch_error)) {
+                    $pause_reason = (string) ($batch_error['code'] ?? 'media_queue_error');
+                    break;
                 }
-                $previous_persisted_signature = $persisted_signature;
-                if ($signature_has_outstanding && $unchanged_persisted_batches >= 2) {
+                if (isset($last_result['success']) && !$last_result['success'] && empty($last_result['batchCompleted'])) {
+                    $pause_reason = (string) ($last_result['pauseReason'] ?? $last_result['reason'] ?? 'backend_error');
+                    break;
+                }
+
+                // Only durable work/actual inventory advancement is progress.
+                // Display totals can stay unchanged across valid per-item retries.
+                if (array_key_exists('hasPersistedProgress', $last_result) && !$last_result['hasPersistedProgress']
+                    && ((int) ($last_result['unitOutstanding'] ?? 0) > 0 || empty($last_result['unitInventoryComplete']))) {
                     $pause_reason = 'no_persisted_progress';
                     break;
                 }
@@ -444,6 +460,7 @@ trait ULTRACACHE_CLI_Media_Trait
         $queue_failed = max(0, (int) ($last_result['failed'] ?? 0));
         $unit_failed = max(0, (int) ($last_result['unitFailed'] ?? 0));
         $is_complete = !$cancelled
+            && '' === $pause_reason
             && !empty($last_result)
             && $queue_failed <= 0
             && $unit_failed <= 0
@@ -492,6 +509,8 @@ trait ULTRACACHE_CLI_Media_Trait
             'unitInventoryComplete' => !empty($last_result['unitInventoryComplete']),
             'pauseReason' => $pause_reason,
             'cancelled' => $cancelled,
+            'itemFailures' => $item_failures,
+            'batchError' => $batch_error,
         );
     }
 
@@ -564,7 +583,11 @@ trait ULTRACACHE_CLI_Media_Trait
 
     private function print_media_cli_completion_message(array $summary, $output_format, $label)
     {
+        $failed = empty($summary['isComplete']) && !in_array($summary['pauseReason'] ?? '', array('max_batches', 'cancelled'), true);
         if ('json' === $output_format) {
+            if ($failed) {
+                WP_CLI::halt(1);
+            }
             return;
         }
 
@@ -574,6 +597,20 @@ trait ULTRACACHE_CLI_Media_Trait
         }
 
         WP_CLI::warning(sprintf('%s paused/incomplete. Processed %d attachment(s) across %d physical unit attempt(s). Remaining attachments: %d. Outstanding units: %d. Failed units: %d. Reason: %s.', $label, (int) ($summary['attachmentsProcessed'] ?? $summary['processed'] ?? 0), (int) ($summary['unitAttempts'] ?? 0), (int) ($summary['remaining'] ?? 0), (int) ($summary['unitOutstanding'] ?? 0), (int) ($summary['unitFailed'] ?? 0), (string) ($summary['pauseReason'] ?? 'unknown')));
+        if ($failed) {
+            WP_CLI::halt(1);
+        }
+    }
+
+    private function check_media_cli_result($result, $output_format)
+    {
+        if (is_array($result) && !empty($result['success'])) {
+            return;
+        }
+        if ('json' === $output_format) {
+            WP_CLI::halt(1);
+        }
+        WP_CLI::error(is_array($result) && !empty($result['message']) ? (string) $result['message'] : 'Media queue operation failed.');
     }
 
     private function print_media_cli_help()
@@ -592,7 +629,8 @@ trait ULTRACACHE_CLI_Media_Trait
         WP_CLI::line('');
         WP_CLI::line('Formats:');
         WP_CLI::line('  --media-format=both   Default. Generate/check both AVIF and WebP variants.');
-        WP_CLI::line('  --media-format=best   Best single format for current settings/support, usually AVIF.');
+        WP_CLI::line('  --media-format=best   Follow Image Rewrite Format and Fallback Format settings.');
+        WP_CLI::line('                        AVIF with WebP fallback generates/checks both formats.');
         WP_CLI::line('  --media-format=avif   AVIF only.');
         WP_CLI::line('  --media-format=webp   WebP only.');
         WP_CLI::line('');

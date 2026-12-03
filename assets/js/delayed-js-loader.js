@@ -15,11 +15,9 @@
 	var autoDelayMs = typeof config.autoDelayMs === 'number' ? config.autoDelayMs : parseInt(config.autoDelayMs || 50, 10);
 	var minimumReleaseMs = typeof config.minimumReleaseMs === 'number' ? config.minimumReleaseMs : parseInt(config.minimumReleaseMs || 0, 10);
 	var runtimeScanInfiniteTriggerMs = typeof config.runtimeScanInfiniteTriggerMs === 'number' ? config.runtimeScanInfiniteTriggerMs : parseInt(config.runtimeScanInfiniteTriggerMs || 0, 10);
-	var scriptTimeoutMs = typeof config.scriptTimeoutMs === 'number' ? config.scriptTimeoutMs : parseInt(config.scriptTimeoutMs || 8000, 10);
 	var firstPartyParallelExecution = !!config.firstPartyParallelExecution;
 	var thirdPartyParallelExecution = !!config.thirdPartyParallelExecution;
 	var orderedFetchEnabled = config.orderedFetchEnabled !== false;
-	var orderedFetchConcurrency = typeof config.orderedFetchConcurrency === 'number' ? config.orderedFetchConcurrency : parseInt(config.orderedFetchConcurrency || 4, 10);
 	var allDone = false;
 	var interactionTriggerPending = false;
 	var interactionReleaseInProgress = false;
@@ -29,21 +27,28 @@
 	var interactionWaitForFullRun = false;
 	var pendingInteractionReplay = null;
 	var replayDispatchInProgress = false;
+	var interactionCaptureTimer = null;
 	var started = Date.now ? Date.now() : 0;
 	var readyActive = false;
 	var readyHooked = false;
 	var readyHookTarget = null;
 	var readyQueue = [];
+	var readySourceNodes = new WeakMap();
+	var activeReadySource = null;
+	var interactionReadinessTimer = null;
 	var readyOriginal = null;
 	var readyThenHooked = false;
 	var readyThenTarget = null;
 	var readyThenOriginal = null;
+	// Reservations cover in-flight/scheduled and successful executions. Only a
+	// definitive native failure releases its exact token.
 	var executedScriptKeys = Object.create(null);
 	var skippedDetached = 0;
 	var skippedDuplicate = 0;
 	var delayedPreDependencyInlinesByHandle = Object.create(null);
 	var preDependencyInlineCompleted = 0;
 	var scriptExecutionSequence = 0;
+	var scriptReleaseFailures = 0;
 	var dynamicScriptFinder = window.__ultracacheDynamicScriptFinderV31211 || null;
 	var dynamicBootstrapFlushReady = false;
 	var dynamicBootstrapFullRequestPending = false;
@@ -51,6 +56,17 @@
 	var minimumInteractionRequestPending = false;
 	var minimumFullRequestPending = false;
 	var minimumGateTimer = null;
+	var pendingScriptAdmissions = 0;
+	var anonymousFamilySequence = 0;
+	var parallelFamilyOwners = Object.create(null);
+	var parallelHandleOwners = Object.create(null);
+	var parallelResourceOwners = Object.create(null);
+	var parallelSerialOwners = Object.create(null);
+	var parallelOwners = [];
+	var parallelPumps = [];
+	var parallelWaiters = [];
+	var parallelDeclarationDepth = 0;
+	var parallelReadinessTimer = null;
 
 	function setDynamicScriptFinderReleasePhase(phase) {
 		if (!dynamicScriptFinder || typeof dynamicScriptFinder.setReleasePhase !== 'function') {
@@ -93,7 +109,8 @@
 		}
 	}
 
-	var dynamicPolicy = decodeBase64Json(config.dynamicPolicyEncoded || '');
+	var runtimeScript = document.currentScript;
+	var dynamicPolicy = decodeBase64Json(runtimeScript && runtimeScript.getAttribute('data-ultracache-js-policy') || config.dynamicPolicyEncoded || '');
 	var dynamicPolicyFlags = dynamicPolicy && typeof dynamicPolicy.flags === 'object' ? dynamicPolicy.flags : {};
 	var dynamicPolicyPatterns = dynamicPolicy && typeof dynamicPolicy.patterns === 'object' ? dynamicPolicy.patterns : {};
 	var dynamicPolicyRules = Array.isArray(dynamicPolicy.rules) ? dynamicPolicy.rules : [];
@@ -116,8 +133,11 @@
 	var dynamicSafePatterns = normalizeDynamicPatternList(dynamicPolicyPatterns.safe);
 	var dynamicFunctionalPatterns = normalizeDynamicPatternList(dynamicPolicyPatterns.functional);
 	var dynamicNonCriticalPatterns = normalizeDynamicPatternList(dynamicPolicyPatterns.nonCritical);
+	var dynamicCriticalChainPatterns = normalizeDynamicPatternList(dynamicPolicyPatterns.criticalChain);
 	var dynamicRealCookieBannerInfrastructurePatterns = normalizeDynamicPatternList(dynamicPolicyPatterns.realCookieBannerInfrastructure);
 	var dynamicComplianzInfrastructurePatterns = normalizeDynamicPatternList(dynamicPolicyPatterns.complianzInfrastructure);
+	var dynamicElementorProtectedPaths = normalizeDynamicPatternList(dynamicPolicyPatterns.elementorProtectedPaths);
+	var dynamicSliderProtectedPatterns = normalizeDynamicPatternList(dynamicPolicyPatterns.sliderProtected);
 
 	if (!isFinite(autoDelayMs) || autoDelayMs < 0) {
 		autoDelayMs = 50;
@@ -127,32 +147,8 @@
 		minimumReleaseMs = 0;
 	}
 
-	if (minimumReleaseMs > 4000) {
-		minimumReleaseMs = 4000;
-	}
-
 	if (!isFinite(runtimeScanInfiniteTriggerMs) || runtimeScanInfiniteTriggerMs < 0) {
 		runtimeScanInfiniteTriggerMs = 0;
-	}
-
-	if (runtimeScanInfiniteTriggerMs > 30000) {
-		runtimeScanInfiniteTriggerMs = 30000;
-	}
-
-	if (!isFinite(scriptTimeoutMs) || scriptTimeoutMs < 1000) {
-		scriptTimeoutMs = 8000;
-	}
-
-	if (scriptTimeoutMs > 30000) {
-		scriptTimeoutMs = 30000;
-	}
-
-	if (!isFinite(orderedFetchConcurrency) || orderedFetchConcurrency < 1) {
-		orderedFetchConcurrency = 4;
-	}
-
-	if (orderedFetchConcurrency > 8) {
-		orderedFetchConcurrency = 8;
 	}
 
 	function root() {
@@ -224,6 +220,7 @@
 		if (fullPending) {
 			triggerAll();
 		}
+		scheduleInteractionReadiness();
 	}
 
 	function holdForMinimumRelease(kind) {
@@ -263,24 +260,58 @@
 		return value || '';
 	}
 
+	function scheduleInteractionReadiness() {
+		if (interactionReadinessTimer !== null) { return; }
+		var early = window.__ultracacheDelayedJsEarlyInteractionV125;
+		if (!early || !early.notification || !early.notification.pending()) { return; }
+		interactionReadinessTimer = setTimeout(function () {
+			interactionReadinessTimer = null;
+			if (holdForMinimumRelease('interaction')) { return; }
+			deliverQueueReadyInteractions();
+		}, 0);
+	}
+
+	function deliverQueueReadyInteractions() {
+		var early = window.__ultracacheDelayedJsEarlyInteractionV125;
+		if (!early || !early.notification) { return; }
+		// The browser's completed functional queue is the readiness signal.
+		// Handler internals and predicted source ownership are not required.
+		if ((!firstPartyLaneCompleted && !fullRunCompleted) || readyActive || readyQueue.length) { return; }
+		early.notification.deliver();
+	}
+
+
+	var earlyNotification = window.__ultracacheDelayedJsEarlyInteractionV125;
+	if (earlyNotification && earlyNotification.notification && earlyNotification.notification.setPendingCallback) {
+		earlyNotification.notification.setPendingCallback(scheduleInteractionReadiness);
+	}
 
 	var inlineRegistryCache = null;
+	var inlineRegistryManifest = null;
+	var inlineRegistryText = '';
+	var pendingInlineRegistry = [];
+	var pendingFullCompletion = null;
+	var inlineRegistryObserver = null;
 
-	function readInlineRegistry() {
-		if (inlineRegistryCache && inlineRegistryCache.entries) {
-			return inlineRegistryCache;
-		}
-		if (window.__ultracacheInlineRegistryV1 && window.__ultracacheInlineRegistryV1.entries) {
-			inlineRegistryCache = window.__ultracacheInlineRegistryV1;
-			return inlineRegistryCache;
+	function readInlineRegistry(key) {
+		var published = window.__ultracacheInlineRegistryV1;
+		if (published && published.entries && published.entries[key] && typeof published.entries[key].code === 'string') {
+			return published;
 		}
 
 		var manifest = document.getElementById('ultracache-inline-registry-v1');
 		if (!manifest) {
 			return null;
 		}
+		var text = manifest.textContent || '{}';
+		if (manifest === inlineRegistryManifest && text === inlineRegistryText) {
+			return inlineRegistryCache;
+		}
+		inlineRegistryManifest = manifest;
+		inlineRegistryText = text;
+		inlineRegistryCache = null;
 		try {
-			var parsed = JSON.parse(manifest.textContent || '{}');
+			var parsed = JSON.parse(text);
 			if (!parsed || typeof parsed !== 'object' || !parsed.entries || typeof parsed.entries !== 'object') {
 				return null;
 			}
@@ -297,7 +328,7 @@
 		if (!key) {
 			return null;
 		}
-		var registry = readInlineRegistry();
+		var registry = readInlineRegistry(key);
 		return registry && registry.entries && registry.entries[key] ? registry.entries[key] : null;
 	}
 
@@ -309,8 +340,68 @@
 		return String(node && node.textContent || '');
 	}
 
+	function updatePendingInlineRegistry() {
+		mark('inline-registry-pending-count', pendingInlineRegistry.length);
+		if (pendingInlineRegistry.length) {
+			if (allDone && !fullRunCompleted) {
+				mark('all-done', 'pending-inline-registry');
+			}
+			return;
+		}
+		if (inlineRegistryObserver) { inlineRegistryObserver.disconnect(); inlineRegistryObserver = null; }
+		window.removeEventListener('ultracache:inline-registry-ready', retryPendingInlineRegistry);
+		document.removeEventListener('DOMContentLoaded', retryPendingInlineRegistry);
+		if (allDone && !fullRunCompleted) { mark('all-done', '0'); }
+	}
+
+	function retryPendingInlineRegistry() {
+		pendingInlineRegistry.slice().forEach(function (item) {
+			var entry = inlineRegistryEntry(item.node);
+			var detached = !nodeIsConnected(item.node) || !item.node.parentNode;
+			if (!detached && (!entry || typeof entry.code !== 'string')) { return; }
+			var index = pendingInlineRegistry.indexOf(item);
+			if (index === -1) { return; }
+			pendingInlineRegistry.splice(index, 1);
+			item.node.removeAttribute('data-ultracache-inline-registry-pending');
+			updatePendingInlineRegistry();
+			loadInline(item.node, function (status) {
+				item.callbacks.forEach(function (done) { done(status); });
+				if (!pendingInlineRegistry.length && pendingFullCompletion) {
+					var complete = pendingFullCompletion;
+					pendingFullCompletion = null;
+					complete();
+				}
+			}, item.mode);
+		});
+	}
+
+	function waitForInlineRegistry(node, done, mode) {
+		var item = null;
+		for (var i = 0; i < pendingInlineRegistry.length; i++) {
+			if (pendingInlineRegistry[i].node === node) { item = pendingInlineRegistry[i]; break; }
+		}
+		if (!item) {
+			item = { node: node, mode: mode, callbacks: [] };
+			pendingInlineRegistry.push(item);
+		}
+		if (item.callbacks.indexOf(done) === -1) { item.callbacks.push(done); }
+		node.setAttribute('data-ultracache-inline-registry-pending', '1');
+		setScriptLoadState(node, 'registry-pending');
+		updatePendingInlineRegistry();
+		window.addEventListener('ultracache:inline-registry-ready', retryPendingInlineRegistry);
+		if (document.readyState === 'loading') {
+			document.addEventListener('DOMContentLoaded', retryPendingInlineRegistry, { once: true });
+		}
+		if (!inlineRegistryObserver && typeof window.MutationObserver === 'function') {
+			inlineRegistryObserver = new window.MutationObserver(retryPendingInlineRegistry);
+			inlineRegistryObserver.observe(document.documentElement || document, { childList: true, subtree: true, characterData: true });
+		}
+
+	}
+
 	function normalizeDelayedHandle(value) {
-		return String(value || '').trim().toLowerCase();
+		// Match the exact family/dependency keys supplied by the WordPress registry.
+		return String(value || '').trim();
 	}
 
 	function delayedNodeHandle(node) {
@@ -354,7 +445,12 @@
 		if (!family) {
 			family = delayedNodeHandle(node);
 		}
-		return family || ('__uc_anon_' + String(fallbackIndex || 0));
+		if (family) { return family; }
+		// Batch-local ordinals alias unrelated dynamic nodes in another batch.
+		if (!node.__ultracacheAnonymousFamily) {
+			node.__ultracacheAnonymousFamily = '__uc_anon_' + String(++anonymousFamilySequence);
+		}
+		return node.__ultracacheAnonymousFamily;
 	}
 
 	function buildDelayedTopology(nodes) {
@@ -405,6 +501,60 @@
 			group.depKeys = Object.keys(resolved);
 		});
 
+        // A parser-blocking classic executes before deferred module evaluation,
+        // even when its tag follows the module. These are browser ordering edges,
+        // not a barrier between unrelated classic families or dynamic creators.
+        // Explicit origin parallelism continues to release independent families;
+        // only ordered origins inherit these implicit parser-order edges.
+        function parserNode(node) { return !isRuntimeCreatedDelayedNode(node) || ultracacheData(node, 'document-write') === '1'; }
+        function declaredDependencyReaches(key, target, visited) {
+            if (key === target) { return true; }
+            if (visited[key]) { return false; }
+            visited[key] = true;
+            var group = byKey[key];
+            return !!group && group.depKeys.some(function (dependency) { return declaredDependencyReaches(dependency, target, visited); });
+        }
+        var blocking = groups.filter(function (group) {
+            return group.nodes.some(function (node) {
+                var attrs = decodeAttrs(node);
+                return parserNode(node) && scriptReleaseType(node, attrs) !== 'module'
+                    && !Object.prototype.hasOwnProperty.call(attrs, 'async') && !Object.prototype.hasOwnProperty.call(attrs, 'defer');
+            });
+        });
+        function selectedParallel(group) { return group.thirdParty ? thirdPartyParallelExecution : firstPartyParallelExecution; }
+        groups.forEach(function (group) {
+            var module = group.nodes.some(function (node) {
+                var attrs = decodeAttrs(node);
+                return parserNode(node) && scriptReleaseType(node, attrs) === 'module' && !Object.prototype.hasOwnProperty.call(attrs, 'async');
+            });
+            if (!module || selectedParallel(group)) { return; }
+            blocking.forEach(function (classic) {
+                // Explicit provider relationships own their dependency direction.
+                if (classic !== group && !selectedParallel(classic) && !declaredDependencyReaches(classic.key, group.key, Object.create(null)) && group.depKeys.indexOf(classic.key) === -1) { group.depKeys.push(classic.key); }
+            });
+        });
+
+        // A standalone parser inline is an authored execution boundary. It has
+        // no external family/dependency declaration that permits moving its
+        // body ahead of earlier classic scripts. Keep that boundary while
+        // declared external families between boundaries may still run in
+        // parallel. Runtime-created and authored async/module scripts retain
+        // their own scheduling contracts.
+        var earlierClassics = [];
+        var inlineBoundary = null;
+        groups.forEach(function (group) {
+            if (blocking.indexOf(group) === -1) { return; }
+            function after(previous) {
+                if (previous && previous !== group && group.depKeys.indexOf(previous.key) === -1
+                    && !declaredDependencyReaches(previous.key, group.key, Object.create(null))) { group.depKeys.push(previous.key); }
+            }
+            after(inlineBoundary);
+            var standaloneInline = !group.nodes.some(isExternalNode) && group.nodes.some(function (node) {
+                return parserNode(node) && isInlineNode(node) && scriptReleaseType(node, decodeAttrs(node)) !== 'module';
+            });
+            if (standaloneInline) { earlierClassics.forEach(after); inlineBoundary = group; }
+            earlierClassics.push(group);
+        });
 		return { groups: groups, byKey: byKey, handleToKey: handleToKey };
 	}
 
@@ -533,8 +683,8 @@
 	}
 
 	function preparePreDependencyInlineIndex(nodes) {
-		delayedPreDependencyInlinesByHandle = Object.create(null);
-
+		// Dynamic dispatch can overlap an awaiting main lane. Keep its pending
+		// companions indexed rather than replacing that lane's dependency map.
 		for (var i = 0; i < nodes.length; i++) {
 			var node = nodes[i];
 			if (!isInlineNode(node)) {
@@ -547,7 +697,9 @@
 				if (!delayedPreDependencyInlinesByHandle[dependency]) {
 					delayedPreDependencyInlinesByHandle[dependency] = [];
 				}
-				delayedPreDependencyInlinesByHandle[dependency].push(node);
+				if (delayedPreDependencyInlinesByHandle[dependency].indexOf(node) === -1) {
+					delayedPreDependencyInlinesByHandle[dependency].push(node);
+				}
 			}
 		}
 	}
@@ -568,26 +720,11 @@
 		}
 	}
 
-	function dynamicIdentifierBoundaryMatch(haystack, pattern) {
-		var from = 0;
-		var index;
-		while ((index = haystack.indexOf(pattern, from)) !== -1) {
-			if (index === 0 || !/[a-z0-9_]/i.test(haystack.charAt(index - 1))) {
-				return true;
-			}
-			from = index + 1;
-		}
-		return false;
-	}
-
 	function dynamicPatternMatches(haystack, pattern) {
 		haystack = String(haystack || '').toLowerCase();
 		pattern = String(pattern || '').trim().toLowerCase();
 		if (!haystack || !pattern) {
 			return false;
-		}
-		if (/^[a-z0-9_-]+[-_]$/.test(pattern)) {
-			return dynamicIdentifierBoundaryMatch(haystack, pattern);
 		}
 		return haystack.indexOf(pattern) !== -1;
 	}
@@ -622,21 +759,24 @@
 
 	function dynamicCandidateHaystacks(node, prospectiveSrc) {
 		var src = String(prospectiveSrc || ultracacheData(node, 'src') || (node && node.getAttribute ? node.getAttribute('src') : '') || '');
-		var code = !src ? String(node && (node.text || node.textContent) || '') : '';
+		var code = !src ? String(node && (typeof node.__ultracacheWriteBody === 'string' ? node.__ultracacheWriteBody : (node.text || node.textContent)) || '') : '';
 		var attrs = '';
 		var originalAttrs = decodeDynamicOriginalAttributes(node);
 		if (node && node.attributes) {
 			try {
 				for (var i = 0; i < node.attributes.length; i++) {
 					var attr = node.attributes[i];
-					if (attr && attr.name) {
+					if (attr && attr.name && attr.name.toLowerCase().indexOf('data-ultracache-') !== 0
+						&& !(attr.name.toLowerCase() === 'type' && attr.value === 'text/ultracache-delayed-js')) {
 						attrs += ' ' + attr.name + '=' + String(attr.value || '');
 					}
 				}
 			} catch (e) {}
 		}
 		Object.keys(originalAttrs).forEach(function (name) {
-			attrs += ' ' + name + '=' + String(originalAttrs[name] || '');
+			if (name.toLowerCase().indexOf('data-ultracache-') !== 0) {
+				attrs += ' ' + name + '=' + String(originalAttrs[name] || '');
+			}
 		});
 		return [src, node && node.getAttribute ? String(node.getAttribute('id') || '') : '', attrs, code];
 	}
@@ -665,22 +805,8 @@
 
 	function dynamicDelayAllCandidate(node, prospectiveSrc) {
 		var src = String(prospectiveSrc || ultracacheData(node, 'src') || (node && node.getAttribute ? node.getAttribute('src') : '') || '');
-		if (!src) {
-			return false;
-		}
-		var originalAttrs = decodeDynamicOriginalAttributes(node);
-		var currentType = node && node.getAttribute ? String(node.getAttribute('type') || '') : '';
-		var originalType = String(ultracacheData(node, 'original-type') || originalAttrs.type || currentType || '').toLowerCase();
-		if (originalType === 'module') {
-			return false;
-		}
-		if (Object.prototype.hasOwnProperty.call(originalAttrs, 'async') || Object.prototype.hasOwnProperty.call(originalAttrs, 'defer') || Object.prototype.hasOwnProperty.call(originalAttrs, 'nomodule')) {
-			return false;
-		}
-		if (node && node.hasAttribute && (node.hasAttribute('async') || node.hasAttribute('defer') || node.hasAttribute('nomodule'))) {
-			return false;
-		}
-		return true;
+		return !!src || !!inlineNodeCode(node).trim()
+			|| !!(node && node.getAttribute && node.getAttribute('data-ultracache-document-write') === '1');
 	}
 
 	function dynamicRouteFromRule(rule, factValue, facts) {
@@ -784,8 +910,16 @@
 		var complianzInfrastructurePattern = dynamicPolicyFlags.complianzCompatibility
 			? dynamicFirstPattern(haystacks, dynamicComplianzInfrastructurePatterns)
 			: '';
+		var elementorProtectedPath = '';
+		if (src && dynamicElementorProtectedPaths.length) {
+			try {
+				var sourcePath = new URL(src, document.baseURI || window.location.href).pathname.toLowerCase();
+				if (dynamicElementorProtectedPaths.indexOf(sourcePath) !== -1) { elementorProtectedPath = sourcePath; }
+			} catch (e) {}
+		}
 		var consentInfrastructurePattern = realCookieBannerInfrastructurePattern || complianzInfrastructurePattern;
-		var safePattern = consentInfrastructurePattern ? '' : dynamicFirstPattern(haystacks, dynamicSafePatterns);
+		var inheritedSafePattern = src && thirdParty ? ultracacheData(node, 'inherited-safe-pattern') : '';
+		var safePattern = consentInfrastructurePattern ? '' : (dynamicFirstPattern(haystacks, dynamicSafePatterns) || inheritedSafePattern);
 		var functionalPattern = consentInfrastructurePattern ? '' : dynamicFirstPattern(haystacks, dynamicFunctionalPatterns);
 		var facts = {
 			visibleNativePattern: dynamicFirstPattern(haystacks, dynamicNativePatterns),
@@ -802,23 +936,60 @@
 				action: 'unchanged',
 				interactionEligible: true,
 				matchedPattern: complianzInfrastructurePattern
-			} : null),
+			} : (elementorProtectedPath ? {
+				lane: 'defer',
+				reason: 'explicit-elementor-compatibility',
+				action: 'defer-native',
+				interactionEligible: true,
+				matchedPattern: elementorProtectedPath
+			} : null)),
 			delayAllCandidate: dynamicDelayAllCandidate(node, src),
 			safePattern: safePattern,
 			functionalPattern: functionalPattern,
 			isThirdParty: !!(src && thirdParty),
 			nonCriticalPattern: !consentInfrastructurePattern && src && !thirdParty ? dynamicFirstPattern(haystacks, dynamicNonCriticalPatterns) : '',
+			criticalChainPattern: !consentInfrastructurePattern && src && !thirdParty ? dynamicFirstPattern(haystacks, dynamicCriticalChainPatterns) : '',
 			aggressiveNonCriticalCandidate: !!(!consentInfrastructurePattern && src && !thirdParty && dynamicIsSameOriginWpContent(src)),
 			asyncRoute: null
 		};
-		return evaluateUnifiedDynamicPolicy(facts);
+		var route = evaluateUnifiedDynamicPolicy(facts);
+		var sliderPattern = dynamicFirstPattern(haystacks, dynamicSliderProtectedPatterns);
+		if (sliderPattern && route.lane === 'delay') {
+			// Match the registered router: the selected safeguard promotes only
+			// an actually delayed slider SDK, preserving visible list precedence.
+			facts.explicitIntegrationRoute = {
+				lane: 'defer', reason: 'explicit-slider-compatibility',
+				action: 'defer-force-ordered', interactionEligible: true,
+				matchedPattern: sliderPattern
+			};
+			route = evaluateUnifiedDynamicPolicy(facts);
+		}
+		return route;
 	}
 
-	function executeClassifiedDynamicScript(node, route) {
+	var dynamicWriteBatches = [];
+	var dynamicWriteBatchActive = false;
+	function runNextDynamicWriteBatch() {
+		if (dynamicWriteBatchActive || !dynamicWriteBatches.length) { return; }
+		var batch = dynamicWriteBatches.shift();
+		dynamicWriteBatchActive = true;
+		preparePreDependencyInlineIndex(batch.nodes);
+		load(batch.nodes, 0, batch.mode, function () {
+			dynamicWriteBatchActive = false;
+			runNextDynamicWriteBatch();
+		});
+	}
+
+	function executeClassifiedDynamicScript(node, route, streamBatch) {
 		if (!node || !route || ['defer', 'delay'].indexOf(String(route.lane || '').toLowerCase()) === -1) {
 			return;
 		}
 		var lane = String(route.lane || '').toLowerCase();
+		if (Array.isArray(streamBatch) && streamBatch.length) {
+			dynamicWriteBatches.push({ nodes: streamBatch, mode: lane === 'defer' ? 'dynamic-defer' : 'dynamic-delay' });
+			runNextDynamicWriteBatch();
+			return;
+		}
 		preparePreDependencyInlineIndex([node]);
 		load([node], 0, lane === 'defer' ? 'dynamic-defer' : 'dynamic-delay', function () {});
 	}
@@ -888,7 +1059,7 @@
 		var attrs = decodeAttrs(node);
 		Object.keys(attrs).forEach(function (attr) {
 			var value = attrs[attr];
-			if (!attr || attr === 'src' || attr === 'async' || attr === 'defer' || attr === 'data-wp-strategy' || value === null || typeof value === 'undefined') {
+			if (!attr || attr === 'src' || attr === 'data-wp-strategy' || value === null || typeof value === 'undefined') {
 				return;
 			}
 
@@ -931,14 +1102,46 @@
 		} catch (e) {}
 	}
 
-	function idle(callback) {
+	function yieldReleaseTask(callback) {
+		// Yield once, without a chained timer. Chromium stretches short timers in
+		// background documents; a release per timer can outlast the whole scan.
+		if (typeof window.MessageChannel === 'function') {
+			var channel = new window.MessageChannel();
+			channel.port1.onmessage = function () {
+				channel.port1.close();
+				channel.port2.close();
+				callback();
+			};
+			channel.port2.postMessage(1);
+			return;
+		}
+		setTimeout(callback, 0);
+	}
+
+	function idle(callback, mode) {
 		if (!relief) {
 			callback();
 			return;
 		}
-
+		if (document.visibilityState === 'hidden') {
+			yieldReleaseTask(callback);
+			return;
+		}
 		if ('requestIdleCallback' in window) {
-			window.requestIdleCallback(callback, { timeout: 1200 });
+			var completed = false;
+			var idleId = null;
+			function finish() {
+				if (completed) { return; }
+				completed = true;
+				document.removeEventListener('visibilitychange', onVisibilityChange, false);
+				if (idleId !== null && typeof window.cancelIdleCallback === 'function') { window.cancelIdleCallback(idleId); }
+				callback();
+			}
+			function onVisibilityChange() {
+				if (document.visibilityState === 'hidden') { yieldReleaseTask(finish); }
+			}
+			document.addEventListener('visibilitychange', onVisibilityChange, false);
+			idleId = window.requestIdleCallback(finish);
 			return;
 		}
 
@@ -948,6 +1151,10 @@
 	function wait(ms, callback) {
 		if (!relief || ms <= 0) {
 			callback();
+			return;
+		}
+		if (document.visibilityState === 'hidden') {
+			yieldReleaseTask(callback);
 			return;
 		}
 
@@ -972,7 +1179,7 @@
 			var originalReady = readyOriginal;
 			jq.fn.ready = function (fn) {
 				if (readyActive && typeof fn === 'function') {
-					readyQueue.push({ fn: fn, jq: jq, type: 'ready' });
+					readyQueue.push({ fn: fn, jq: jq, type: 'ready', source: readySourceNodes.get(document.currentScript) || activeReadySource });
 					mark('ready-held', readyQueue.length);
 					return this;
 				}
@@ -994,7 +1201,7 @@
 				}
 
 				var deferred = jq.Deferred();
-				readyQueue.push({ fn: onFulfilled, jq: jq, type: 'then', deferred: deferred });
+				readyQueue.push({ fn: onFulfilled, jq: jq, type: 'then', deferred: deferred, source: readySourceNodes.get(document.currentScript) || activeReadySource });
 				mark('ready-held', readyQueue.length);
 				return deferred.promise();
 			};
@@ -1037,11 +1244,17 @@
 
 		var queue = readyQueue.slice(0);
 		readyQueue = [];
+		runReadyQueue(queue, mode, jq);
+	}
+
+	function runReadyQueue(queue, mode, jq) {
 		emit('ultracache:delayed-jquery-ready-flush', { mode: mode || 'first-party', count: queue.length });
 
 		for (var i = 0; i < queue.length; i++) {
 			var item = queue[i];
 			var itemJq = item.jq || jq;
+			var previousReadySource = activeReadySource;
+			activeReadySource = item.source;
 			try {
 				var value = item.fn.call(document, itemJq);
 				if (item.deferred) {
@@ -1069,7 +1282,7 @@
 						throw error;
 					};
 				})(err), 0);
-			}
+			} finally { activeReadySource = previousReadySource; }
 		}
 	}
 
@@ -1115,7 +1328,7 @@
 			nodeType = '';
 		}
 		var type = Object.prototype.hasOwnProperty.call(attrs, 'type') ? String(attrs.type || '').toLowerCase() : nodeType;
-		var noModule = !!(attrs.nomodule || (node && node.hasAttribute && node.hasAttribute('nomodule')));
+		var noModule = !!((Object.prototype.hasOwnProperty.call(attrs, 'nomodule') && attrs.nomodule !== null && typeof attrs.nomodule !== 'undefined') || (node && node.hasAttribute && node.hasAttribute('nomodule')));
 		return type + '|nomodule:' + (noModule ? '1' : '0');
 	}
 
@@ -1123,11 +1336,10 @@
 		var keys = [];
 		var attrs = decodeAttrs(node);
 		var id = attrs.id || ultracacheData(node, 'id') || '';
-		var handle = ultracacheData(node, 'handle');
 		var mode = scriptMode(node, attrs);
 
-		if (id) {
-			keys.push('id:' + id);
+		if (id && isExternalNode(node)) {
+			keys.push('id:' + id + '|mode:' + mode);
 		}
 
 		if (isExternalNode(node)) {
@@ -1138,9 +1350,7 @@
 		} else if (isInlineNode(node)) {
 			var code = inlineNodeCode(node);
 			var fingerprint = textFingerprint(code);
-			if (handle) {
-				keys.push('inline:' + handle + ':' + fingerprint + '|mode:' + mode);
-			} else if (id) {
+			if (id) {
 				keys.push('inline-id:' + id + ':' + fingerprint + '|mode:' + mode);
 			}
 		}
@@ -1167,9 +1377,14 @@
 			if (!candidate || candidate === node) {
 				continue;
 			}
+			if (['error', 'not-inserted', 'skipped'].indexOf(candidate.getAttribute('data-ultracache-load-state')) !== -1) {
+				continue;
+			}
 
-			if (id && candidate.id === id) {
-				return true;
+			if (id && candidate.id === id && scriptMode(candidate, {}) === mode) {
+				if (src || (!candidate.getAttribute('src') && String(candidate.text || candidate.textContent || '') === inlineNodeCode(node))) {
+					return true;
+				}
 			}
 
 			if (src && normalizeScriptUrl(candidate.getAttribute('src')) === src && scriptMode(candidate, {}) === mode) {
@@ -1182,8 +1397,17 @@
 
 	function claimScriptExecution(node) {
 		var keys = scriptExecutionKeys(node);
+		var reservation = { keys: keys, state: 'loading' };
 		for (var i = 0; i < keys.length; i++) {
-			executedScriptKeys[keys[i]] = 1;
+			executedScriptKeys[keys[i]] = reservation;
+		}
+		return reservation;
+	}
+
+	function releaseScriptExecutionClaim(reservation) {
+		for (var i = 0; reservation && i < reservation.keys.length; i++) {
+			var key = reservation.keys[i];
+			if (executedScriptKeys[key] === reservation) { delete executedScriptKeys[key]; }
 		}
 	}
 
@@ -1270,7 +1494,7 @@
 		return reinsertRuntimeCreatedNode(node, point);
 	}
 
-	function reviveRuntimeCreatedExternalNode(node, src, onLoaded, onError) {
+	function reviveRuntimeCreatedExternalNode(node, src) {
 		var point = runtimeCreatedInsertionPoint(node);
 		if (!point) {
 			discardDelayedNode(node, 'detached');
@@ -1282,14 +1506,6 @@
 			point.parent.removeChild(node);
 			applyAttrs(node, node);
 			restoreRuntimeCreatedScriptType(node);
-
-			// Preserve the script creator's completion contract. Runtime loaders often
-			// resolve Promises from handlers/listeners attached to the original element
-			// before insertion, so UltraCache must not replace that DOM object.
-			if (typeof node.addEventListener === 'function') {
-				node.addEventListener('load', onLoaded, { once: true });
-				node.addEventListener('error', onError, { once: true });
-			}
 
 			// Setting src while detached avoids a second Dynamic Finder classification.
 			// Reinsert the same executable element at its original DOM position so the
@@ -1321,8 +1537,8 @@
 		}
 
 		var attrs = decodeAttrs(node);
-		var type = String(attrs.type || '').trim().toLowerCase();
-		if (type === 'module') {
+		var type = scriptReleaseType(node, attrs);
+		if (type === 'module' || scriptReleaseModeIsSkipped(node, attrs, type)) {
 			return false;
 		}
 
@@ -1365,7 +1581,7 @@
 		}
 
 		mark('ordered-fetch-enabled', queue.length ? '1' : '0');
-		mark('ordered-fetch-concurrency', orderedFetchConcurrency);
+		mark('ordered-fetch-concurrency', 'browser');
 		mark('ordered-fetch-queued', queue.length);
 		mark('ordered-fetch-skipped', skipped);
 
@@ -1380,7 +1596,7 @@
 		}
 
 		function pump() {
-			while (active < orderedFetchConcurrency && cursor < queue.length) {
+			while (cursor < queue.length) {
 				(function (item) {
 					cursor++;
 					active++;
@@ -1500,272 +1716,464 @@
 		next();
 	}
 
+	function scriptReleaseType(node, attrs) {
+		var type = isRuntimeCreatedDelayedNode(node) ? ultracacheData(node, 'original-type') : attrs.type;
+		return String(type || '').toLowerCase();
+	}
+
+	var moduleScriptsSupported = null;
+	function scriptReleaseModeIsSkipped(node, attrs, type) {
+		var noModule = (Object.prototype.hasOwnProperty.call(attrs, 'nomodule') && attrs.nomodule !== null && typeof attrs.nomodule !== 'undefined') || node.hasAttribute('nomodule');
+		if (type === 'module' || noModule) {
+			if (moduleScriptsSupported == null) {
+				moduleScriptsSupported = 'noModule' in document.createElement('script');
+			}
+			if (type === 'module') { return !moduleScriptsSupported; }
+			if (noModule && moduleScriptsSupported) { return true; }
+		}
+		return !!type && ['application/ecmascript', 'application/javascript', 'application/x-ecmascript', 'application/x-javascript', 'text/ecmascript', 'text/javascript', 'text/javascript1.0', 'text/javascript1.1', 'text/javascript1.2', 'text/javascript1.3', 'text/javascript1.4', 'text/javascript1.5', 'text/jscript', 'text/livescript', 'text/x-ecmascript', 'text/x-javascript'].indexOf(type.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '')) === -1;
+	}
+
+	function setScriptLoadState(node, state) {
+		if (!node || !node.setAttribute) { return; }
+		node.setAttribute('data-ultracache-load-state', state);
+		if (state === 'loading' || state === 'pending') {
+			node.setAttribute('data-ultracache-loading', '1');
+		} else {
+			node.removeAttribute('data-ultracache-loading');
+		}
+		if (state === 'loaded' || state === 'executed') {
+			node.setAttribute('data-ultracache-loaded', '1');
+		} else {
+			node.removeAttribute('data-ultracache-loaded');
+		}
+		scheduleInteractionReadiness();
+	}
+
+	function releaseNodeIsAvailable(node) {
+		if (!node || node.getAttribute('data-ultracache-loading') === '1' || node.getAttribute('data-ultracache-loaded') === '1') { return false; }
+		if (!nodeIsConnected(node) || !node.parentNode) { discardDelayedNode(node, 'detached'); return false; }
+		if (hasExecutableDuplicate(node)) { discardDelayedNode(node, 'duplicate'); return false; }
+		return true;
+	}
+
+	function releasePreparedScript(node, script, kind, mode, insert, done, parallel, position) {
+		readySourceNodes.set(node, node);
+		readySourceNodes.set(script, node);
+		var attrs = decodeAttrs(node);
+		var type = scriptReleaseType(node, attrs);
+		var skipped = scriptReleaseModeIsSkipped(node, attrs, type);
+		var orderedInlineModule = !skipped && kind === 'inline' && type === 'module' && !script.async;
+		var nativeEvents = !skipped && (kind === 'external' || orderedInlineModule);
+		var moduleFence = null;
+		var moduleFetch = null;
+		var settled = false;
+		var reservation = skipped ? null : claimScriptExecution(node);
+		setScriptLoadState(node, 'loading');
+		if (script !== node) { setScriptLoadState(script, 'loading'); }
+
+		function finish(status, fromEvent) {
+			if (settled) { return; }
+			settled = true;
+			if (moduleFence) {
+				moduleFence.removeEventListener('load', onModulePhase, true);
+				moduleFence.removeEventListener('error', onModuleFenceError, true);
+				if (moduleFence.parentNode) { moduleFence.parentNode.removeChild(moduleFence); }
+			}
+			if (moduleFetch) {
+				moduleFetch.removeEventListener('load', appendModuleFence, true);
+				moduleFetch.removeEventListener('error', onModuleFetchError, true);
+				if (moduleFetch.parentNode) { moduleFetch.parentNode.removeChild(moduleFetch); }
+			}
+			if (nativeEvents && typeof script.removeEventListener === 'function') {
+				script.removeEventListener('load', onLoaded, true);
+				script.removeEventListener('error', onError, true);
+			}
+			if (reservation) {
+				reservation.state = status;
+				if (status !== 'loaded' && status !== 'executed' && status !== 'scheduled') { releaseScriptExecutionClaim(reservation); }
+			}
+			setScriptLoadState(node, status);
+			if (script !== node) { setScriptLoadState(script, status); }
+			if (status === 'error' || status === 'not-inserted') {
+				scriptReleaseFailures++;
+				mark('script-release-failures', scriptReleaseFailures);
+				emit('ultracache:script-release-failed', { mode: mode, kind: kind, status: status, handle: delayedNodeHandle(node) });
+			}
+			function complete() {
+				if (status === 'loaded' || status === 'executed') {
+					recordObservedScriptExecution(node, script, mode, kind, kind === 'inline' ? 'executed' : 'loaded');
+				} else if (status === 'scheduled') {
+					// Inline modules have no native load-completion event. Preserve
+					// their asynchronous semantics without claiming body execution.
+					emit('ultracache:script-scheduled', { mode: mode, kind: kind, type: type, handle: delayedNodeHandle(node) });
+				}
+				tryHookReady();
+				done(status);
+			}
+			// Observe errors before creator callbacks so an explicit retry can
+			// reserve the failed identity. Advance only after native dispatch.
+            if (fromEvent) {
+                // Native dispatch can run microtasks between listeners. A task
+                // waits for the creator's onload callbacks and their handlers.
+                setTimeout(complete, 0);
+            } else { complete(); }
+		}
+		function onLoaded() { finish('loaded', true); }
+		function onError() { finish('error', true); }
+		function onModulePhase(event) {
+			if (settled) { return; }
+			// The native ordered queue has reached the source's initial evaluation.
+			// This is not completion of its top-level-await continuation.
+			var detail = {mode: mode, handle: delayedNodeHandle(node)};
+			if (event && event.type === 'error') { detail.observerError = true; }
+			emit('ultracache:module-phase-reached', detail);
+			finish('scheduled', true);
+		}
+		function reportModuleObserverError(url, stage) {
+			mark('module-evaluation-fence-failed', url || 'missing-url');
+			emit('ultracache:script-release-failed', {mode: mode, kind: 'module-evaluation-fence', status: 'error', src: url, stage: stage, handle: delayedNodeHandle(node)});
+		}
+		function onModuleFetchError() {
+			if (settled) { return; }
+			reportModuleObserverError(moduleFetch ? moduleFetch.src : String(config.moduleEvaluationFenceUrl || ''), 'fetch');
+			// The async observer failed before the author reached evaluation. A
+			// local empty ordered module has no network dependency. Its native
+			// load OR error (including CSP denial) observes the prior queue phase;
+			// it neither retries the failed URL nor rewrites the author module.
+			appendModuleFence(true);
+		}
+		function onModuleFenceError(event) {
+			reportModuleObserverError(moduleFence ? moduleFence.src : String(config.moduleEvaluationFenceUrl || ''), 'ordered');
+			if (event && event.type === 'error' && event.target === moduleFence) { onModulePhase(event); return; }
+			// A synchronous observer preparation failure is not evidence that
+			// the author's body executed. Preserve the actual auxiliary failure.
+			finish('scheduled', true);
+		}
+		function appendModuleFence(local) {
+			if (settled) { return; }
+			try {
+				moduleFence = document.createElement('script');
+				moduleFence.type = 'module'; moduleFence.async = false;
+				moduleFence.setAttribute('data-no-defer', '1');
+				moduleFence.setAttribute('data-ultracache-module-evaluation-fence', '1');
+				if (script.nonce || attrs.nonce) { moduleFence.nonce = script.nonce || attrs.nonce; }
+				moduleFence.addEventListener('load', onModulePhase, {once: true, capture: true});
+				moduleFence.addEventListener('error', onModuleFenceError, {once: true, capture: true});
+				moduleFence.src = local === true ? 'data:text/javascript,export%20%7B%7D%3B' : config.moduleEvaluationFenceUrl;
+				(script.parentNode || document.head).appendChild(moduleFence);
+			} catch (error) { onModuleFenceError(); }
+		}
+		if (nativeEvents) {
+			if (typeof script.addEventListener === 'function') {
+				script.addEventListener('load', onLoaded, { once: true, capture: true });
+				script.addEventListener('error', onError, { once: true, capture: true });
+			} else {
+				var previousLoad = script.onload;
+				var previousError = script.onerror;
+				script.onload = function (event) { onLoaded(); if (typeof previousLoad === 'function') { previousLoad.call(this, event); } };
+				script.onerror = function (event) { onError(); if (typeof previousError === 'function') { previousError.call(this, event); } };
+			}
+
+		}
+		var inserted = false;
+		try { inserted = !!insert(); }
+		catch (error) {
+			mark(mode + '-insertion-exception', '1');
+			// A host wrapper can throw after a successful native insertion.
+			// In that case keep observing the connected executable element.
+			inserted = nodeIsConnected(script);
+		}
+		if (settled) { return; }
+		if (!inserted) { finish('not-inserted', false); }
+		else if (orderedInlineModule) {
+			try {
+				if (!config.moduleEvaluationFenceUrl) { onModuleFetchError(); return; }
+				// Warm the empty observer outside the browser's ordered queue.
+				// Its actual native load permits the cached ordered fence above;
+				// healthy fetch latency is not failure or author completion. Use
+				// native module APIs without requiring modulepreload support.
+				moduleFetch = document.createElement('script');
+				moduleFetch.type = 'module'; moduleFetch.async = true;
+				moduleFetch.setAttribute('data-no-defer', '1');
+				moduleFetch.setAttribute('data-ultracache-module-evaluation-fence', '1');
+				if (script.nonce || attrs.nonce) { moduleFetch.nonce = script.nonce || attrs.nonce; }
+				moduleFetch.addEventListener('load', appendModuleFence, {once: true, capture: true});
+				moduleFetch.addEventListener('error', onModuleFetchError, {once: true, capture: true});
+				moduleFetch.src = config.moduleEvaluationFenceUrl;
+				document.head.appendChild(moduleFetch);
+			} catch (error) { onModuleFetchError(); }
+		}
+		else if (!nativeEvents) { finish(skipped ? 'skipped' : (type === 'module' ? 'scheduled' : 'executed'), false); }
+	}
+
 	function loadInline(node, done, mode) {
-		if (!node || node.getAttribute('data-ultracache-loading') === '1' || node.getAttribute('data-ultracache-loaded') === '1') {
-			done();
-			return;
-		}
-
-		if (!nodeIsConnected(node) || !node.parentNode) {
-			discardDelayedNode(node, 'detached');
-			done();
-			return;
-		}
-
-		if (hasExecutableDuplicate(node)) {
-			discardDelayedNode(node, 'duplicate');
-			done();
-			return;
-		}
-
-		node.setAttribute('data-ultracache-loading', '1');
-
-		var dynamicNode = isRuntimeCreatedDelayedNode(node);
-		var script = dynamicNode ? node : document.createElement('script');
-		if (!dynamicNode) {
-			applyAttrs(script, node);
-		}
-
+		if (!releaseNodeIsAvailable(node)) { done(); return; }
 		var registryKey = ultracacheData(node, 'inline-registry-key');
 		var registryEntry = registryKey ? inlineRegistryEntry(node) : null;
 		if (registryKey && (!registryEntry || typeof registryEntry.code !== 'string')) {
-			// Never consume a registry-backed inline occurrence without its code.
-			// The manifest normally exists before DOMContentLoaded, but a missing
-			// entry must remain pending rather than becoming an empty executed script.
-			node.removeAttribute('data-ultracache-loading');
 			mark('inline-registry-pending', registryKey);
-			done();
+			waitForInlineRegistry(node, done, mode);
 			return;
 		}
-
-		var inlineCode = registryEntry && typeof registryEntry.code === 'string' ? registryEntry.code : inlineNodeCode(node);
-		if (!dynamicNode) {
-			try {
-				script.text = inlineCode;
-			} catch (e) {
-				script.text = '';
+		var code = registryEntry && typeof registryEntry.code === 'string' ? registryEntry.code : inlineNodeCode(node);
+		idle(function () {
+			if (!releaseNodeIsAvailable(node)) { done(); return; }
+			var dynamicNode = isRuntimeCreatedDelayedNode(node);
+			var script = dynamicNode ? node : document.createElement('script');
+			if (!dynamicNode) {
+				try { applyAttrs(script, node); script.text = code; }
+				catch (error) { setScriptLoadState(node, 'not-inserted'); done(); return; }
 			}
-		}
-
-		claimScriptExecution(node);
-		var inserted = dynamicNode
-			? reviveRuntimeCreatedInlineNode(node, inlineCode)
-			: replaceDelayedNode(node, script);
-		if (!inserted) {
-			done();
-			return;
-		}
-		recordObservedScriptExecution(node, script, mode, 'inline', 'executed');
-		tryHookReady();
-		done();
+			if (scriptReleaseType(node, decodeAttrs(node)) === 'module'
+				&& (!dynamicNode || ultracacheData(node, 'document-write') === '1')) {
+				// Parser modules are ordered unless authored async. Runtime-created
+				// modules retain the actual async property set by their creator.
+				script.async = Object.prototype.hasOwnProperty.call(decodeAttrs(node), 'async');
+			}
+			releasePreparedScript(node, script, 'inline', mode, function () {
+				return dynamicNode ? reviveRuntimeCreatedInlineNode(node, code) : replaceDelayedNode(node, script);
+			}, function (status) { wait(relief ? 30 : 0, function () { done(status); }); }, false, 0);
+		}, mode);
 	}
 
-	function laneUsesParallelExecution(mode) {
-		return (mode === 'firstparty' && firstPartyParallelExecution) || (mode === 'thirdparty' && thirdPartyParallelExecution);
+	function parallelExecutionSelected() {
+		return firstPartyParallelExecution || thirdPartyParallelExecution;
+	}
+
+	function scheduleParallelReadiness() {
+		if (parallelReadinessTimer !== null || !parallelWaiters.length) { return; }
+		// Observe task quiescence, not a transport deadline. Later native load
+		// listeners and their mutation callbacks can admit their actual children.
+		parallelReadinessTimer = setTimeout(function () {
+			parallelReadinessTimer = null;
+			var waiting = parallelWaiters; parallelWaiters = [];
+			waiting.forEach(function (check) { if (!check()) { parallelWaiters.push(check); } });
+		}, 0);
+	}
+
+	function wakeParallelWork() {
+		if (parallelDeclarationDepth) { return; }
+		parallelPumps.slice().forEach(function (pump) { pump(); });
+		scheduleParallelReadiness();
+	}
+
+	function waitForParallelCondition(predicate, callback) {
+		parallelWaiters.push(function () {
+			if (parallelDeclarationDepth || !predicate()) { return false; }
+			callback(); return true;
+		});
+		scheduleParallelReadiness();
+	}
+
+	function ownerEligibleForReadiness(owner, interaction, seen) {
+		if (owner.complete) { return true; }
+		seen = seen || [];
+		if (seen.indexOf(owner) !== -1) { return true; }
+		seen.push(owner);
+		if (interaction ? !owner.family.nodes.every(interactionNodeIsEligible) : owner.family.thirdParty) { return false; }
+		return owner.waitOwners.every(function (dependency) { return ownerEligibleForReadiness(dependency, interaction, seen); });
+	}
+
+	function parallelReadinessReached(interaction) {
+		return parallelOwners.every(function (owner) { return owner.complete || !ownerEligibleForReadiness(owner, interaction); });
 	}
 
 	function loadExternalGroup(list, start, done, mode) {
 		mode = mode || 'all';
+		var useParallel = parallelExecutionSelected();
 		var end = start;
 		var group = [];
-
-		while (end < list.length && isExternalNode(list[end]) && list[end].getAttribute('data-ultracache-loading') !== '1' && list[end].getAttribute('data-ultracache-loaded') !== '1') {
-			group.push(list[end]);
-			end++;
+		// Selected parallelism belongs to the complete lane topology. An inline
+		// boundary is not a dependency between otherwise unrelated families.
+		while (end < list.length && (isExternalNode(list[end]) || (useParallel && isInlineNode(list[end]))) && (useParallel || (list[end].getAttribute('data-ultracache-loading') !== '1' && list[end].getAttribute('data-ultracache-loaded') !== '1'))) {
+			group.push(list[end]); end++;
 		}
-
-		if (!group.length) {
-			done(start + 1);
-			return;
-		}
-
+		if (!group.length) { done(start + 1); return; }
 		var completed = 0;
 		var dependencyOrdered = group.some(function (node) {
 			return String(ultracacheData(node, 'ordered') || '') === '1' || !!ultracacheData(node, 'family') || delayedNodeDependencies(node).length > 0;
 		});
-		var useParallel = laneUsesParallelExecution(mode) && !dependencyOrdered;
-		mark('parallel-loader', useParallel ? '1' : '0');
-		if (dependencyOrdered) {
-			mark(mode + '-dependency-ordered', '1');
-		}
-		mark('parallel-mode', useParallel ? mode : 'ordered');
-		mark('all-' + (useParallel ? 'parallel' : 'ordered') + '-group-size', group.length);
-		mark(mode + '-' + (useParallel ? 'parallel' : 'ordered') + '-group-size', group.length);
-
-		function loadOne(position) {
-			if (position >= group.length) {
-				done(end);
-				return;
-			}
-
-			var node = group[position];
-			if (!nodeIsConnected(node) || !node.parentNode) {
-				discardDelayedNode(node, 'detached');
-				loadOne(position + 1);
-				return;
-			}
-
-			if (hasExecutableDuplicate(node)) {
-				discardDelayedNode(node, 'duplicate');
-				loadOne(position + 1);
-				return;
-			}
-
-			loadPreDependencyInlines(node, function () {
-				node.setAttribute('data-ultracache-loading', '1');
-				claimScriptExecution(node);
-
-				var src = node.getAttribute('data-ultracache-src');
-				var dynamicNode = isRuntimeCreatedDelayedNode(node);
-				var script = dynamicNode ? node : document.createElement('script');
-				var finished = false;
-				var timeout = null;
-
-				if (!dynamicNode) {
-					applyAttrs(script, node);
-					script.async = false;
+		var topology = useParallel ? buildDelayedTopology(stableOrderDelayedNodes(group)) : null;
+		var serialPredecessors = Object.create(null);
+		var parserPredecessor = '';
+		if (topology) {
+			topology.groups.forEach(function (family) {
+				var origin = family.thirdParty ? 'thirdparty' : 'firstparty';
+				family.parallelExecution = family.thirdParty ? thirdPartyParallelExecution : firstPartyParallelExecution;
+				if (!family.parallelExecution) {
+					// OFF means this origin's families remain serial, even inside a
+					// mixed interaction/bootstrap batch. It does not disable the other
+					// origin's selected parallelism or add an unrelated global fence.
+					var predecessor = serialPredecessors[origin];
+					if (predecessor && family.depKeys.indexOf(predecessor) === -1) { family.depKeys.push(predecessor); }
+					serialPredecessors[origin] = family.key;
 				}
-				function finish(status) {
-					if (finished) {
-						return;
-					}
-
-					finished = true;
-
-					if (timeout) {
-						clearTimeout(timeout);
-					}
-
-					if ((status || 'loaded') === 'loaded') {
-						recordObservedScriptExecution(node, script, mode, 'external', 'loaded');
-					}
-					tryHookReady();
-					node.setAttribute('data-ultracache-loaded', '1');
-					completed++;
-					mark('all-ordered-completed', completed);
-					mark(mode + '-ordered-completed', completed);
-					loadOne(position + 1);
+				// Synchronous document.write packets have a real parser ordering
+				// contract even without WordPress handles. Authored async transports
+				// do not create that edge; unrelated families remain independent.
+				var parserOrdered = family.nodes.some(function (node) {
+					return ultracacheData(node, 'document-write') === '1'
+						&& (isInlineNode(node) || !Object.prototype.hasOwnProperty.call(decodeAttrs(node), 'async'));
+				});
+				if (parserOrdered) {
+					if (parserPredecessor && family.depKeys.indexOf(parserPredecessor) === -1) { family.depKeys.push(parserPredecessor); }
+					parserPredecessor = family.key;
 				}
-
-				var onLoaded = function () { finish('loaded'); };
-				var onError = function () { finish('error'); };
-				if (!dynamicNode) {
-					script.onload = onLoaded;
-					script.onerror = onError;
-				}
-				timeout = setTimeout(function () {
-					mark(mode + '-script-timeout', position + 1);
-					finish('timeout');
-				}, scriptTimeoutMs);
-
-				var inserted = dynamicNode
-					? reviveRuntimeCreatedExternalNode(node, src, onLoaded, onError)
-					: (function () {
-						script.src = src;
-						return replaceDelayedNode(node, script);
-					}());
-				if (!inserted) {
-					finish('detached');
-				}
-			}, mode);
-		}
-
-		function loadParallel() {
-			var total = group.length;
-			if (!total) {
-				done(end);
-				return;
-			}
-
-			function oneDone() {
-				completed++;
-				mark('all-parallel-completed', completed);
-				mark(mode + '-parallel-completed', completed);
-				if (completed >= total) {
-					done(end);
-				}
-			}
-
-			group.forEach(function (node, position) {
-				if (!nodeIsConnected(node) || !node.parentNode) {
-					discardDelayedNode(node, 'detached');
-					oneDone();
-					return;
-				}
-
-				if (hasExecutableDuplicate(node)) {
-					discardDelayedNode(node, 'duplicate');
-					oneDone();
-					return;
-				}
-
-				loadPreDependencyInlines(node, function () {
-					node.setAttribute('data-ultracache-loading', '1');
-					claimScriptExecution(node);
-
-					var src = node.getAttribute('data-ultracache-src');
-					var dynamicNode = isRuntimeCreatedDelayedNode(node);
-					var script = dynamicNode ? node : document.createElement('script');
-					var finished = false;
-					var timeout = null;
-
-					if (!dynamicNode) {
-						applyAttrs(script, node);
-						script.async = true;
-					}
-					function finish(status) {
-						if (finished) {
-							return;
-						}
-
-						finished = true;
-
-						if (timeout) {
-							clearTimeout(timeout);
-						}
-
-						if ((status || 'loaded') === 'loaded') {
-							recordObservedScriptExecution(node, script, mode, 'external', 'loaded');
-						}
-						tryHookReady();
-						node.setAttribute('data-ultracache-loaded', '1');
-						oneDone();
-					}
-
-					var onLoaded = function () { finish('loaded'); };
-					var onError = function () { finish('error'); };
-					if (!dynamicNode) {
-						script.onload = onLoaded;
-						script.onerror = onError;
-					}
-					timeout = setTimeout(function () {
-						mark(mode + '-parallel-script-timeout', position + 1);
-						finish('timeout');
-					}, scriptTimeoutMs);
-
-					var inserted = dynamicNode
-						? reviveRuntimeCreatedExternalNode(node, src, onLoaded, onError)
-						: (function () {
-							script.src = src;
-							return replaceDelayedNode(node, script);
-						}());
-					if (!inserted) {
-						finish('detached');
-					}
-				}, mode);
 			});
 		}
+		var hasParallelFamilies = !!topology && topology.groups.some(function (family) { return family.parallelExecution; });
+		mark('parallel-loader', hasParallelFamilies ? '1' : '0');
+		if (dependencyOrdered) { mark(mode + '-dependency-ordered', '1'); }
+		mark('parallel-mode', hasParallelFamilies ? mode : 'ordered');
+		mark('all-' + (hasParallelFamilies ? 'parallel' : 'ordered') + '-group-size', group.length);
+		mark(mode + '-' + (hasParallelFamilies ? 'parallel' : 'ordered') + '-group-size', group.length);
 
-		if (useParallel) {
-			loadParallel();
-		} else {
-			loadOne(0);
+		function loadNode(node, position, next, parallelExecution) {
+			if (isInlineNode(node)) { loadInline(node, next, mode); return; }
+			if (!releaseNodeIsAvailable(node)) { next(); return; }
+			loadPreDependencyInlines(node, function () {
+				idle(function () {
+					// Before/data companions can synchronously remove/reparent or
+					// independently release their provider. Revalidate after them.
+					if (!releaseNodeIsAvailable(node)) { next(); return; }
+					var dynamicNode = isRuntimeCreatedDelayedNode(node);
+					var script = dynamicNode ? node : document.createElement('script');
+					var src = node.getAttribute('data-ultracache-src');
+					if (!dynamicNode) {
+						try { applyAttrs(script, node); script.async = !!parallelExecution || Object.prototype.hasOwnProperty.call(decodeAttrs(node), 'async'); }
+						catch (error) { setScriptLoadState(node, 'not-inserted'); next(); return; }
+					}
+					releasePreparedScript(node, script, 'external', mode, function () {
+						if (dynamicNode) { return reviveRuntimeCreatedExternalNode(node, src); }
+						script.src = src;
+						return replaceDelayedNode(node, script);
+					}, function (status) { wait(relief ? 30 : 0, function () { next(status); }); }, !!parallelExecution, position);
+				}, mode);
+			}, mode);
 		}
+		function oneDone() {
+			completed++;
+			mark('all-' + (hasParallelFamilies ? 'parallel' : 'ordered') + '-completed', completed);
+			mark(mode + '-' + (hasParallelFamilies ? 'parallel' : 'ordered') + '-completed', completed);
+		}
+		function loadOne(position) {
+			if (position >= group.length) { done(end); return; }
+			loadNode(group[position], position, function () { oneDone(); loadOne(position + 1); });
+		}
+		if (useParallel) {
+			// Families retain actual dependencies, parser contracts and the selected
+			// serial origin policy. Other families do not inherit a global fence.
+			var batch = {};
+			topology.groups.forEach(function (family) {
+				var owner = { complete: false, family: family, batch: batch, waitOwners: [] };
+				family.releaseOwner = owner; parallelOwners.push(owner);
+				function dependOn(previous) {
+					if (previous && previous !== owner && !previous.complete && owner.waitOwners.indexOf(previous) === -1) { owner.waitOwners.push(previous); }
+				}
+				dependOn(parallelFamilyOwners[family.key]);
+				if (!parallelFamilyOwners[family.key]) { parallelFamilyOwners[family.key] = owner; }
+				if (!family.parallelExecution) {
+					var origin = family.thirdParty ? 'thirdparty' : 'firstparty';
+					dependOn(parallelSerialOwners[origin]); parallelSerialOwners[origin] = owner;
+				}
+				family.nodes.forEach(function (node) {
+					var handle = delayedNodeHandle(node);
+					if (handle && !parallelHandleOwners[handle]) { parallelHandleOwners[handle] = owner; }
+					scriptExecutionKeys(node).forEach(function (key) {
+						dependOn(parallelResourceOwners[key]);
+						if (!parallelResourceOwners[key]) { parallelResourceOwners[key] = owner; }
+					});
+				});
+			});
+			// Every provider in this admission is declared before any family starts.
+			topology.groups.forEach(function (family) {
+				var owner = family.releaseOwner;
+				function dependOn(dependency) {
+					if (dependency && dependency !== owner && !dependency.complete && owner.waitOwners.indexOf(dependency) === -1) { owner.waitOwners.push(dependency); }
+				}
+				family.depKeys.forEach(function (key) { dependOn(topology.byKey[key].releaseOwner); });
+				Object.keys(family.deps).forEach(function (handle) {
+					var local = topology.handleToKey[handle] || (topology.byKey[handle] ? handle : '');
+					dependOn(local ? topology.byKey[local].releaseOwner : (parallelHandleOwners[handle] || parallelFamilyOwners[handle]));
+				});
+			});
+			var active = 0;
+			var pumping = false;
+			var finished = false;
+			function startFamily(family) {
+				family.releaseState = 'loading';
+				active++;
+				var index = 0;
+				function next() {
+					if (index >= family.nodes.length) {
+						family.releaseState = 'complete';
+						family.releaseOwner.complete = true;
+						active--;
+						wakeParallelWork();
+						pump();
+						return;
+					}
+					var node = family.nodes[index++];
+					loadNode(node, group.indexOf(node), function () { oneDone(); next(); }, family.parallelExecution);
+				}
+				next();
+			}
+			function pump() {
+				if (pumping || finished || parallelDeclarationDepth) { return; }
+				pumping = true;
+				var progress = true;
+				while (progress) {
+					progress = false;
+					for (var i = 0; i < topology.groups.length; i++) {
+						var family = topology.groups[i];
+						if (family.releaseState) { continue; }
+						var ready = family.releaseOwner.waitOwners.every(function (owner) { return owner.complete; });
+						if (ready) { startFamily(family); progress = true; }
+					}
+					if (!progress && active === 0 && completed < group.length) {
+						// Match stableOrderDelayedNodes for cyclic metadata: release the
+						// first remaining family in source order, without blocking forever.
+						for (var j = 0; j < topology.groups.length; j++) {
+							if (!topology.groups[j].releaseState && !hasPendingExternalOwner(topology.groups[j].releaseOwner, [])) {
+								mark(mode + '-dependency-cycle', '1');
+								startFamily(topology.groups[j]); progress = true; break;
+							}
+						}
+					}
+				}
+				pumping = false;
+				if (completed >= group.length) {
+					finished = true;
+					var pumpIndex = parallelPumps.indexOf(pump); if (pumpIndex !== -1) { parallelPumps.splice(pumpIndex, 1); }
+					done(end); scheduleParallelReadiness();
+				}
+			}
+			function hasPendingExternalOwner(owner, seen) {
+				if (owner.complete || seen.indexOf(owner) !== -1) { return false; }
+				if (owner.batch !== batch) { return true; }
+				seen.push(owner);
+				return owner.waitOwners.some(function (dependency) { return hasPendingExternalOwner(dependency, seen); });
+			}
+			parallelPumps.push(pump); pump();
+		} else { loadOne(0); }
 	}
 
 	function load(list, index, mode, done) {
 		mode = mode || 'all';
-		while (index < list.length && (list[index].getAttribute('data-ultracache-loaded') === '1' || list[index].getAttribute('data-ultracache-loading') === '1')) {
+		if (index === 0) {
+			pendingScriptAdmissions++;
+			var completion = done;
+			var admissionCompleted = false;
+			done = function () {
+				if (admissionCompleted) { return; }
+				admissionCompleted = true;
+				pendingScriptAdmissions--;
+				try { if (typeof completion === 'function') { completion(); } }
+				finally { wakeParallelWork(); }
+			};
+		}
+		while (index < list.length && (list[index].getAttribute('data-ultracache-loaded') === '1' || (!parallelExecutionSelected() && list[index].getAttribute('data-ultracache-loading') === '1'))) {
 			index++;
 		}
 
@@ -1778,25 +2186,13 @@
 			return;
 		}
 
-		if (isInlineNode(list[index])) {
-			idle(function () {
-				loadInline(list[index], function () {
-					wait(relief ? 30 : 0, function () {
-						load(list, index + 1, mode, done);
-					});
-				}, mode);
-			});
+		if (parallelExecutionSelected() || isExternalNode(list[index])) {
+			loadExternalGroup(list, index, function (next) { load(list, next, mode, done); }, mode);
 			return;
 		}
 
-		if (isExternalNode(list[index])) {
-			idle(function () {
-				loadExternalGroup(list, index, function (next) {
-					wait(relief ? 30 : 0, function () {
-						load(list, next, mode, done);
-					});
-				}, mode);
-			});
+		if (isInlineNode(list[index])) {
+			loadInline(list[index], function () { load(list, index + 1, mode, done); }, mode);
 			return;
 		}
 
@@ -1874,6 +2270,16 @@
 		});
 	}
 
+	function stopInteractionCapture() {
+		autoEvents.forEach(function (eventName) {
+			window.removeEventListener(eventName, captureInteraction, true);
+		});
+		if (interactionCaptureTimer !== null) {
+			clearTimeout(interactionCaptureTimer);
+			interactionCaptureTimer = null;
+		}
+	}
+
 	function notifyFirstPartyLaneCompleted(reason) {
 		if (firstPartyLaneCompleted) {
 			return;
@@ -1881,6 +2287,55 @@
 
 		firstPartyLaneCompleted = true;
 		mark('firstparty-completed-by', reason || 'unknown');
+		var capturedInteractionPending = interactionCaptureTimer !== null && pendingInteractionReplay;
+		stopInteractionCapture();
+		if (interactionWaitForFullRun || capturedInteractionPending) {
+			interactionWaitForFullRun = false;
+			mark('interaction-waiting-for-full-run', '0');
+			replayPendingInteraction();
+		}
+	}
+
+	function runParallelFullRelease(list) {
+		// A single admission graph owns initial and runtime-created families.
+		// Origin switches add only their selected serial edges, not a global fence.
+		var split = splitDelayedFullReleaseLanes(list);
+		mark('all-started', '1'); mark('all-count', list.length);
+		mark('firstparty-count', split.early.length); mark('thirdparty-count', split.late.length);
+		mark('execution-model', 'shared-dependency-graph');
+		emit('ultracache:delayed-scripts-start', { mode: 'shared', count: list.length, firstParty: split.early.length, thirdParty: split.late.length });
+		function finish() {
+			if (fullRunCompleted) { return; }
+			if (pendingScriptAdmissions || parallelDeclarationDepth) {
+				waitForParallelCondition(function () { return !pendingScriptAdmissions; }, finish); return;
+			}
+			if (pendingInlineRegistry.length) { pendingFullCompletion = finish; mark('all-done', 'pending-inline-registry'); return; }
+			if (readyActive) {
+				// Ready callbacks can admit child scripts. Revisit the existing
+				// settlement checks after releasing the late phase's callbacks.
+				flushReadyHold('thirdparty'); finish(); return;
+			}
+			pendingFullCompletion = null; fullRunCompleted = true; stopInteractionCapture();
+			mark('thirdparty-done', '1'); mark('all-done', scriptReleaseFailures ? 'with-errors' : (list.length ? '1' : 'empty'));
+			emit('ultracache:delayed-scripts-done', { mode: 'shared', count: list.length, firstParty: split.early.length, thirdParty: split.late.length, outcome: scriptReleaseFailures ? 'degraded' : 'complete', failed: scriptReleaseFailures });
+			if (interactionWaitForFullRun) { interactionWaitForFullRun = false; mark('interaction-waiting-for-full-run', '0'); replayPendingInteraction(); }
+		}
+		parallelDeclarationDepth++;
+		beginReadyHold(); mark('firstparty-started', '1'); mark('thirdparty-started', '1');
+		startOrderedFetchScheduler(list);
+		if (list.length) { load(list, 0, 'full', function () {}); }
+		// Providers are registered before this phase admits dynamically found work.
+		setDynamicScriptFinderReleasePhase(2);
+		waitForParallelCondition(function () { return parallelReadinessReached(false); }, function () {
+			flushReadyHold('firstparty');
+			// As in the serial path, local scripts behind a late boundary
+			// register ready callbacks until that phase has finished evaluating.
+			beginReadyHold(); mark('firstparty-done', '1');
+			emit('ultracache:delayed-scripts-lane-done', { mode: 'firstparty', count: split.early.length });
+		});
+		waitForParallelCondition(function () { return parallelReadinessReached(true); }, function () { notifyFirstPartyLaneCompleted('full-shared'); });
+		waitForParallelCondition(function () { return !pendingScriptAdmissions; }, finish);
+		parallelDeclarationDepth--; wakeParallelWork();
 	}
 
 	function run() {
@@ -1890,12 +2345,27 @@
 
 		preparePreDependencyInlineIndex(list);
 
+		if (parallelExecutionSelected()) { runParallelFullRelease(list); return; }
+
 		if (!list.length) {
+			if (pendingInlineRegistry.length) {
+				pendingFullCompletion = run;
+				mark('all-done', 'pending-inline-registry');
+				return;
+			}
 			setDynamicScriptFinderReleasePhase(2);
-			fullRunCompleted = true;
-			interactionWaitForFullRun = false;
-			pendingInteractionReplay = null;
-			mark('all-done', 'empty');
+			waitForParallelCondition(function () { return !pendingScriptAdmissions; }, function () {
+				if (fullRunCompleted) { return; }
+				fullRunCompleted = true;
+				stopInteractionCapture();
+				// Interaction release may already have consumed the entire list.
+				// Its real failures still belong to this release's terminal result.
+				mark('all-done', scriptReleaseFailures ? 'with-errors' : 'empty');
+				emit('ultracache:delayed-scripts-done', { mode: 'split', count: 0, firstParty: 0, thirdParty: 0,
+					outcome: scriptReleaseFailures ? 'degraded' : 'complete', failed: scriptReleaseFailures });
+				interactionWaitForFullRun = false;
+				replayPendingInteraction();
+			});
 			return;
 		}
 
@@ -1911,9 +2381,24 @@
 		emit('ultracache:delayed-scripts-start', { mode: 'split', count: list.length, firstParty: firstParty.length, thirdParty: thirdParty.length });
 
 		function finishAll() {
+			// The final native load event can admit children through later listeners.
+			// Observe task settlement in serial mode as well as in the shared graph.
+			waitForParallelCondition(function () { return !pendingScriptAdmissions; }, finalizeAll);
+		}
+
+		function finalizeAll() {
+			if (fullRunCompleted) { return; }
+			if (pendingInlineRegistry.length) {
+				pendingFullCompletion = finishAll;
+				mark('all-done', 'pending-inline-registry');
+				return;
+			}
+			pendingFullCompletion = null;
 			fullRunCompleted = true;
-			mark('all-done', '1');
-			emit('ultracache:delayed-scripts-done', { mode: 'split', count: list.length, firstParty: firstParty.length, thirdParty: thirdParty.length });
+			stopInteractionCapture();
+			mark('all-done', scriptReleaseFailures ? 'with-errors' : '1');
+			emit('ultracache:delayed-scripts-done', { mode: 'split', count: list.length, firstParty: firstParty.length, thirdParty: thirdParty.length,
+				outcome: scriptReleaseFailures ? 'degraded' : 'complete', failed: scriptReleaseFailures });
 
 			if (interactionWaitForFullRun) {
 				interactionWaitForFullRun = false;
@@ -1940,7 +2425,13 @@
 			}
 
 			mark('thirdparty-started', '1');
-			load(thirdParty, 0, 'thirdparty', finishAll);
+			// This lane can also contain local scripts behind an authored
+			// boundary. Their ready callbacks still belong after script evaluation.
+			beginReadyHold();
+			load(thirdParty, 0, 'thirdparty', function () {
+				flushReadyHold('thirdparty');
+				finishAll();
+			});
 		}
 
 		if (!firstParty.length) {
@@ -1994,7 +2485,10 @@
 			return true;
 		}
 
-		return ultracacheData(node, 'delay-reason') === 'functional-third-party';
+		// All-third-party also selects functional scripts. Their handlers must
+		// exist before replay; an origin alone does not identify tracking code.
+		var reason = ultracacheData(node, 'delay-reason');
+		return reason === 'functional-third-party' || reason === 'all-third-party';
 	}
 
 	var interactionReplayPriorities = {
@@ -2010,6 +2504,9 @@
 			return;
 		}
 
+		var early = window.__ultracacheDelayedJsEarlyInteractionV125;
+		if (early && early.notification) { early.notification.capture(event); }
+		scheduleInteractionReadiness();
 		var type = String(event.type || '').toLowerCase();
 		var priority = interactionReplayPriorities[type] || 0;
 		if (pendingInteractionReplay && priority < pendingInteractionReplay.priority) {
@@ -2019,77 +2516,22 @@
 		pendingInteractionReplay = {
 			type: type,
 			priority: priority,
-			target: event.target,
-			constructor: event.constructor,
-			init: {
-				bubbles: true, cancelable: true, composed: true,
-				detail: event.detail || 0,
-				screenX: event.screenX || 0, screenY: event.screenY || 0,
-				clientX: event.clientX || 0, clientY: event.clientY || 0,
-				button: typeof event.button === 'number' ? event.button : 0,
-				buttons: typeof event.buttons === 'number' ? event.buttons : 0,
-				ctrlKey: !!event.ctrlKey, shiftKey: !!event.shiftKey, altKey: !!event.altKey, metaKey: !!event.metaKey,
-				key: event.key || '', code: event.code || '', location: event.location || 0, repeat: !!event.repeat,
-				pointerId: event.pointerId || 0, pointerType: event.pointerType || '', isPrimary: event.isPrimary !== false,
-				width: event.width || 1, height: event.height || 1, pressure: typeof event.pressure === 'number' ? event.pressure : 0
-			}
+			target: event.target
 		};
 		mark('interaction-replay-pending', type);
-	}
-
-	function createReplayEvent(snapshot) {
-		try {
-			if (typeof snapshot.constructor === 'function') {
-				return new snapshot.constructor(snapshot.type, snapshot.init);
-			}
-		} catch (e) {}
-
-		try {
-			return new Event(snapshot.type, snapshot.init);
-		} catch (e) {
-			return null;
-		}
 	}
 
 	function replayPendingInteraction() {
 		var snapshot = pendingInteractionReplay;
 		pendingInteractionReplay = null;
-
-		if (!snapshot || !snapshot.target || typeof snapshot.target.dispatchEvent !== 'function') {
-			mark('interaction-replay-skipped', 'no-target');
-			return;
+		var early = window.__ultracacheDelayedJsEarlyInteractionV125;
+		if (early && early.notification) {
+			replayDispatchInProgress = true;
+			try {
+				deliverQueueReadyInteractions();
+				mark('interaction-notified', snapshot ? snapshot.type : 'ready');
+			} finally { replayDispatchInProgress = false; }
 		}
-
-		if (snapshot.target.isConnected === false) {
-			mark('interaction-replay-skipped', 'detached-target');
-			return;
-		}
-
-		var replayEvent = createReplayEvent(snapshot);
-		if (!replayEvent) {
-			mark('interaction-replay-skipped', 'event-construction');
-			return;
-		}
-
-		function suppressReplayDefault(event) {
-			if (event === replayEvent && event.cancelable) {
-				event.preventDefault();
-			}
-		}
-
-		// The original trusted interaction already retained its native default
-		// behavior. Suppress only the synthetic replay's default action so a
-		// replayed click/keydown cannot navigate, submit, toggle, or type twice.
-		window.addEventListener(snapshot.type, suppressReplayDefault, { once: true });
-		replayDispatchInProgress = true;
-		try {
-			snapshot.target.dispatchEvent(replayEvent);
-			mark('interaction-replayed', snapshot.type);
-		} catch (e) {
-			mark('interaction-replay-skipped', 'dispatch-error');
-		}
-		replayDispatchInProgress = false;
-		window.removeEventListener(snapshot.type, suppressReplayDefault);
 	}
 
 	function releaseInteractionLane(done) {
@@ -2100,7 +2542,7 @@
 		preparePreDependencyInlineIndex(pending);
 		var interactionLane = dependencyAwareInteractionNodes(pending);
 
-		mark('interaction-release-scope', 'firstparty-functional-thirdparty');
+		mark('interaction-release-scope', 'all-delayed-queues');
 		mark('interaction-release-count', interactionLane.length);
 
 		if (!interactionLane.length) {
@@ -2124,17 +2566,14 @@
 		mark('interaction-trigger-pending', '0');
 		mark('interaction-release-in-progress', '0');
 
-		if (released) {
-			replayPendingInteraction();
-		} else {
-			pendingInteractionReplay = null;
-		}
+		replayPendingInteraction();
 
-		if (fullTriggerPending) {
-			fullTriggerPending = false;
-			mark('interaction-full-trigger-pending', '0');
-			triggerAll();
-		}
+		// The selected interaction releases every delayed queue. Make local and
+		// functional handlers available for replay first, then continue the rest
+		// even when Infinite has no fallback timer to request a full release.
+		fullTriggerPending = false;
+		mark('interaction-full-trigger-pending', '0');
+		triggerAll();
 	}
 
 	function startInteractionRelease() {
@@ -2152,20 +2591,34 @@
 	}
 
 	/*
-	 * 3.10.08: interaction no longer releases the entire delayed queue. Keep
-	 * analytics/marketing third-party scripts delayed, release the ordered
-	 * first-party + explicitly functional-third-party lane, then replay the
-	 * strongest captured interaction after that lane is available. The original
-	 * browser event is never cancelled or stopped, so native default behavior is
-	 * preserved; replay is an additive second chance for handlers that were not
-	 * installed when the original interaction occurred.
+	 * Visitor triggers release all delayed queues. First make local/functional
+	 * handlers available, replay the captured interaction, then release the
+	 * remaining delayed scripts through the same full-release path as timers.
+	 * The original browser event retains its native default behavior.
 	 */
+	function captureInteraction(event) {
+		if (replayDispatchInProgress || fullRunCompleted || firstPartyLaneCompleted) {
+			return;
+		}
+
+		// Observe before target handlers can stop propagation. Start in the next
+		// task so newly installed handlers cannot also receive the original event.
+		// Observation stays passive: the visitor retains the native interaction.
+		rememberInteractionForReplay(event);
+		if (interactionCaptureTimer === null) {
+			interactionCaptureTimer = setTimeout(function () {
+				interactionCaptureTimer = null;
+				triggerAllFromInteraction();
+			}, 0);
+		}
+	}
+
 	function triggerAllFromInteraction(event) {
 		if (replayDispatchInProgress) {
 			return;
 		}
 
-		if (fullRunCompleted) {
+		if (fullRunCompleted || firstPartyLaneCompleted) {
 			return;
 		}
 
@@ -2214,7 +2667,7 @@
 	 * 3.11.25: the full loader is native-deferred. A tiny parser-early helper
 	 * records the strongest configured interaction that happened while HTML was
 	 * still parsing. Consume that snapshot using the exact same release state
-	 * machine, without synthesizing an event until the normal replay phase.
+	 * machine, without another DOM event dispatch at the notification phase.
 	 */
 	function consumeEarlyInteractionBootstrap() {
 		var state = window.__ultracacheDelayedJsEarlyInteractionV125;
@@ -2239,11 +2692,12 @@
 		}
 
 		pendingInteractionReplay = snapshot;
+		scheduleInteractionReadiness();
 		mark('early-interaction-bootstrap', String(snapshot.type).toLowerCase());
 		mark('interaction-replay-pending', String(snapshot.type).toLowerCase());
 
 		if (fullRunCompleted) {
-			pendingInteractionReplay = null;
+			replayPendingInteraction();
 			return;
 		}
 
@@ -2254,7 +2708,7 @@
 		}
 
 		if (firstPartyLaneCompleted) {
-			pendingInteractionReplay = null;
+			replayPendingInteraction();
 			return;
 		}
 
@@ -2313,23 +2767,22 @@
 	mark('firstparty-parallel-enabled', firstPartyParallelExecution ? '1' : '0');
 	mark('thirdparty-parallel-enabled', thirdPartyParallelExecution ? '1' : '0');
 	mark('ordered-fetch-configured', orderedFetchEnabled ? '1' : '0');
-	mark('ordered-fetch-concurrency', orderedFetchConcurrency);
+	mark('ordered-fetch-concurrency', 'browser');
 	mark('auto-delay-ms', autoDelayMs);
 	mark('minimum-release-ms', minimumReleaseMs);
 	mark('minimum-gate-open', minimumReleaseRemainingMs() <= 0 ? '1' : '0');
-	mark('script-timeout-ms', scriptTimeoutMs);
 	mark('auto-after-load', autoAfterLoad);
 	mark('auto-timer-enabled', autoTimerEnabled ? '1' : '0');
 	mark('runtime-scan-infinite-trigger-ms', runtimeScanInfiniteTriggerMs);
 	mark('auto-events', autoEvents.join(','));
-	mark('interaction-release-scope', 'firstparty-functional-thirdparty');
+	mark('interaction-release-scope', 'all-delayed-queues');
 	mark('interaction-replay-enabled', '1');
 
 	flushDynamicBootstrapPendingScripts();
 
 	if (autoEvents && autoEvents.length) {
 		autoEvents.forEach(function (eventName) {
-			window.addEventListener(eventName, triggerAllFromInteraction, { passive: true, once: true });
+			window.addEventListener(eventName, captureInteraction, { passive: true, capture: true });
 		});
 	}
 

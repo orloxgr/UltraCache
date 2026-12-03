@@ -9,6 +9,8 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
+require_once dirname(__DIR__) . '/core/cookie-policy-catalogue.php';
+
 trait Ultra_Cache_WP_Settings_Registration_Trait
 {
 
@@ -43,6 +45,16 @@ trait Ultra_Cache_WP_Settings_Registration_Trait
         // dashboard diagnostics, not runtime default construction.
         return array(
             'pageCacheEnabled'           => false,
+            'buildCacheOnVisit'          => false,
+            'independentCookieDeliveryEnabled' => false,
+            'cookieDeliveryDecisions'    => array(),
+            'fragmentCacheEnabled'       => true,
+            'fragmentDeliveryModes'      => array(),
+            'fragmentDeliveryDefault'    => null,
+            'fragmentLifetime'           => 'html',
+            'fragmentLifetimes'          => array(),
+            'fragmentScopes'             => array(),
+            'fragmentAjaxTiming'         => array(),
             'purgeAfterCoreUpdatesEnabled'   => true,
             'purgeAfterPluginUpdatesEnabled' => true,
             'purgeAfterThemeUpdatesEnabled'  => true,
@@ -52,29 +64,27 @@ trait Ultra_Cache_WP_Settings_Registration_Trait
             'sqliteDatabaseSizeMb'        => 256,
             'redisHost'                  => '127.0.0.1',
             'redisPort'                  => 6379,
-            'redisUsername'              => '',
+            'redisUsername'              => function_exists('ultracache_get_redis_credentials') ? (string) ultracache_get_redis_credentials()['username'] : '',
             'redisPassword'              => '',
             'redisDatabase'              => 0,
             'redisPrefix'                => '',
             'redisUseTls'                => false,
             'redisPersistent'            => false,
             'redisConnectTimeoutMs'      => 200,
-            'redisReadTimeoutMs'         => 200,
             'brotliEnabled'              => false,
             'gzipEnabled'                => false,
-            'cacheStatsEnabled'          => false,
             'mediaOptimizationEnabled'     => false,
+            'mediaResponsiveImagesEnabled' => false,
             'mediaGenerateOnUploadEnabled' => false,
             'mediaGenerateOnDemandEnabled' => false,
             'mediaUploadConversionEnabled' => false,
-            'mediaStaleWorkerThreshold'    => 3,
             'imageUploadMaxSide'           => 1920,
             'mediaIgnoreColorProfilePreservation' => false,
             'mediaUploadFormat'          => 'webp',
             'mediaOutputMode'            => 'webp',
             'mediaFallbackFormat'        => 'original',
             'mediaReplacementFormat'     => 'webp',
-            'mediaQuality'               => 'balanced',
+            'mediaQuality'               => 'compact',
             'javascriptStrategy'         => 'off',
             'deferJsEnabled'             => false,
             'delayAllJsEnabled'          => false,
@@ -85,7 +95,6 @@ trait Ultra_Cache_WP_Settings_Registration_Trait
             'delayedJsMinimumReleaseSeconds' => 0,
             'delayedJsAutostartAfterLoadEnabled' => false,
             'delayedJsAutostartMousemoveEnabled' => false,
-            'delayedJsAutostartScrollEnabled' => false,
             'delayedJsAutostartClickEnabled' => false,
             'delayedJsAutostartTouchPointerEnabled' => false,
             'delayedJsAutostartKeyboardEnabled' => false,
@@ -111,12 +120,23 @@ trait Ultra_Cache_WP_Settings_Registration_Trait
             'delayIconFontsExcludeList'  => '',
             'cssBundleScope'            => 'homepage',
             'pageCssBundleOnEntryEnabled' => false,
-            'pageAsyncBundleOnEntryEnabled' => false,
+            'pageAsyncBundleOnEntryEnabled' => true,
             'sliderSafeModeEnabled'       => false,
             'clsDimensionsEnabled'       => false,
             'asyncCssEnabled'            => false,
+            'cssMinificationEnabled'     => false,
+            'cssMinificationExcludeList' => '',
+            'removeUnusedStaticCssEnabled' => false,
+            'removeUnusedStaticCssExcludeList' => '',
+            'criticalCssEnabled'         => false,
+            'criticalCssAsyncEnabled'    => false,
+            'criticalCssDebugEnabled'    => false,
+            'criticalCssViewportWidth'   => 1350,
+            'criticalCssViewportHeight'  => 940,
+            'criticalCssIncludeSelectors' => '',
+            'criticalCssKeepBlockingList' => '',
+            'criticalCssExcludedUrls'    => '',
             'asyncExternalCssEnabled'    => false,
-            'asyncConsentCssEnabled'     => false,
             'asyncConsentCssAutoEnabled' => false,
             'asyncCssExcludeList'        => '',
             'asyncExternalCssExcludeList' => '',
@@ -136,13 +156,15 @@ trait Ultra_Cache_WP_Settings_Registration_Trait
             'lcpFrontendDiscoveryExpiresAt' => 0,
             'lazyLoadImagesEnabled'      => false,
             'lazyLoadThirdPartyIframesEnabled' => false,
+            'lazyLoadThirdPartyIframeExcludeList' => '',
+            'lazyLoadThirdPartyIframePageExcludeList' => '',
             'lcpBoundaryDeferEnabled'    => false,
             'manualLcpHeroSelector'      => '',
             'mainThreadReliefEnabled'    => false,
             'criticalRequestChainReliefEnabled' => false,
             'criticalResourcePreloadList' => '',
-            'criticalRequestChainDelayList' => '',
-            'assetChainCleanupEnabled'    => false,
+            'delayJsIncludeList'          => '',
+            'asyncCssIncludeList'         => '',
             'assetCleanupWooProductAssetsEnabled' => false,
             'assetCleanupProductFilterAssetsEnabled' => false,
             'assetCleanupWooBlocksCssEnabled' => false,
@@ -169,22 +191,24 @@ trait Ultra_Cache_WP_Settings_Registration_Trait
             'varnishCliMethod'           => 'BAN',
             'varnishInvalidationStrategy' => 'auto',
             'varnishFlushScope'          => 'auto',
-            'preRenderOnSave'            => false,
-            'woocommerceSafeModeEnabled' => false,
+            'purgeAfterSaveEnabled'      => false,
+            'warmAfterSave'              => 'off',
+            'woocommerceSafeModeEnabled' => ultracache_woocommerce_runtime_is_active()
+                || in_array('woocommerce/woocommerce.php', (array) get_option('active_plugins', array()), true)
+                || (is_multisite() && isset(get_site_option('active_sitewide_plugins', array())['woocommerce/woocommerce.php'])),
             'cacheCleanupEnabled'        => false,
             'apcuFlushOnScheduledCleanup'=> false,
             'flushAllIncludeOpcache'     => false,
             'flushAllIncludeApcu'        => false,
             'flushAllIncludeLiteSpeed'   => false,
-            'flushAllIncludeNginx'       => false,
             'flushAllIncludeVarnish'     => false,
             'flushAllIncludeElementor'   => false,
             'cacheCleanupIntervalHours'  => 24,
+            'cssBundleCleanupGraceMode'  => 'automatic',
             'cssBundleCleanupGraceHours' => 48,
             'cssBundleCleanupDeleteLimit' => 60,
             'cronWarmStartAfterCleanup'  => false,
             'cronWarmStartAfterManualPurge' => false,
-            'warmUncachedUrlsOnFirstVisit' => false,
             'warmCssBundlesEnabled'       => true,
             'alsoWarmTranslationPagesEnabled' => true,
             'multilingualWarmPolicyV1'  => array('schemaVersion' => 2, 'migrationVersion' => 0, 'providerPolicies' => array(), 'providerStates' => array()),
@@ -194,7 +218,10 @@ trait Ultra_Cache_WP_Settings_Registration_Trait
             'warmMenuDepth'              => '',
             'warmFullSiteSources'        => '',
             'staleWhileRevalidateEnabled'=> false,
+            'unusedPhpSessionCacheEnabled' => false,
+            'unusedPhpSessionPolicyGeneration' => '',
             'debugHeadersEnabled'        => false,
+            'dashboardMessagesRetention' => 'never',
             'openBrowserScannerInNewWindowEnabled' => false,
             'cacheFreshTtlMinutes'       => 1440,
             'cacheMaxStaleMinutes'       => 2880,
@@ -202,10 +229,8 @@ trait Ultra_Cache_WP_Settings_Registration_Trait
             'cacheExceptionQueryArgs'    => implode("\n", self::get_default_excluded_query_args()),
             'cacheQueryStringsEnabled'   => false,
             'cacheQueryStringAllowlist'  => '',
-            'cacheQueryCombinationLevel' => '3',
-            'cacheSafeTrackingCookiesEnabled' => true,
-            'safeTrackingCookieList'     => implode("\n", self::get_default_safe_tracking_cookie_patterns()),
-            'unsafeCacheCookieList'      => implode("\n", self::get_default_unsafe_cache_cookie_patterns()),
+            'cacheQueryCombinationLevel' => '2',
+            'cookiePolicyPanelState' => ultracache_cookie_policy_empty_panel_state(),
             'uninstallCleanupPolicy'    => 'delete_everything',
         );
     }
@@ -277,49 +302,10 @@ trait Ultra_Cache_WP_Settings_Registration_Trait
 
 
 
-    private static function get_default_safe_tracking_cookie_patterns()
-    {
-        return array(
-            '_fbp',
-            '_fbc',
-            '_ga',
-            '_gid',
-            '_gat',
-            '_gac_',
-            '_gcl_au',
-            '_gcl_aw',
-            '_gcl_dc',
-            '_dc_gtm_',
-            '_clck',
-            '_clsk',
-            'CLID',
-            '_uetvid',
-            '_uetsid',
-            '_ttp',
-            '_tt_enable_cookie',
-            'ttcsid',
-            '_pin_unauth',
-            '_pinterest_ct_ua',
-        );
-    }
 
 
 
-    private static function get_default_unsafe_cache_cookie_patterns()
-    {
-        return array(
-            'wordpress_logged_in_',
-            'wordpress_sec_',
-            'wp-postpass_',
-            'comment_author_',
-            'woocommerce_items_in_cart',
-            'woocommerce_cart_hash',
-            'wp_woocommerce_session_',
-            'woocommerce_recently_viewed',
-            'yith_wcwl_session_',
-            'yith_woocompare_',
-        );
-    }
+
 
 
 

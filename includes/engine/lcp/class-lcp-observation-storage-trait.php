@@ -11,43 +11,139 @@ if (!defined('ABSPATH')) {
 
 trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
 {
-    private function get_lcp_page_manual_selector_option_key($page_hash)
+    private $lcp_observation_mutation_active = false;
+    private $lcp_manual_selector_request_cache = array();
+
+    /** Serialize page changes; manual choices commit in the owned state store with mappings. */
+    private function mutate_lcp_observation_page($page_hash, callable $mutation, $manual_choice = false)
     {
-        $page_hash = strtolower(trim((string) $page_hash));
-        return preg_match('/^[a-f0-9]{64}$/', $page_hash)
-            ? 'ultracache_lcp_manual_selector_' . $page_hash
-            : '';
+        global $wpdb;
+        if ($this->lcp_observation_mutation_active) { return $mutation(); }
+        if (!self::ensure_lcp_observations_table() || !function_exists('ultracache_acquire_lock')) {
+            return new WP_Error('ultracache_lcp_storage', __('LCP storage is unavailable.', 'ultracache'), array('status' => 500));
+        }
+        $lock = 'ultracache_lcp_page_' . $page_hash;
+        $token = wp_generate_uuid4();
+        if (!ultracache_acquire_lock($lock, $token, 30)) {
+            return new WP_Error('ultracache_lcp_busy', __('LCP page is being updated. Retry shortly.', 'ultracache'), array('status' => 409));
+        }
+        $transaction = false;
+        try {
+            // Core options can be MyISAM: manual choices and mappings belong
+            // in the plugin's own transaction, not a cross-engine option write.
+            $tables = array(self::get_lcp_observations_table_name());
+            if ($manual_choice) { $tables[] = ultracache_get_locks_table_name(); }
+            foreach (array_unique($tables) as $table) {
+                $status = $wpdb->get_row($wpdb->prepare('SHOW TABLE STATUS LIKE %s', $wpdb->esc_like($table)), ARRAY_A);
+                $supports = $wpdb->get_var($wpdb->prepare('SELECT TRANSACTIONS FROM information_schema.ENGINES WHERE ENGINE = %s', (string) ($status['Engine'] ?? '')));
+                if ('YES' !== strtoupper((string) $supports)) {
+                    return new WP_Error('ultracache_lcp_transactions', __('LCP updates require transactional database tables.', 'ultracache'), array('status' => 500));
+                }
+            }
+            if (false === $wpdb->query('START TRANSACTION')) { return new WP_Error('ultracache_lcp_storage', __('LCP transaction could not start.', 'ultracache'), array('status' => 500)); }
+            $transaction = true;
+            $this->lcp_observation_mutation_active = true;
+            $result = $mutation();
+            if (is_wp_error($result)) { return $result; }
+            if (false === $result || false === $wpdb->query('COMMIT')) { return new WP_Error('ultracache_lcp_storage', __('LCP update could not be committed.', 'ultracache'), array('status' => 500)); }
+            $transaction = false;
+            return $result;
+        } catch (\Throwable $error) {
+            return new WP_Error('ultracache_lcp_storage', __('LCP update failed.', 'ultracache'), array('status' => 500));
+        } finally {
+            if ($transaction) { $wpdb->query('ROLLBACK'); }
+            $this->lcp_observation_mutation_active = false;
+            unset($this->lcp_manual_selector_request_cache[ultracache_get_locks_table_name() . '|' . $page_hash]);
+            ultracache_release_lock($lock, $token);
+        }
     }
 
     private function sanitize_lcp_page_manual_selector($selector)
     {
         $selector = preg_replace('/[\r\n\t]+/', ' ', (string) $selector);
         $selector = trim(wp_strip_all_tags((string) $selector));
-        if (function_exists('mb_substr')) {
-            $selector = mb_substr($selector, 0, 500);
-        } else {
-            $selector = substr($selector, 0, 500);
-        }
         return preg_match('/[\x00-\x1F\x7F]/', $selector) ? '' : $selector;
     }
 
-    private function get_lcp_page_manual_selector_by_hash($page_hash)
+    private function get_lcp_page_manual_selector_state_name($page_hash)
     {
-        $option_key = $this->get_lcp_page_manual_selector_option_key($page_hash);
-        if ('' === $option_key) {
-            return '';
+        $page_hash = strtolower(trim((string) $page_hash));
+        return preg_match('/\A[a-f0-9]{64}\z/D', $page_hash) ? 'ultracache_state:lcp.manual.' . $page_hash : '';
+    }
+
+    private function get_lcp_page_manual_selector_by_hash($page_hash, $request_snapshot = false)
+    {
+        global $wpdb;
+        $state_name = $this->get_lcp_page_manual_selector_state_name($page_hash);
+        if ('' === $state_name) { return ''; }
+        $cache_key = ultracache_get_locks_table_name() . '|' . strtolower(trim((string) $page_hash));
+        if ($request_snapshot && array_key_exists($cache_key, $this->lcp_manual_selector_request_cache)) {
+            $state = $this->lcp_manual_selector_request_cache[$cache_key];
+        } else {
+            $table = ultracache_get_locks_table_name();
+            // The schema-version option is not the choice's authority. A lost
+            // marker must not make a saved (or cleared) choice disappear.
+            $exists = $this->query_lcp_diagnostics('get_var', 'manual_choice_table', $wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
+            $row = $exists === $table ? $this->query_lcp_diagnostics('get_row', 'manual_choice', $wpdb->prepare(
+                "SELECT payload, revision FROM %i WHERE lock_name=%s AND record_kind='state'", $table, $state_name
+            ), ARRAY_A) : null;
+            $state = is_array($row) ? array('payload' => json_decode((string) $row['payload'], true)) : array();
+            if ($request_snapshot) { $this->lcp_manual_selector_request_cache[$cache_key] = $state; }
         }
-        return $this->sanitize_lcp_page_manual_selector(get_option($option_key, ''));
+        if ($state) {
+            // An explicit empty selector clears the per-page override.
+            if (!isset($state['payload']['selector']) || !is_string($state['payload']['selector'])) {
+                throw new RuntimeException(__('The stored Manual LCP selector is invalid.', 'ultracache'));
+            }
+            return $this->sanitize_lcp_page_manual_selector($state['payload']['selector']);
+        }
+        return '';
+    }
+
+    /** Called only inside the page mutation's existing transaction and lock. */
+    private function store_lcp_page_manual_selector_choice($page_hash, $selector)
+    {
+        global $wpdb;
+        $name = $this->get_lcp_page_manual_selector_state_name($page_hash);
+        $payload = wp_json_encode(array('selector' => $selector));
+        if (!$this->lcp_observation_mutation_active || '' === $name || !is_string($payload)) { return false; }
+        $table = ultracache_get_locks_table_name(); $now = time();
+        $written = $wpdb->query($wpdb->prepare(
+            "INSERT INTO %i (lock_name, record_kind, token, payload, revision, acquired_at, updated_at, expires_at)
+            VALUES (%s, 'state', %s, %s, 1, %d, %d, 0)
+            ON DUPLICATE KEY UPDATE record_kind='state', payload=VALUES(payload), revision=revision+1, updated_at=VALUES(updated_at), expires_at=0",
+            $table, $name, wp_generate_uuid4(), $payload, $now, $now
+        ));
+        return false !== $written && $payload === $wpdb->get_var($wpdb->prepare(
+            "SELECT payload FROM %i WHERE lock_name=%s AND record_kind='state'", $table, $name
+        ));
+    }
+
+    private function record_lcp_manual_choice_failure($code, $message, $stage)
+    {
+        try {
+            if (class_exists('Ultra_Cache_Error_History')) {
+                Ultra_Cache_Error_History::record('lcp', $code, $message, array('stage' => $stage));
+            }
+        } catch (Throwable $error) { unset($error); }
     }
 
     private function get_lcp_page_manual_selector_for_url($page_url)
     {
         $page_url = $this->normalize_lcp_observation_page_url($page_url);
-        return '' === $page_url ? '' : $this->get_lcp_page_manual_selector_by_hash(hash('sha256', $page_url));
+        if ('' === $page_url) { return ''; }
+        // Frontend passes share a request snapshot of owned state only.
+        return $this->get_lcp_page_manual_selector_by_hash(hash('sha256', $page_url), true);
     }
 
     private function replace_lcp_page_manual_selector_rows($table, $page_hash, $page_url, $selector)
     {
+        if (!$this->lcp_observation_mutation_active) {
+            $result = $this->mutate_lcp_observation_page($page_hash, function () use ($table, $page_hash, $page_url, $selector) {
+                return $this->replace_lcp_page_manual_selector_rows($table, $page_hash, $page_url, $selector);
+            });
+            return !is_wp_error($result) && (bool) $result;
+        }
         global $wpdb;
 
         $selector_hash = $this->get_lcp_observation_selector_hash($selector);
@@ -159,7 +255,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
             return false;
         }
 
-        $this->ultracache_reset_lcp_page_probe_evidence($table, $page_hash, $page_url, $now);
+        if (!$this->ultracache_reset_lcp_page_probe_evidence($table, $page_hash, $page_url, $now)) { return false; }
 
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Stales only competing mappings for the same explicitly overridden page.
         $staled = $wpdb->query(
@@ -184,8 +280,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
 
         $page_hash = strtolower(trim((string) $page_hash));
         $selector = $this->sanitize_lcp_page_manual_selector($selector);
-        $option_key = $this->get_lcp_page_manual_selector_option_key($page_hash);
-        if ('' === $option_key) {
+        if ('' === $this->get_lcp_page_manual_selector_state_name($page_hash)) {
             return new WP_Error('ultracache_invalid_lcp_page_hash', __('Invalid LCP page identifier.', 'ultracache'), array('status' => 400));
         }
         if (!($wpdb instanceof wpdb) || !self::ensure_lcp_observations_table()) {
@@ -202,63 +297,84 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
             )
         );
         $page_url = $this->normalize_lcp_observation_page_url((string) $page_url);
-        if ('' === $page_url || !$this->is_lcp_observation_page_cacheable_url($page_url)) {
+        if ('' === $page_url) {
             return new WP_Error('ultracache_lcp_page_missing', __('The selected LCP URL no longer exists.', 'ultracache'), array('status' => 404));
         }
 
-        if ('' === $selector) {
-            delete_option($option_key);
-
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Clears only the removed manual scope for one administrator-selected page.
-            $wpdb->delete(
-                $table,
-                array('page_url_hash' => $page_hash, 'observation_source' => 'manual'),
-                array('%s', '%s')
-            );
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Reopens the page for automatic discovery after its manual override is cleared.
-            $wpdb->update(
-                $table,
-                array(
-                    'learning_state'     => 'learning',
-                    'confirmation_count' => 0,
-                    'candidate_window'   => wp_json_encode(array()),
-                    'locked_at'          => 0,
-                    'updated_at'         => time(),
-                ),
-                array('page_url_hash' => $page_hash),
-                array('%s', '%d', '%s', '%d', '%d'),
-                array('%s')
-            );
-        } else {
-            if (!$this->replace_lcp_page_manual_selector_rows($table, $page_hash, $page_url, $selector)) {
-                return new WP_Error('ultracache_lcp_manual_mapping_failed', __('The LCP mapping could not be updated.', 'ultracache'), array('status' => 500));
+        $mutation = $this->mutate_lcp_observation_page($page_hash, function () use ($wpdb, $table, $page_hash, $page_url, $selector) {
+            if ('' === $selector) {
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Clears only the removed manual scope for one administrator-selected page.
+                $deleted = $wpdb->delete(
+                    $table,
+                    array('page_url_hash' => $page_hash, 'observation_source' => 'manual'),
+                    array('%s', '%s')
+                );
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Reopens the page for automatic discovery after its manual override is cleared.
+                $updated = $wpdb->update(
+                    $table,
+                    array(
+                        'learning_state'     => 'learning',
+                        'confirmation_count' => 0,
+                        'candidate_window'   => wp_json_encode(array()),
+                        'locked_at'          => 0,
+                        'updated_at'         => time(),
+                    ),
+                    array('page_url_hash' => $page_hash),
+                    array('%s', '%d', '%s', '%d', '%d'),
+                    array('%s')
+                );
+                if (false === $deleted || false === $updated) { return false; }
+            } else {
+                if (!$this->replace_lcp_page_manual_selector_rows($table, $page_hash, $page_url, $selector)) {
+                    return new WP_Error('ultracache_lcp_manual_mapping_failed', __('The LCP mapping could not be updated.', 'ultracache'), array('status' => 500));
+                }
             }
-            update_option($option_key, $selector, false);
-        }
+            return $this->store_lcp_page_manual_selector_choice($page_hash, $selector);
+        }, true);
+        if (is_wp_error($mutation)) { return $mutation; }
 
+        $this->reset_cache_write_error();
         $purged = method_exists($this, 'purge_page_cache_url_only')
             ? (bool) $this->purge_page_cache_url_only($page_url)
             : (method_exists($this, 'purge_url') ? (bool) $this->purge_url($page_url) : false);
-        $refresh_queued = class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'enqueue_lcp_refresh_url')
-            ? (bool) Ultra_Cache_WP::enqueue_lcp_refresh_url($page_url)
-            : null;
+        $purge_error = $purged ? array() : $this->get_last_cache_write_error();
+        $cacheable_scope = $this->is_lcp_observation_page_cacheable_url($page_url);
+        $refresh_queued = $cacheable_scope && class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'enqueue_lcp_refresh_url')
+            ? (bool) Ultra_Cache_WP::enqueue_lcp_refresh_url($page_url) : null;
+        $message = '' === $selector
+            ? __('Manual LCP selector cleared for this URL.', 'ultracache') : __('Manual LCP selector saved for this URL.', 'ultracache');
+        if (!$cacheable_scope) {
+            $message .= ' ' . __('This URL is outside the current cache scope; no new cache refresh was queued.', 'ultracache');
+        } elseif (false === $refresh_queued) {
+            $message .= ' ' . __('The page refresh could not be queued automatically.', 'ultracache');
+        }
 
-        return array(
+        $result = array(
             'success'        => true,
+            'manualSelectorSaved' => true,
             'pageHash'       => $page_hash,
             'pageUrl'        => $page_url,
             'manualSelector' => $selector,
             'purged'         => $purged,
             'refreshQueued'  => $refresh_queued,
-            'message'        => '' === $selector
-                ? __('Manual LCP selector cleared for this URL.', 'ultracache')
-                : __('Manual LCP selector saved for this URL.', 'ultracache'),
+            'refreshSkippedReason' => !$cacheable_scope ? 'url-not-cacheable' : '',
+            'message'        => $message,
         );
+        if ($cacheable_scope && !$purged) {
+            $result['success'] = false;
+            $result['status'] = 500;
+            $result['cacheError'] = $purge_error;
+            $message = __('The Manual LCP selector was saved, but the page cache could not be cleared. Retry Save after resolving the cache error.', 'ultracache');
+            if (!empty($purge_error['message'])) { $message .= ' ' . $purge_error['message']; }
+            $result['message'] = $message;
+            return new WP_Error('ultracache_lcp_manual_cache_purge_failed', $message, $result);
+        }
+        return $result;
     }
 
     public static function get_lcp_observations_db_version()
     {
-        return '5';
+        return '6';
     }
 
     public static function get_lcp_observations_db_version_option_key()
@@ -353,13 +469,13 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
             return false;
         }
 
-        $charset_collate = $wpdb->get_charset_collate();
+        $charset_collate = ultracache_sql_charset_collate();
         $sql = "CREATE TABLE {$table} (
             id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
             page_url_hash char(64) NOT NULL DEFAULT '',
             page_url text NOT NULL,
             selector_hash char(64) NOT NULL DEFAULT '',
-            selector varchar(512) NOT NULL DEFAULT '',
+            selector longtext NOT NULL,
             viewport varchar(12) NOT NULL DEFAULT '',
             element_tag varchar(80) NOT NULL DEFAULT '',
             resource_type varchar(20) NOT NULL DEFAULT 'unknown',
@@ -400,17 +516,15 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
         self::invalidate_lcp_observations_table_exists_cache();
 
         if (self::lcp_observations_table_exists()) {
-            if ((int) $version < 3) {
-                // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Additive migration preserves existing confirmed mappings as locked winners.
-                $wpdb->query(
-                    $wpdb->prepare(
-                        "UPDATE %i SET learning_state = %s, confirmation_count = GREATEST(confirmation_count, 2), locked_at = CASE WHEN locked_at > 0 THEN locked_at WHEN confirmed_at > 0 THEN confirmed_at ELSE updated_at END WHERE status = %s",
-                        $table,
-                        'locked',
-                        'confirmed'
-                    )
-                );
-                self::cleanup_legacy_lcp_learning_transients();
+            // Do not publish the new schema version if an ALTER was rejected.
+            // Selectors are not indexed directly; their complete value is paired
+            // with the existing fixed-size selector_hash index.
+            $selector_column = $wpdb->get_row($wpdb->prepare('SHOW COLUMNS FROM %i WHERE Field = %s', $table, 'selector'), ARRAY_A);
+            if ('longtext' !== strtolower((string) ($selector_column['Type'] ?? ''))) {
+                if (class_exists('Ultra_Cache_Error_History')) {
+                    Ultra_Cache_Error_History::record('lcp', 'lcp_schema_update_failed', __('The LCP selector storage could not be upgraded. Check the database ALTER permission and retry the operation.', 'ultracache'));
+                }
+                return false;
             }
             update_option(self::get_lcp_observations_db_version_option_key(), self::get_lcp_observations_db_version(), false);
             $ensured = true;
@@ -418,29 +532,6 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
         }
 
         return false;
-    }
-
-    private static function cleanup_legacy_lcp_learning_transients()
-    {
-        global $wpdb;
-        if (!($wpdb instanceof wpdb)) {
-            return;
-        }
-
-        $prefixes = array(
-            'ultracache_lcp_learning_session_',
-            'ultracache_lcp_learning_authority_',
-            'ultracache_lcp_learning_scope_',
-            'ultracache_lcp_pending_candidate_',
-            'ultracache_lcp_refresh_cooldown_',
-            'ultracache_lcp_obs_rate_',
-        );
-        foreach ($prefixes as $prefix) {
-            foreach (array('_transient_', '_transient_timeout_') as $transient_prefix) {
-                // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- One-time schema migration removes only known legacy UltraCache LCP transient prefixes.
-                $wpdb->query($wpdb->prepare('DELETE FROM %i WHERE option_name LIKE %s', $wpdb->options, $transient_prefix . $wpdb->esc_like($prefix) . '%'));
-            }
-        }
     }
 
     private function get_stale_lcp_observation_retention_seconds()
@@ -496,7 +587,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
 
         if (
             '' === $page_url
-            || !$this->is_lcp_observation_page_cacheable_url($page_url)
+            || !$this->is_lcp_observation_page_eligible_url($page_url)
             || 64 !== strlen($page_url_hash)
             || 64 !== strlen($selector_hash)
             || !in_array($viewport, array('mobile', 'tablet', 'desktop'), true)
@@ -507,7 +598,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
 
         $table = self::get_lcp_observations_table_name();
         $row = $this->select_lcp_observation_row_from_db($table, $page_url_hash, $page_url, $selector_hash, $viewport);
-        if (!is_array($row) && self::has_lcp_observation_database_error() && self::ensure_lcp_observations_table(true)) {
+        if (!is_array($row) && !$this->lcp_observation_mutation_active && self::has_lcp_observation_database_error() && self::ensure_lcp_observations_table(true)) {
             $row = $this->select_lcp_observation_row_from_db($table, $page_url_hash, $page_url, $selector_hash, $viewport);
         }
 
@@ -564,7 +655,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
             return 64 === strlen($hash) ? $hash : '';
         }, $selector_hashes))));
 
-        if ('' === $page_url || !$this->is_lcp_observation_page_cacheable_url($page_url) || 64 !== strlen($page_url_hash) || empty($selector_hashes) || !self::ensure_lcp_observations_table()) {
+        if ('' === $page_url || !$this->is_lcp_observation_page_eligible_url($page_url) || 64 !== strlen($page_url_hash) || empty($selector_hashes) || !self::ensure_lcp_observations_table()) {
             return array();
         }
 
@@ -607,7 +698,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
     {
         $page_url = $this->normalize_lcp_observation_page_url($page_url);
         $page_url_hash = $this->get_lcp_observation_page_hash($page_url);
-        if ('' === $page_url || !$this->is_lcp_observation_page_cacheable_url($page_url) || 64 !== strlen($page_url_hash) || !self::ensure_lcp_observations_table()) {
+        if ('' === $page_url || !$this->is_lcp_observation_page_eligible_url($page_url) || 64 !== strlen($page_url_hash) || !self::ensure_lcp_observations_table()) {
             return array();
         }
 
@@ -654,7 +745,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
         $viewport = sanitize_key((string) $viewport);
         if (
             '' === $page_url
-            || !$this->is_lcp_observation_page_cacheable_url($page_url)
+            || !$this->is_lcp_observation_page_eligible_url($page_url)
             || 64 !== strlen($page_url_hash)
             || !in_array($viewport, array('mobile', 'tablet', 'desktop'), true)
             || !self::ensure_lcp_observations_table()
@@ -781,7 +872,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
         $page_url = $this->normalize_lcp_observation_page_url($record['page_url'] ?? '');
         $page_url_hash = $this->get_lcp_observation_page_hash($page_url);
         $selector_hash = strtolower(preg_replace('/[^a-f0-9]/i', '', (string) ($record['selector_hash'] ?? '')));
-        $selector = substr((string) ($record['selector'] ?? ''), 0, 512);
+        $selector = (string) ($record['selector'] ?? '');
         $viewport = sanitize_key((string) ($record['viewport'] ?? ''));
         $element_tag = substr(sanitize_key((string) ($record['element_tag'] ?? '')), 0, 80);
         $resource_type = sanitize_key((string) ($record['resource_type'] ?? 'unknown'));
@@ -803,7 +894,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
 
         if (
             '' === $page_url
-            || !$this->is_lcp_observation_page_cacheable_url($page_url)
+            || !$this->is_lcp_observation_page_eligible_url($page_url)
             || 64 !== strlen($page_url_hash)
             || 64 !== strlen($selector_hash)
             || '' === $selector
@@ -841,20 +932,18 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
 
         $table = self::get_lcp_observations_table_name();
         $result = $this->execute_lcp_observation_upsert($table, $prepared);
-        if (false === $result && self::ensure_lcp_observations_table(true)) {
+        if (false === $result && !$this->lcp_observation_mutation_active && self::ensure_lcp_observations_table(true)) {
             $result = $this->execute_lcp_observation_upsert($table, $prepared);
         }
         if (false === $result) {
             return false;
         }
 
-        $this->ultracache_reset_lcp_page_probe_evidence($table, $page_url_hash, $page_url, $now);
+        if (!$this->ultracache_reset_lcp_page_probe_evidence($table, $page_url_hash, $page_url, $now)) { return false; }
 
-        if ('confirmed' === $status) {
-            $this->stale_competing_lcp_observations($table, $now, $page_url_hash, $page_url, $viewport, $selector_hash);
-        }
+        if ('confirmed' === $status && false === $this->stale_competing_lcp_observations($table, $now, $page_url_hash, $page_url, $viewport, $selector_hash)) { return false; }
 
-        $this->maybe_cleanup_lcp_observations_table();
+        if (!$this->lcp_observation_mutation_active) { $this->maybe_cleanup_lcp_observations_table(); }
         return true;
     }
 
@@ -1016,11 +1105,6 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
         if ('*' === trim($search)) {
             $search = '';
         }
-        if (function_exists('mb_substr')) {
-            $search = mb_substr($search, 0, 200);
-        } else {
-            $search = substr($search, 0, 200);
-        }
 
         $cursor = sanitize_text_field((string) ($query['cursor'] ?? ''));
         $cursor_values = $this->decode_lcp_observation_diagnostics_cursor($cursor);
@@ -1092,11 +1176,24 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
         return rtrim(strtr($encoded, '+/', '-_'), '=');
     }
 
-    /**
-     * Return the validated cron-warm queue table when it exists.
-     *
-     * @return string
-     */
+    /** Only diagnostic reads use this boundary; failed reads are never empty data. */
+    private function query_lcp_diagnostics($operation, $stage, $query, $output = OBJECT)
+    {
+        global $wpdb;
+        $result = 'get_var' === $operation
+            ? $wpdb->get_var($query)
+            : $wpdb->{$operation}($query, $output);
+        if ('' !== (string) $wpdb->last_error) {
+            // Do not copy SQL or stored selector/URL values into diagnostics.
+            throw new RuntimeException(sprintf(
+                /* translators: %s: diagnostic collection stage. */
+                __('Could not read LCP diagnostics (%s).', 'ultracache'), (string) $stage
+            ));
+        }
+        return $result;
+    }
+
+    /** Return the validated cron-warm queue table when it exists. */
     private function get_lcp_diagnostics_queue_table()
     {
         global $wpdb;
@@ -1120,7 +1217,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
         }
 
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Schema existence check for an UltraCache-owned custom table; cached below.
-        $found_table = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $queue_table));
+        $found_table = $this->query_lcp_diagnostics('get_var', 'queue_table', $wpdb->prepare('SHOW TABLES LIKE %s', $queue_table));
         $exists = (string) $found_table === (string) $queue_table;
         wp_cache_set($cache_key, $exists, 'ultracache', HOUR_IN_SECONDS);
 
@@ -1191,11 +1288,6 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
         $search = sanitize_text_field((string) ($query['search'] ?? ''));
         if ('*' === trim($search)) {
             $search = '';
-        }
-        if (function_exists('mb_substr')) {
-            $search = mb_substr($search, 0, 200);
-        } else {
-            $search = substr($search, 0, 200);
         }
 
         $cursor = sanitize_text_field((string) ($query['cursor'] ?? ''));
@@ -1282,7 +1374,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
         global $wpdb;
 
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- One aggregate over the UltraCache-owned diagnostics table, loaded only after the accordion opens.
-        $summary_row = $wpdb->get_row(
+        $summary_row = $this->query_lcp_diagnostics('get_row', 'observation_summary',
             $wpdb->prepare(
                 "SELECT
                     COUNT(DISTINCT CASE WHEN status = %s THEN page_url_hash ELSE NULL END) AS learned_pages,
@@ -1306,7 +1398,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
         $failed_refreshes = 0;
         if ('' !== $queue_table) {
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- One aggregate over UltraCache-owned LCP refresh jobs.
-            $queue_summary = $wpdb->get_row(
+            $queue_summary = $this->query_lcp_diagnostics('get_row', 'refresh_summary',
                 $wpdb->prepare(
                     'SELECT SUM(CASE WHEN status IN (%s, %s) THEN 1 ELSE 0 END) AS pending_refreshes, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS failed_refreshes FROM %i WHERE job_type = %s',
                     'pending',
@@ -1401,7 +1493,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
         $cursor_disabled = ($cursor_updated_at > 0 && preg_match('/^[a-f0-9]{64}$/', $cursor_page_hash)) ? 0 : 1;
 
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Returns at most eleven compact URL groups for cursor pagination.
-        $rows = $wpdb->get_results(
+        $rows = $this->query_lcp_diagnostics('get_results', 'url_groups',
             $wpdb->prepare(
                 "SELECT
                     page_url_hash,
@@ -1449,7 +1541,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
             $hashes = array_slice($hashes, 0, 10);
             $hashes = array_pad($hashes, 10, str_repeat('0', 64));
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Loads compact states only for the ten visible URL groups.
-            $viewport_rows = $wpdb->get_results(
+            $viewport_rows = $this->query_lcp_diagnostics('get_results', 'viewport_states',
                 $wpdb->prepare(
                     "SELECT page_url_hash, viewport, status, learning_state, confirmation_count
                     FROM %i
@@ -1567,7 +1659,6 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
     public function get_lcp_observation_diagnostics_detail_snapshot($page_hash)
     {
         global $wpdb;
-        static $manual_mapping_repairing = array();
 
         $page_hash = strtolower(trim((string) $page_hash));
         $fallback = array(
@@ -1592,7 +1683,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
 
         if ('' !== $queue_table) {
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Loads details only for one administrator-selected page hash.
-            $rows = $wpdb->get_results(
+            $rows = $this->query_lcp_diagnostics('get_results', 'mapping_details',
                 $wpdb->prepare(
                     "SELECT
                         o.id,
@@ -1635,7 +1726,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
             );
         } else {
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Loads details only for one administrator-selected page hash.
-            $rows = $wpdb->get_results(
+            $rows = $this->query_lcp_diagnostics('get_results', 'mapping_details',
                 $wpdb->prepare(
                     "SELECT
                         id,
@@ -1673,29 +1764,9 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
             );
         }
         $rows = is_array($rows) ? $rows : array();
-        $unfiltered_rows = $rows;
         $manual_selector = $this->get_lcp_page_manual_selector_by_hash($page_hash);
-        if ('' !== $manual_selector) {
-            $manual_selector_hash = $this->get_lcp_observation_selector_hash($manual_selector);
-            $rows = array_values(array_filter($rows, static function ($row) use ($manual_selector_hash) {
-                return is_array($row)
-                    && 'manual' === sanitize_key((string) ($row['observation_source'] ?? ''))
-                    && 'confirmed' === sanitize_key((string) ($row['status'] ?? ''))
-                    && hash_equals($manual_selector_hash, strtolower((string) ($row['selector_hash'] ?? '')));
-            }));
-
-            if (!$rows && !isset($manual_mapping_repairing[$page_hash]) && !empty($unfiltered_rows)) {
-                $repair_page_url = $this->normalize_lcp_observation_page_url((string) ($unfiltered_rows[0]['page_url'] ?? ''));
-                if ('' !== $repair_page_url && $this->is_lcp_observation_page_cacheable_url($repair_page_url)) {
-                    $manual_mapping_repairing[$page_hash] = true;
-                    $repaired = $this->replace_lcp_page_manual_selector_rows($table, $page_hash, $repair_page_url, $manual_selector);
-                    unset($manual_mapping_repairing[$page_hash]);
-                    if ($repaired) {
-                        return $this->get_lcp_observation_diagnostics_detail_snapshot($page_hash);
-                    }
-                }
-            }
-        }
+        // Diagnostics expose the stored state, including stale/unselected history.
+        // Reading details must not reconfirm mappings or depend on current cache admission.
         if (!$rows) {
             return $fallback;
         }
@@ -1826,7 +1897,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
         $queue_table = $this->get_lcp_diagnostics_queue_table();
 
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Read-only aggregate over the UltraCache-owned LCP diagnostics table.
-        $summary_row = $wpdb->get_row(
+        $summary_row = $this->query_lcp_diagnostics('get_row', 'mapping_summary',
             $wpdb->prepare(
                 "SELECT
                     COUNT(DISTINCT CASE WHEN status = %s THEN page_url_hash ELSE NULL END) AS learned_pages,
@@ -1852,7 +1923,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
         $failed_refreshes = 0;
         if ('' !== $queue_table) {
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Read-only aggregate over UltraCache LCP refresh jobs.
-            $queue_summary = $wpdb->get_row(
+            $queue_summary = $this->query_lcp_diagnostics('get_row', 'refresh_summary',
                 $wpdb->prepare(
                     'SELECT SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS pending_refreshes, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS failed_refreshes FROM %i WHERE job_type = %s',
                     'pending',
@@ -1867,7 +1938,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
             $failed_refreshes = absint($queue_summary['failed_refreshes'] ?? 0);
 
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Exact Attention-tab count without loading matching rows.
-            $attention_mappings = (int) $wpdb->get_var(
+            $attention_mappings = (int) $this->query_lcp_diagnostics('get_var', 'attention_count',
                 $wpdb->prepare(
                     "SELECT COUNT(*)
                     FROM %i AS o
@@ -1883,7 +1954,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
             );
         } else {
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Exact Attention-tab count without loading matching rows.
-            $attention_mappings = (int) $wpdb->get_var(
+            $attention_mappings = (int) $this->query_lcp_diagnostics('get_var', 'attention_count',
                 $wpdb->prepare(
                     "SELECT COUNT(*) FROM %i WHERE status IN ('pending', 'stale')",
                     $table
@@ -1897,7 +1968,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
 
         if ('' !== $queue_table) {
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Server-side filtered count avoids loading all mappings in the browser.
-            $total_filtered = (int) $wpdb->get_var(
+            $total_filtered = (int) $this->query_lcp_diagnostics('get_var', 'filtered_count',
                 $wpdb->prepare(
                     "SELECT COUNT(*)
                     FROM %i AS o
@@ -1948,7 +2019,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
             );
 
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Server-side cursor pagination returns only the requested LCP diagnostics page.
-            $rows = $wpdb->get_results(
+            $rows = $this->query_lcp_diagnostics('get_results', 'mapping_rows',
                 $wpdb->prepare(
                     "SELECT
                         o.id,
@@ -2026,7 +2097,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
             );
         } else {
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Server-side filtered count avoids loading all mappings in the browser.
-            $total_filtered = (int) $wpdb->get_var(
+            $total_filtered = (int) $this->query_lcp_diagnostics('get_var', 'filtered_count',
                 $wpdb->prepare(
                     "SELECT COUNT(*)
                     FROM %i AS o
@@ -2065,7 +2136,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
             );
 
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Server-side cursor pagination returns only the requested LCP diagnostics page.
-            $rows = $wpdb->get_results(
+            $rows = $this->query_lcp_diagnostics('get_results', 'mapping_rows',
                 $wpdb->prepare(
                     "SELECT
                         o.id,
@@ -2276,9 +2347,11 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
         }
 
         $page_url = $this->normalize_lcp_observation_page_url((string) ($row['page_url'] ?? ''));
-        $viewport = sanitize_key((string) ($row['viewport'] ?? ''));
-        if ('' === $page_url || !$this->is_lcp_observation_page_cacheable_url($page_url) || !in_array($viewport, array('mobile', 'tablet', 'desktop'), true)) {
-            return new WP_Error('ultracache_invalid_lcp_learning_scope', __('The selected LCP mapping has an invalid discovery scope.', 'ultracache'), array('status' => 400));
+        // Resetting/deleting an existing diagnostic row does not require current
+        // discovery admission. Only actual HTML refresh depends on cache scope.
+        $cacheable_scope = '' !== $page_url && $this->is_lcp_observation_page_cacheable_url($page_url);
+        if ('refresh' === $action && !$cacheable_scope) {
+            return new WP_Error('ultracache_lcp_cache_refresh_unavailable', __('HTML cache refresh is unavailable for this URL under the current Page Cache settings.', 'ultracache'), array('status' => 400));
         }
 
         $now = time();
@@ -2310,22 +2383,31 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
         }
 
         $purged = false;
-        if (method_exists($this, 'purge_page_cache_url_only')) {
+        if ('' !== $page_url && method_exists($this, 'purge_page_cache_url_only')) {
             $purged = (bool) $this->purge_page_cache_url_only($page_url);
-        } elseif (method_exists($this, 'purge_url')) {
+        } elseif ('' !== $page_url && method_exists($this, 'purge_url')) {
             $purged = (bool) $this->purge_url($page_url);
         }
 
         $refresh_queued = null;
-        if ('relearn' !== $action && class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'enqueue_lcp_refresh_url')) {
-            $refresh_queued = (bool) Ultra_Cache_WP::enqueue_lcp_refresh_url($page_url);
+        $refresh_error = null;
+        if ('relearn' !== $action && $cacheable_scope && class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'enqueue_lcp_refresh_url')) {
+            $refresh_queued = (bool) Ultra_Cache_WP::enqueue_lcp_refresh_url($page_url, $refresh_error);
+        }
+        if ('refresh' === $action && true !== $refresh_queued) {
+            return is_wp_error($refresh_error) ? $refresh_error : new WP_Error('ultracache_lcp_refresh_enqueue_failed',
+                __('The LCP page refresh could not be queued.', 'ultracache'), array('status' => 500));
         }
 
         $message = 'relearn' === $action
             ? __('LCP discovery was reset for this viewport. The current mapping remains active until new visits confirm a replacement.', 'ultracache')
             : ('forget' === $action ? __('LCP mapping forgotten.', 'ultracache') : __('LCP page-cache refresh requested.', 'ultracache'));
+        if ('forget' === $action && !$cacheable_scope) {
+            $message .= ' ' . __('This URL is outside the current cache scope; no new cache refresh was queued.', 'ultracache');
+        }
         if ('relearn' !== $action && false === $refresh_queued) {
             $message .= ' ' . __('The page refresh could not be queued automatically.', 'ultracache');
+            if (is_wp_error($refresh_error)) { $message .= ' ' . $refresh_error->get_error_message(); }
         }
 
         return array(
@@ -2335,6 +2417,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
             'pageUrl'       => $page_url,
             'purged'        => $purged,
             'refreshQueued' => $refresh_queued,
+            'refreshSkippedReason' => 'forget' === $action && !$cacheable_scope ? 'url-not-cacheable' : '',
             'message'       => $message,
         );
     }
@@ -2449,31 +2532,20 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
             return array('success' => false, 'rowsDeleted' => 0, 'pageUrl' => '');
         }
 
-        $option_key = $this->get_lcp_page_manual_selector_option_key($page_url_hash);
-        if ('' !== $option_key) {
-            delete_option($option_key);
-        }
-
         if (!($wpdb instanceof wpdb) || !self::ensure_lcp_observations_table()) {
             return array('success' => false, 'rowsDeleted' => 0, 'pageUrl' => $page_url);
         }
 
         $table = self::get_lcp_observations_table_name();
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Deletes only the exact UltraCache-owned LCP page scope proven by both its canonical URL and SHA-256 hash.
-        $deleted = $wpdb->query(
-            $wpdb->prepare(
-                'DELETE FROM %i WHERE page_url_hash = %s AND page_url = %s',
-                $table,
-                $page_url_hash,
-                $page_url
-            )
-        );
-
-        return array(
-            'success'     => false !== $deleted,
-            'rowsDeleted' => false === $deleted ? 0 : absint($deleted),
-            'pageUrl'     => $page_url,
-        );
+        $deleted = $this->mutate_lcp_observation_page($page_url_hash, function () use ($wpdb, $table, $page_url_hash, $page_url) {
+            $rows = $wpdb->query($wpdb->prepare('DELETE FROM %i WHERE page_url_hash=%s AND page_url=%s', $table, $page_url_hash, $page_url));
+            if (false === $rows || !$this->store_lcp_page_manual_selector_choice($page_url_hash, '')) { return false; }
+            return array('rows' => absint($rows));
+        }, true);
+        if (is_wp_error($deleted)) {
+            $this->record_lcp_manual_choice_failure('lcp_page_lifecycle_failed', $deleted->get_error_message(), 'deleted-page-manual-choice');
+        }
+        return array('success' => !is_wp_error($deleted), 'rowsDeleted' => is_wp_error($deleted) ? 0 : $deleted['rows'], 'pageUrl' => $page_url);
     }
 
     public function ultracache_delete_lcp_observations_for_post($post_id)
@@ -2608,43 +2680,45 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
         $threshold = max(2, absint($transition['threshold'] ?? 2));
         $now = max(1, absint($transition['lastAt'] ?? time()));
 
-        if ('delete' === $action) {
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Deletes only an exact page scope after the persisted consecutive-missing proof reaches the configured threshold.
-            $rows = $wpdb->query(
-                $wpdb->prepare(
-                    'DELETE FROM %i WHERE page_url_hash = %s AND page_url = %s AND page_probe_state = %s AND page_probe_count >= %d',
-                    $table,
-                    $page_url_hash,
-                    $page_url,
-                    $state,
-                    $threshold
-                )
-            );
-        } else {
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Stales only an exact page scope after repeated permanent-redirect proof; normal stale retention performs eventual deletion.
-            $rows = $wpdb->query(
-                $wpdb->prepare(
-                    'UPDATE %i SET status = %s, updated_at = %d WHERE page_url_hash = %s AND page_url = %s AND page_probe_state = %s AND page_probe_count >= %d AND status IN (%s, %s)',
-                    $table,
-                    'stale',
-                    $now,
-                    $page_url_hash,
-                    $page_url,
-                    $state,
-                    $threshold,
-                    'confirmed',
-                    'pending'
-                )
-            );
-        }
-
-        $rows = false === $rows ? 0 : absint($rows);
-        if ($rows > 0) {
-            $option_key = $this->get_lcp_page_manual_selector_option_key($page_url_hash);
-            if ('' !== $option_key) {
-                delete_option($option_key);
+        $result = $this->mutate_lcp_observation_page($page_url_hash, function () use ($wpdb, $table, $page_url_hash, $page_url, $state, $threshold, $now, $action) {
+            if ('delete' === $action) {
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Deletes only an exact page scope after the persisted consecutive-missing proof reaches the configured threshold.
+                $rows = $wpdb->query(
+                    $wpdb->prepare(
+                        'DELETE FROM %i WHERE page_url_hash = %s AND page_url = %s AND page_probe_state = %s AND page_probe_count >= %d',
+                        $table,
+                        $page_url_hash,
+                        $page_url,
+                        $state,
+                        $threshold
+                    )
+                );
+            } else {
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Stales only an exact page scope after repeated permanent-redirect proof; normal stale retention performs eventual deletion.
+                $rows = $wpdb->query(
+                    $wpdb->prepare(
+                        'UPDATE %i SET status = %s, updated_at = %d WHERE page_url_hash = %s AND page_url = %s AND page_probe_state = %s AND page_probe_count >= %d AND status IN (%s, %s)',
+                        $table,
+                        'stale',
+                        $now,
+                        $page_url_hash,
+                        $page_url,
+                        $state,
+                        $threshold,
+                        'confirmed',
+                        'pending'
+                    )
+                );
             }
+
+            if (false === $rows || ($rows > 0 && !$this->store_lcp_page_manual_selector_choice($page_url_hash, ''))) { return false; }
+            return array('rows' => absint($rows));
+        }, true);
+        if (is_wp_error($result)) {
+            $this->record_lcp_manual_choice_failure('lcp_page_lifecycle_failed', $result->get_error_message(), 'terminal-probe-manual-choice');
+            return array('action' => 'none', 'rows' => 0, 'error' => true);
         }
+        $rows = $result['rows'];
 
         return array('action' => $rows > 0 ? $action : 'none', 'rows' => $rows);
     }
@@ -2667,6 +2741,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
             'staledRows'    => 0,
             'raceSkipped'   => 0,
             'invalidSkipped'=> 0,
+            'errors'        => 0,
         );
         if (!($wpdb instanceof wpdb) || !self::ensure_lcp_observations_table()) {
             return $summary;
@@ -2683,7 +2758,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
         foreach ($candidates as $candidate) {
             $page_url = $this->normalize_lcp_observation_page_url((string) ($candidate['page_url'] ?? ''));
             $page_url_hash = $this->get_lcp_observation_page_hash($page_url);
-            if ('' === $page_url || !hash_equals((string) ($candidate['page_url_hash'] ?? ''), $page_url_hash) || !$this->is_lcp_observation_page_cacheable_url($page_url)) {
+            if ('' === $page_url || !hash_equals((string) ($candidate['page_url_hash'] ?? ''), $page_url_hash) || !$this->is_lcp_observation_page_eligible_url($page_url)) {
                 $summary['invalidSkipped']++;
                 continue;
             }
@@ -2716,6 +2791,7 @@ trait Ultra_Cache_Engine_LCP_Observation_Storage_Trait
             }
 
             $terminal = $this->ultracache_apply_lcp_page_probe_terminal_action($table, $candidate, $transition);
+            if (!empty($terminal['error'])) { $summary['success'] = false; $summary['errors']++; }
             if ('delete' === ($terminal['action'] ?? '')) {
                 $summary['deletedPages']++;
                 $summary['deletedRows'] += absint($terminal['rows'] ?? 0);

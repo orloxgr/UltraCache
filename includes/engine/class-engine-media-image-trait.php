@@ -51,7 +51,6 @@ trait Ultra_Cache_Engine_Media_Image_Trait
                 if (
                     ($width_attribute['present'] && !$width_attribute['valid'])
                     || ($height_attribute['present'] && !$height_attribute['valid'])
-                    || $this->safe_cls_inline_style_disables_responsive_limit($processor->get_attribute('style'))
                 ) {
                     $stats['skipped']++;
                     continue;
@@ -121,20 +120,19 @@ trait Ultra_Cache_Engine_Media_Image_Trait
 
         private function extract_best_img_source_from_attributes(array $attributes)
         {
-            foreach (array('src', 'data-src', 'data-lazy-src') as $key) {
+			// Explicit lazy sources describe the eventual image, not its placeholder.
+			foreach (array('data-src', 'data-lazy-src') as $key) {
                 $value = isset($attributes[$key]) ? trim((string) $attributes[$key]) : '';
-                if ('' !== $value) {
-                    return $value;
+				if ('' !== $value) { return $value; }
                 }
+			foreach (array('data-srcset', 'data-lazy-srcset') as $key) {
+				$urls = $this->extract_candidate_urls_from_srcset((string) ($attributes[$key] ?? ''));
+				if (!empty($urls[0])) { return (string) $urls[0]; }
             }
-
-            foreach (array('srcset', 'data-srcset', 'data-lazy-srcset') as $key) {
-                $value = isset($attributes[$key]) ? (string) $attributes[$key] : '';
-                $urls = $this->extract_candidate_urls_from_srcset($value);
-                if (!empty($urls[0])) {
-                    return (string) $urls[0];
-                }
-            }
+			$src = trim((string) ($attributes['src'] ?? ''));
+			if ('' !== $src) { return $src; }
+			$urls = $this->extract_candidate_urls_from_srcset((string) ($attributes['srcset'] ?? ''));
+			if (!empty($urls[0])) { return (string) $urls[0]; }
 
             return '';
         }
@@ -406,7 +404,7 @@ trait Ultra_Cache_Engine_Media_Image_Trait
 
         private function classify_safe_cls_dimension_attribute($value)
         {
-            if (null === $value) {
+            if (null === $value || (is_string($value) && '' === trim($value))) {
                 return array(
                     'present' => false,
                     'valid' => false,
@@ -423,7 +421,7 @@ trait Ultra_Cache_Engine_Media_Image_Trait
             }
 
             $value = trim((string) $value);
-            if ('' === $value || !preg_match('/^\d+$/', $value)) {
+            if (!preg_match('/^\d+$/', $value)) {
                 return array(
                     'present' => true,
                     'valid' => false,
@@ -438,15 +436,6 @@ trait Ultra_Cache_Engine_Media_Image_Trait
                 'valid' => $dimension > 0,
                 'value' => $dimension,
             );
-        }
-
-        private function safe_cls_inline_style_disables_responsive_limit($style)
-        {
-            if (!is_scalar($style) || true === $style) {
-                return false;
-            }
-
-            return 1 === preg_match('/(?:^|;)\s*max-width\s*:\s*none(?:\s*!important)?\s*(?:;|$)/i', (string) $style);
         }
 
 }

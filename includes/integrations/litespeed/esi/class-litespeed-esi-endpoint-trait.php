@@ -50,7 +50,10 @@ trait Ultra_Cache_WP_LiteSpeed_ESI_Endpoint_Trait
         $enabled = 'private' === $scope
             ? function_exists('ultracache_litespeed_esi_private_definition_is_enabled') && ultracache_litespeed_esi_private_definition_is_enabled($definition)
             : function_exists('ultracache_litespeed_esi_is_enabled') && ultracache_litespeed_esi_is_enabled();
-        return $enabled ? array() : $posts;
+        if (!$enabled) { return $posts; }
+        // A skipped query is not an empty public-page result for Core to cache.
+        $query->set('cache_results', false);
+        return array();
     }
 
     /** @return void */
@@ -77,6 +80,9 @@ trait Ultra_Cache_WP_LiteSpeed_ESI_Endpoint_Trait
 
         $definition = is_array($decoded['definition'] ?? null) ? $decoded['definition'] : array();
         $context = is_array($decoded['context'] ?? null) ? $decoded['context'] : array();
+        if ('wordpress-nonce-public' === ($definition['id'] ?? '')) {
+            $definition['ttl'] = Ultra_Cache_ESI_Nonces::ttl($context['action']);
+        }
         $locale = isset($decoded['locale']) ? (string) $decoded['locale'] : '';
         $language = isset($decoded['language']) ? (string) $decoded['language'] : '';
         $scope = 'private' === (string) ($definition['scope'] ?? '') ? 'private' : 'public';
@@ -93,39 +99,49 @@ trait Ultra_Cache_WP_LiteSpeed_ESI_Endpoint_Trait
             $this->send_litespeed_esi_error_response(403);
         }
 
-        $context_hash = Ultra_Cache_LiteSpeed_ESI_Registry::instance()->get_context_hash((string) ($definition['id'] ?? ''), $context);
-        if ('HEAD' === $method) {
-            $this->restore_litespeed_esi_fragment_request_context($request_state);
-            $this->send_litespeed_esi_fragment_success_headers($definition, $scope, $context_hash, 0, true);
-            exit;
-        }
-
         $render_started = microtime(true);
+        $stage_failed = false;
+        $contained_error = false;
+        $output = '';
         try {
-            do_action('ultracache_litespeed_esi_before_fragment_render', $definition['id'] ?? '', $context, $definition);
-            $output = Ultra_Cache_LiteSpeed_ESI_Registry::instance()->render($definition, $context, 'renderer');
+            $context_hash = Ultra_Cache_LiteSpeed_ESI_Registry::instance()->get_context_hash((string) ($definition['id'] ?? ''), $context);
+            if ('HEAD' !== $method) {
+                try {
+                    do_action('ultracache_litespeed_esi_before_fragment_render', $definition['id'] ?? '', $context, $definition);
+                    $output = Ultra_Cache_LiteSpeed_ESI_Registry::instance()->render($definition, $context, 'renderer');
+                } catch (Throwable $e) {
+                    do_action('ultracache_litespeed_esi_fragment_render_error', $definition['id'] ?? '', $e);
+                    $output = new WP_Error('ultracache_litespeed_esi_fragment_render_failed', __('The LiteSpeed ESI fragment renderer failed.', 'ultracache'));
+                }
+
+                $contained_error = is_wp_error($output);
+                if ($contained_error) {
+                    $fallback = Ultra_Cache_LiteSpeed_ESI_Registry::instance()->render($definition, $context, 'fallback');
+                    $output = is_wp_error($fallback) ? $fallback : (string) $fallback;
+                } else {
+                    $output = apply_filters('ultracache_litespeed_esi_fragment_output', (string) $output, $definition['id'] ?? '', $context, $definition);
+                    $output = Ultra_Cache_Media_Converter::get_instance()->rewrite_fragment_image_urls($output, $context);
+                }
+
+                if (!is_wp_error($output)) { $output = $this->neutralize_litespeed_esi_fragment_output((string) $output); }
+            }
         } catch (Throwable $e) {
-            do_action('ultracache_litespeed_esi_fragment_render_error', $definition['id'] ?? '', $e);
-            $output = new WP_Error('ultracache_litespeed_esi_fragment_render_failed', __('The LiteSpeed ESI fragment renderer failed.', 'ultracache'));
+            $stage_failed = true;
+        } finally {
+            $this->restore_litespeed_esi_fragment_request_context($request_state);
+        }
+        if ($stage_failed || is_wp_error($output)) {
+            $this->send_litespeed_esi_error_response(500);
         }
 
-        $contained_error = is_wp_error($output);
-        if ($contained_error) {
-            $fallback = Ultra_Cache_LiteSpeed_ESI_Registry::instance()->render($definition, $context, 'fallback');
-            $output = is_wp_error($fallback) ? '' : (string) $fallback;
-        } else {
-            $output = apply_filters('ultracache_litespeed_esi_fragment_output', (string) $output, $definition['id'] ?? '', $context, $definition);
-        }
-
-        $output = $this->neutralize_litespeed_esi_fragment_output((string) $output);
-        $this->restore_litespeed_esi_fragment_request_context($request_state);
-
-        if (strlen($output) > (int) ($definition['max_output_bytes'] ?? 262144)) {
+        $output = ultracache_esi_bound_fragment_output('litespeed', $definition, $output, 'endpoint-output');
+        if (is_wp_error($output)) {
             $this->send_litespeed_esi_error_response(500);
         }
 
         $render_ms = max(0, min(600000, (int) round((microtime(true) - $render_started) * 1000)));
-        $this->send_litespeed_esi_fragment_success_headers($definition, $scope, $context_hash, $render_ms, false, $contained_error);
+        $this->send_litespeed_esi_fragment_success_headers($definition, $scope, $context_hash, $render_ms, 'HEAD' === $method, $contained_error);
+        if ('HEAD' === $method) { exit; }
         echo $output; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Registered fragment renderer output.
         exit;
     }
@@ -145,7 +161,8 @@ trait Ultra_Cache_WP_LiteSpeed_ESI_Endpoint_Trait
         $state = array(
             'cookies' => isset($_COOKIE) && is_array($_COOKIE) ? $_COOKIE : array(),
             'cookieHeaderPresent' => $cookie_header_present,
-            'cookieHeader' => $cookie_header_present ? ultracache_server_value('HTTP_COOKIE') : '',
+            // Keep the exact caller representation for restoration.
+            'cookieHeader' => $cookie_header_present ? $_SERVER['HTTP_COOKIE'] : '',
             'userId' => function_exists('get_current_user_id') ? (int) get_current_user_id() : 0,
             'localeSwitched' => false,
             'wpmlPreviousLanguage' => '',
@@ -157,8 +174,9 @@ trait Ultra_Cache_WP_LiteSpeed_ESI_Endpoint_Trait
             if (is_wp_error($filtered)) {
                 return $filtered;
             }
-            $_COOKIE = (array) ($filtered['cookies'] ?? array());
-            $_SERVER['HTTP_COOKIE'] = (string) ($filtered['header'] ?? '');
+            // Normal WordPress callbacks receive escaped request globals.
+            $_COOKIE = wp_slash((array) ($filtered['cookies'] ?? array()));
+            $_SERVER['HTTP_COOKIE'] = wp_slash((string) ($filtered['header'] ?? ''));
         } else {
             $_COOKIE = array();
             $_SERVER['HTTP_COOKIE'] = '';
@@ -174,19 +192,23 @@ trait Ultra_Cache_WP_LiteSpeed_ESI_Endpoint_Trait
             }
         }
 
-        $language = function_exists('ultracache_wpml_normalize_language_code')
-            ? ultracache_wpml_normalize_language_code($language)
+        $language = function_exists('ultracache_multilingual_normalize_language_code')
+            ? ultracache_multilingual_normalize_language_code($language)
             : strtolower(trim((string) $language));
-        if ('' !== $language && function_exists('ultracache_wpml_get_active_languages')) {
-            $active = ultracache_wpml_get_active_languages();
+        if ('' !== $language && function_exists('ultracache_multilingual_get_active_languages')) {
+            $active = ultracache_multilingual_get_active_languages();
             if (!isset($active[$language])) {
                 $this->restore_litespeed_esi_fragment_request_context($state);
                 return new WP_Error('ultracache_litespeed_esi_wpml_language_inactive', __('The signed LiteSpeed ESI language is inactive.', 'ultracache'));
             }
-            $state['wpmlPreviousLanguage'] = function_exists('ultracache_wpml_get_current_language') ? ultracache_wpml_get_current_language() : '';
+            $state['wpmlPreviousLanguage'] = function_exists('ultracache_multilingual_get_current_language') ? ultracache_multilingual_get_current_language() : '';
             if ((string) $state['wpmlPreviousLanguage'] !== $language) {
                 do_action('wpml_switch_language', $language);
                 $state['wpmlLanguageSwitched'] = true;
+                if (ultracache_multilingual_get_current_language() !== $language) {
+                    $this->restore_litespeed_esi_fragment_request_context($state);
+                    return new WP_Error('ultracache_litespeed_esi_language_switch_failed', __('The signed ESI language context could not be activated.', 'ultracache'));
+                }
             }
         }
 
@@ -215,7 +237,7 @@ trait Ultra_Cache_WP_LiteSpeed_ESI_Endpoint_Trait
         }
         if (!empty($state['wpmlLanguageSwitched'])) {
             $previous = (string) ($state['wpmlPreviousLanguage'] ?? '');
-            do_action('wpml_switch_language', '' !== $previous ? $previous : null);
+            do_action('wpml_switch_language', '' !== $previous ? $previous : ('polylang' === ultracache_multilingual_get_provider() ? 'all' : null));
         }
     }
 
@@ -243,10 +265,10 @@ trait Ultra_Cache_WP_LiteSpeed_ESI_Endpoint_Trait
         header('X-Content-Type-Options: nosniff');
 
         if ('public' === $scope && !$contained_error && !$head_only) {
-            $ttl = max(1, min(WEEK_IN_SECONDS, absint($definition['ttl'] ?? 300)));
+            $ttl = max(0, (int) ($definition['ttl'] ?? ultracache_esi_default_public_ttl()));
             header('Cache-Control: public, max-age=0, s-maxage=' . (string) $ttl, true);
             header('X-LiteSpeed-Cache-Control: public,max-age=' . (string) $ttl, true);
-            $tag = 'ucesi_' . substr(hash('sha256', (string) ($definition['id'] ?? '') . '|' . $context_hash), 0, 24);
+            $tag = ultracache_get_litespeed_esi_fragment_cache_tag((string) ($definition['id'] ?? ''), $context_hash);
             header('X-LiteSpeed-Tag: ' . $tag, true);
         } else {
             header('Cache-Control: private, no-store, max-age=0, must-revalidate', true);

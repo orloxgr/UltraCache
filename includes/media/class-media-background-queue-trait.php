@@ -12,6 +12,7 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 
 		/** Whether the current request registered a post-response media dispatch. */
 		private $background_generation_dispatch_registered = false;
+		private $background_generation_pending_sources = array();
 
 		/** Context attached to the current request's deferred media dispatch. */
 		private $background_generation_dispatch_context = 'queue';
@@ -33,7 +34,14 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 				delete_option(self::MEDIA_BACKGROUND_PAUSED_LEGACY_OPTION);
 			}
 
-			$state = get_option(self::MEDIA_BACKGROUND_PAUSED_OPTION, array());
+			// Stop must become visible between physical files in an already running
+			// worker, including when WordPress cached the previously absent option.
+			global $wpdb;
+			$stored = $wpdb->get_var($wpdb->prepare('SELECT option_value FROM %i WHERE option_name = %s', $wpdb->options, self::MEDIA_BACKGROUND_PAUSED_OPTION));
+			if ('' !== $wpdb->last_error) {
+				Ultra_Cache_Error_History::record('media_queue', 'pause_read_failed', $wpdb->last_error, array('stage' => 'background_control'));
+			}
+			$state = null === $stored ? array() : maybe_unserialize($stored);
 			if (!is_array($state)) {
 				delete_option(self::MEDIA_BACKGROUND_PAUSED_OPTION);
 				return array();
@@ -73,344 +81,23 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 			return !empty($state['paused']);
 		}
 
-		/**
-		 * Return the number of stale-worker incidents required to open the global circuit.
-		 *
-		 * @return int
-		 */
-		private function get_media_stale_worker_threshold() {
-			$settings = get_option(ULTRACACHE_SETTINGS_KEY, array());
-			$settings = is_array($settings) ? $settings : array();
-			$configured = absint($settings['mediaStaleWorkerThreshold'] ?? 3);
-			$configured = max(1, $configured);
-			$filtered = apply_filters('ultracache_media_stale_worker_threshold', $configured);
-			return max(1, absint($filtered));
-		}
-
-		/**
-		 * Return the rolling incident window used by the global circuit breaker.
-		 *
-		 * @return int Seconds.
-		 */
-		private function get_media_stale_worker_window_seconds() {
-			$window = absint(apply_filters('ultracache_media_stale_worker_window_seconds', 30 * MINUTE_IN_SECONDS));
-			return max(10 * MINUTE_IN_SECONDS, min(6 * HOUR_IN_SECONDS, $window));
-		}
-
-		/**
-		 * Return the quiet period after one item is quarantined.
-		 *
-		 * @return int Seconds.
-		 */
-		private function get_media_stale_worker_cooldown_seconds() {
-			$cooldown = absint(apply_filters('ultracache_media_stale_worker_cooldown_seconds', 3 * MINUTE_IN_SECONDS));
-			return max(MINUTE_IN_SECONDS, min(15 * MINUTE_IN_SECONDS, $cooldown));
-		}
-
-		/**
-		 * Normalize one stale-worker diagnostic item.
-		 *
-		 * @param mixed $item Candidate diagnostic item.
-		 * @param int   $now  Current Unix timestamp.
-		 * @return array<string,mixed>|null
-		 */
-		private function normalize_media_stale_worker_item($item, $now) {
-			if (!is_array($item)) {
-				return null;
-			}
-
-			$at = absint($item['at'] ?? 0);
-			if ($at <= 0 || $at > ($now + MINUTE_IN_SECONDS)) {
-				return null;
-			}
-
-			return array(
-				'at'           => $at,
-				'id'           => absint($item['id'] ?? 0),
-				'attachmentId' => absint($item['attachmentId'] ?? 0),
-				'format'       => sanitize_key((string) ($item['format'] ?? 'best')),
-				'attempts'     => absint($item['attempts'] ?? 0),
-			);
-		}
-
-		/**
-		 * Return normalized recent stale-worker incidents and cooldown state.
-		 *
-		 * Counts are stored in one-minute buckets so large thresholds do not
-		 * require one full option record per worker. Only the latest 25 detailed
-		 * items are retained for dashboard diagnostics.
-		 *
-		 * @param bool $persist_pruned Whether to persist removal of expired incidents.
-		 * @return array<string,mixed>
-		 */
-		private function get_media_stale_worker_state($persist_pruned = false) {
-			$raw = get_option(self::MEDIA_STALE_WORKER_STATE_OPTION, array());
-			$raw = is_array($raw) ? $raw : array();
-			$now = time();
-			$window = $this->get_media_stale_worker_window_seconds();
-			$cutoff = $now - $window;
-			$buckets_by_minute = array();
-			$recent_items = array();
-			$has_native_buckets = !empty($raw['buckets']) && is_array($raw['buckets']);
-
-			foreach ((array) ($raw['buckets'] ?? array()) as $bucket) {
-				if (!is_array($bucket)) {
-					continue;
-				}
-				$at = absint($bucket['at'] ?? 0);
-				$count = absint($bucket['count'] ?? 0);
-				if ($at < $cutoff || $at > ($now + MINUTE_IN_SECONDS) || $count < 1) {
-					continue;
-				}
-				$minute = (int) (floor($at / MINUTE_IN_SECONDS) * MINUTE_IN_SECONDS);
-				$buckets_by_minute[$minute] = absint($buckets_by_minute[$minute] ?? 0) + $count;
-			}
-
-			// Migrate the bounded pre-2.59.07.43 event list without losing counts.
-			foreach ((array) ($raw['events'] ?? array()) as $legacy_event) {
-				$item = $this->normalize_media_stale_worker_item($legacy_event, $now);
-				if (null === $item || $item['at'] < $cutoff) {
-					continue;
-				}
-				$minute = (int) (floor($item['at'] / MINUTE_IN_SECONDS) * MINUTE_IN_SECONDS);
-				if (!$has_native_buckets) {
-					$buckets_by_minute[$minute] = absint($buckets_by_minute[$minute] ?? 0) + 1;
-				}
-				$recent_items[] = $item;
-			}
-
-			foreach ((array) ($raw['recentItems'] ?? array()) as $stored_item) {
-				$item = $this->normalize_media_stale_worker_item($stored_item, $now);
-				if (null !== $item && $item['at'] >= $cutoff) {
-					$recent_items[] = $item;
-				}
-			}
-
-			ksort($buckets_by_minute, SORT_NUMERIC);
-			$buckets = array();
-			$incident_count = 0;
-			foreach ($buckets_by_minute as $at => $count) {
-				$count = absint($count);
-				if ($count < 1) {
-					continue;
-				}
-				$buckets[] = array('at' => absint($at), 'count' => $count);
-				$incident_count += $count;
-			}
-			$bucket_limit = max(1, (int) ceil($window / MINUTE_IN_SECONDS) + 1);
-			$buckets = array_slice($buckets, -$bucket_limit);
-			$incident_count = array_sum(wp_list_pluck($buckets, 'count'));
-
-			usort($recent_items, static function ($left, $right) {
-				return absint($left['at'] ?? 0) <=> absint($right['at'] ?? 0);
-			});
-			$recent_items = array_slice($recent_items, -25);
-
-			$cooldown_until = absint($raw['cooldownUntil'] ?? 0);
-			if ($cooldown_until <= $now) {
-				$cooldown_until = 0;
-			}
-
-			$normalized = array(
-				'buckets'       => $buckets,
-				'recentItems'   => $recent_items,
-				'cooldownUntil' => $cooldown_until,
-				'updatedAt'     => absint($raw['updatedAt'] ?? 0),
-			);
-
-			if ($persist_pruned && $normalized !== $raw) {
-				if (empty($normalized['buckets']) && 0 === $normalized['cooldownUntil']) {
-					delete_option(self::MEDIA_STALE_WORKER_STATE_OPTION);
-				} else {
-					update_option(self::MEDIA_STALE_WORKER_STATE_OPTION, $normalized, false);
-				}
-			}
-
-			return array(
-				'events'             => $normalized['recentItems'],
-				'incidentCount'      => absint($incident_count),
-				'threshold'          => $this->get_media_stale_worker_threshold(),
-				'windowSeconds'      => $window,
-				'cooldownUntil'      => $cooldown_until,
-				'cooldownRemaining'  => max(0, $cooldown_until - $now),
-				'buckets'            => $normalized['buckets'],
-			);
-		}
-
-		/**
-		 * Record one or more quarantined stale workers.
-		 *
-		 * @param array<int,array<string,mixed>> $items       Stale queue-row diagnostics.
-		 * @param int                            $stale_count Total rows quarantined by the authoritative update.
-		 * @return array<string,mixed>
-		 */
-		private function record_media_stale_worker_incidents($items, $stale_count) {
-			$state = $this->get_media_stale_worker_state(true);
-			$now = time();
-			$total = absint($stale_count);
-			if ($total < 1) {
-				return $state;
-			}
-			$buckets = (array) ($state['buckets'] ?? array());
-			$minute = (int) (floor($now / MINUTE_IN_SECONDS) * MINUTE_IN_SECONDS);
-			$bucket_updated = false;
-
-			foreach ($buckets as &$bucket) {
-				if (absint($bucket['at'] ?? 0) === $minute) {
-					$bucket['count'] = absint($bucket['count'] ?? 0) + $total;
-					$bucket_updated = true;
-					break;
-				}
-			}
-			unset($bucket);
-			if (!$bucket_updated && $total > 0) {
-				$buckets[] = array('at' => $minute, 'count' => $total);
-			}
-
-			$recent_items = (array) ($state['events'] ?? array());
-			$diagnostic_items = array_slice(array_values(array_filter((array) $items, 'is_array')), 0, min(25, $total));
-			foreach ($diagnostic_items as $item) {
-				$item = is_array($item) ? $item : array();
-				$recent_items[] = array(
-					'at'           => $now,
-					'id'           => absint($item['id'] ?? 0),
-					'attachmentId' => absint($item['attachmentId'] ?? 0),
-					'format'       => sanitize_key((string) ($item['format'] ?? 'best')),
-					'attempts'     => absint($item['attempts'] ?? 0),
-				);
-			}
-
-			update_option(
-				self::MEDIA_STALE_WORKER_STATE_OPTION,
-				array(
-					'buckets'       => array_slice(
-						$buckets,
-						-max(1, (int) ceil($this->get_media_stale_worker_window_seconds() / MINUTE_IN_SECONDS) + 1)
-					),
-					'recentItems'   => array_slice($recent_items, -25),
-					'cooldownUntil' => $now + $this->get_media_stale_worker_cooldown_seconds(),
-					'updatedAt'     => $now,
-				),
-				false
-			);
-
-			return $this->get_media_stale_worker_state(true);
-		}
-
-		/**
-		 * Clear rolling stale-worker incidents after an explicit administrator resume.
-		 *
-		 * @return void
-		 */
+		/** Retire the obsolete automatic circuit state after explicit Resume/Retry. */
 		private function clear_media_stale_worker_state() {
 			delete_option(self::MEDIA_STALE_WORKER_STATE_OPTION);
 		}
 
-		/**
-		 * Return whether new media work must wait for the stale-worker cooldown.
-		 *
-		 * @return bool
-		 */
-		private function is_media_stale_worker_cooldown_active() {
-			if (false !== get_option(self::MEDIA_STALE_WORKER_STATE_OPTION, false)) {
-				delete_option(self::MEDIA_STALE_WORKER_STATE_OPTION);
-			}
-			return false;
-		}
-
-		/**
-		 * Return remaining stale-worker cooldown seconds.
-		 *
-		 * @return int
-		 */
-		private function get_media_stale_worker_cooldown_remaining() {
-			return 0;
-		}
-
-		/**
-		 * Apply per-item quarantine and open the global circuit only after repeated incidents.
-		 *
-		 * @param array<int,array<string,mixed>> $stale_items Quarantined queue rows.
-		 * @param int                            $stale_count Total rows quarantined.
-		 * @return array<string,mixed>
-		 */
-		private function apply_media_stale_worker_policy($stale_items, $stale_count) {
-			$state = $this->record_media_stale_worker_incidents($stale_items, $stale_count);
-			$this->background_generation_dispatch_registered = false;
-			wp_clear_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
-
-			if (function_exists('ultracache_get_lock')) {
-				$dispatcher = ultracache_get_lock(self::MEDIA_BACKGROUND_DISPATCH_LOCK);
-				if (!empty($dispatcher['token'])) {
-					$this->release_background_generation_dispatch_lock((string) $dispatcher['token']);
-				}
-			}
-
-			$open_global_circuit = (int) ($state['incidentCount'] ?? 0) >= (int) ($state['threshold'] ?? 3);
-			if ($open_global_circuit) {
-				update_option(
-					self::MEDIA_BACKGROUND_PAUSED_OPTION,
-					array(
-						'paused'     => true,
-						'updatedAt'  => time(),
-						'reason'     => 'repeated_stale_workers',
-						'message'    => __('Automatic media generation was paused after repeated stale workers. Quarantined items remain failed; inspect the server and resume explicitly.', 'ultracache'),
-						'staleCount' => (int) ($state['incidentCount'] ?? 0),
-						'staleItems' => array_slice((array) ($state['events'] ?? array()), -25),
-					),
-					false
-				);
-				return array_merge($state, array('globalCircuitOpen' => true));
-			}
-
-			$delay = max(15, (int) ($state['cooldownRemaining'] ?? 0));
-			if ($this->get_media_queue_pending_count('best') > 0) {
-				$this->schedule_background_generation_queue($delay);
-			}
-
-			return array_merge($state, array('globalCircuitOpen' => false));
-		}
-
-		/**
-		 * Return the persistent media generation pause state.
-		 *
-		 * @return array<string,mixed>
-		 */
+		/** Return the explicit administrator media-generation pause state. */
 		public function get_media_background_work_state() {
 			$state = $this->get_media_background_pause_record();
-			$incident_state = $this->get_media_stale_worker_state(true);
-			$paused = !empty($state['paused']);
-			$paused_at = absint($state['requestedAt'] ?? ($state['updatedAt'] ?? 0));
-			$reason = sanitize_key((string) ($state['reason'] ?? ''));
-			$message = (string) ($state['message'] ?? '');
-			if ('' === $message && 'repeated_stale_workers' === $reason) {
-				$message = __('Automatic media generation was paused after repeated stale workers. Quarantined items remain failed; inspect the server and resume explicitly.', 'ultracache');
-			}
-
-			$stale_count = absint($incident_state['incidentCount'] ?? 0);
-			$stale_items = array_slice((array) ($incident_state['events'] ?? array()), -25);
-			if ($paused && 'repeated_stale_workers' === $reason) {
-				$stale_count = max($stale_count, absint($state['staleCount'] ?? 0));
-				if (empty($stale_items)) {
-					$stale_items = array_slice((array) ($state['staleItems'] ?? array()), -25);
-				}
-			}
-
 			return array(
-				'backgroundPaused'             => $paused,
-				'backgroundPausedAt'           => $paused_at,
-				'backgroundPauseReason'        => $reason,
-				'backgroundPauseMessage'       => $message,
+				'backgroundPaused' => !empty($state['paused']),
+				'backgroundPausedAt' => absint($state['requestedAt'] ?? ($state['updatedAt'] ?? 0)),
+				'backgroundPauseReason' => sanitize_key((string) ($state['reason'] ?? '')),
+				'backgroundPauseMessage' => (string) ($state['message'] ?? ''),
 				'backgroundPauseContractVersion' => absint($state['schemaVersion'] ?? 0),
-				'backgroundPauseSource'        => sanitize_key((string) ($state['source'] ?? '')),
-				'backgroundPauseId'            => sanitize_text_field((string) ($state['pauseId'] ?? '')),
-				'backgroundPauseActorUserId'   => absint($state['actorUserId'] ?? 0),
-				'backgroundStaleCount'         => $stale_count,
-				'backgroundStaleItems'         => $stale_items,
-				'backgroundStaleThreshold'     => max(1, absint($incident_state['threshold'] ?? 3)),
-				'backgroundStaleWindowSeconds' => max(0, (int) ($incident_state['windowSeconds'] ?? 0)),
-				'backgroundCooldownUntil'      => max(0, (int) ($incident_state['cooldownUntil'] ?? 0)),
-				'backgroundCooldownRemaining'  => max(0, (int) ($incident_state['cooldownRemaining'] ?? 0)),
+				'backgroundPauseSource' => sanitize_key((string) ($state['source'] ?? '')),
+				'backgroundPauseId' => sanitize_text_field((string) ($state['pauseId'] ?? '')),
+				'backgroundPauseActorUserId' => absint($state['actorUserId'] ?? 0),
 			);
 		}
 
@@ -499,9 +186,10 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 		 * encoder, but their dispatcher is invalidated and no following unit can start.
 		 *
 		 * @param string $preferred_token Optional token restored from a saved dashboard job.
+		 * @param string $work_id Existing workflow identity, independent of browser storage.
 		 * @return array<string,mixed>
 		 */
-		public function begin_manual_media_conversion_session($preferred_token = '') {
+		public function begin_manual_media_conversion_session($preferred_token = '', $work_id = '') {
 			if ($this->is_media_background_work_paused()) {
 				$background_state = $this->get_media_background_work_state();
 				return array_merge(
@@ -528,27 +216,6 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 					$background_state
 				);
 			}
-			if ($this->is_media_stale_worker_cooldown_active()) {
-				return array_merge(
-					array(
-						'success' => false,
-						'reason'  => 'stale_worker_cooldown',
-						'message' => __('Media conversion is cooling down after a stale worker was quarantined. It will resume automatically when the quiet period ends.', 'ultracache'),
-					),
-					$this->get_manual_media_conversion_state(),
-					$this->get_media_background_work_state()
-				);
-			}
-			if ($this->get_media_queue_processing_count() > 0) {
-				return array_merge(
-					array(
-						'success' => false,
-						'reason'  => 'background_worker_active',
-						'message' => __('A background media worker is still processing an item. Manual conversion can start after that claim completes or its expired lease is recovered automatically.', 'ultracache'),
-					),
-					$this->get_manual_media_conversion_state()
-				);
-			}
 
 			if (!function_exists('ultracache_acquire_lock') || !function_exists('ultracache_get_lock')) {
 				return array(
@@ -559,10 +226,12 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 			}
 
 			$preferred_token = $this->normalize_manual_media_conversion_token($preferred_token);
+			$work_id = sanitize_text_field((string) $work_id);
 			$current = ultracache_get_lock(self::MEDIA_MANUAL_CONVERSION_LOCK);
 			if (!empty($current['token']) && empty($current['expired'])) {
-				if ('' !== $preferred_token && hash_equals((string) $current['token'], $preferred_token)) {
-					return $this->renew_manual_media_conversion_session($preferred_token);
+				$same_work = '' !== $work_id && $work_id === (string) ($current['payload']['work_id'] ?? '');
+				if ($same_work || ('' !== $preferred_token && hash_equals((string) $current['token'], $preferred_token))) {
+					return $this->renew_manual_media_conversion_session((string) $current['token'], $work_id);
 				}
 				return array_merge(
 					array(
@@ -578,6 +247,7 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 			$ttl = $this->get_manual_media_conversion_session_ttl();
 			$payload = array(
 				'context'     => 'dashboard',
+				'work_id'     => $work_id,
 				'acquired_at' => time(),
 				'user_id'     => get_current_user_id(),
 				'request_uri' => isset($_SERVER['REQUEST_URI']) ? sanitize_text_field(wp_unslash($_SERVER['REQUEST_URI'])) : '',
@@ -595,33 +265,46 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 
 			$this->manual_media_conversion_active_for_request = true;
 			$this->background_generation_dispatch_registered = false;
-			wp_clear_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
+			ultracache_clear_owned_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
 			$dispatcher = ultracache_get_lock(self::MEDIA_BACKGROUND_DISPATCH_LOCK);
 			if (!empty($dispatcher['token'])) {
 				$this->release_background_generation_dispatch_lock((string) $dispatcher['token']);
 			}
 			// Recovery watchdog for an abandoned browser tab. Normal completion releases
 			// the session and starts the background dispatcher immediately.
-			wp_schedule_single_event(time() + $ttl + 15, self::BACKGROUND_QUEUE_HOOK);
+			ultracache_schedule_owned_event(time() + $ttl + 15, self::BACKGROUND_QUEUE_HOOK);
 
 			return array_merge(
 				array(
 					'success' => true,
 					'token'   => $token,
+					'recoveryScheduled' => (bool) wp_next_scheduled(self::BACKGROUND_QUEUE_HOOK),
+					'recoveryAt' => (int) wp_next_scheduled(self::BACKGROUND_QUEUE_HOOK),
 				),
-				$this->get_manual_media_conversion_state()
+				$this->get_manual_media_conversion_state(),
+				$this->get_manual_media_handoff_state()
 			);
+		}
+
+		/** A reserved manual session stops new background units while its owner drains. */
+		private function get_manual_media_handoff_state() {
+			$process = ultracache_get_lock(self::MEDIA_QUEUE_PROCESS_LOCK, true);
+			$pending = $this->get_media_queue_processing_count() > 0 || $this->media_queue_process_lock_active($process);
+			return array('handoffPending' => $pending, 'reason' => $pending ? 'background_worker_draining' : '',
+				'message' => $pending ? __('Waiting for the current image to finish. Manual conversion has priority; no new background item will start.', 'ultracache') : '');
 		}
 
 		/**
 		 * Renew an owner-held dashboard media-conversion session.
 		 *
 		 * @param string $token Owner token.
+		 * @param string $work_id Optional workflow identity to associate with this owner.
 		 * @return array<string,mixed>
 		 */
-		public function renew_manual_media_conversion_session($token) {
+		public function renew_manual_media_conversion_session($token, $work_id = '') {
 			$token = $this->normalize_manual_media_conversion_token($token);
-			if ('' === $token || !$this->owns_manual_media_conversion_session($token) || !function_exists('ultracache_renew_lock')) {
+			$current = '' !== $token && function_exists('ultracache_get_lock') ? ultracache_get_lock(self::MEDIA_MANUAL_CONVERSION_LOCK) : array();
+			if (empty($current['token']) || !empty($current['expired']) || !hash_equals((string) $current['token'], $token) || !function_exists('ultracache_renew_lock')) {
 				return array_merge(
 					array(
 						'success' => false,
@@ -633,29 +316,34 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 			}
 
 			$ttl = $this->get_manual_media_conversion_session_ttl();
+			// Polls and renewals must retain the identity acquired for this work.
+			// Use the existing lease write; no auxiliary recovery record is required.
+			$payload = array_merge((array) ($current['payload'] ?? array()), array(
+				'context' => 'dashboard', 'renewed_at' => time(), 'user_id' => get_current_user_id(),
+			));
+			if ('' !== (string) $work_id) { $payload['work_id'] = sanitize_text_field((string) $work_id); }
 			$renewed = ultracache_renew_lock(
 				self::MEDIA_MANUAL_CONVERSION_LOCK,
 				$token,
 				$ttl,
-				array(
-					'context'    => 'dashboard',
-					'renewed_at' => time(),
-					'user_id'    => get_current_user_id(),
-				)
+				$payload
 			);
 			if ($renewed) {
 				$this->manual_media_conversion_active_for_request = true;
-				wp_clear_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
-				wp_schedule_single_event(time() + $ttl + 15, self::BACKGROUND_QUEUE_HOOK);
+				ultracache_clear_owned_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
+				ultracache_schedule_owned_event(time() + $ttl + 15, self::BACKGROUND_QUEUE_HOOK);
 			}
 			return array_merge(
 				array(
 					'success' => $renewed,
 					'token'   => $renewed ? $token : '',
+					'recoveryScheduled' => $renewed && (bool) wp_next_scheduled(self::BACKGROUND_QUEUE_HOOK),
+					'recoveryAt' => $renewed ? (int) wp_next_scheduled(self::BACKGROUND_QUEUE_HOOK) : 0,
 					'reason'  => $renewed ? '' : 'manual_session_lost',
 					'message' => $renewed ? '' : __('The dashboard media-conversion session could not be renewed.', 'ultracache'),
 				),
-				$this->get_manual_media_conversion_state()
+				$this->get_manual_media_conversion_state(),
+				$renewed ? $this->get_manual_media_handoff_state() : array()
 			);
 		}
 
@@ -694,7 +382,8 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 				&& ultracache_release_lock(self::MEDIA_MANUAL_CONVERSION_LOCK, $token);
 			if ($released) {
 				$this->manual_media_conversion_active_for_request = null;
-				wp_clear_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
+				$this->cancel_queued_homepage_media_work($token);
+				ultracache_clear_owned_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
 			}
 			$resumed_background_work = false;
 			if ($released && $resume_background && !$this->is_media_background_work_paused()) {
@@ -708,8 +397,7 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 					|| !empty($queue_status['unitPending'])
 					|| !empty($queue_status['unitProcessing'])
 					|| !empty($queue_status['unitUnmaterializedParents'])
-					|| empty($queue_status['buildComplete'])
-					|| empty($queue_status['unitInventoryComplete']));
+					|| empty($queue_status['unitCoverageComplete']));
 				if ($this->is_background_media_queue_enabled() && $resumable_work) {
 					$this->queue_background_generation_dispatch('manual_dashboard_complete');
 					$this->schedule_background_generation_queue(15);
@@ -741,10 +429,13 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 			$paused = (bool) $paused;
 			$context = is_array($context) ? $context : array();
 			$reset_processing = 0;
+			// Refresh only at the explicit write boundary; another process may have
+			// changed the control since this request first read WordPress options.
+			ultracache_invalidate_coordination_option_cache(self::MEDIA_BACKGROUND_PAUSED_OPTION);
 
 			if ($paused) {
 				$pause_id = function_exists('wp_generate_uuid4') ? wp_generate_uuid4() : uniqid('uc-media-pause-', true);
-				update_option(
+				$saved = update_option(
 					self::MEDIA_BACKGROUND_PAUSED_OPTION,
 					array(
 						'schemaVersion' => self::MEDIA_BACKGROUND_PAUSE_SCHEMA_VERSION,
@@ -760,9 +451,12 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 					),
 					false
 				);
+				if (!$saved) {
+					return $this->media_background_control_write_failure('pause');
+				}
 				delete_option(self::MEDIA_BACKGROUND_PAUSED_LEGACY_OPTION);
 				$this->background_generation_dispatch_registered = false;
-				wp_clear_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
+				ultracache_clear_owned_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
 
 				if (function_exists('ultracache_get_lock')) {
 					$lock = ultracache_get_lock(self::MEDIA_BACKGROUND_DISPATCH_LOCK);
@@ -771,12 +465,14 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 					}
 				}
 
-				if (method_exists($this, 'reset_active_media_queue_items')) {
-					$reset_processing = (int) $this->reset_active_media_queue_items();
-				}
+				// Keep the live claim: the current physical file finishes and records
+				// its result. The pause is checked before another unit can start.
 				$this->invalidate_media_work_summary_cache();
 			} else {
-				delete_option(self::MEDIA_BACKGROUND_PAUSED_OPTION);
+				$was_paused = $this->is_media_background_work_paused();
+				if (!delete_option(self::MEDIA_BACKGROUND_PAUSED_OPTION) && $was_paused) {
+					return $this->media_background_control_write_failure('resume');
+				}
 				delete_option(self::MEDIA_BACKGROUND_PAUSED_LEGACY_OPTION);
 				$this->clear_media_stale_worker_state();
 				if (method_exists($this, 'reset_stale_media_queue_items')) {
@@ -797,12 +493,17 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 			);
 		}
 
-		public function maybe_generate_avif_on_upload($metadata, $attachment_id) {
-			if ($this->is_media_background_work_paused() || !$this->is_media_optimization_enabled() || !$this->is_generate_on_upload_enabled()) {
-				return $metadata;
-			}
+		private function media_background_control_write_failure($action) {
+			global $wpdb;
+			$message = $wpdb->last_error ?: __('The media background control could not be saved. Retry the action.', 'ultracache');
+			Ultra_Cache_Error_History::record('media_queue', 'background_control_write_failed', $message, array('action' => $action));
+			return array('success' => false, 'reason' => 'background_control_write_failed', 'message' => $message);
+		}
 
-			if (!$this->is_supported()) {
+		public function maybe_generate_avif_on_upload($metadata, $attachment_id) {
+			// Pause generation, not discovery: uploads during Stop must remain
+			// queued so Resume can run them without a separate library repair.
+			if (!$this->is_generate_on_upload_enabled()) {
 				return $metadata;
 			}
 
@@ -811,21 +512,22 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 				return $metadata;
 			}
 
-			$this->enqueue_attachment_for_background_generation($attachment_id);
+			$this->enqueue_attachment_for_background_generation($attachment_id, $metadata);
 
 			return $metadata;
 		}
 
-		private function enqueue_attachment_for_background_generation($attachment_id) {
+		private function enqueue_attachment_for_background_generation($attachment_id, $metadata = null) {
 			$attachment_id = absint($attachment_id);
 			if ($attachment_id <= 0) {
 				return;
 			}
 
-			if (!$this->upsert_media_queue_item($attachment_id, 'best', 'pending', '', 0)) {
-				return;
-			}
-			if (!$this->last_media_queue_upsert_created_work()) {
+			$this->upsert_media_queue_item($attachment_id, 'best', 'pending', '', 0);
+			$created_work = $this->last_media_queue_upsert_created_work();
+			// The metadata filter may run before WordPress persists the new sizes.
+			$inventory = $this->reconcile_media_queue_units_for_attachment($attachment_id, 'best', false, $metadata);
+			if (empty($inventory['success']) || (!$created_work && !( !empty($inventory['parentChanged']) && 'pending' === ($inventory['parentStatus'] ?? '')))) {
 				return;
 			}
 			$this->invalidate_media_work_summary_cache();
@@ -859,7 +561,7 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 			if ($this->background_generation_dispatch_registered) {
 				return;
 			}
-			if ($this->is_media_background_work_paused() || $this->is_manual_media_conversion_active()) {
+			if (empty($this->background_generation_pending_sources) && ($this->is_media_background_work_paused() || $this->is_manual_media_conversion_active())) {
 				return;
 			}
 
@@ -875,6 +577,25 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 		 * @return void
 		 */
 		public function dispatch_queued_background_generation() {
+            if ($this->background_generation_pending_sources) {
+                fastcgi_finish_request();
+                $sources = $this->background_generation_pending_sources;
+                $this->background_generation_pending_sources = array();
+                $previous_page = $this->media_rewrite_page_url_context;
+                try {
+                    foreach ($sources as $row) {
+                        $this->media_rewrite_page_url_context = $row['page'];
+                        try { $this->maybe_queue_missing_local_asset_media($row['url'], $row['source'], $row['format'], $row['reason'], $row['fingerprint']); }
+                        catch (Throwable $error) {
+                            try {
+                                if (!Ultra_Cache_Error_History::record('media_queue', 'post_response_source_failed', $error->getMessage(), array('url' => $row['page'], 'source_url' => $row['url'], 'requested_format' => $row['format']))) {
+                                    error_log('UltraCache media admission: ' . $error->getMessage() . ' History: ' . Ultra_Cache_Error_History::get_record_error());
+                                }
+                            } catch (Throwable $history_error) { error_log('UltraCache media admission: ' . $error->getMessage() . ' History: ' . $history_error->getMessage()); }
+                        }
+                    }
+                } finally { $this->media_rewrite_page_url_context = $previous_page; }
+            }
 			if ($this->is_media_background_work_paused() || $this->is_manual_media_conversion_active()) {
 				$this->background_generation_dispatch_registered = false;
 				return;
@@ -955,14 +676,15 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 			}
 
 			$ttl = max(30, min(300, (int) $ttl));
+			$existing = ultracache_get_lock(self::MEDIA_BACKGROUND_DISPATCH_LOCK, true);
+			$identity = (array) ($existing['payload'] ?? array());
+			$renewal = array('context' => sanitize_key((string) $context), 'renewed_at' => time());
+			if (($identity['context'] ?? '') === 'homepage_manual') { $renewal = array_merge($identity, array('renewed_at' => time())); }
 			return ultracache_renew_lock(
 				self::MEDIA_BACKGROUND_DISPATCH_LOCK,
 				$token,
 				$ttl,
-				array(
-					'context'    => sanitize_key((string) $context),
-					'renewed_at' => time(),
-				)
+				$renewal
 			);
 		}
 
@@ -1001,7 +723,15 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 		 * @return bool
 		 */
 		public function verify_background_generation_worker_request($token, $expires, $signature) {
-			if ($this->is_media_background_work_paused() || $this->is_manual_media_conversion_active() || $this->is_media_stale_worker_cooldown_active()) {
+			try { return $this->verify_background_generation_worker_request_actual($token, $expires, $signature); }
+			catch (Throwable $error) {
+				$this->record_homepage_media_error('homepage_dispatch_read_failed', $error->getMessage(), array('stage' => 'worker-permission'));
+				return new WP_Error('homepage_dispatch_read_failed', $error->getMessage(), array('status' => 500));
+			}
+		}
+
+		private function verify_background_generation_worker_request_actual($token, $expires, $signature) {
+			if ($this->is_media_background_work_paused() || ($this->is_manual_media_conversion_active() && !$this->is_homepage_media_worker($token))) {
 				return false;
 			}
 
@@ -1033,7 +763,7 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 		 * @return bool
 		 */
 		private function send_background_generation_worker_request($token) {
-			if ($this->is_media_background_work_paused() || $this->is_manual_media_conversion_active() || $this->is_media_stale_worker_cooldown_active() || !$this->owns_background_generation_dispatch_lock($token)) {
+			if ($this->is_media_background_work_paused() || ($this->is_manual_media_conversion_active() && !$this->is_homepage_media_worker($token)) || !$this->owns_background_generation_dispatch_lock($token)) {
 				return false;
 			}
 
@@ -1062,44 +792,51 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 			);
 
 			$response = wp_remote_post($url, $args);
-			return !is_wp_error($response);
+			if (is_wp_error($response)) {
+				if (class_exists('Ultra_Cache_Error_History')) {
+					Ultra_Cache_Error_History::record('media_worker', 'dispatch_failed', $response->get_error_message(), array(
+						'action' => 'background-worker',
+						'stage'  => 'loopback_dispatch',
+						'url'    => $url,
+						'detail' => wp_json_encode(array('httpErrorCodes' => $response->get_error_codes())),
+					));
+				}
+				return false;
+			}
+			return true;
 		}
 
 		/**
-		 * Schedule the cron watchdog used only when the immediate worker stalls.
+		 * Schedule a native cron continuation or watchdog at the requested time.
 		 *
 		 * @param int $delay Delay in seconds.
-		 * @return void
+		 * @return bool Whether the requested watchdog is scheduled.
 		 */
 		private function schedule_background_generation_queue($delay = 120) {
 			if ($this->is_media_background_work_paused()) {
-				wp_clear_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
-				return;
+				ultracache_clear_owned_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
+				return false;
 			}
 			if ($this->is_manual_media_conversion_active()) {
-				return;
+				return (bool) wp_next_scheduled(self::BACKGROUND_QUEUE_HOOK);
 			}
 
-			$delay = max(15, min(300, (int) $delay));
-			$cooldown_remaining = $this->get_media_stale_worker_cooldown_remaining();
-			if ($cooldown_remaining > 0) {
-				$delay = max($delay, min(300, $cooldown_remaining));
-			}
+			$delay = max(0, (int) $delay);
 			$scheduled_for  = wp_next_scheduled(self::BACKGROUND_QUEUE_HOOK);
 			$desired_time   = time() + $delay;
 
 			if (!$scheduled_for) {
-				wp_schedule_single_event($desired_time, self::BACKGROUND_QUEUE_HOOK);
-				return;
+				return ultracache_schedule_owned_event($desired_time, self::BACKGROUND_QUEUE_HOOK);
 			}
 
 			// Replace a later watchdog when an immediate dispatch failure requires
 			// an earlier fallback. The dispatcher lock ensures only one request can
 			// perform this reschedule for a worker chain.
-			if ((int) $scheduled_for > ($desired_time + 5)) {
-				wp_unschedule_event((int) $scheduled_for, self::BACKGROUND_QUEUE_HOOK);
-				wp_schedule_single_event($desired_time, self::BACKGROUND_QUEUE_HOOK);
+			if ((int) $scheduled_for > $desired_time) {
+				if (!ultracache_clear_owned_scheduled_hook(self::BACKGROUND_QUEUE_HOOK)) { return false; }
+				return ultracache_schedule_owned_event($desired_time, self::BACKGROUND_QUEUE_HOOK);
 			}
+			return true;
 		}
 
 		/**
@@ -1109,7 +846,7 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 		 * @return bool True only for the request that acquired and dispatched the worker.
 		 */
 		private function dispatch_background_generation_queue($context = 'queue') {
-			if ($this->is_manual_media_conversion_active() || !$this->is_background_media_queue_enabled() || !$this->is_supported()) {
+			if ($this->is_manual_media_conversion_active() || !$this->is_background_media_queue_enabled()) {
 				return false;
 			}
 
@@ -1117,8 +854,8 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 			if ($this->is_media_background_work_paused()) {
 				return false;
 			}
-			if ($this->is_media_stale_worker_cooldown_active()) {
-				$this->schedule_background_generation_queue($this->get_media_stale_worker_cooldown_remaining());
+			if (Ultra_Cache_WP::is_manual_warmup_blocking_cron(false)) {
+				$this->schedule_background_generation_queue(60);
 				return false;
 			}
 			if ($this->get_media_queue_processing_count() > 0) {
@@ -1179,16 +916,12 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 			if ($this->is_media_background_work_paused()) {
 				return;
 			}
-			if ($this->is_media_stale_worker_cooldown_active()) {
-				$this->schedule_background_generation_queue($this->get_media_stale_worker_cooldown_remaining());
-				return;
-			}
 			if ($this->get_media_queue_processing_count() > 0) {
 				$this->schedule_background_generation_queue(60);
 				return;
 			}
 			$queue_status = $this->get_media_queue_status('best');
-			if ($this->get_media_queue_pending_count('best') <= 0 && !empty($queue_status['unitInventoryComplete'])) {
+			if ($this->get_media_queue_pending_count('best') <= 0 && empty($queue_status['unitPending']) && !empty($queue_status['unitCoverageComplete']) && empty($this->get_ready_on_demand_affected_page_urls(1))) {
 				return;
 			}
 
@@ -1196,7 +929,7 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 		}
 
 		/**
-		 * Run one bounded worker step and schedule a later continuation.
+		 * Process pending physical work in one worker; PHP owns execution limits.
 		 *
 		 * @param string $dispatch_token Dispatcher lock owner token.
 		 * @param string $context        Worker source.
@@ -1210,39 +943,33 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 				);
 			}
 
-			if ($this->is_manual_media_conversion_active() || !$this->is_background_media_queue_enabled() || !$this->is_supported()) {
+			if ($this->is_media_background_work_paused()) {
+				$this->release_background_generation_dispatch_lock($dispatch_token);
+				ultracache_clear_owned_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
+				return array_merge(
+					array(
+						'success' => false,
+						'paused'  => true,
+						'reason'  => 'background_paused',
+					),
+					$this->get_media_background_work_state()
+				);
+			}
+			if ($this->is_manual_media_conversion_active() || !$this->is_background_media_queue_enabled()) {
 				$this->release_background_generation_dispatch_lock($dispatch_token);
 				return array(
 					'success' => false,
 					'reason'  => 'disabled',
 				);
 			}
+			if (Ultra_Cache_WP::is_manual_warmup_blocking_cron(false)) {
+				$this->release_background_generation_dispatch_lock($dispatch_token);
+				$this->schedule_background_generation_queue(60);
+				return array('success' => false, 'paused' => true, 'reason' => 'foreground_warm_active');
+			}
 
 			$this->recover_abandoned_media_queue_claims();
-			if ($this->is_media_background_work_paused()) {
-				$this->release_background_generation_dispatch_lock($dispatch_token);
-				wp_clear_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
-				return array_merge(
-					array(
-						'success' => false,
-						'paused'  => true,
-						'reason'  => 'repeated_stale_workers',
-					),
-					$this->get_media_background_work_state()
-				);
-			}
-			if ($this->is_media_stale_worker_cooldown_active()) {
-				$this->release_background_generation_dispatch_lock($dispatch_token);
-				$this->schedule_background_generation_queue($this->get_media_stale_worker_cooldown_remaining());
-				return array_merge(
-					array(
-						'success' => false,
-						'paused'  => true,
-						'reason'  => 'stale_worker_cooldown',
-					),
-					$this->get_media_background_work_state()
-				);
-			}
+
 			if ($this->get_media_queue_processing_count() > 0) {
 				$this->renew_background_generation_dispatch_lock($dispatch_token, 60, 'processing_active');
 				$this->schedule_background_generation_queue(75);
@@ -1253,12 +980,12 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 				);
 			}
 			$pre_status = $this->get_media_queue_status('best');
-			if ($this->get_media_queue_pending_count('best') <= 0 && !empty($pre_status['unitInventoryComplete'])) {
+			if ($this->get_media_queue_pending_count('best') <= 0 && empty($pre_status['unitPending']) && !empty($pre_status['unitCoverageComplete']) && empty($this->get_ready_on_demand_affected_page_urls(1))) {
 				$this->release_background_generation_dispatch_lock($dispatch_token);
-				wp_clear_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
+				ultracache_clear_owned_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
 				$failed = max(0, (int) ($pre_status['failed'] ?? 0));
 				$unit_failed = max(0, (int) ($pre_status['unitFailed'] ?? 0));
-				$complete = $failed <= 0 && $unit_failed <= 0 && !empty($pre_status['isComplete']);
+				$complete = $failed <= 0 && $unit_failed <= 0 && !empty($pre_status['queueStatusAvailable']) && !empty($pre_status['unitStatusAvailable']);
 				return array_merge(
 					$pre_status,
 					array(
@@ -1276,18 +1003,26 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 				$context
 			);
 
+			// Upload/on-demand discovery already queued the requested work. A
+			// background step must not start an unrelated full-library discovery.
 			$result = $this->process_media_queue_batch(array(
-				'limit'        => 1,
+				'auto_rebuild' => false,
+				'limit'        => 0,
 				'format'       => 'best',
 				'only_missing' => true,
-				'time_budget'  => 8,
+				'background_dispatch_token' => $dispatch_token,
 			));
+			if ('foreground_warm_active' === ($result['pauseReason'] ?? '')) {
+				$this->release_background_generation_dispatch_lock($dispatch_token);
+				$this->schedule_background_generation_queue(60);
+				return $result;
+			}
 
 			if ($this->is_media_background_work_paused() || $this->is_manual_media_conversion_active()) {
 				$manual_session_active = $this->is_manual_media_conversion_active();
 				$this->release_background_generation_dispatch_lock($dispatch_token);
 				if (!$manual_session_active) {
-					wp_clear_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
+					ultracache_clear_owned_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
 				}
 				return array_merge(
 					$result,
@@ -1300,19 +1035,35 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 			}
 
 			$remaining = max(0, (int) ($result['remaining'] ?? 0));
+			if (!empty($this->get_ready_on_demand_affected_page_urls(1))) {
+				$result['onDemandAffectedPagesRetryPending'] = true;
+				// Page invalidation/acknowledgement is separate from conversion.
+				// Keep its real retry work, but continue independent pending files.
+				$conversion_pending = $remaining > 0 || !empty($result['unitPending']) || empty($result['unitCoverageComplete']);
+				if (!$conversion_pending) {
+					$this->release_background_generation_dispatch_lock($dispatch_token);
+					$this->schedule_background_generation_queue(60);
+					return array_merge($result, array('complete' => false, 'reason' => 'affected_page_purge_pending'));
+				}
+			}
+
 			if (!empty($result['isComplete']) && !empty($result['unitIsComplete'])) {
 				$this->release_background_generation_dispatch_lock($dispatch_token);
-				wp_clear_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
+				ultracache_clear_owned_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
 				return $result;
 			}
-			if ($remaining <= 0 && !empty($result['unitInventoryComplete'])) {
+			if ($remaining <= 0 && !empty($result['unitCoverageComplete'])) {
+				$result['complete'] = !empty($result['success']) && empty($result['failed']) && empty($result['unitFailed']);
 				$this->release_background_generation_dispatch_lock($dispatch_token);
-				wp_clear_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
+				ultracache_clear_owned_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
 				return $result;
 			}
-			if ($remaining <= 0 && empty($result['unitInventoryComplete'])) {
+			if ($remaining <= 0 && empty($result['unitCoverageComplete'])) {
 				$this->release_background_generation_dispatch_lock($dispatch_token);
-				$this->schedule_background_generation_queue(30);
+				$this->schedule_background_generation_queue(0);
+				if (!empty($result['batchCompleted'])) {
+					$this->queue_background_generation_dispatch('inventory_continuation');
+				}
 				$result['reason'] = 'unit_inventory_materializing';
 				return $result;
 			}
@@ -1324,28 +1075,28 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 				return $result;
 			}
 
-			if (empty($result['success']) || !empty($result['failedThisRun'])) {
-				$this->renew_background_generation_dispatch_lock($dispatch_token, 180, 'conversion_backoff');
-				$this->schedule_background_generation_queue(190);
-				return $result;
-			}
-
-			// End this HTTP/cron worker after one bounded unit. A delayed cron event
-			// starts the next unit only after this request has returned, preventing a
-			// self-perpetuating loopback chain from occupying the PHP worker pool.
+			// A configuration change needs a fresh WordPress context. Persisted
+			// individual failures still allow independent files to finish; real
+			// storage/ownership failures retain their existing cron recovery.
 			$this->release_background_generation_dispatch_lock($dispatch_token);
-			$this->schedule_background_generation_queue(30);
+			$this->schedule_background_generation_queue(0);
+			if (!empty($result['batchCompleted'])) {
+				$this->queue_background_generation_dispatch('continuation');
+			}
 
 			return $result;
 		}
 
 		/**
-		 * Execute one signed HTTP worker step.
+		 * Execute signed background work.
 		 *
 		 * @param string $dispatch_token Dispatcher owner token.
 		 * @return array<string,mixed>
 		 */
 		public function handle_background_generation_worker($dispatch_token) {
+			try { $homepage = $this->is_homepage_media_dispatch($dispatch_token); }
+			catch (Throwable $error) { return $this->homepage_media_worker_failure('homepage_dispatch_read_failed', $error->getMessage(), ''); }
+			if ($homepage) { return $this->run_homepage_media_worker($dispatch_token); }
 			return $this->run_background_generation_worker(sanitize_text_field((string) $dispatch_token), 'http_worker');
 		}
 
@@ -1355,17 +1106,13 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 		 * @return void
 		 */
 		public function process_background_generation_queue() {
-			if ($this->is_manual_media_conversion_active() || !$this->is_background_media_queue_enabled() || !$this->is_supported()) {
+			if ($this->is_manual_media_conversion_active() || !$this->is_background_media_queue_enabled()) {
 				return;
 			}
 
 			$this->recover_abandoned_media_queue_claims();
 			if ($this->is_media_background_work_paused()) {
-				wp_clear_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
-				return;
-			}
-			if ($this->is_media_stale_worker_cooldown_active()) {
-				$this->schedule_background_generation_queue($this->get_media_stale_worker_cooldown_remaining());
+				ultracache_clear_owned_scheduled_hook(self::BACKGROUND_QUEUE_HOOK);
 				return;
 			}
 			if ($this->get_media_queue_processing_count() > 0) {
@@ -1373,7 +1120,7 @@ trait Ultra_Cache_Media_Background_Queue_Trait
 				return;
 			}
 			$queue_status = $this->get_media_queue_status('best');
-			if ($this->get_media_queue_pending_count('best') <= 0 && !empty($queue_status['unitInventoryComplete'])) {
+			if ($this->get_media_queue_pending_count('best') <= 0 && empty($queue_status['unitPending']) && !empty($queue_status['unitCoverageComplete']) && empty($this->get_ready_on_demand_affected_page_urls(1))) {
 				return;
 			}
 
