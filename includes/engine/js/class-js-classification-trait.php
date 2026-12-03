@@ -68,7 +68,7 @@ trait Ultra_Cache_Engine_JS_Classification_Trait
                 $protected_reason = 'slider/hero runtime fragment: ' . $slider_fragment;
                 $reason = $protected_reason;
                 $suggested = 'Keep protected while Fix sliders / hero sections is enabled and the slider is above the fold.';
-            } elseif ($this->is_script_user_defer_excluded($handle, $src, $settings, $tag)) {
+            } elseif ($this->is_script_user_defer_excluded($handle, $src, $settings)) {
                 $protected = true;
                 $protected_reason = 'user-visible defer/delay exclusion matched';
                 $reason = $protected_reason;
@@ -125,15 +125,13 @@ trait Ultra_Cache_Engine_JS_Classification_Trait
         // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- This value is the scanner authorization token and is verified immediately below.
         $token = sanitize_text_field(wp_unslash($_GET['ultracache_runtime_js_scan_token']));
         $request_url = function_exists('ultracache_runtime_js_scan_current_request_url') ? ultracache_runtime_js_scan_current_request_url() : '';
-        $context = null;
-        if ('' === $request_url || !function_exists('ultracache_runtime_js_scan_verify_token') || !ultracache_runtime_js_scan_verify_token($token, $scan_id, $request_url, $context)) {
+        if ('' === $request_url || !function_exists('ultracache_runtime_js_scan_verify_token') || !ultracache_runtime_js_scan_verify_token($token, $scan_id, $request_url)) {
             return false;
         }
 
         $data = array(
             'scan_id'      => $scan_id,
             'scan_context' => 'anonymous',
-            'measurement_stage' => (string) ($context['measurement_stage'] ?? 'manual'),
         );
         $GLOBALS['ultracache_runtime_js_scan_request_data'] = $data;
 
@@ -145,23 +143,6 @@ trait Ultra_Cache_Engine_JS_Classification_Trait
     public function is_runtime_js_scan_request()
     {
         return false !== $this->get_runtime_js_scan_request_data();
-    }
-
-    /** Unoptimized measurement belongs to this scan request, never site options. */
-    private function get_runtime_js_scan_settings(array $settings)
-    {
-        $data = $this->get_runtime_js_scan_request_data();
-        if (false === $data || 'baseline' !== ($data['measurement_stage'] ?? 'manual')) { return $settings; }
-        foreach (array(
-            'defer_js', 'defer_all_js', 'delay_all_js', 'defer_stage_safe', 'defer_stage_balanced', 'defer_stage_aggressive',
-            'first_party_js_parallel_execution', 'third_party_js_parallel_execution', 'delay_safe_third_party_js',
-            'delay_functional_third_party_js', 'delay_all_third_party_js', 'lazy_mailerlite_nonce', 'async_external_scripts',
-            'delay_non_critical_js', 'delay_non_critical_js_aggressive', 'lcp_frontend_discovery', 'lcp_boundary_defer', 'main_thread_relief',
-            'critical_request_chain_relief', 'delay_js_include_list', 'async_css_include_list',
-            'asset_cleanup_woo_product_assets', 'asset_cleanup_product_filter_assets',
-            'woocommerce_cart_fragments_delay',
-        ) as $key) { $settings[$key] = false; }
-        return $settings;
     }
 
 
@@ -341,7 +322,7 @@ private function script_handle_has_inline_before_segments($handle)
 
     private function script_handle_has_enqueued_dependents($handle)
     {
-        $handle = (string) $handle;
+        $handle = sanitize_key((string) $handle);
         if ('' === $handle) {
             return false;
         }
@@ -358,12 +339,12 @@ private function script_handle_has_inline_before_segments($handle)
             }
         }
 
-        foreach (array_unique(array_filter(array_map('strval', $candidates), static fn($value) => '' !== $value)) as $candidate) {
+        foreach (array_unique(array_filter(array_map('sanitize_key', array_map('strval', $candidates)))) as $candidate) {
             if ($candidate === $handle || empty($wp_scripts->registered[$candidate]) || empty($wp_scripts->registered[$candidate]->deps)) {
                 continue;
             }
 
-            $deps = array_values(array_filter(array_map('strval', (array) $wp_scripts->registered[$candidate]->deps), static fn($value) => '' !== $value));
+            $deps = array_values(array_filter(array_map('sanitize_key', array_map('strval', (array) $wp_scripts->registered[$candidate]->deps))));
             if (in_array($handle, $deps, true)) {
                 return true;
             }
@@ -376,7 +357,7 @@ private function script_handle_has_inline_before_segments($handle)
 
     private function script_handle_has_enqueued_dependencies($handle)
     {
-        $handle = (string) $handle;
+        $handle = sanitize_key((string) $handle);
         if ('' === $handle) {
             return false;
         }
@@ -387,7 +368,7 @@ private function script_handle_has_inline_before_segments($handle)
         }
 
         foreach ((array) ($wp_scripts->registered[$handle]->deps ?? array()) as $dependency) {
-            if ('' !== (string) $dependency) {
+            if ('' !== sanitize_key((string) $dependency)) {
                 return true;
             }
         }
@@ -452,18 +433,8 @@ private function script_handle_has_inline_before_segments($handle)
 
     private function is_ultracache_frontend_js_helper_record(array $record)
     {
-        if ('javascript' === $this->extract_attribute_from_html_tag($record['open'] ?? '', 'data-ultracache-collector-runtime')) return true;
-        $activation = (string) $this->extract_attribute_from_html_tag($record['open'] ?? '', 'data-ultracache-runtime-activation');
-        if (isset($this->ultracache_frontend_runtime_module_definitions()[$activation])) { return true; }
         foreach (array('handle', 'id', 'group') as $key) {
             $candidate = isset($record[$key]) ? (string) $record[$key] : '';
-            // The registered router already assigns each generated bundle its
-            // lane. Keep that decision for the bundle and its inline companions;
-            // delaying the NATIVE/DEFER executors would prevent DELAY release.
-            if (0 === strpos($candidate, 'ultracache-runtime-')
-                && !empty($this->ultracache_get_frontend_runtime_bundle($candidate))) {
-                return true;
-            }
             if ('' !== $candidate && !empty($this->ultracache_get_frontend_runtime_module($candidate))) {
                 return true;
             }
@@ -567,6 +538,113 @@ private function script_handle_is_footer_group($handle)
 
         $home_host = strtolower((string) wp_parse_url(home_url('/'), PHP_URL_HOST));
         return '' !== $home_host && $src_host !== $home_host;
+    }
+
+
+
+    public function cleanup_asset_chain_enqueue_assets()
+    {
+        if (is_admin() || (function_exists('ultracache_should_bypass_logged_in_frontend_optimizations') && ultracache_should_bypass_logged_in_frontend_optimizations())) {
+            return;
+        }
+
+        $settings = $this->get_settings();
+        if (empty($settings['asset_chain_cleanup'])) {
+            return;
+        }
+
+        if ($this->current_request_matches_asset_cleanup_exclusion($settings)) {
+            return;
+        }
+
+        if (!empty($settings['asset_cleanup_woo_product_assets']) && !$this->is_runtime_single_product_context()) {
+            $this->dequeue_matching_queued_assets('script', $this->get_woocommerce_product_asset_cleanup_fragments());
+            $this->dequeue_matching_queued_assets('style', $this->get_woocommerce_product_asset_cleanup_fragments());
+        }
+
+        if (!empty($settings['asset_cleanup_product_filter_assets']) && !$this->is_runtime_product_filter_context()) {
+            $this->dequeue_matching_queued_assets('script', $this->get_product_filter_asset_cleanup_fragments());
+            $this->dequeue_matching_queued_assets('style', $this->get_product_filter_asset_cleanup_fragments());
+        }
+
+        if (!empty($settings['asset_cleanup_woo_blocks_css']) && !$this->is_runtime_woocommerce_context()) {
+            $this->dequeue_matching_queued_assets('style', array('wc-blocks.css', 'wc-blocks-style', 'woocommerce-blocks'));
+        }
+    }
+
+
+
+    private function dequeue_matching_queued_assets($type, array $fragments)
+    {
+        $type = ('style' === $type) ? 'style' : 'script';
+        $registry = ('style' === $type) ? wp_styles() : wp_scripts();
+        if (!$registry || empty($registry->queue) || !is_array($registry->queue)) {
+            return;
+        }
+
+        foreach ((array) $registry->queue as $handle) {
+            $src = '';
+            if (isset($registry->registered[$handle]) && is_object($registry->registered[$handle])) {
+                $src = (string) ($registry->registered[$handle]->src ?? '');
+            }
+
+            if (!$this->asset_matches_fragment_list($handle, $src, $fragments)) {
+                continue;
+            }
+
+            if ('style' === $type) {
+                wp_dequeue_style($handle);
+            } else {
+                wp_dequeue_script($handle);
+            }
+        }
+    }
+
+
+
+    private function is_runtime_single_product_context()
+    {
+        return function_exists('is_product') && is_product();
+    }
+
+
+
+    private function is_runtime_woocommerce_context()
+    {
+        if (function_exists('is_product') && is_product()) {
+            return true;
+        }
+        if (function_exists('is_shop') && is_shop()) {
+            return true;
+        }
+        if (function_exists('is_product_taxonomy') && is_product_taxonomy()) {
+            return true;
+        }
+        if (function_exists('is_cart') && is_cart()) {
+            return true;
+        }
+        if (function_exists('is_checkout') && is_checkout()) {
+            return true;
+        }
+        if (function_exists('is_account_page') && is_account_page()) {
+            return true;
+        }
+
+        return false;
+    }
+
+
+
+    private function is_runtime_product_filter_context()
+    {
+        if (function_exists('is_shop') && is_shop()) {
+            return true;
+        }
+        if (function_exists('is_product_taxonomy') && is_product_taxonomy()) {
+            return true;
+        }
+
+        return false;
     }
 
 

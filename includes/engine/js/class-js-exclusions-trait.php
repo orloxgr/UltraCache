@@ -11,24 +11,9 @@ if (!defined('ABSPATH')) {
 
 trait Ultra_Cache_Engine_JS_Exclusions_Trait
 {
-    private function with_registered_native_dependency_snapshot(array $settings, $refresh = false, array $records = array())
-    {
-        if (!empty($records) && ($refresh || !isset($settings['_ultracache_rendered_script_handles']))) {
-            $settings['_ultracache_rendered_script_handles'] = array();
-            foreach ($records as $record) {
-                if (!empty($record['handle'])) { $settings['_ultracache_rendered_script_handles'][] = (string) $record['handle']; }
-            }
-            $refresh = true;
-        }
-        if ($refresh || !isset($settings['_ultracache_registered_native_dependencies'])) {
-            $settings['_ultracache_registered_native_dependencies'] = $this->get_user_excluded_registered_script_dependency_handles($settings);
-        }
-        return $settings;
-    }
 
     private function get_user_excluded_script_dependency_groups(array $records, array $settings = array())
     {
-        $settings = $this->with_registered_native_dependency_snapshot($settings, false, $records);
         $protected = array();
 
         foreach ($records as $record) {
@@ -49,7 +34,6 @@ trait Ultra_Cache_Engine_JS_Exclusions_Trait
 
     private function get_user_force_deferred_script_dependency_groups(array $records, array $settings = array())
     {
-        $settings = $this->with_registered_native_dependency_snapshot($settings, false, $records);
         $protected = array();
         $native_groups = $this->get_user_excluded_script_dependency_groups($records, $settings);
 
@@ -71,13 +55,13 @@ trait Ultra_Cache_Engine_JS_Exclusions_Trait
 
     private function get_user_excluded_script_dependency_indexes(array $records, array $settings = array())
     {
-        $settings = $this->with_registered_native_dependency_snapshot($settings, false, $records);
         $protected = array();
         $protected_groups = $this->get_user_excluded_script_dependency_groups($records, $settings);
         $ordered_indexes = array_keys($records);
         sort($ordered_indexes);
+        $count = count($ordered_indexes);
 
-        foreach ($ordered_indexes as $index) {
+        foreach ($ordered_indexes as $position => $index) {
             if (!isset($records[$index])) {
                 continue;
             }
@@ -102,9 +86,38 @@ trait Ultra_Cache_Engine_JS_Exclusions_Trait
 
             $protected[(int) $index] = true;
 
-            // Family and registered dependency membership above carry explicit
-            // relationships. DOM adjacency alone grants no native exemption.
+            if (empty($record['has_src'])) {
+                continue;
+            }
 
+            /*
+             * A visible exclusion for an external provider must also keep
+             * its immediately attached inline consumer/config blocks in the
+             * same parser-executed sequence. This is inheritance from the
+             * user's explicit exclusion line, not a hidden default rule.
+             */
+            for ($next_position = $position + 1; $next_position < $count; $next_position++) {
+                $next_index = $ordered_indexes[$next_position];
+                if (!isset($records[$next_index])) {
+                    continue;
+                }
+
+                $next_record = $records[$next_index];
+                if (!empty($next_record['has_src'])) {
+                    break;
+                }
+
+                if (!$this->is_delayable_inline_script_tag(isset($next_record['tag']) ? (string) $next_record['tag'] : '')) {
+                    continue;
+                }
+
+                $protected[(int) $next_index] = true;
+
+                $next_group = isset($next_record['group']) ? (string) $next_record['group'] : '';
+                if ('' !== $next_group) {
+                    $protected_groups[$next_group] = true;
+                }
+            }
         }
 
         foreach ($records as $index => $record) {
@@ -116,6 +129,138 @@ trait Ultra_Cache_Engine_JS_Exclusions_Trait
 
         return $protected;
     }
+
+
+
+    private function add_script_record_dependency_protection(array &$protected, array $records, array $ordered_indexes, $index, $radius = 3)
+    {
+        if (!isset($records[$index])) {
+            return;
+        }
+
+        $group = isset($records[$index]['group']) ? (string) $records[$index]['group'] : '';
+        if ('' !== $group) {
+            $protected[$group] = true;
+        }
+
+        $nearby_groups = $this->get_nearby_script_dependency_groups($records, $ordered_indexes, (int) $index, (int) $radius);
+        foreach ($nearby_groups as $nearby_group) {
+            if ('' !== $nearby_group) {
+                $protected[$nearby_group] = true;
+            }
+        }
+    }
+
+
+
+    private function add_user_exclusion_defining_script_protection(array &$protected, array $records, array $ordered_indexes, array $matched_indexes, array $settings = array())
+    {
+        $fragments = $this->get_defer_stage_user_exclude_fragments($settings);
+        $definition_fragments = $this->get_definition_candidate_fragments_from_user_exclusions($fragments);
+        if (empty($definition_fragments)) {
+            return;
+        }
+
+        foreach ($records as $index => $record) {
+            if (isset($matched_indexes[(int) $index]) || empty($record['has_src'])) {
+                continue;
+            }
+
+            if (!$this->script_record_matches_definition_candidate_fragments($record, $definition_fragments)) {
+                continue;
+            }
+
+            $this->add_script_record_dependency_protection($protected, $records, $ordered_indexes, (int) $index, 4);
+        }
+    }
+
+
+
+    private function get_definition_candidate_fragments_from_user_exclusions(array $fragments)
+    {
+        $candidates = array();
+        foreach ($fragments as $fragment) {
+            $fragment = trim((string) $fragment);
+            if ('' === $fragment) {
+                continue;
+            }
+
+            $lc = strtolower($fragment);
+            $normalized = $this->normalize_js_fragment_match_text($lc);
+            if (strlen($normalized) < 6) {
+                continue;
+            }
+
+            $tokens = preg_split('/[^a-z0-9]+/i', $fragment, -1, PREG_SPLIT_NO_EMPTY);
+            if (empty($tokens) || 1 === count($tokens)) {
+                $camel = preg_replace('/(?<!^)([A-Z])/', ' $1', $fragment);
+                $tokens = preg_split('/[^a-z0-9]+/i', (string) $camel, -1, PREG_SPLIT_NO_EMPTY);
+            }
+
+            $clean_tokens = array();
+            foreach ((array) $tokens as $token) {
+                $token = strtolower(trim((string) $token));
+                if (strlen($token) >= 3 && !in_array($token, array('params', 'data', 'min', 'script', 'function'), true)) {
+                    $clean_tokens[] = $token;
+                }
+            }
+
+            $candidates[$lc] = $lc;
+            $candidates[$normalized] = $normalized;
+
+            if (count($clean_tokens) >= 2) {
+                $dash = implode('-', $clean_tokens);
+                $plain = implode('', $clean_tokens);
+                $candidates[$dash] = $dash;
+                $candidates[$plain] = $plain;
+            }
+
+        }
+
+        return array_values(array_unique(array_filter($candidates, static function ($candidate) {
+            return is_string($candidate) && strlen($candidate) >= 6;
+        })));
+    }
+
+
+
+    private function script_record_matches_definition_candidate_fragments(array $record, array $fragments)
+    {
+        $haystacks = array(
+            isset($record['handle']) ? (string) $record['handle'] : '',
+            isset($record['src']) ? (string) $record['src'] : '',
+            (string) wp_parse_url(isset($record['src']) ? (string) $record['src'] : '', PHP_URL_PATH),
+            isset($record['id']) ? (string) $record['id'] : '',
+            isset($record['open']) ? (string) $record['open'] : '',
+        );
+
+        $normalized_haystacks = array();
+        foreach ($haystacks as $haystack) {
+            $haystack = strtolower(trim((string) $haystack));
+            if ('' === $haystack) {
+                continue;
+            }
+            $normalized_haystacks[] = $haystack;
+            $normalized_haystacks[] = $this->normalize_js_fragment_match_text($haystack);
+        }
+
+        foreach ($fragments as $fragment) {
+            $fragment = strtolower(trim((string) $fragment));
+            if ('' === $fragment) {
+                continue;
+            }
+            $normalized_fragment = $this->normalize_js_fragment_match_text($fragment);
+            foreach ($normalized_haystacks as $haystack) {
+                if ('' !== $haystack && (false !== strpos($haystack, $fragment) || (strlen($normalized_fragment) >= 6 && false !== strpos($haystack, $normalized_fragment)))) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+
 
     private function matched_exclusions_need_jquery_legacy_cluster(array $records, array $matched_indexes, array $settings = array())
     {
@@ -252,7 +397,7 @@ private function script_record_matches_user_defer_exclusion(array $record, array
             strtolower(trim((string) $handle)),
             strtolower(trim((string) $src)),
             strtolower((string) wp_parse_url((string) $src, PHP_URL_PATH)),
-            strtolower($this->js_source_tag_for_pattern_matching($tag)),
+            strtolower((string) $tag),
         );
 
         foreach ($fragments as $fragment) {
@@ -400,43 +545,6 @@ private function script_record_matches_user_defer_exclusion(array $record, array
 
 
 
-    /** Match author source, never the dependency/classification metadata we add. */
-    private function js_source_tag_for_pattern_matching($tag)
-    {
-        $tag = (string) $tag;
-        if ('' === $tag || false === stripos($tag, 'data-ultracache-')) {
-            return $tag;
-        }
-
-        // SCRIPT start tags are also passed here on their own. Complete the
-        // token for the HTML processor, without touching the actual source body.
-        $append_close = false === stripos($tag, '</script');
-        $processor = new WP_HTML_Tag_Processor($tag . ($append_close ? '</script>' : ''));
-        if (!$processor->next_tag('SCRIPT')) {
-            return $tag;
-        }
-        $attributes = $this->extract_html_tag_attributes($tag . ($append_close ? '</script>' : ''));
-        $delayed = 'text/ultracache-delayed-js' === strtolower((string) $processor->get_attribute('type'));
-        foreach ((array) $processor->get_attribute_names_with_prefix('data-ultracache-') as $name) {
-            $processor->remove_attribute($name);
-        }
-        if ($delayed) {
-            $processor->remove_attribute('type');
-            $preserved = $this->decode_delayed_script_preserved_attributes($attributes);
-            foreach ($preserved as $name => $value) {
-                $processor->set_attribute($name, $value);
-            }
-            foreach (array('id', 'src', 'nonce', 'crossorigin', 'referrerpolicy', 'integrity', 'type') as $name) {
-                $key = 'type' === $name ? 'data-ultracache-original-type' : 'data-ultracache-' . $name;
-                if (null === $processor->get_attribute($name) && isset($attributes[$key]) && '' !== $attributes[$key]) {
-                    $processor->set_attribute($name, $attributes[$key]);
-                }
-            }
-        }
-        $source = $processor->get_updated_html();
-        return $append_close ? substr($source, 0, -strlen('</script>')) : $source;
-    }
-
     private function build_js_exclusion_match_haystacks($handle, $src, $tag = '', $inline_code = '')
     {
         $id = '';
@@ -469,7 +577,7 @@ private function script_record_matches_user_defer_exclusion(array $record, array
         }
 
         if ('' !== (string) $tag) {
-            $haystacks[] = strtolower($this->js_source_tag_for_pattern_matching($tag));
+            $haystacks[] = strtolower((string) $tag);
         }
 
         if ('' !== (string) $inline_code) {
@@ -512,40 +620,9 @@ private function script_record_matches_user_defer_exclusion(array $record, array
         static $cache = array();
 
         $registry_identity = function_exists('spl_object_hash') ? spl_object_hash($wp_scripts) : get_class($wp_scripts);
-        $graph = array();
-        foreach ($wp_scripts->registered as $handle => $dependency) {
-            if (is_object($dependency)) {
-                $graph[(string) $handle] = array(
-                    isset($dependency->src) ? (string) $dependency->src : '',
-                    isset($dependency->deps) && is_array($dependency->deps) ? array_values($dependency->deps) : array(),
-                );
-            }
-        }
-        // Registration alone does not mean that a native owner runs on this
-        // page. Include pending/printed work, their transitive dependencies,
-        // and this HTML pass's actual records (including manual WP printing).
-        $active = null;
-        $active_pending = array();
-        foreach (array('queue', 'to_do', 'done') as $property) {
-            if (isset($wp_scripts->$property) && is_array($wp_scripts->$property)) {
-                $active = array();
-                $active_pending = array_merge($active_pending, $wp_scripts->$property);
-            }
-        }
-        if (isset($settings['_ultracache_rendered_script_handles']) && is_array($settings['_ultracache_rendered_script_handles'])) {
-            $active = array();
-            $active_pending = array_merge($active_pending, $settings['_ultracache_rendered_script_handles']);
-        }
-        while (!empty($active_pending)) {
-            $handle = trim((string) array_pop($active_pending));
-            if ('' === $handle || isset($active[$handle])) { continue; }
-            $active[$handle] = true;
-            if (isset($graph[$handle])) { $active_pending = array_merge($active_pending, $graph[$handle][1]); }
-        }
-        if (is_array($active)) { ksort($active, SORT_STRING); }
         $cache_key = hash(
             'sha256',
-            $registry_identity . '|' . serialize(array($graph, $active)) . '|' . implode("\n", array_map('strval', $fragments))
+            $registry_identity . '|' . count($wp_scripts->registered) . '|' . implode("\n", array_map('strval', $fragments))
         );
         if (isset($cache[$cache_key])) {
             return $cache[$cache_key];
@@ -559,7 +636,6 @@ private function script_record_matches_user_defer_exclusion(array $record, array
             if ('' === $registered_handle || !is_object($dependency)) {
                 continue;
             }
-            if (is_array($active) && !isset($active[$registered_handle])) { continue; }
 
             $registered_src = isset($dependency->src) ? (string) $dependency->src : '';
             $synthetic_tag = '<script id="' . str_replace('"', '', $registered_handle) . '-js"></script>';
@@ -567,7 +643,7 @@ private function script_record_matches_user_defer_exclusion(array $record, array
                 continue;
             }
 
-            $key = $registered_handle;
+            $key = strtolower($registered_handle);
             $protected[$key] = true;
             $pending[] = $registered_handle;
         }
@@ -586,7 +662,7 @@ private function script_record_matches_user_defer_exclusion(array $record, array
                     continue;
                 }
 
-                $key = $dep_handle;
+                $key = strtolower($dep_handle);
                 if (isset($protected[$key])) {
                     continue;
                 }
@@ -598,7 +674,6 @@ private function script_record_matches_user_defer_exclusion(array $record, array
             }
         }
 
-        if (count($cache) >= 16) { array_shift($cache); }
         $cache[$cache_key] = $protected;
 
         return $protected;
@@ -608,14 +683,12 @@ private function script_record_matches_user_defer_exclusion(array $record, array
 
     private function is_js_protected_by_user_exclusion_dependency_closure($handle, array $settings = array())
     {
-        $handle = trim((string) $handle);
+        $handle = strtolower(trim((string) $handle));
         if ('' === $handle) {
             return false;
         }
 
-        $protected = isset($settings['_ultracache_registered_native_dependencies']) && is_array($settings['_ultracache_registered_native_dependencies'])
-            ? $settings['_ultracache_registered_native_dependencies']
-            : $this->get_user_excluded_registered_script_dependency_handles($settings);
+        $protected = $this->get_user_excluded_registered_script_dependency_handles($settings);
 
         return isset($protected[$handle]);
     }
@@ -725,9 +798,23 @@ private function get_force_blocking_script_handles(array $settings = array())
             return false;
         }
 
+        $normalized_haystacks = array();
+        foreach ($haystacks as $haystack) {
+            if ('' !== $haystack) {
+                $normalized_haystacks[] = $this->normalize_js_fragment_match_text($haystack);
+            }
+        }
+
         foreach ($fragments as $fragment) {
             $fragment = strtolower(trim((string) $fragment));
             if ('' === $fragment) {
+                continue;
+            }
+
+            if ($this->is_generic_root_js_exclusion_fragment($fragment)) {
+                if ($this->generic_root_js_exclusion_matches_haystacks($fragment, $haystacks)) {
+                    return true;
+                }
                 continue;
             }
 
@@ -736,9 +823,78 @@ private function get_force_blocking_script_handles(array $settings = array())
                     return true;
                 }
             }
+
+            $normalized_fragment = $this->normalize_js_fragment_match_text($fragment);
+            if (strlen($normalized_fragment) < 4) {
+                continue;
+            }
+            foreach ($normalized_haystacks as $normalized_haystack) {
+                if ('' !== $normalized_haystack && false !== strpos($normalized_haystack, $normalized_fragment)) {
+                    return true;
+                }
+            }
         }
 
         return false;
+    }
+
+
+
+    private function is_generic_root_js_exclusion_fragment($fragment)
+    {
+        $fragment = strtolower(trim((string) $fragment));
+        if ('' === $fragment) {
+            return false;
+        }
+
+        return in_array($fragment, array(
+            'wordpress',
+            'frontend',
+            'main',
+            'plugin',
+            'plugins',
+            'script',
+            'scripts',
+            'data',
+            'params',
+            'cart',
+            'checkout',
+            'account',
+        ), true);
+    }
+
+
+
+    private function generic_root_js_exclusion_matches_haystacks($fragment, array $haystacks)
+    {
+        $fragment = strtolower(trim((string) $fragment));
+        if ('' === $fragment || empty($haystacks)) {
+            return false;
+        }
+
+        foreach ($haystacks as $haystack) {
+            $haystack = strtolower(trim((string) $haystack));
+            if ('' === $haystack) {
+                continue;
+            }
+
+            if ($haystack === $fragment) {
+                return true;
+            }
+
+        }
+
+        return false;
+    }
+
+
+
+    private function normalize_js_fragment_match_text($value)
+    {
+        $value = strtolower((string) $value);
+        $value = preg_replace('/[^a-z0-9_]+/', '', $value);
+
+        return is_string($value) ? $value : '';
     }
 
 

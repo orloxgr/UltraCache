@@ -11,57 +11,20 @@ if (!defined('ABSPATH')) {
 
 trait Ultra_Cache_WP_Varnish_Invalidation_Trait
 {
-        private static $varnish_after_purge_all_result = null;
-
-        public static function get_varnish_after_purge_all_result()
-        {
-            return self::$varnish_after_purge_all_result;
-        }
-
-        public static function reset_varnish_after_purge_all_result()
-        {
-            self::$varnish_after_purge_all_result = null;
-        }
-
         public function handle_varnish_after_purge_all($payload = array())
         {
-            return self::run_varnish_after_purge_all($payload);
-        }
-
-        public static function run_varnish_after_purge_all($payload = array())
-        {
-            try {
-                $result = self::perform_varnish_after_purge_all($payload);
-            } catch (Throwable $error) {
-                $result = array('success' => false, 'message' => self::sanitize_varnish_string($error->getMessage()), 'scope' => 'all');
-            }
-            $settings = self::get_dashboard_settings();
-            $result['requested'] = !empty($settings['flushAllIncludeVarnish']) && self::is_varnish_runtime_enabled($settings);
-            // This is the operation's response, not a receipt authorizing work.
-            // Publish it before optional diagnostics so callers never read an
-            // older operation or replace a real failure with "handled".
-            self::$varnish_after_purge_all_result = self::sanitize_varnish_result($result);
-            if (!empty($result['requested']) && empty($result['success'])) {
-                self::record_cache_purge_error('varnish', 'flush_all_failed', (string) ($result['message'] ?? 'Varnish cache was not cleared.'), array('stage' => 'varnish'));
-            }
-            try {
-                if (method_exists(static::class, 'record_multilingual_topology_backend_result')) {
-                    self::record_multilingual_topology_backend_result('varnish', $result);
-                }
-            } catch (Throwable $error) {
-                self::record_cache_purge_error('varnish', 'purge_result_diagnostic_failed', $error->getMessage(), array('stage' => 'result_projection'));
-            }
-            return $result;
-        }
-
-        private static function perform_varnish_after_purge_all($payload = array())
-        {
             $payload = is_array($payload) ? $payload : array();
+            $reason = sanitize_key((string) ($payload['reason'] ?? ''));
+            $correctness_boundary = in_array($reason, array('wpml_topology_change', 'multilingual_topology_change', 'translatepress_translation_change', 'translatepress_url_change'), true);
             $settings = self::get_dashboard_settings();
             if (!self::is_varnish_runtime_enabled($settings)) {
-                return array('success' => false, 'skipped' => true, 'reason' => 'varnish-not-configured');
+                return;
             }
-            if (empty($settings['flushAllIncludeVarnish'])) {
+            // A multilingual topology or rendered-translation change is a cache-correctness
+            // boundary, not a manual Flush All preference. Purge enabled Varnish
+            // even when the optional manual "include Varnish" switch is off so
+            // stale language routing/rendered translations cannot remain cached.
+            if (empty($settings['flushAllIncludeVarnish']) && !$correctness_boundary) {
                 self::set_varnish_last_result(array(
                     'success' => false,
                     'skipped' => true,
@@ -69,11 +32,11 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Trait
                     'time'    => time(),
                     'scope'   => 'all',
                 ));
-                return array('success' => false, 'skipped' => true, 'reason' => 'varnish-not-included');
+                return;
             }
             $result = self::varnish_flush_all_current_host();
             if (empty($result['success'])) {
-                return $result;
+                return;
             }
 
             $site_warm_requested = method_exists(static::class, 'should_include_varnish_in_site_warmup')
@@ -87,23 +50,21 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Trait
             $result['refillMode'] = $site_warm_requested && $warm_after_flush_enabled
                 ? 'site-warm-pipeline'
                 : 'none';
-            // Queue diagnostics belong to the independent dashboard status read.
+            $result['queue'] = self::get_varnish_queue_stats();
             if ('site-warm-pipeline' === $result['refillMode']) {
                 $result['message'] .= ' ' . self::maybe_translate('Varnish will be warmed per page by the configured warm-after-flush site pipeline.');
             }
             self::set_varnish_last_result($result, false);
-            return $result;
         }
 
         public function handle_varnish_after_purge_urls($urls, $scope = 'batch', $payload = array())
         {
+            unset($payload);
             if (!is_array($urls)) {
                 return;
             }
 
-            // Content saves carry their selected warm intent; invalidation still runs when warming is off.
-            $refill = !array_key_exists('varnish_refill', (array) $payload) || !empty($payload['varnish_refill']);
-            $queue_decision = self::maybe_queue_varnish_invalidation($urls, (string) $scope, $refill);
+            $queue_decision = self::maybe_queue_varnish_invalidation($urls, (string) $scope);
             $queue_mode = sanitize_key((string) ($queue_decision['mode'] ?? 'failed'));
             if ('queued' === $queue_mode) {
                 return;
@@ -125,7 +86,7 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Trait
             $result = self::apply_varnish_queue_decision_to_direct_result($result, $queue_decision);
             if ($direct_invalidation_succeeded) {
                 $requires_verified_origin = 'soft' === sanitize_key((string) ($result['invalidationStrategy'] ?? ''));
-                $pipeline_queue = $refill && 'lcp-refresh' !== sanitize_key((string) $scope)
+                $pipeline_queue = 'lcp-refresh' !== sanitize_key((string) $scope)
                     && self::should_refill_after_targeted_varnish_invalidation()
                     && method_exists(static::class, 'enqueue_targeted_warm_pipeline_urls')
                     ? self::enqueue_targeted_warm_pipeline_urls($direct_urls, $requires_verified_origin, (string) $scope)
@@ -176,7 +137,7 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Trait
             return 'req.http.host == "' . $host . '" && req.url ~ "^' . $quoted . '$"';
         }
 
-        private static function varnish_send_expr_to_all($expr, $label = '', array $endpoint_targets = array(), $diagnostic_probe = false, $method_override = '', $public_host = '', array $endpoint_methods = array())
+        private static function varnish_send_expr_to_all($expr, $label = '', array $endpoint_targets = array(), $diagnostic_probe = false, $method_override = '', $public_host = '')
         {
             $settings = self::get_varnish_cli_settings();
             $support = $settings['support'];
@@ -189,7 +150,6 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Trait
                     'time'    => time(),
                     'label'   => $label,
                     'operationType' => 'direct-invalidation',
-                    'operationId' => wp_generate_uuid4(),
                     'configuredEndpointCount' => count((array) ($settings['servers'] ?? array())),
                     'endpointCount' => 0,
                     'successfulEndpointRequestCount' => 0,
@@ -211,7 +171,6 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Trait
                     'time'    => time(),
                     'label'   => $label,
                     'operationType' => 'direct-invalidation',
-                    'operationId' => wp_generate_uuid4(),
                     'configuredEndpointCount' => count((array) ($settings['servers'] ?? array())),
                     'endpointCount' => 0,
                     'successfulEndpointRequestCount' => 0,
@@ -233,7 +192,6 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Trait
                     'time'    => time(),
                     'label'   => $label,
                     'operationType' => 'direct-invalidation',
-                    'operationId' => wp_generate_uuid4(),
                     'configuredEndpointCount' => 0,
                     'endpointCount' => 0,
                     'successfulEndpointRequestCount' => 0,
@@ -264,7 +222,6 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Trait
                     'time' => time(),
                     'label' => $label,
                     'operationType' => 'direct-invalidation',
-                    'operationId' => wp_generate_uuid4(),
                     'configuredEndpointCount' => count($configured_targets),
                     'endpointCount' => 0,
                     'successfulEndpointRequestCount' => 0,
@@ -289,50 +246,18 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Trait
             $details = array();
             $successful_targets = array();
             $failed_targets = array();
-            $used_methods = array();
-            $request_count = 0;
             foreach ($targets as $server) {
-                $server_method = 'http' === $mode && isset($endpoint_methods[$server])
-                    ? $endpoint_methods[$server] : $effective_method;
-                $used_methods[$server_method] = true;
                 $res = self::varnish_command_for_expr(
                     $server,
                     $settings['key'],
                     $settings['timeout'],
                     $expr,
-                    $server_method,
+                    $effective_method,
                     (bool) $diagnostic_probe && 'http' === $mode,
                     1,
                     $public_host
                 );
-                ++$request_count;
-                $attempts = array(array('method' => $server_method, 'code' => absint($res['code'] ?? 0),
-                    'success' => !empty($res['ok']), 'detail' => (string) ($res['detail'] ?? '')));
-                // Negotiate a receiver's HTTP method only after an actual
-                // rejection, keeping the same requested host expression.
-                // Explicit diagnostic method measurements never take this retry.
-                $site_flush = in_array($label, array('html-host', 'entire-host'), true);
-                if ('http' === $mode && !$diagnostic_probe && $site_flush && empty($res['ok'])
-                    && in_array(absint($res['code'] ?? 0), array(405, 501), true)) {
-                    $server_method = 'BAN' === $server_method ? 'PURGE' : 'BAN';
-                    $used_methods[$server_method] = true;
-                    $res = self::varnish_command_for_expr($server, $settings['key'], $settings['timeout'],
-                        $expr, $server_method, false, 1, $public_host);
-                    ++$request_count;
-                    $attempts[] = array('method' => $server_method, 'code' => absint($res['code'] ?? 0),
-                        'success' => !empty($res['ok']), 'detail' => (string) ($res['detail'] ?? ''));
-                }
                 $success = !empty($res['ok']);
-                if ($success && 'http' === $mode && !$diagnostic_probe && $site_flush) {
-                    // Remember the accepted wire method, not a scope approval.
-                    try {
-                        self::update_varnish_endpoint_capability_profile('http', $server,
-                            array(('html-host' === $label ? 'htmlFlushMethod' : 'hostFlushMethod') => $server_method), $settings);
-                    } catch (Throwable $error) {
-                        Ultra_Cache_Error_History::record('varnish', 'method_preference_write_failed',
-                            self::sanitize_varnish_string($error->getMessage()), array('stage' => 'site-flush-method', 'detail' => $server));
-                    }
-                }
                 if ($success) {
                     $successful_targets[] = (string) $server;
                 } else {
@@ -340,11 +265,9 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Trait
                 }
                 $details[] = array(
                     'server'  => $server,
-                    'method'  => $server_method,
                     'success' => $success,
                     'detail'  => self::sanitize_varnish_string((string) ($res['detail'] ?? '')),
                     'code'    => absint($res['code'] ?? 0),
-                    'attempts' => $attempts,
                 );
             }
 
@@ -353,7 +276,6 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Trait
             $failed_count = count($failed_targets);
             $all_ok = $endpoint_count > 0 && 0 === $failed_count;
             $partial = $successful_count > 0 && $failed_count > 0;
-            $effective_method = count($used_methods) > 1 ? 'MIXED' : $effective_method;
             $action_label = 'admin' === $mode ? 'admin BAN' : $effective_method;
 
             if ($all_ok) {
@@ -389,8 +311,7 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Trait
                 'secretConfigured' => !empty($settings['key']),
                 'label'   => $label,
                 'operationType' => 'direct-invalidation',
-                'operationId' => wp_generate_uuid4(),
-                'requestCount' => $request_count,
+                'requestCount' => $endpoint_count,
                 'details' => $details,
             );
 
@@ -398,9 +319,9 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Trait
             return $result;
         }
 
-        public static function varnish_flush_url($url, $strategy_override = '', $scope = 'url')
+        public static function varnish_flush_url($url)
         {
-            return self::varnish_flush_url_batch(array($url), $scope, $strategy_override);
+            return self::varnish_flush_url_batch(array($url), 'url');
         }
 
         protected static function varnish_flush_url_hard($url)

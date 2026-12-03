@@ -66,8 +66,6 @@ trait Ultra_Cache_Media_Upload_Conversion_Trait
 			}
 
 			$source_file = isset($upload['file']) ? (string) $upload['file'] : '';
-            // Earlier upload/offload filters may hand over a file we do not own.
-            if ('' !== $source_file && !$this->get_uploads_relative_path_from_source($source_file)) { return $upload; }
 			if ('' === $source_file || !is_readable($source_file)) {
 				return $this->fail_uploaded_image_conversion($upload, __('UltraCache upload conversion could not read the uploaded file.', 'ultracache'), $source_file);
 			}
@@ -110,24 +108,31 @@ trait Ultra_Cache_Media_Upload_Conversion_Trait
 				return $this->fail_uploaded_image_conversion($upload, __('UltraCache upload conversion could not resolve the requested output format.', 'ultracache'), $source_file);
 			}
 
-			// A valid upload already in the requested format needs no encoder.
-			// Oversized images continue through the ordinary resize/encode path.
-			$target_mime = 'image/' . $target_format;
-			if ($source_mime === $target_mime) {
-				$size = $this->get_wp_image_editor_size($source_file);
-				if (!is_wp_error($size) && max($size['width'], $size['height']) <= $this->get_upload_conversion_max_side()) {
-					$upload['type'] = $target_mime;
+			$profile_inspection = $this->inspect_media_source_color_profile($source_file);
+			$profile_requires_imagick = !$this->should_ignore_media_color_profile_preservation()
+				&& (empty($profile_inspection['determinate']) || !empty($profile_inspection['hasProfile']));
+			if ($profile_requires_imagick) {
+				$profile_encoder_available = ('avif' === $target_format)
+					? $this->supports_imagick_avif()
+					: (('image/avif' === $source_mime) ? $this->supports_imagick_avif_to_webp() : $this->supports_imagick_webp());
+				if ('avif' === $target_format && !empty($profile_inspection['hasProfile'])) {
+					$profile_encoder_available = $profile_encoder_available && $this->supports_imagick_avif_color_profiles();
+				}
+				if (!$profile_encoder_available) {
+					ultracache_debug_log('upload conversion skipped', array(
+						'reason' => 'color_profile_requires_imagick',
+						'file'   => wp_basename($source_file),
+						'mime'   => $source_mime,
+					));
 					return $upload;
 				}
 			}
 
-			$profile_requires_imagick = $this->media_source_requires_color_managed_encoder($source_file);
-
-			if (!$profile_requires_imagick && 'avif' === $target_format && !$this->supports_avif($source_file)) {
+			if (!$profile_requires_imagick && 'avif' === $target_format && !$this->supports_avif()) {
 				return $this->fail_uploaded_image_conversion($upload, __('UltraCache upload conversion requires a verified AVIF encoder for the selected output format.', 'ultracache'), $source_file);
 			}
 
-			if (!$profile_requires_imagick && 'webp' === $target_format && (!$this->supports_webp() || ('image/webp' !== $source_mime && !$this->is_source_file_supported_for_format($source_file, 'webp')))) {
+			if (!$profile_requires_imagick && 'webp' === $target_format && (!$this->supports_webp() || !$this->is_source_file_supported_for_format($source_file, 'webp'))) {
 				return $this->fail_uploaded_image_conversion($upload, __('UltraCache upload conversion requires a verified decoder and WebP encoder for the uploaded image format.', 'ultracache'), $source_file);
 			}
 
@@ -167,7 +172,7 @@ trait Ultra_Cache_Media_Upload_Conversion_Trait
 				}
 			}
 
-			return max(1, absint($value));
+			return max(1, min(8192, absint($value)));
 		}
 
 		private function resolve_upload_conversion_target_format() {
@@ -200,7 +205,7 @@ trait Ultra_Cache_Media_Upload_Conversion_Trait
 			$target_format = strtolower((string) $target_format);
 			$target_mime   = ('avif' === $target_format) ? 'image/avif' : 'image/webp';
 			$target_ext    = ('avif' === $target_format) ? 'avif' : 'webp';
-			$max_side      = max(1, absint($max_side));
+			$max_side      = max(1, min(8192, absint($max_side)));
 
 			$source_size = $this->get_wp_image_editor_size($source_file);
 			if (is_wp_error($source_size)) {
@@ -355,7 +360,7 @@ trait Ultra_Cache_Media_Upload_Conversion_Trait
 		private function prepare_upload_conversion_source_file($source_file, $source_mime, $width, $height, $max_side, $target_format = '') {
 			$width         = absint($width);
 			$height        = absint($height);
-			$max_side      = max(1, absint($max_side));
+			$max_side      = max(1, min(8192, absint($max_side)));
 			$target_format = strtolower((string) $target_format);
 
 			if ($width <= 0 || $height <= 0 || max($width, $height) <= $max_side) {
@@ -370,10 +375,9 @@ trait Ultra_Cache_Media_Upload_Conversion_Trait
 			}
 
 			$imagick_can_resize_avif = 'image/avif' === $source_mime
-				&& (('webp' === $target_format && $this->supports_imagick_avif_to_webp($source_file))
-					|| ('avif' === $target_format && $this->supports_imagick_avif($source_file)));
-			$animation = $this->inspect_media_source_animation($source_file);
-			if ($imagick_can_resize_avif || !empty($animation['animated'])) {
+				&& (('webp' === $target_format && $this->supports_imagick_avif_to_webp())
+					|| ('avif' === $target_format && $this->supports_imagick_avif()));
+			if ($imagick_can_resize_avif) {
 				return array(
 					'file'        => (string) $source_file,
 					'temporary'   => false,
@@ -399,9 +403,6 @@ trait Ultra_Cache_Media_Upload_Conversion_Trait
 				return new WP_Error('ultracache_upload_image_editor_unavailable', __('UltraCache upload conversion cannot resize this upload because the WordPress image editor API is unavailable.', 'ultracache'));
 			}
 
-            if (!$this->ensure_media_source_decode_admitted($source_file, 'wordpress-image-editor')) {
-                return new WP_Error('ultracache_upload_decode_not_admitted', __('The uploaded image cannot be decoded within the configured limits.', 'ultracache'));
-            }
 			$editor = wp_get_image_editor($source_file);
 			if (is_wp_error($editor)) {
 				return new WP_Error(
@@ -424,14 +425,6 @@ trait Ultra_Cache_Media_Upload_Conversion_Trait
 						sanitize_text_field($resized->get_error_message())
 					)
 				);
-			}
-
-			// Match WordPress's resize -> EXIF normalization -> save ordering.
-			if (method_exists($editor, 'maybe_exif_rotate')) {
-				$rotated = $editor->maybe_exif_rotate();
-				if (is_wp_error($rotated)) {
-					return $rotated;
-				}
 			}
 
 			$dir = dirname((string) $source_file);
@@ -489,13 +482,14 @@ trait Ultra_Cache_Media_Upload_Conversion_Trait
 			$target_format = strtolower((string) $target_format);
 			$success = false;
 			$quality = $this->get_media_encoder_quality($target_format);
-			$profile_requires_imagick = $this->media_source_requires_color_managed_encoder($source_file);
-			$profile_inspection = $profile_requires_imagick ? $this->inspect_media_source_color_profile($source_file) : array();
+			$profile_inspection = $this->inspect_media_source_color_profile($source_file);
+			$profile_requires_imagick = !$this->should_ignore_media_color_profile_preservation()
+				&& (empty($profile_inspection['determinate']) || !empty($profile_inspection['hasProfile']));
 
 			if ('avif' === $target_format) {
-				$imagick_supported = $this->supports_imagick_avif($source_file);
+				$imagick_supported = $this->supports_imagick_avif();
 				if ($profile_requires_imagick && !empty($profile_inspection['hasProfile'])) {
-					$imagick_supported = $imagick_supported && $this->supports_imagick_avif_color_profiles($source_file);
+					$imagick_supported = $imagick_supported && $this->supports_imagick_avif_color_profiles();
 				}
 				if ($imagick_supported) {
 					$success = $this->convert_with_imagick($source_file, $dest_file, 'avif', $quality, $imagick_resize_max_side);
@@ -506,7 +500,7 @@ trait Ultra_Cache_Media_Upload_Conversion_Trait
 				}
 			} elseif ('webp' === $target_format) {
 				$source_is_avif = $this->source_file_matches_target_format($source_file, 'avif');
-				$imagick_supported = $source_is_avif ? $this->supports_imagick_avif_to_webp($source_file) : $this->supports_imagick_webp();
+				$imagick_supported = $source_is_avif ? $this->supports_imagick_avif_to_webp() : $this->supports_imagick_webp();
 				$gd_supported = $source_is_avif ? $this->supports_gd_avif_to_webp() : $this->supports_gd_webp();
 
 				if (!$source_is_avif && !$profile_requires_imagick) {
@@ -523,7 +517,7 @@ trait Ultra_Cache_Media_Upload_Conversion_Trait
 			}
 
 			if (!$success && $profile_requires_imagick && empty($this->last_media_conversion_failure['failureCode']) && empty($this->last_media_conversion_failure['skippedReason'])) {
-				$this->record_media_conversion_failure('encoder', 'color_profile_encoder_unavailable', $this->get_color_profile_encoder_skip_message(), 'encode');
+				$this->record_media_conversion_skip('color_profile_requires_imagick', $this->get_color_profile_encoder_skip_message());
 			}
 
 			if (!$success && empty($this->last_media_conversion_failure['failureCode']) && empty($this->last_media_conversion_failure['skippedReason'])) {
@@ -620,28 +614,13 @@ trait Ultra_Cache_Media_Upload_Conversion_Trait
 		private function fail_uploaded_image_conversion(array $upload, $message, $source_file = '', array $details = array()) {
 			$source_file = (string) $source_file;
 			$details = $this->get_upload_conversion_failure_details($upload, $source_file, $details);
-			$error_message = sanitize_text_field($this->format_upload_conversion_failure_message((string) $message, $details));
-			try {
-				ultracache_debug_log('upload conversion failed', $details + array('message' => (string) $message));
-			} catch (\Throwable $ignored) {
-				// A diagnostic callback cannot interrupt the upload error response.
-			}
-			try {
-				Ultra_Cache_Error_History::record('media_upload', 'conversion_failed', $error_message, array(
-					'file' => $source_file,
-					'format' => (string) ($details['target_format'] ?? ''),
-					'stage' => (string) ($details['conversion_stage'] ?? 'preflight'),
-					'detail' => wp_json_encode($details),
-				));
-			} catch (\Throwable $ignored) {
-				// Keep the real failure response and cleanup independent of history.
-			}
+			ultracache_debug_log('upload conversion failed', $details + array('message' => (string) $message));
 
-			if ('' !== $source_file && is_readable($source_file) && $this->get_uploads_relative_path_from_source($source_file)) {
+			if ('' !== $source_file && is_readable($source_file)) {
 				wp_delete_file($source_file);
 			}
 
-			$upload['error'] = $error_message;
+			$upload['error'] = sanitize_text_field($this->format_upload_conversion_failure_message((string) $message, $details));
 			return $upload;
 		}
 
@@ -779,12 +758,27 @@ trait Ultra_Cache_Media_Upload_Conversion_Trait
 		}
 
 		private function get_wp_image_editor_size($source_file) {
-            $inspection = $this->inspect_media_source_for_decode($source_file);
-            if (empty($inspection['valid']) || empty($inspection['width']) || empty($inspection['height'])) {
-                return new WP_Error('ultracache_upload_image_size_unavailable', __('UltraCache upload conversion could not admit the uploaded image dimensions.', 'ultracache'));
-            }
-            return array('width' => absint($inspection['width']), 'height' => absint($inspection['height']));
-        }
+			$editor = wp_get_image_editor($source_file);
+			if (is_wp_error($editor)) {
+				$inspection = $this->inspect_media_source_for_decode($source_file);
+				if (!empty($inspection['valid']) && !empty($inspection['width']) && !empty($inspection['height'])) {
+					return array(
+						'width'  => absint($inspection['width']),
+						'height' => absint($inspection['height']),
+					);
+				}
+				return $editor;
+			}
+
+			$size = $editor->get_size();
+			$width = isset($size['width']) ? absint($size['width']) : 0;
+			$height = isset($size['height']) ? absint($size['height']) : 0;
+			if ($width <= 0 || $height <= 0) {
+				return new WP_Error('ultracache_upload_image_size_unavailable', __('UltraCache upload conversion could not read the uploaded image dimensions.', 'ultracache'));
+			}
+
+			return array('width' => $width, 'height' => $height);
+		}
 
 		private function get_filesize($path) {
 			$path = (string) $path;

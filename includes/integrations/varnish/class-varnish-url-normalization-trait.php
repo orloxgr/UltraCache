@@ -11,13 +11,14 @@ if (!defined('ABSPATH')) {
 
 trait Ultra_Cache_WP_Varnish_URL_Normalization_Trait
 {
-    /** Return the public Host authority, including an explicitly configured port. */
-    private static function get_varnish_public_url_authority($url)
+    /**
+     * Maximum path plus query length accepted for one invalidation target.
+     *
+     * @return int
+     */
+    private static function get_varnish_invalidation_target_limit()
     {
-        $parts = wp_parse_url((string) $url);
-        if (!is_array($parts) || empty($parts['host'])) { return ''; }
-        $host = strtolower(rtrim((string) $parts['host'], '.'));
-        return $host . (isset($parts['port']) ? ':' . (int) $parts['port'] : '');
+        return 2048;
     }
 
     /**
@@ -128,7 +129,7 @@ trait Ultra_Cache_WP_Varnish_URL_Normalization_Trait
     }
 
     /**
-     * Normalize an invalidation target without requiring new page-cache eligibility.
+     * Normalize one URL through the page-cache decision engine where available.
      *
      * @param string $url Candidate URL.
      * @return array
@@ -173,11 +174,11 @@ trait Ultra_Cache_WP_Varnish_URL_Normalization_Trait
                         } elseif ('disabled' === $inspection_reason) {
                             $manual_normalization_required = true;
                         } else {
-                            // Existing upstream objects still need invalidation
-                            // after publication settings stop accepting this URL.
-                            // Preserve its exact target instead of treating cache
-                            // eligibility as permission to remove an old object.
-                            $normalized_url = $input_url;
+                            return array(
+                                'valid' => false,
+                                'reason' => '' !== $inspection_reason ? $inspection_reason : 'non-cacheable-url',
+                                'url' => $input_url,
+                            );
                         }
                     }
                 }
@@ -197,8 +198,11 @@ trait Ultra_Cache_WP_Varnish_URL_Normalization_Trait
                 $query_reason
             );
             if (null === $normalized_query) {
-                // The page-cache query policy controls publication, not removal.
-                $normalized_query = isset($parsed_input['query']) ? (string) $parsed_input['query'] : '';
+                return array(
+                    'valid' => false,
+                    'reason' => '' !== $query_reason ? $query_reason : 'non-cacheable-query',
+                    'url' => $input_url,
+                );
             }
 
             $host = strtolower(rtrim((string) $parsed_input['host'], '.'));
@@ -236,19 +240,21 @@ trait Ultra_Cache_WP_Varnish_URL_Normalization_Trait
         }
 
         $target = $path . ('' !== $query ? '?' . $query : '');
+        if (strlen($target) > self::get_varnish_invalidation_target_limit()) {
+            return array('valid' => false, 'reason' => 'target-too-long', 'url' => $input_url);
+        }
 
         $normalized_scheme = !empty($parsed['scheme']) ? strtolower((string) $parsed['scheme']) : $scheme;
         $port = isset($parsed['port']) ? ':' . (int) $parsed['port'] : '';
         $canonical_url = $normalized_scheme . '://' . $host . $port . $target;
-        $authority = $host . $port;
 
         return array(
             'valid' => true,
             'reason' => '',
             'url' => $canonical_url,
-            'host' => $authority,
+            'host' => $host,
             'path' => $target,
-            'dedupeKey' => $normalized_scheme . '://' . $authority . "\n" . $target,
+            'dedupeKey' => $host . "\n" . $target,
         );
     }
 
@@ -281,10 +287,10 @@ trait Ultra_Cache_WP_Varnish_URL_Normalization_Trait
                 (string) ($candidate['path'] ?? ''),
                 false
             );
-            if ('' === $single_expression) {
+            if ('' === $single_expression || strlen($single_expression) > self::get_varnish_ban_batch_expression_limit()) {
                 $rejections[] = array(
                     'url' => self::get_varnish_rejected_url_label((string) ($candidate['url'] ?? $url)),
-                    'reason' => 'invalid-expression',
+                    'reason' => 'expression-too-long',
                 );
                 continue;
             }

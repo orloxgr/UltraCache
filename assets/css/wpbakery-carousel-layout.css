@@ -1,4 +1,0 @@
-/* Use the native auto-height maximum before the single-slide carousel builds. */
-[data-ultracache-vc-layout]:not(.vc_build)>.vc_carousel-inner>.vc_carousel-slideline>.vc_carousel-slideline-inner{display:grid}
-[data-ultracache-vc-layout]:not(.vc_build)>.vc_carousel-inner>.vc_carousel-slideline>.vc_carousel-slideline-inner>.vc_item{grid-area:1/1}
-[data-ultracache-vc-layout]:not(.vc_build)>.vc_carousel-inner>.vc_carousel-slideline>.vc_carousel-slideline-inner>.vc_item:first-child{visibility:visible}

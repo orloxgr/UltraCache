@@ -19,7 +19,6 @@ require_once __DIR__ . '/js/class-js-defer-trait.php';
 require_once __DIR__ . '/js/class-js-delay-trait.php';
 require_once __DIR__ . '/js/class-js-exclusions-trait.php';
 require_once __DIR__ . '/js/class-js-html-rewrite-trait.php';
-require_once __DIR__ . '/js/class-js-source-dependencies-trait.php';
 
 trait Ultra_Cache_Engine_JS_Optimization_Trait
 {
@@ -33,5 +32,4 @@ trait Ultra_Cache_Engine_JS_Optimization_Trait
     use Ultra_Cache_Engine_JS_Delay_Trait;
     use Ultra_Cache_Engine_JS_Exclusions_Trait;
     use Ultra_Cache_Engine_JS_HTML_Rewrite_Trait;
-    use Ultra_Cache_Engine_JS_Source_Dependencies_Trait;
 }

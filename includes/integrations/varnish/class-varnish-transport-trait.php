@@ -11,54 +11,8 @@ if (!defined('ABSPATH')) {
 
 trait Ultra_Cache_WP_Varnish_Transport_Trait
 {
-    /** Authenticated native lookup only: neither a MISS nor a failure fetches WordPress. */
-    public static function lookup_varnish_private_fragment($fragment_url, $key)
-    {
-        if (!Ultra_Cache_Varnish_Delivery::private_cache_is_declared()
-            || !is_string($fragment_url) || is_wp_error(Ultra_Cache_Varnish_Delivery::fragment($fragment_url))
-            || !is_string($key) || !preg_match('/\A[a-f0-9]{64}\z/D', $key)) {
-            return new WP_Error('ultracache_private_lookup_context', 'No verified private fragment lookup context is active.');
-        }
-        $settings = self::get_varnish_cli_settings();
-        if (empty($settings['enabled']) || 'http' !== $settings['mode'] || '' === $settings['key']) {
-            return new WP_Error('ultracache_private_lookup_connection', 'No active site-authenticated HTTP cache connection is configured.');
-        }
-        $site = wp_parse_url(home_url('/'));
-        $host = (string) ($site['host'] ?? '');
-        if (false !== strpos($host, ':')) { $host = '[' . trim($host, '[]') . ']'; }
-        if (isset($site['port'])) { $host .= ':' . (int) $site['port']; }
-        $failed = false;
-        foreach ($settings['servers'] as $terminal) {
-            $endpoint = self::normalize_varnish_endpoint($terminal);
-            if (!$endpoint) { $failed = true; continue; }
-            $started = microtime(true);
-            $response = ultracache_safe_configured_infrastructure_remote_request(
-                self::build_varnish_target_url($endpoint, $fragment_url), array(
-                    'method' => 'UC-PRIVATE-GET', 'timeout' => $settings['timeout'], 'redirection' => 0,
-                    'headers' => array('Host' => $host, 'X-Forwarded-Proto' => $site['scheme'],
-                        'X-UltraCache-Token' => $settings['key'], 'X-UltraCache-Private-Key' => $key),
-                    'body' => '',
-                ), 'configured_varnish_http_request');
-            if (is_wp_error($response)) { $failed = true; continue; }
-            $code = (int) wp_remote_retrieve_response_code($response);
-            if (404 === $code) { continue; }
-            $remaining = wp_remote_retrieve_header($response, 'x-ultracache-private-remaining');
-            $control = wp_remote_retrieve_header($response, 'cache-control');
-            if (200 !== $code || !is_string($remaining) || !preg_match('/\A[0-9]+\z/D', $remaining)
-                || !is_string($control) || !preg_match('/(?:^|,)\s*private\s*(?:,|$)/i', $control)
-                || !preg_match('/(?:^|,)\s*no-store\s*(?:,|$)/i', $control)
-                || wp_remote_retrieve_header($response, 'set-cookie') || wp_remote_retrieve_header($response, 'set-cookie2')) {
-                $failed = true; continue;
-            }
-            // The application never stores the body or the opaque partition.
-            return array('html' => (string) wp_remote_retrieve_body($response),
-                'deadline' => $started + (int) $remaining);
-        }
-        return $failed ? new WP_Error('ultracache_private_lookup_failed', 'The native private fragment lookup did not return a verified private object.') : null;
-    }
-
     /**
-     * Read and sanitize a complete WordPress HTTP response header.
+     * Read and sanitize one bounded WordPress HTTP response header.
      *
      * Shared by the production refill pipeline and the compact Varnish test.
      *
@@ -85,7 +39,7 @@ trait Ultra_Cache_WP_Varnish_Transport_Trait
         $value = preg_replace('/[\r\n\t]+/', ' ', $value);
         $value = is_string($value) ? preg_replace('/\s+/', ' ', $value) : '';
 
-        return self::sanitize_varnish_string((string) $value);
+        return self::sanitize_varnish_string(substr((string) $value, 0, 500));
     }
 
     /**
@@ -95,7 +49,7 @@ trait Ultra_Cache_WP_Varnish_Transport_Trait
      * request-filtered home_url() scheme. Configured home and provider language-home
      * URLs are the authoritative runtime control topology.
      *
-     * @param string $host Public Host authority, including an explicit port.
+     * @param string $host Public host.
      * @return string
      */
     private static function get_varnish_public_origin_for_host($host)
@@ -125,9 +79,8 @@ trait Ultra_Cache_WP_Varnish_Transport_Trait
                 continue;
             }
             $candidate_host = strtolower(rtrim((string) ($parts['host'] ?? ''), '.'));
-            $candidate_authority = $candidate_host . (isset($parts['port']) ? ':' . (int) $parts['port'] : '');
             $scheme = strtolower((string) ($parts['scheme'] ?? ''));
-            if ($candidate_authority !== $host || !in_array($scheme, array('http', 'https'), true)) {
+            if ($candidate_host !== $host || !in_array($scheme, array('http', 'https'), true)) {
                 continue;
             }
             $origin = $scheme . '://' . $candidate_host;
@@ -281,17 +234,6 @@ trait Ultra_Cache_WP_Varnish_Transport_Trait
             'evidence'        => $varnish_detected ? 'varnish-headers-without-cache-status' : 'no-varnish-headers',
         );
     }
-
-    /** Convert our CLI-quoted operands to the literal arguments consumed by VCL ban(). */
-    private static function format_varnish_http_ban_expression($expression)
-    {
-        $formatted = preg_replace_callback('/"(?:[^"\\\\]|\\\\.)*"/', static function ($match) {
-            $value = json_decode($match[0], true);
-            return is_string($value) ? $value : $match[0];
-        }, (string) $expression);
-        return is_string($formatted) ? $formatted : '';
-    }
-
         private static function send_varnish_http_request(array $endpoint, $target_url, $host_header, $timeout_s, $expr, $method, array $extra_headers = array())
         {
             $settings = self::get_varnish_cli_settings();
@@ -327,7 +269,7 @@ trait Ultra_Cache_WP_Varnish_Transport_Trait
                     return $contract_result;
                 }
 
-                self::record_varnish_http_contract_failure($endpoint_label, $contract_result, $settings);
+                self::maybe_downgrade_varnish_http_contract_profile($endpoint_label, $contract_result, $settings);
                 // The standalone CWP template and generic hosts may still expose
                 // exact PURGE even when the optional advanced contract is stale.
                 // Continue into the portable request path for this operation.
@@ -348,7 +290,7 @@ trait Ultra_Cache_WP_Varnish_Transport_Trait
 
             $headers = array(
                 'Host'               => (string) $host_header,
-                'X-Ban-Expression'   => self::format_varnish_http_ban_expression($expr),
+                'X-Ban-Expression'   => (string) $expr,
                 'X-UltraCache-Purge' => '1',
             );
 
@@ -406,16 +348,6 @@ trait Ultra_Cache_WP_Varnish_Transport_Trait
                 return $finalize(array(
                     'ok' => false,
                     'detail' => self::sanitize_varnish_string('HTTP ' . $code . ' returned an unverified HTML page instead of a confirmed Varnish invalidation response. Check that this endpoint points to a Varnish frontend/listener that accepts ' . strtoupper((string) $method) . '.'),
-                    'code' => $code,
-                ));
-            }
-
-            // A generic origin/API success is not an invalidation acknowledgement.
-            // Keep portable listeners' empty acknowledgements as well as named purge/BAN replies.
-            if (!$varnish_evidence || (!$invalidation_confirmed && '' !== $body)) {
-                return $finalize(array(
-                    'ok' => false,
-                    'detail' => self::sanitize_varnish_string('HTTP ' . $code . ' did not confirm Varnish invalidation. Check the configured control listener and its response.'),
                     'code' => $code,
                 ));
             }
@@ -549,6 +481,10 @@ trait Ultra_Cache_WP_Varnish_Transport_Trait
                 return array('ok' => false, 'detail' => self::sanitize_varnish_string('Invalid or blocked Varnish admin endpoint.'));
             }
 
+            if (strlen($secret) > 4096) {
+                return array('ok' => false, 'detail' => self::sanitize_varnish_string('Varnish admin secret exceeds the supported length.'));
+            }
+
             $secret_materials = self::get_varnish_admin_secret_materials($secret);
             if (empty($secret_materials)) {
                 return array('ok' => false, 'detail' => self::sanitize_varnish_string('Varnish admin secret is required for admin mode.'));
@@ -624,8 +560,8 @@ trait Ultra_Cache_WP_Varnish_Transport_Trait
 
         private static function send_varnish_admin_ban($host, $port, $secret, $timeout_s, $expr, $max_attempts = 1)
         {
-            $expressions = self::build_varnish_admin_object_expressions($expr);
-            if (empty($expressions)) {
+            $expr = self::build_varnish_object_metadata_expression($expr);
+            if ('' === $expr) {
                 return array('ok' => false, 'connectionAccepted' => false, 'commandAccepted' => false, 'detail' => self::sanitize_varnish_string('Invalid or unsupported Varnish BAN expression.'));
             }
 
@@ -644,31 +580,44 @@ trait Ultra_Cache_WP_Varnish_Transport_Trait
                     );
                 } else {
                     $fp = $connection['fp'];
-                    $accepted_commands = 0;
-                    foreach ($expressions as $command_expression) {
-                        if (!self::write_varnish_admin_command($fp, 'ban ' . $command_expression . "\n")) {
-                            $last_response = array('ok' => false, 'connectionAccepted' => true, 'commandAccepted' => false,
-                                'detail' => self::sanitize_varnish_string('Could not write Varnish BAN command.'), 'code' => 0);
+                    if (!self::write_varnish_admin_command($fp, 'ban ' . $expr . "\n")) {
+                        fclose($fp);
+                        $last_response = array(
+                            'ok' => false,
+                            'connectionAccepted' => true,
+                            'commandAccepted' => false,
+                            'detail' => self::sanitize_varnish_string('Could not write Varnish BAN command.'),
+                            'code' => 0,
+                        );
+                    } else {
+                        $resp = self::read_varnish_admin_response($fp);
+                        fclose($fp);
+
+                        if (empty($resp['ok'])) {
+                            $last_response = array(
+                                'ok' => false,
+                                'connectionAccepted' => true,
+                                'commandAccepted' => false,
+                                'detail' => self::sanitize_varnish_string((string) ($resp['body'] ?? 'No admin response.')),
+                                'code' => 0,
+                            );
                         } else {
-                            $resp = self::read_varnish_admin_response($fp);
-                            if (empty($resp['ok'])) {
-                                $last_response = array('ok' => false, 'connectionAccepted' => true, 'commandAccepted' => false,
-                                    'detail' => self::sanitize_varnish_string((string) ($resp['body'] ?? 'No admin response.')), 'code' => 0);
-                            } else {
-                                $code = (int) $resp['code'];
-                                $accepted = in_array($code, array(200, 201), true);
-                                $detail = 'Admin ' . $code;
-                                if (!empty($resp['body'])) { $detail .= ' · ' . self::summarize_varnish_http_body($resp['body']); }
-                                $last_response = array('ok' => $accepted, 'connectionAccepted' => true, 'commandAccepted' => $accepted,
-                                    'detail' => self::sanitize_varnish_string($detail), 'code' => $code);
+                            $code = (int) $resp['code'];
+                            $accepted = in_array($code, array(200, 201), true);
+                            $detail = 'Admin ' . $code;
+                            if (!empty($resp['body'])) {
+                                $detail .= ' · ' . self::summarize_varnish_http_body($resp['body']);
                             }
+
+                            $last_response = array(
+                                'ok' => $accepted,
+                                'connectionAccepted' => true,
+                                'commandAccepted' => $accepted,
+                                'detail' => self::sanitize_varnish_string($detail),
+                                'code' => $code,
+                            );
                         }
-                        if (empty($last_response['ok'])) { break; }
-                        ++$accepted_commands;
                     }
-                    fclose($fp);
-                    $last_response['commandCount'] = count($expressions);
-                    $last_response['acceptedCommandCount'] = $accepted_commands;
                 }
 
                 $last_response['attemptCount'] = $attempt;
@@ -818,7 +767,7 @@ trait Ultra_Cache_WP_Varnish_Transport_Trait
                 }
                 if (!empty($contract_profile) || !empty($response['contractAvailable'])) {
                     if (!$diagnostic_probe) {
-                        self::record_varnish_http_contract_failure($terminal, $response, $settings);
+                        self::maybe_downgrade_varnish_http_contract_profile($terminal, $response, $settings);
                     }
                     return $response;
                 }
@@ -827,7 +776,7 @@ trait Ultra_Cache_WP_Varnish_Transport_Trait
             $site_host = trim((string) $public_host);
             if ('' === $site_host) {
                 $stable_origin = function_exists('ultracache_get_configured_site_origin') ? ultracache_get_configured_site_origin() : home_url('/');
-                $site_host = self::get_varnish_public_url_authority($stable_origin);
+                $site_host = (string) wp_parse_url($stable_origin, PHP_URL_HOST);
             }
             if ('' === $site_host) {
                 $site_host = (string) $endpoint['host'];

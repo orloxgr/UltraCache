@@ -16,8 +16,6 @@ trait Ultra_Cache_WP_Varnish_Capability_Fingerprint_Trait
      *
      * Each contract includes only configuration that can affect that specific
      * runtime behavior. Unrelated settings therefore do not invalidate proof.
-     * These are settings-bound proofs of the last test, not live attestation of
-     * an externally managed daemon/VCL. External VCL changes require Redetect.
      *
      * @return array<string,int>
      */
@@ -27,9 +25,10 @@ trait Ultra_Cache_WP_Varnish_Capability_Fingerprint_Trait
             'schema'            => 6,
             'transport'         => 3,
             'html-invalidation' => 2,
+            'variant'           => 3,
             'soft-purge'        => 2,
             'refill'            => 2,
-            'esi'               => 9,
+            'esi'               => 8,
         );
     }
 
@@ -111,7 +110,13 @@ trait Ultra_Cache_WP_Varnish_Capability_Fingerprint_Trait
             $settings['invalidationStrategy'] ?? ($dashboard_settings['varnishInvalidationStrategy'] ?? strtolower($method))
         );
         $automation = self::get_varnish_automation_policy($dashboard_settings);
-        $stale_seconds = max(0, absint($settings['staleWhileRevalidateSeconds'] ?? ($automation['staleWhileRevalidateSeconds'] ?? 0)));
+        $stale_seconds = max(
+            0,
+            min(
+                86400,
+                absint($settings['staleWhileRevalidateSeconds'] ?? ($automation['staleWhileRevalidateSeconds'] ?? 0))
+            )
+        );
         $html_ttl_minutes = max(
             1,
             min(
@@ -131,6 +136,18 @@ trait Ultra_Cache_WP_Varnish_Capability_Fingerprint_Trait
             $secret_fingerprint = hash_hmac('sha256', $secret_value, $fingerprint_key);
         }
 
+        $variant_policy = function_exists('ultracache_get_html_variant_policy')
+            ? ultracache_get_html_variant_policy($dashboard_settings)
+            : array(
+                'enabled' => false,
+                'mode' => 'webp',
+                'fallback' => 'original',
+                'buckets' => array('orig'),
+                'vary_accept' => false,
+            );
+        $active_buckets = array_values(array_unique(array_map('strval', (array) ($variant_policy['buckets'] ?? array('orig')))));
+        sort($active_buckets, SORT_STRING);
+
         return array(
             'dashboardSettings' => $dashboard_settings,
             'mode' => $mode,
@@ -141,6 +158,8 @@ trait Ultra_Cache_WP_Varnish_Capability_Fingerprint_Trait
             'htmlTtlMinutes' => $html_ttl_minutes,
             'secretConfigured' => $secret_configured,
             'secretFingerprint' => $secret_fingerprint,
+            'variantPolicy' => $variant_policy,
+            'activeBuckets' => $active_buckets,
         );
     }
 
@@ -195,6 +214,18 @@ trait Ultra_Cache_WP_Varnish_Capability_Fingerprint_Trait
                     'configuredOrigin' => $configured_site_origin,
                     'blogId' => function_exists('get_current_blog_id') ? (int) get_current_blog_id() : 0,
                 ),
+            );
+        }
+
+        if ('variant' === $contract) {
+            $variant_policy = is_array($context['variantPolicy']) ? $context['variantPolicy'] : array();
+            return array(
+                'version' => (int) ($versions['variant'] ?? 1),
+                'enabled' => !empty($variant_policy['enabled']),
+                'outputMode' => sanitize_key((string) ($variant_policy['mode'] ?? 'webp')),
+                'fallbackMode' => sanitize_key((string) ($variant_policy['fallback'] ?? 'original')),
+                'activeBuckets' => $context['activeBuckets'],
+                'varyAccept' => !empty($variant_policy['vary_accept']),
             );
         }
 

@@ -9,26 +9,6 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-/** Dashboard history policy; read the cached option without booting diagnostics. */
-function ultracache_dashboard_messages_retention($settings = null)
-{
-    $settings = is_array($settings) ? $settings : get_option('ultracache_settings', array());
-    $value = $settings['dashboardMessagesRetention'] ?? 'never';
-    return in_array($value, array('disabled', '1h', '12h', '24h', '7d', 'never'), true) ? $value : 'never';
-}
-
-function ultracache_dashboard_messages_enabled()
-{
-    return 'disabled' !== ultracache_dashboard_messages_retention();
-}
-
-/** Whether optional UltraCache diagnostic instrumentation is enabled. */
-function ultracache_debug_enabled($settings = null)
-{
-    $settings = is_array($settings) ? $settings : Ultra_Cache_WP::get_settings();
-    return !empty($settings['debug_headers_enabled']) || !empty($settings['debugHeadersEnabled']);
-}
-
 /**
  * Return Redis credentials from wp-config.php constants.
  *
@@ -49,11 +29,11 @@ function ultracache_get_redis_credentials()
         if (is_array($value)) {
             $acl = true;
             if (array_key_exists(0, $value)) {
-                $username = is_scalar($value[0]) ? (string) $value[0] : '';
+                $username = is_scalar($value[0]) ? trim((string) $value[0]) : '';
             } elseif (isset($value['username']) && is_scalar($value['username'])) {
-                $username = (string) $value['username'];
+                $username = trim((string) $value['username']);
             } elseif (isset($value['user']) && is_scalar($value['user'])) {
-                $username = (string) $value['user'];
+                $username = trim((string) $value['user']);
             }
 
             if (array_key_exists(1, $value)) {
@@ -68,7 +48,7 @@ function ultracache_get_redis_credentials()
 
     if ('' === $username && defined('WP_REDIS_USERNAME')) {
         $value = constant('WP_REDIS_USERNAME');
-        $username = is_scalar($value) ? (string) $value : '';
+        $username = is_scalar($value) ? trim((string) $value) : '';
     }
 
     return array(
@@ -86,16 +66,12 @@ function ultracache_get_redis_password()
 }
 
 /**
- * Return the committed UltraCache Varnish secret for this request.
+ * Return the UltraCache Varnish secret from wp-config.php.
  *
  * @return string
  */
 function ultracache_get_varnish_password()
 {
-    // PHP constants retain the bootstrap value after a verified config write.
-    if (array_key_exists('ultracache_committed_varnish_password', $GLOBALS)) {
-        return (string) $GLOBALS['ultracache_committed_varnish_password'];
-    }
     if (!defined('ULTRACACHE_VARNISH_PASSWORD')) {
         return '';
     }
@@ -108,148 +84,68 @@ function ultracache_get_varnish_password()
 function ultracache_is_sensitive_debug_key($key)
 {
     $key = strtolower((string) $key);
-    for ($i = 0; $i < 2; ++$i) {
-        $decoded = rawurldecode($key);
-        if ($decoded === $key) { break; }
-        $key = $decoded;
-    }
     if ('' === $key) {
         return false;
     }
 
-    // Match credential fields, not every field mentioning security or a secret.
-    // In particular, counts, status flags and configuration descriptions are data
-    // about a credential; they are not the credential itself.
-    return 1 === preg_match('/(?:^key$|(?:password|passwd|pwd|secret|token|authorization|cookie|nonce|auth|credential|security)s?$|varnish.*key$|(?:api|access|private|order)[_-]?key$|session[_-]?(?:id|key)$|(?:^|[_-])(?:sid|phpsessid)$|ultracache_(?:rt|revalidate|profile_bypass|store_profile|callback_profile|profile_run)$)/i', $key);
+    return 1 === preg_match('/(?:^key$|password|passwd|pwd|secret|token|authorization|cookie|nonce|auth|credential|security|redis[_-]?password|varnish.*key|varnish.*secret|api[_-]?key|access[_-]?key|private[_-]?key|order[_-]?key|client[_-]?secret|ultracache_rt|x[-_]?ultracache[-_]?token)/i', $key);
 }
 
-function ultracache_clip_debug_text($value, $limit)
+function ultracache_redact_sensitive_string($value)
 {
     $value = (string) $value;
-    $truncated = strlen($value) > $limit;
-    if ($truncated) { $value = substr($value, 0, $limit); }
-    for ($i = 0; $i < 4 && 1 !== preg_match('//u', $value); ++$i) {
-        if (!$truncated) { return '[binary omitted]'; }
-        $value = substr($value, 0, -1);
-    }
-    if (1 !== preg_match('//u', $value)) { return '[binary omitted]'; }
-    return $value . ($truncated ? '[truncated]' : '');
-}
 
-function ultracache_redact_sensitive_string($value, $depth = 0, &$budget = null, $complete = false)
-{
-    if (null === $budget) { $budget = 1024; }
-    if (!$complete && ($depth > 8 || --$budget < 0)) { return '[truncated]'; }
-    if (!is_scalar($value) && null !== $value) { return '[non-scalar omitted]'; }
-    $value = $complete ? (string) $value : ultracache_clip_debug_text($value, 8192);
-    $trimmed = ltrim($value);
-    if ('' !== $trimmed && in_array($trimmed[0], array('{', '['), true)) {
-        $decoded = json_decode($value, true);
-        if (is_array($decoded) && JSON_ERROR_NONE === json_last_error()) {
-            $redacted = ultracache_redact_sensitive_debug_value('', $decoded, $depth + 1, $budget, $complete);
-            if ($redacted === $decoded) { return $value; }
-            $encoded = json_encode($redacted, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-            return is_string($encoded) ? $encoded : '[truncated]';
-        }
+    $json_key_pattern = '(?:redis_password|redisPassword|varnish_admin_secret|varnishCliKey|password|passwd|pwd|secret|token|authorization|cookie|nonce|auth|credential|security|api[_-]?key|access[_-]?key|private[_-]?key|order[_-]?key|client[_-]?secret|key|ultracache_rt|x[-_]?ultracache[-_]?token)';
+    $value = preg_replace('/((?:"|\')' . $json_key_pattern . '(?:"|\')\s*:\s*(?:"|\'))[^"\']*((?:"|\'))/i', '$1[redacted]$2', $value);
+    $value = preg_replace('/(' . $json_key_pattern . '\s*[=:]\s*)[^,\s&}\]]+/i', '$1[redacted]', $value);
+    $value = preg_replace('/((?:password|passwd|pwd|secret|token|nonce|auth|credential|security|key)=)([^&\s]+)/i', '$1[redacted]', $value);
+    $value = preg_replace('/((?:ultracache_rt|ultracache_revalidate|ultracache_profile_bypass|ultracache_store_profile|ultracache_store_profile_verbose|ultracache_store_profile_verbose_settings|ultracache_callback_profile|ultracache_profile_run)=)([^&\s]+)/i', '$1[redacted]', $value);
+
+    if (preg_match('/(?:bearer\s+|basic\s+)[a-z0-9._~+\/=:-]+/i', $value)) {
+        $value = preg_replace('/(?:bearer\s+|basic\s+)[a-z0-9._~+\/=:-]+/i', '[redacted]', $value);
     }
 
-    $value = preg_replace('/\b(?:bearer|basic)\s+[a-z0-9._~+\/=:-]+/i', '[redacted]', $value);
-    $value = preg_replace('#(\b[a-z][a-z0-9+.-]*://)[^\s/@]+@([^\s/]+)#i', '$1[redacted]@$2', $value);
-    $complex = false;
-    if (false !== strpos($value, '=') || false !== strpos($value, ':')) {
-        $value = preg_replace_callback(
-        '~(?<![A-Za-z0-9_%.-])(?<prefix>(?<quote>["\']?)(?<key>[A-Za-z0-9_%.-]+)\k<quote>\s*[=:](?!//)\s*)(?<value>"(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\'|\[[^\]\r\n]*\]|[^,\s&}<>]+)~',
-        static function ($match) use ($depth, &$budget, &$complex, $complete) {
-            $item = $match['value'];
-            if (ultracache_is_sensitive_debug_key($match['key'])) {
-                $quote = in_array(substr($item, 0, 1), array('"', "'"), true) ? $item[0] : '';
-                if ('' === $quote && in_array(substr($item, 0, 1), array('{', '['), true)
-                    && !preg_match('/^\[(?:redacted|truncated)[^\]]*\]$/', $item)) { $complex = true; }
-                return $match['prefix'] . $quote . '[redacted]' . $quote;
-            }
-            return $match['prefix'] . ultracache_redact_sensitive_string($item, $depth + 1, $budget, $complete);
-        },
-        $value
-        );
-    }
-    if ($complex) { return '[redacted structured diagnostic]'; }
-    if (!is_string($value)) { return '[redaction failed]'; }
-    // Inspect common encodings without turning encoded HTML into raw log markup.
-    $candidate = $value;
-    for ($i = 0; $i < 2; ++$i) {
-        $decoded = rawurldecode($candidate);
-        if ($decoded === $candidate) { break; }
-        if (ultracache_redact_sensitive_string($decoded, $depth + 1, $budget, $complete) !== $decoded) { return '[redacted encoded text]'; }
-        $candidate = $decoded;
-    }
-    if (strlen($value) >= 32 && preg_match('/^[A-Za-z0-9+\/_-]+={0,2}$/', $value)) {
-        $decoded = base64_decode(strtr($value, '-_', '+/'), true);
-        if (is_string($decoded) && '' !== $decoded && 1 === preg_match('//u', $decoded)
-            && ultracache_redact_sensitive_string($decoded, $depth + 1, $budget, $complete) !== $decoded) { return '[redacted encoded content]'; }
-    }
     return $value;
 }
 
-function ultracache_redact_sensitive_debug_value($key, $value, $depth = 0, &$budget = null, $complete = false)
+function ultracache_redact_sensitive_debug_value($key, $value, $depth = 0)
 {
-    if (null === $budget) { $budget = 16384; }
-    if (!$complete && ($depth > 8 || --$budget < 0)) {
-        return '[truncated]';
-    }
     if (ultracache_is_sensitive_debug_key($key)) {
         return '[redacted]';
+    }
+
+    if ($depth > 8) {
+        return is_scalar($value) || null === $value ? ultracache_redact_sensitive_string((string) $value) : '[truncated]';
     }
 
     if (is_array($value)) {
         $redacted = array();
         foreach ($value as $child_key => $child_value) {
-            if (!$complete && (count($redacted) >= 512 || $budget <= 0)) { $redacted['__truncated__'] = true; break; }
-            $output_key = $child_key;
-            if (!is_int($child_key) && 1 !== preg_match('/^[A-Za-z0-9_.-]{1,128}$/', $child_key)) {
-                $output_key = ultracache_redact_sensitive_string($child_key, $depth + 1, $budget, $complete);
-                if (!$complete) { $output_key = ultracache_clip_debug_text($output_key, 128); }
-            }
-            if ($complete && array_key_exists($output_key, $redacted)) {
-                // Different credential-bearing keys can redact to the same
-                // spelling. Retain both values instead of overwriting a row.
-                $base_key = $output_key; $ordinal = 2;
-                do { $output_key = $base_key . ' [entry ' . $ordinal++ . ']'; } while (array_key_exists($output_key, $redacted));
-            }
-            $redacted[$output_key] = ultracache_redact_sensitive_debug_value($child_key, $child_value, $depth + 1, $budget, $complete);
+            $redacted[$child_key] = ultracache_redact_sensitive_debug_value($child_key, $child_value, $depth + 1);
         }
         return $redacted;
     }
 
     if (is_string($value)) {
-        return ultracache_redact_sensitive_string($value, $depth + 1, $budget, $complete);
+        return ultracache_redact_sensitive_string($value);
     }
-    if (is_object($value) || is_resource($value)) { return '[non-scalar omitted]'; }
+
     return $value;
 }
 
-function ultracache_redact_sensitive_debug_context(array $context, $node_limit = 16384)
+function ultracache_redact_sensitive_debug_context(array $context)
 {
-    $budget = max(16, min(16384, (int) $node_limit));
-    return ultracache_redact_sensitive_debug_value('', $context, 0, $budget);
-}
-
-/** Redact a complete JSON report without applying compact debug-log limits. */
-function ultracache_redact_complete_diagnostic_report(array $context)
-{
-    // Materialize the same finite JSON tree that storage can represent before
-    // walking without log limits. Recursive/unserializable reports really fail
-    // encoding; they are never turned into a truncated successful report.
-    $json = wp_json_encode($context);
-    $report = is_string($json) ? json_decode($json, true) : null;
-    if (!is_array($report) || JSON_ERROR_NONE !== json_last_error()) { return array(); }
-    $budget = null;
-    return ultracache_redact_sensitive_debug_value('', $report, 0, $budget, true);
+    $redacted = array();
+    foreach ($context as $key => $value) {
+        $redacted[$key] = ultracache_redact_sensitive_debug_value($key, $value, 0);
+    }
+    return $redacted;
 }
 
 function ultracache_debug_log($message, array $context = array())
 {
     /**
-     * Fires after bounded redaction of both message and context.
+     * Fires when UltraCache emits a debug event. Sensitive values are redacted before hooks receive the context.
      *
      * @param string $message Debug message.
      * @param array  $context Context data.
@@ -257,7 +153,7 @@ function ultracache_debug_log($message, array $context = array())
     if (function_exists('ultracache_redact_sensitive_debug_context')) {
         $context = ultracache_redact_sensitive_debug_context($context);
     }
-    do_action('ultracache_debug_log', ultracache_redact_sensitive_string($message), $context);
+    do_action('ultracache_debug_log', (string) $message, $context);
 }
 
 
@@ -265,13 +161,6 @@ function ultracache_server_value($key)
 {
     if (!is_string($key) || '' === $key) {
         return '';
-    }
-
-    if (isset($_SERVER['HTTP_X_ULTRACACHE_BACKEND_FEATURES'])
-        && function_exists('ultracache_varnish_backend_feature_keys')
-        && in_array($key, ultracache_varnish_backend_feature_keys(), true)) {
-        $expanded = ultracache_varnish_backend_features_expand($_SERVER);
-        return is_array($expanded) ? (string) ($expanded[$key] ?? '') : '';
     }
 
     $value = null;
@@ -417,9 +306,7 @@ function ultracache_operation_pause_reason(array $budget)
 
 /**
  * Derive the runtime-control secret from the WordPress authentication salts.
- * Preserve the early drop-in's derivation when constants are available.
- * Otherwise use WordPress's native salt resolution after normal bootstrap;
- * no separate UltraCache secret file, option or configuration is required.
+ * No generated secret file or database value is required.
  *
  * @return string
  */
@@ -453,14 +340,7 @@ function ultracache_runtime_control_secret()
     }
 
     if (empty($material)) {
-        // wp_salt() supports missing/default config constants through native
-        // WordPress storage. Internal requests already reach full WordPress
-        // before authentication, so the early drop-in need not read the DB.
-        if (!function_exists('wp_salt')) {
-            return '';
-        }
-        $salt = (string) wp_salt('auth');
-        return '' !== $salt ? hash_hmac('sha256', 'ultracache-revalidate-v1', $salt) : '';
+        return '';
     }
 
     return hash_hmac('sha256', 'ultracache-revalidate-v1', implode('|', $material));
@@ -522,15 +402,6 @@ function ultracache_validate_runtime_control_token($token, $secret = '', $ttl = 
     return function_exists('hash_equals') ? hash_equals($expected, $mac) : $expected === $mac;
 }
 
-/** Application runtime credentials are independent of host purge credentials. */
-function ultracache_runtime_control_request_token()
-{
-    $token = trim((string) ultracache_server_value('HTTP_X_ULTRACACHE_RUNTIME_TOKEN'));
-    // Accept existing callers while all new application requests use their own
-    // header. The host's purge API may consume/remove X-UltraCache-Token.
-    return '' !== $token ? $token : trim((string) ultracache_server_value('HTTP_X_ULTRACACHE_TOKEN'));
-}
-
 /**
  * Verify that the current request is an authenticated UltraCache loopback.
  *
@@ -564,7 +435,7 @@ function ultracache_is_authenticated_internal_request($context = '')
         return false;
     }
 
-    $token = ultracache_runtime_control_request_token();
+    $token = sanitize_text_field(ultracache_server_value('HTTP_X_ULTRACACHE_TOKEN'));
     return '' !== $token
         && function_exists('ultracache_validate_runtime_control_token')
         && ultracache_validate_runtime_control_token($token);

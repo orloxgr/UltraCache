@@ -52,10 +52,6 @@ final class Ultra_Cache_Object_Cache_Disk_Backend extends Ultra_Cache_Object_Cac
 		return $this->context->read_disk_payload($key, $group);
 	}
 
-	protected function preserve_runtime_on_forced_miss($key, $group) {
-		return $this->is_runtime_dirty($key, $group) || parent::preserve_runtime_on_forced_miss($key, $group);
-	}
-
 	protected function write_persistent_payload($key, $group, $payload, $expire) {
 		$status = $this->context->set_disk_payload($key, $group, $payload);
 		if ('stored' === $status) {
@@ -255,9 +251,9 @@ final class Ultra_Cache_Object_Cache_Disk_Backend extends Ultra_Cache_Object_Cac
 		return parent::flush();
 	}
 
-	public function flush_runtime($persistent_only = false) {
+	public function flush_runtime() {
 		$this->runtime_dirty = array();
-		return parent::flush_runtime($persistent_only);
+		return parent::flush_runtime();
 	}
 
 	public function reset_runtime() {

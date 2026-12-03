@@ -23,10 +23,7 @@ trait Ultra_Cache_WP_Settings_Rendering_Trait
             'termUrlCount' => 0,
             'contentUrlCount' => 0,
             'estimatedTotal' => 0,
-            'maxUrls' => 0,
-            'maxUrlsPerLanguage' => 0,
-            'countsAreEstimates' => true,
-            'summarySampleLimitPerLanguage' => 0,
+            'maxUrls' => 5000,
             'defaultScheduledWarmLimit' => 9,
             'suggestedScheduledWarmLimit' => 0,
             'scheduledWarmLimitDerived' => false,
@@ -122,11 +119,11 @@ trait Ultra_Cache_WP_Settings_Rendering_Trait
 
 
 
-    public static function reset_settings_cache($clear_maintenance_lock = true)
+    public static function reset_settings_cache()
     {
         self::$dashboard_settings_cache = null;
         self::$settings_cache = null;
-        if ($clear_maintenance_lock && function_exists('ultracache_delete_coordination_records_by_prefix')) {
+        if (function_exists('ultracache_delete_coordination_records_by_prefix')) {
             ultracache_delete_coordination_records_by_prefix('lock', 'ultracache_media_queue_init_maintenance_v1');
         }
 
@@ -167,8 +164,7 @@ trait Ultra_Cache_WP_Settings_Rendering_Trait
         // so status polling cannot turn into wp_options write traffic.
         ultracache_request_profile_checkpoint('dashboard_settings_read_only_canonical_skip');
 
-        self::$dashboard_settings_cache = class_exists('Ultra_Cache_Part_Delivery_Preview', false)
-            ? Ultra_Cache_Part_Delivery_Preview::settings($sanitized) : $sanitized;
+        self::$dashboard_settings_cache = $sanitized;
 
         ultracache_request_profile_checkpoint('dashboard_settings_end');
         return self::$dashboard_settings_cache;
@@ -237,8 +233,7 @@ trait Ultra_Cache_WP_Settings_Rendering_Trait
         $sanitized['redisPassword'] = function_exists('ultracache_get_redis_password') ? ultracache_get_redis_password() : '';
         $sanitized['varnishCliKey'] = function_exists('ultracache_get_varnish_password') ? ultracache_get_varnish_password() : '';
 
-        return class_exists('Ultra_Cache_Part_Delivery_Preview', false)
-            ? Ultra_Cache_Part_Delivery_Preview::settings($sanitized) : $sanitized;
+        return $sanitized;
     }
 
 
@@ -246,12 +241,6 @@ trait Ultra_Cache_WP_Settings_Rendering_Trait
     public static function get_dashboard_settings_for_client()
     {
         $settings = self::get_dashboard_settings();
-        $engine = self::get_engine_instance();
-        $settings['frontendOptimizationsActive'] = $engine
-            && $engine->has_selected_frontend_html_transformations(self::get_settings());
-        $settings['fragmentComponents'] = Ultra_Cache_Varnish_ESI_Registry::instance()->get_component_summaries();
-        $settings = self::materialize_fragment_controls($settings, $settings['fragmentComponents']);
-        $settings['fragmentSubsetAvailable'] = Ultra_Cache_Public_Selection_Registration::fragment_subset_is_available();
         $statuses = self::get_wp_config_secret_statuses();
 
         $redis = isset($statuses['redis']) && is_array($statuses['redis']) ? $statuses['redis'] : array();
@@ -266,7 +255,6 @@ trait Ultra_Cache_WP_Settings_Rendering_Trait
         $settings['varnishCliKeyConfigured'] = !empty($varnish['configured']);
         $settings['varnishCliKeyManaged'] = !empty($varnish['managed']);
         $settings['varnishCliKeyExternal'] = !empty($varnish['external']);
-
         $settings['multilingualStatus'] = function_exists('ultracache_multilingual_get_dashboard_status')
             ? ultracache_multilingual_get_dashboard_status()
             : array(
@@ -279,31 +267,6 @@ trait Ultra_Cache_WP_Settings_Rendering_Trait
                 'languages' => array(),
             );
 
-        // JSON numbers beyond this browser precision boundary lose digits.
-        // Decimal strings preserve the selected native quantity without a cap.
-        foreach (array('cssBundleCleanupGraceHours', 'cssBundleCleanupDeleteLimit', 'varnishInvalidationsPerMinute') as $field) {
-            if (isset($settings[$field]) && is_int($settings[$field]) && $settings[$field] > 9007199254740991) {
-                $settings[$field] = (string) $settings[$field];
-            }
-        }
-
-        return $settings;
-    }
-
-    public static function materialize_fragment_controls(array $settings, ?array $components = null)
-    {
-        if (null !== $settings['fragmentDeliveryDefault']) { return $settings; }
-        $components = $components ?? Ultra_Cache_Varnish_ESI_Registry::instance()->get_component_summaries();
-        // Materialize legacy provider defaults as explicit per-part choices at
-        // the editing boundary. Merely reading settings never writes options.
-        if (null === $settings['fragmentDeliveryDefault']) {
-            $settings['fragmentDeliveryDefault'] = 'native';
-            foreach ($components as $part) {
-                if (!array_key_exists($part['id'], $settings['fragmentDeliveryModes']) && $part['defaultMode'] !== 'native') {
-                    $settings['fragmentDeliveryModes'][$part['id']] = $part['defaultMode'];
-                }
-            }
-        }
         return $settings;
     }
 
@@ -342,14 +305,24 @@ trait Ultra_Cache_WP_Settings_Rendering_Trait
 
         ultracache_request_profile_settings_checkpoint('wp_get_settings_before_runtime_textareas');
         $excluded_paths = self::parse_textarea_setting($ui['cacheExceptionPaths']);
+        if (empty($excluded_paths)) {
+            $excluded_paths = self::get_default_excluded_paths();
+        }
 
         $excluded_query_args = self::parse_textarea_setting($ui['cacheExceptionQueryArgs']);
+        if (empty($excluded_query_args)) {
+            $excluded_query_args = self::get_default_excluded_query_args();
+        }
 
         $query_allowlist = self::parse_textarea_setting(self::sanitize_setting_key_list($ui['cacheQueryStringAllowlist']));
+        $safe_tracking_cookie_patterns = self::parse_textarea_setting(self::sanitize_cookie_pattern_setting($ui['safeTrackingCookieList'] ?? ''));
+        $unsafe_cache_cookie_patterns = self::parse_textarea_setting(self::sanitize_cookie_pattern_setting($ui['unsafeCacheCookieList'] ?? ''));
         ultracache_request_profile_settings_checkpoint('wp_get_settings_after_runtime_textareas', array(
             'excluded_paths_count' => count($excluded_paths),
             'excluded_query_args_count' => count($excluded_query_args),
             'query_allowlist_count' => count($query_allowlist),
+            'safe_tracking_cookie_count' => count($safe_tracking_cookie_patterns),
+            'unsafe_cache_cookie_count' => count($unsafe_cache_cookie_patterns),
         ));
         $defer_js_enabled = !empty($ui['deferJsEnabled']);
         $defer_all_js_enabled = false;
@@ -369,53 +342,46 @@ trait Ultra_Cache_WP_Settings_Rendering_Trait
             1,
             525600
         );
-        $cache_max_stale_minutes = self::sanitize_bounded_integer_setting(
-            $ui['cacheMaxStaleMinutes'] ?? $defaults['cacheMaxStaleMinutes'],
-            $defaults['cacheMaxStaleMinutes'],
-            1,
-            525600
+        $cache_max_stale_minutes = max(
+            $cache_fresh_ttl_minutes,
+            self::sanitize_bounded_integer_setting(
+                $ui['cacheMaxStaleMinutes'] ?? $defaults['cacheMaxStaleMinutes'],
+                $defaults['cacheMaxStaleMinutes'],
+                1,
+                525600
+            )
         );
         $varnish_automation_policy = method_exists(static::class, 'get_varnish_automation_policy')
             ? self::get_varnish_automation_policy($ui)
             : array(
                 'freshTtlMinutes' => $cache_fresh_ttl_minutes,
                 'maxStaleMinutes' => $cache_max_stale_minutes,
-                'ttlOnlyMinutes' => $cache_fresh_ttl_minutes,
+                'ttlOnlyMinutes' => min(10, $cache_fresh_ttl_minutes),
                 'staleWhileRevalidateSeconds' => !empty($ui['staleWhileRevalidateEnabled'])
-                    ? max(0, ($cache_max_stale_minutes - $cache_fresh_ttl_minutes) * MINUTE_IN_SECONDS)
+                    ? min(86400, max(0, ($cache_max_stale_minutes - $cache_fresh_ttl_minutes) * MINUTE_IN_SECONDS))
                     : 0,
                 'refillAfterTargetedInvalidation' => true,
                 'warmWithSiteWarmup' => true,
+                'refreshAheadEnabled' => false,
+                'refreshAheadThresholdPercent' => 85,
+                'refreshAheadMaxPages' => 5,
+                'refreshAheadPinnedUrls' => '',
             );
         $shared_cache_delivery_status = method_exists(static::class, 'get_shared_cache_delivery_status')
             ? self::get_shared_cache_delivery_status($ui)
             : array(
-                'enabled' => self::is_varnish_enabled($ui),
-                'mode' => self::is_varnish_enabled($ui) ? 'managed' : 'disabled',
-                'ttlMinutes' => (int) $varnish_automation_policy['freshTtlMinutes'],
+                'enabled' => self::is_varnish_runtime_enabled($ui),
+                'controlVerified' => false,
+                'mode' => self::is_varnish_runtime_enabled($ui) ? 'ttl-only' : 'disabled',
+                'ttlMinutes' => (int) $varnish_automation_policy['ttlOnlyMinutes'],
                 'ttlOnlyMinutes' => (int) $varnish_automation_policy['ttlOnlyMinutes'],
             );
-        $varnish_stale_while_revalidate_seconds = max(0, absint(
+        $varnish_stale_while_revalidate_seconds = max(0, min(86400, absint(
             $varnish_automation_policy['staleWhileRevalidateSeconds'] ?? 0
-        ));
+        )));
 
-        $panel_cookie_state = $ui['cookiePolicyPanelState'] ?? ultracache_cookie_policy_empty_panel_state();
-        $panel_cookie_rules = ultracache_cookie_policy_runtime_rules($panel_cookie_state);
-        $cookie_policy_host = '' !== $panel_cookie_state['host'] ? $panel_cookie_state['host']
-            : strtolower((string) wp_parse_url(ultracache_get_configured_site_base(), PHP_URL_HOST));
         self::$settings_cache = array(
             'enabled'                      => !empty($ui['pageCacheEnabled']),
-            'build_cache_on_visit'          => !empty($ui['buildCacheOnVisit']),
-            'independent_cookie_delivery_enabled' => !empty($ui['independentCookieDeliveryEnabled']),
-            'cookie_delivery_decisions'     => array_map(static fn($row) => $row['delivery'], $ui['cookieDeliveryDecisions']),
-            'fragment_cache_enabled'        => !empty($ui['fragmentCacheEnabled']),
-            'fragment_delivery_modes'       => (array) ($ui['fragmentDeliveryModes'] ?? array()),
-            'fragment_delivery_default'     => $ui['fragmentDeliveryDefault'],
-            'fragment_lifetime'             => self::get_fragment_default_lifetime($ui),
-            'fragment_lifetime_source'      => 'html' === $ui['fragmentLifetime'] ? 'html' : 'global',
-            'fragment_lifetimes'            => (array) $ui['fragmentLifetimes'],
-            'fragment_scopes'               => (array) $ui['fragmentScopes'],
-            'fragment_ajax_timing'          => (array) ($ui['fragmentAjaxTiming'] ?? array()),
             'purge_after_core_updates'     => !empty($ui['purgeAfterCoreUpdatesEnabled']),
             'purge_after_plugin_updates'   => !empty($ui['purgeAfterPluginUpdatesEnabled']),
             'purge_after_theme_updates'    => !empty($ui['purgeAfterThemeUpdatesEnabled']),
@@ -425,23 +391,25 @@ trait Ultra_Cache_WP_Settings_Rendering_Trait
             'sqlite_database_size_mb'       => self::sanitize_sqlite_database_size_mb($ui['sqliteDatabaseSizeMb'] ?? 256, 256),
             'redis_host'                   => self::sanitize_redis_host($ui['redisHost']),
             'redis_port'                   => self::sanitize_bounded_integer_setting($ui['redisPort'], 6379, 1, 65535),
-            'redis_username'               => (string) ($ui['redisUsername'] ?? ''),
+            'redis_username'               => self::sanitize_redis_username($ui['redisUsername'] ?? ''),
             'redis_password'               => trim((string) $ui['redisPassword']),
             'redis_database'               => self::sanitize_redis_database($ui['redisDatabase']),
             'redis_prefix'                 => self::sanitize_redis_prefix($ui['redisPrefix']),
             'redis_use_tls'                => !empty($ui['redisUseTls']),
             'redis_persistent'             => !empty($ui['redisPersistent']),
-            'redis_connect_timeout_ms'     => (int) ($ui['redisConnectTimeoutMs'] ?? 200),
+            'redis_connect_timeout_ms'     => self::sanitize_bounded_integer_setting($ui['redisConnectTimeoutMs'], 200, 50, 15000),
+            'redis_read_timeout_ms'        => self::sanitize_bounded_integer_setting($ui['redisReadTimeoutMs'], 200, 50, 15000),
             'cache_logged_in_users'        => false,
             'cache_query_strings'          => !empty($ui['cacheQueryStringsEnabled']),
             'cache_query_allowlist'        => $query_allowlist,
-            'cache_query_combination_level'=> in_array((string) ($ui['cacheQueryCombinationLevel'] ?? '2'), array('1', '2', '3', '4', 'all'), true) ? (string) ($ui['cacheQueryCombinationLevel'] ?? '2') : '2',
-            'cookie_policy_rules'         => $panel_cookie_rules,
-            'cookie_policy_digest'        => $panel_cookie_rules ? ultracache_cookie_policy_rules_digest($cookie_policy_host, $panel_cookie_rules) : '',
+            'cache_query_combination_level'=> in_array((string) ($ui['cacheQueryCombinationLevel'] ?? '3'), array('1', '2', '3', '4', 'all'), true) ? (string) ($ui['cacheQueryCombinationLevel'] ?? '3') : '3',
+            'cache_safe_tracking_cookies'  => !empty($ui['cacheSafeTrackingCookiesEnabled']),
+            'safe_tracking_cookie_patterns'=> $safe_tracking_cookie_patterns,
+            'unsafe_cache_cookie_patterns' => $unsafe_cache_cookie_patterns,
             'gzip_enabled'                 => !empty($ui['gzipEnabled']),
             'brotli_enabled'               => !empty($ui['brotliEnabled']),
-            'purge_after_save'             => !empty($ui['purgeAfterSaveEnabled']),
-            'warm_after_save'              => (string) $ui['warmAfterSave'],
+            'cache_stats_enabled'          => !empty($ui['cacheStatsEnabled']),
+            'preload_on_save'              => !empty($ui['preRenderOnSave']),
             'warm_translation_pages'       => !empty($ui['alsoWarmTranslationPagesEnabled']),
             'defer_js'                     => $defer_js_enabled,
             'defer_all_js'                 => $defer_all_js_enabled,
@@ -486,6 +454,7 @@ trait Ultra_Cache_WP_Settings_Rendering_Trait
             'cls_dimensions'               => !empty($ui['clsDimensionsEnabled']),
             'async_css'                    => !empty($ui['asyncCssEnabled']),
             'async_external_css'           => !empty($ui['asyncExternalCssEnabled']),
+            'async_consent_css'            => !empty($ui['asyncConsentCssEnabled']),
             'async_consent_css_auto'       => !empty($ui['asyncConsentCssAutoEnabled']),
             'async_css_exclude_list'       => self::parse_textarea_setting(self::normalize_textarea_setting($ui['asyncCssExcludeList'])),
             'async_external_css_exclude_list' => self::parse_textarea_setting(self::normalize_textarea_setting($ui['asyncExternalCssExcludeList'] ?? '')),
@@ -506,20 +475,14 @@ trait Ultra_Cache_WP_Settings_Rendering_Trait
             'lcp_frontend_discovery_expires_at' => absint($ui['lcpFrontendDiscoveryExpiresAt'] ?? 0),
             'lazy_load_images'            => !empty($ui['lazyLoadImagesEnabled']),
             'lazy_load_third_party_iframes' => !empty($ui['lazyLoadThirdPartyIframesEnabled']),
-            'lazy_load_third_party_iframe_exclude_list' => self::parse_textarea_setting(self::normalize_textarea_setting($ui['lazyLoadThirdPartyIframeExcludeList'])),
-            'lazy_load_third_party_iframe_page_exclude_list' => self::parse_textarea_setting(self::normalize_textarea_setting($ui['lazyLoadThirdPartyIframePageExcludeList'])),
             'lcp_boundary_defer'           => !empty($ui['lcpBoundaryDeferEnabled']),
             'lcp_image_priority_override_list' => $manual_lcp_selector_split['images'],
             'manual_lcp_hero_selector_list' => $manual_lcp_selector_split['selectors'],
             'main_thread_relief'          => !empty($ui['mainThreadReliefEnabled']),
             'critical_request_chain_relief' => !empty($ui['criticalRequestChainReliefEnabled']),
             'critical_resource_preload_list' => self::parse_textarea_setting(self::normalize_textarea_setting($ui['criticalResourcePreloadList'])),
-            'delay_js_include_list'        => self::parse_textarea_setting(self::normalize_textarea_setting($ui['delayJsIncludeList'])),
-            'async_css_include_list'       => self::parse_textarea_setting(self::normalize_textarea_setting($ui['asyncCssIncludeList'])),
-            'css_minification' => !empty($ui['cssMinificationEnabled']),
-            'remove_unused_static_css' => !empty($ui['removeUnusedStaticCssEnabled']),
-            'remove_unused_static_css_exclude_list' => self::parse_textarea_setting(self::normalize_textarea_setting($ui['removeUnusedStaticCssExcludeList'] ?? '')),
-            'css_minification_exclude_list' => self::parse_textarea_setting(self::normalize_textarea_setting($ui['cssMinificationExcludeList'] ?? '')),
+            'critical_request_chain_delay_list' => self::parse_textarea_setting(self::normalize_textarea_setting($ui['criticalRequestChainDelayList'])),
+            'asset_chain_cleanup'          => !empty($ui['assetChainCleanupEnabled']),
             'asset_cleanup_woo_product_assets' => !empty($ui['assetCleanupWooProductAssetsEnabled']),
             'asset_cleanup_product_filter_assets' => !empty($ui['assetCleanupProductFilterAssetsEnabled']),
             'asset_cleanup_woo_blocks_css' => !empty($ui['assetCleanupWooBlocksCssEnabled']),
@@ -537,26 +500,33 @@ trait Ultra_Cache_WP_Settings_Rendering_Trait
             'apache_static_html_delivery'  => !empty($ui['apacheStaticHtmlDeliveryEnabled']),
             'litespeed_cache_enabled'      => !empty($ui['liteSpeedCacheEnabled']) && !empty($ui['pageCacheEnabled']),
             'shared_cache_delivery_enabled' => !empty($shared_cache_delivery_status['enabled']),
+            'shared_cache_control_verified' => !empty($shared_cache_delivery_status['controlVerified']),
+            'shared_cache_control_proof_expires_at' => absint($shared_cache_delivery_status['controlProofExpiresAt'] ?? 0),
             'shared_cache_delivery_mode'    => sanitize_key((string) ($shared_cache_delivery_status['mode'] ?? 'disabled')),
             'shared_cache_ttl_minutes'       => self::sanitize_bounded_integer_setting($shared_cache_delivery_status['ttlMinutes'] ?? 0, 0, 0, 525600),
+            'shared_cache_managed_ttl_minutes' => self::sanitize_bounded_integer_setting($shared_cache_delivery_status['managedTtlMinutes'] ?? 1440, 1440, 1, 525600),
+            'shared_cache_ttl_only_minutes'  => self::sanitize_bounded_integer_setting($shared_cache_delivery_status['ttlOnlyMinutes'] ?? 10, 10, 1, 1440),
             'varnish_cli_enabled'          => self::is_varnish_runtime_enabled($ui),
             'varnish_cli_mode'             => self::sanitize_varnish_mode($ui['varnishCliMode']),
             'varnish_cli_servers'          => self::sanitize_varnish_servers_string($ui['varnishCliServers'], self::sanitize_varnish_mode($ui['varnishCliMode'])),
             'varnish_cli_key'              => trim((string) $ui['varnishCliKey']),
             'varnish_cli_timeout_seconds'  => max(1, min(15, absint($ui['varnishCliTimeoutSeconds']))),
-            'varnish_invalidations_per_minute' => self::sanitize_non_negative_integer_setting($ui['varnishInvalidationsPerMinute'] ?? 10, 10),
+            'varnish_invalidations_per_minute' => max(1, min(600, absint($ui['varnishInvalidationsPerMinute'] ?? 10))),
             'varnish_cli_method'           => ('PURGE' === strtoupper(trim((string) $ui['varnishCliMethod']))) ? 'PURGE' : 'BAN',
             'varnish_invalidation_strategy' => self::sanitize_varnish_invalidation_strategy($ui['varnishInvalidationStrategy'] ?? 'ban'),
             'varnish_flush_scope'          => self::sanitize_varnish_flush_scope($ui['varnishFlushScope'] ?? 'auto'),
             'varnish_stale_while_revalidate_seconds' => $varnish_stale_while_revalidate_seconds,
             'varnish_refill_after_targeted_invalidation' => !empty($varnish_automation_policy['refillAfterTargetedInvalidation']),
             'varnish_warm_during_manual_warmup' => !empty($varnish_automation_policy['warmWithSiteWarmup']),
+            'varnish_refresh_ahead_enabled'  => !empty($varnish_automation_policy['refreshAheadEnabled']),
+            'varnish_refresh_ahead_threshold_percent' => max(50, min(95, absint($varnish_automation_policy['refreshAheadThresholdPercent'] ?? 85))),
+            'varnish_refresh_ahead_max_pages' => max(1, min(10, absint($varnish_automation_policy['refreshAheadMaxPages'] ?? 5))),
+            'varnish_refresh_ahead_pinned_urls' => '',
             'media_optimization_enabled'   => !empty($ui['mediaOptimizationEnabled']),
-            'media_responsive_images_enabled' => !empty($ui['mediaResponsiveImagesEnabled']),
             'media_generate_on_upload'     => !empty($ui['mediaGenerateOnUploadEnabled']),
             'media_generate_on_demand'     => !empty($ui['mediaGenerateOnDemandEnabled']),
             'media_upload_conversion_enabled' => !empty($ui['mediaUploadConversionEnabled']),
-            'image_upload_max_side'        => self::sanitize_bounded_integer_setting($ui['imageUploadMaxSide'] ?? $defaults['imageUploadMaxSide'], $defaults['imageUploadMaxSide'], 1, PHP_INT_MAX),
+            'image_upload_max_side'        => self::sanitize_bounded_integer_setting($ui['imageUploadMaxSide'] ?? $defaults['imageUploadMaxSide'], $defaults['imageUploadMaxSide'], 1, 8192),
             'media_ignore_color_profile_preservation' => !empty($ui['mediaIgnoreColorProfilePreservation']),
             'media_upload_format'          => self::sanitize_media_output_mode($ui['mediaUploadFormat'] ?? $defaults['mediaUploadFormat']),
             'media_output_mode'            => self::sanitize_media_output_mode($ui['mediaOutputMode']),
@@ -567,16 +537,17 @@ trait Ultra_Cache_WP_Settings_Rendering_Trait
             'cache_cleanup_enabled'        => !empty($ui['cacheCleanupEnabled']),
             'apcu_flush_on_scheduled_cleanup' => !empty($ui['apcuFlushOnScheduledCleanup']),
             'flush_all_include_opcache'   => !empty($ui['flushAllIncludeOpcache']),
-            'flush_all_include_apcu'      => !empty($ui['flushAllIncludeApcu']),
+            'flush_all_include_apcu'      => ('apcu' === self::sanitize_object_cache_backend($ui['objectCacheBackend'] ?? 'redis')) || !empty($ui['flushAllIncludeApcu']),
             'flush_all_include_litespeed' => !empty($ui['flushAllIncludeLiteSpeed']),
+            'flush_all_include_nginx'     => !empty($ui['flushAllIncludeNginx']),
             'flush_all_include_varnish'   => !empty($ui['flushAllIncludeVarnish']),
             'flush_all_include_elementor' => !empty($ui['flushAllIncludeElementor']),
             'cache_cleanup_interval_hours' => max(1, absint($ui['cacheCleanupIntervalHours'])),
-            'css_bundle_cleanup_retention_mode' => (string) ($ui['cssBundleCleanupGraceMode'] ?? 'automatic'),
-            'css_bundle_cleanup_custom_grace_seconds' => self::css_bundle_cleanup_hours_to_seconds($ui['cssBundleCleanupGraceHours'] ?? 48),
-            'css_bundle_cleanup_delete_limit' => self::sanitize_non_negative_integer_setting($ui['cssBundleCleanupDeleteLimit'] ?? 60, 60),
+            'css_bundle_cleanup_grace_seconds' => HOUR_IN_SECONDS * self::sanitize_bounded_integer_setting($ui['cssBundleCleanupGraceHours'] ?? 48, 48, 1, 168),
+            'css_bundle_cleanup_delete_limit' => self::sanitize_bounded_integer_setting($ui['cssBundleCleanupDeleteLimit'] ?? 60, 60, 5, 500),
             'cron_warm_start_after_cleanup'=> !empty($ui['cronWarmStartAfterCleanup']),
             'cron_warm_start_after_manual_purge'=> !empty($ui['cronWarmStartAfterManualPurge']),
+            'warm_uncached_urls_on_first_visit' => !empty($ui['warmUncachedUrlsOnFirstVisit']),
             'warm_css_bundles_enabled'     => !empty($ui['warmCssBundlesEnabled']),
             'debug_headers_enabled'        => !empty($ui['debugHeadersEnabled']),
             'cron_warm_pages_per_minute'   => max(0, absint($ui['cronWarmPagesPerMinute'])),
@@ -584,15 +555,12 @@ trait Ultra_Cache_WP_Settings_Rendering_Trait
             'warm_menu_location'           => sanitize_key((string) ($ui['warmMenuLocation'] ?? '')),
             'warm_menu_depth'              => in_array((string) ($ui['warmMenuDepth'] ?? ''), array('1', '2', '3', 'all'), true) ? (string) $ui['warmMenuDepth'] : '',
             'warm_full_site_sources'       => self::parse_textarea_setting(str_replace(',', "\n", (string) ($ui['warmFullSiteSources'] ?? ''))),
-            'stale_while_revalidate_enabled' => !empty($ui['staleWhileRevalidateEnabled']) && !empty($ui['buildCacheOnVisit']),
-            'unused_php_session_cache_enabled' => !empty($ui['unusedPhpSessionCacheEnabled']),
+            'stale_while_revalidate_enabled' => !empty($ui['staleWhileRevalidateEnabled']),
             'cache_fresh_ttl_minutes'      => $cache_fresh_ttl_minutes,
             'cache_max_stale_minutes'      => $cache_max_stale_minutes,
             'excluded_paths'               => $excluded_paths,
             'excluded_query_args'          => $excluded_query_args,
         );
-
-        self::$settings_cache['css_bundle_cleanup_grace_seconds'] = ultracache_css_bundle_retention_seconds(self::$settings_cache);
 
         ultracache_request_profile_settings_checkpoint('wp_get_settings_after_runtime_map', array(
             'settings_count' => count(self::$settings_cache),

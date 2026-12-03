@@ -37,7 +37,7 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Rate_Trait
             ?? $settings['varnishInvalidationsPerMinute']
             ?? 10;
 
-        return self::sanitize_non_negative_integer_setting($configured, 10);
+        return max(1, min(600, absint($configured)));
     }
 
     /**
@@ -48,7 +48,7 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Rate_Trait
      */
     private static function get_default_varnish_invalidation_rate_state($configured_limit = 10)
     {
-        $configured_limit = self::sanitize_non_negative_integer_setting($configured_limit, 10);
+        $configured_limit = max(1, min(600, absint($configured_limit)));
 
         return array(
             'windowMinute' => 0,
@@ -73,9 +73,9 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Rate_Trait
             $state
         );
         $state['windowMinute'] = max(0, (int) $state['windowMinute']);
-        $state['claimedOperations'] = self::sanitize_non_negative_integer_setting($state['claimedOperations'], 0);
-        $state['configuredLimit'] = self::sanitize_non_negative_integer_setting($state['configuredLimit'], $configured_limit);
-        $state['effectiveLimit'] = self::sanitize_non_negative_integer_setting($state['effectiveLimit'], $configured_limit);
+        $state['claimedOperations'] = max(0, min(600, (int) $state['claimedOperations']));
+        $state['configuredLimit'] = max(1, min(600, (int) $state['configuredLimit']));
+        $state['effectiveLimit'] = max(1, min(600, (int) $state['effectiveLimit']));
         $state['updatedAt'] = max(0, (int) $state['updatedAt']);
         return $state;
     }
@@ -112,77 +112,56 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Rate_Trait
         );
     }
 
-    /** Read the selected rate at the actual claim, independently of an old request snapshot. */
-    private static function read_current_varnish_invalidation_rate_limit()
+    /**
+     * Synchronize the configured limit without increasing the allowance already
+     * established for the current real-minute window.
+     *
+     * @param int $configured_limit Configured operation limit.
+     * @param int $now              Optional current timestamp.
+     * @return array<string,mixed>
+     */
+    private static function sync_varnish_invalidation_rate_limit($configured_limit, $now = 0)
     {
-        global $wpdb;
-        if (!($wpdb instanceof wpdb)) {
-            return array('success' => false, 'reason' => 'settings-storage-unavailable',
-                'error' => 'The saved Varnish invalidation rate storage is unavailable.');
+        $configured_limit = max(1, min(600, absint($configured_limit)));
+        $now = $now > 0 ? (int) $now : time();
+        $window = (int) floor($now / MINUTE_IN_SECONDS);
+        if (!function_exists('ultracache_mutate_state_record')) {
+            return array(
+                'success' => false,
+                'reason' => 'storage-unavailable',
+                'state' => array(),
+            );
         }
-        $raw = self::read_stored_settings_value();
-        $error = (string) $wpdb->last_error;
-        if ('' !== $error) {
-            return array('success' => false, 'reason' => 'settings-read-failed', 'error' => $error);
-        }
-        $settings = null === $raw ? array() : maybe_unserialize($raw);
-        if (!is_array($settings)) {
-            return array('success' => false, 'reason' => 'settings-invalid',
-                'error' => 'The saved Varnish invalidation rate settings are not an array.');
-        }
-        $limit = self::parse_non_negative_integer_setting($settings['varnishInvalidationsPerMinute'] ?? 10);
-        if (false === $limit) {
-            return array('success' => false, 'reason' => 'settings-rate-invalid',
-                'error' => 'The saved Varnish invalidation rate is not a non-negative native integer.');
-        }
-        return array('success' => true, 'limit' => $limit);
-    }
 
-    /** Return and record the exact failure of one requested positive rate claim. */
-    private static function varnish_invalidation_rate_claim_failure(array $result, $attempt, $window, $next_at, $context, $stage)
-    {
-        $failure = array(
-            'claimed' => false,
-            'granted' => 0,
-            'remaining' => null,
-            'reason' => (string) ($result['reason'] ?? 'write-failed'),
-            'error' => (string) ($result['error'] ?? ''),
-            'window' => $window,
-            'nextAt' => $next_at,
-            'attempts' => $attempt,
-            'context' => $context,
-            'state' => isset($result['state']) && is_array($result['state']) ? $result['state'] : array(),
+        return ultracache_mutate_state_record(
+            self::get_varnish_invalidation_rate_state_name(),
+            static function ($payload) use ($configured_limit, $now, $window) {
+                $state = self::normalize_varnish_invalidation_rate_state(
+                    (array) $payload,
+                    $configured_limit
+                );
+                if ($window !== $state['windowMinute']) {
+                    $state['windowMinute'] = $window;
+                    $state['claimedOperations'] = 0;
+                    $state['effectiveLimit'] = $configured_limit;
+                } else {
+                    $state['effectiveLimit'] = min($state['effectiveLimit'], $configured_limit);
+                }
+                $state['configuredLimit'] = $configured_limit;
+                $state['updatedAt'] = $now;
+                return self::normalize_varnish_invalidation_rate_state($state, $configured_limit);
+            },
+            5,
+            self::normalize_varnish_invalidation_rate_state(
+                array(
+                    'windowMinute' => $window,
+                    'configuredLimit' => $configured_limit,
+                    'effectiveLimit' => $configured_limit,
+                    'updatedAt' => $now,
+                ),
+                $configured_limit
+            )
         );
-        foreach (array('statusReadReason', 'statusReadError') as $field) {
-            if (array_key_exists($field, $result)) { $failure[$field] = (string) $result[$field]; }
-        }
-        // Capture the operation's causes before diagnostics perform their own SQL.
-        $details = array('state' => self::get_varnish_invalidation_rate_state_name(), 'stage' => $stage,
-            'context' => $context, 'reason' => $failure['reason'], 'error' => $failure['error'], 'attempt' => $attempt);
-        foreach (array('statusReadReason', 'statusReadError') as $field) {
-            if (array_key_exists($field, $failure)) { $details[$field] = $failure[$field]; }
-        }
-        try {
-            // Error History retains scalar stage/detail context, not arbitrary
-            // keys. Keep the complete operation details in its supported field.
-            $detail = wp_json_encode($details, JSON_UNESCAPED_SLASHES);
-            if (!is_string($detail)) {
-                $failure['historyDetailEncodingError'] = json_last_error_msg();
-                $detail = 'JSON detail encoding failed: ' . $failure['historyDetailEncodingError']
-                    . "\n" . var_export($details, true);
-            }
-            if (!class_exists('Ultra_Cache_Error_History')) {
-                $failure['historyError'] = 'Error History is unavailable.';
-            } elseif (!Ultra_Cache_Error_History::record('varnish_queue', 'rate_claim_failed',
-                __('The Varnish invalidation operation rate claim failed.', 'ultracache') . ' '
-                    . ('' !== $failure['error'] ? $failure['error'] : $failure['reason']), array('stage' => $stage, 'detail' => $detail))) {
-                $failure['historyError'] = (string) Ultra_Cache_Error_History::get_record_error();
-            }
-        } catch (Throwable $history_error) {
-            // Reporting cannot replace this cause or interrupt independent work.
-            $failure['historyError'] = $history_error->getMessage();
-        }
-        return $failure;
     }
 
     /**
@@ -199,7 +178,8 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Rate_Trait
      */
     private static function claim_varnish_invalidation_rate_operations($requested_operations, $now = 0, $context = '')
     {
-        $requested_operations = self::sanitize_non_negative_integer_setting($requested_operations, 0);
+        $requested_operations = max(0, min(600, absint($requested_operations)));
+        $configured_limit = self::get_configured_varnish_invalidation_rate_limit();
         $now = $now > 0 ? (int) $now : time();
         $window = (int) floor($now / MINUTE_IN_SECONDS);
         $next_at = ($window + 1) * MINUTE_IN_SECONDS;
@@ -213,38 +193,31 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Rate_Trait
                 'remaining' => (int) ($snapshot['remainingOperations'] ?? 0),
                 'reason' => 'no-work-requested',
                 'window' => $window,
-                'nextAt' => (int) ($snapshot['nextAt'] ?? $next_at),
+                'nextAt' => $next_at,
                 'context' => $context,
                 'state' => (array) ($snapshot['state'] ?? array()),
             );
         }
         if (
-            !function_exists('ultracache_get_state_record_checked')
+            !function_exists('ultracache_get_state_record')
             || !function_exists('ultracache_create_state_record')
             || !function_exists('ultracache_compare_and_swap_state_record')
         ) {
-            return self::varnish_invalidation_rate_claim_failure(array('reason' => 'storage-unavailable',
-                'error' => 'Required coordination helpers are unavailable.'), 0, $window, $next_at, $context, 'availability');
+            return array(
+                'claimed' => false,
+                'granted' => 0,
+                'remaining' => 0,
+                'reason' => 'storage-unavailable',
+                'window' => $window,
+                'nextAt' => $next_at,
+                'context' => $context,
+                'state' => array(),
+            );
         }
 
         $state_name = self::get_varnish_invalidation_rate_state_name();
-        $requires_existing = false;
-        for ($attempt = 1; ; $attempt++) {
-            $read = ultracache_get_state_record_checked($state_name);
-            if (empty($read['success'])) {
-                return self::varnish_invalidation_rate_claim_failure($read, $attempt, $window, $next_at, $context, 'read');
-            }
-            if ($requires_existing && empty($read['found'])) {
-                return self::varnish_invalidation_rate_claim_failure(array('reason' => 'missing',
-                    'error' => 'The rate state was removed during this claim.'), $attempt, $window, $next_at, $context, 'read');
-            }
-            $record = !empty($read['found']) ? $read['state'] : array();
-            $requires_existing = $requires_existing || !empty($read['found']);
-            $configuration = self::read_current_varnish_invalidation_rate_limit();
-            if (empty($configuration['success'])) {
-                return self::varnish_invalidation_rate_claim_failure($configuration, $attempt, $window, $next_at, $context, 'configuration-read');
-            }
-            $configured_limit = $configuration['limit'];
+        for ($attempt = 1; $attempt <= 5; $attempt++) {
+            $record = ultracache_get_state_record($state_name);
             $state = empty($record)
                 ? self::get_default_varnish_invalidation_rate_state($configured_limit)
                 : self::normalize_varnish_invalidation_rate_state(
@@ -252,19 +225,17 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Rate_Trait
                     $configured_limit
                 );
 
-            if ($window > $state['windowMinute']) {
+            if ($window !== $state['windowMinute']) {
                 $state['windowMinute'] = $window;
                 $state['claimedOperations'] = 0;
                 $state['effectiveLimit'] = $configured_limit;
             } else {
-                $state['effectiveLimit'] = $configured_limit;
+                $state['effectiveLimit'] = min($state['effectiveLimit'], $configured_limit);
             }
             $state['configuredLimit'] = $configured_limit;
 
-            $next_at = (max($window, (int) $state['windowMinute']) + 1) * MINUTE_IN_SECONDS;
             $available = max(0, $state['effectiveLimit'] - $state['claimedOperations']);
-            // A worker whose clock is behind must not reopen an older budget.
-            $granted = $window < $state['windowMinute'] ? 0 : min($requested_operations, $available);
+            $granted = min($requested_operations, $available);
             if ($granted < 1) {
                 return array(
                     'claimed' => false,
@@ -287,8 +258,7 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Rate_Trait
                 : ultracache_compare_and_swap_state_record(
                     $state_name,
                     (int) ($record['revision'] ?? 0),
-                    $state,
-                    (string) ($record['incarnation'] ?? '')
+                    $state
                 );
 
             if (!empty($result['success'])) {
@@ -306,13 +276,33 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Rate_Trait
                 );
             }
             if (empty($result['conflict'])) {
-                return self::varnish_invalidation_rate_claim_failure($result, $attempt, $window, $next_at, $context, empty($record) ? 'create' : 'cas');
+                return array(
+                    'claimed' => false,
+                    'granted' => 0,
+                    'remaining' => 0,
+                    'reason' => sanitize_key((string) ($result['reason'] ?? 'write-failed')),
+                    'window' => $window,
+                    'nextAt' => $next_at,
+                    'attempts' => $attempt,
+                    'context' => $context,
+                    'state' => isset($result['state']) && is_array($result['state'])
+                        ? $result['state']
+                        : array(),
+                );
             }
-            // Core verified a genuine changed row. Rebase only on a fresh
-            // checked read, without recreating a row removed after this conflict.
-            $requires_existing = true;
-            usleep(1000);
         }
+
+        return array(
+            'claimed' => false,
+            'granted' => 0,
+            'remaining' => 0,
+            'reason' => 'conflict-exhausted',
+            'window' => $window,
+            'nextAt' => $next_at,
+            'attempts' => 5,
+            'context' => $context,
+            'state' => self::get_varnish_invalidation_rate_state(),
+        );
     }
 
     /**
@@ -329,22 +319,22 @@ trait Ultra_Cache_WP_Varnish_Invalidation_Rate_Trait
         $configured_limit = self::get_configured_varnish_invalidation_rate_limit();
         $state = self::get_varnish_invalidation_rate_state($read_only);
 
-        if ($window > $state['windowMinute']) {
+        if ($window !== $state['windowMinute']) {
             $state['windowMinute'] = $window;
             $state['claimedOperations'] = 0;
             $state['configuredLimit'] = $configured_limit;
             $state['effectiveLimit'] = $configured_limit;
         } else {
             $state['configuredLimit'] = $configured_limit;
-            $state['effectiveLimit'] = $configured_limit;
+            $state['effectiveLimit'] = min($state['effectiveLimit'], $configured_limit);
         }
         $state = self::normalize_varnish_invalidation_rate_state($state, $configured_limit);
-        $remaining = $window < $state['windowMinute'] ? 0 : max(0, $state['effectiveLimit'] - $state['claimedOperations']);
+        $remaining = max(0, $state['effectiveLimit'] - $state['claimedOperations']);
 
         return array(
             'state' => $state,
             'window' => $window,
-            'nextAt' => (max($window, (int) $state['windowMinute']) + 1) * MINUTE_IN_SECONDS,
+            'nextAt' => ($window + 1) * MINUTE_IN_SECONDS,
             'remainingOperations' => $remaining,
             'exhausted' => $remaining < 1,
         );

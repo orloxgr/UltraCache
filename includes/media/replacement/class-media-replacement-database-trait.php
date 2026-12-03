@@ -119,55 +119,122 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
         /*
          * Persisted row_identity is written only for WordPress option rows during
          * reference discovery. Keep recognizing that plan even if switch_to_blog()
-         * changes $wpdb->options before Apply/Verify/Rollback. Such rows still
-         * require WordPress option lifecycle and runtime-cache handling.
+         * changes $wpdb->options before Apply/Verify/Rollback, so it can fail closed
+         * instead of falling through to the generic database-row writer.
          */
         return '' !== $row_identity
             || ($wpdb instanceof wpdb && (string) $wpdb->options === $table_name);
     }
 
+    private function get_media_replacement_database_ref_row_identity(array $ref)
+    {
+        if (!$this->is_media_replacement_options_database_ref($ref)) {
+            return '';
+        }
+
+        return substr((string) ($ref['row_identity'] ?? ''), 0, 191);
+    }
+
     private function get_media_replacement_option_row_context(array $ref)
     {
         global $wpdb;
+
         if (!$this->is_media_replacement_options_database_ref($ref) || !($wpdb instanceof wpdb)) {
             return null;
         }
-        $table_name = $this->sanitize_media_replacement_db_identifier((string) ($ref['table_name'] ?? ''), 191);
-        if ((string) $wpdb->options !== $table_name) {
-            return array('valid' => false, 'message' => __('The selected option belongs to a different WordPress blog context.', 'ultracache'));
+
+        $table_name = isset($ref['table_name']) ? $this->sanitize_media_replacement_db_identifier((string) $ref['table_name'], 191) : '';
+        $option_id = absint($ref['primary_key_value'] ?? 0);
+        $planned_option_name = $this->get_media_replacement_database_ref_row_identity($ref);
+        if ($option_id <= 0 || '' === $planned_option_name) {
+            return array(
+                'valid'   => false,
+                'message' => __('This planned option replacement has no persisted option-name identity. Restart Prepare Replacement before applying it.', 'ultracache'),
+            );
         }
 
-        // Resolve the actual option by its logical name. Its numeric ID can
-        // change during an ordinary WordPress delete_option()/add_option().
-        $source = $this->get_media_replacement_database_source($ref);
-        if (empty($source['success'])) {
-            return array('valid' => false, 'message' => (string) $source['message']);
+        if ('' === $table_name || (string) $wpdb->options !== $table_name) {
+            return array(
+                'valid'   => false,
+                'message' => __('The WordPress blog context changed after Prepare Replacement. The option plan was preserved and no generic database write was attempted.', 'ultracache'),
+            );
         }
-        if (empty($source['exists'])) {
-            return array('valid' => false, 'message' => __('The selected WordPress option does not currently exist.', 'ultracache'));
+
+        $row = $wpdb->get_row(
+            $wpdb->prepare(
+                'SELECT option_id, option_name, option_value, autoload FROM %i WHERE option_id = %d LIMIT 1',
+                $table_name,
+                $option_id
+            ),
+            ARRAY_A
+        );
+
+        if (!is_array($row) || empty($row['option_name'])) {
+            return array(
+                'valid'   => false,
+                'message' => __('The planned WordPress option row no longer exists.', 'ultracache'),
+            );
         }
-        return $source['optionContext'];
+
+        $current_option_name = (string) $row['option_name'];
+        if (!hash_equals($planned_option_name, $current_option_name)) {
+            return array(
+                'valid'   => false,
+                'message' => __('The option ID now belongs to a different option name. The newer row was preserved; restart Prepare Replacement.', 'ultracache'),
+            );
+        }
+
+        return array(
+            'valid'        => true,
+            'option_id'    => $option_id,
+            'option_name'  => $current_option_name,
+            'option_value' => isset($row['option_value']) ? (string) $row['option_value'] : '',
+            'autoload'     => isset($row['autoload']) ? (string) $row['autoload'] : '',
+        );
+    }
+
+    private function validate_media_replacement_database_ref_identity(array $ref)
+    {
+        if (!$this->is_media_replacement_options_database_ref($ref)) {
+            return array('valid' => true, 'message' => '');
+        }
+
+        $context = $this->get_media_replacement_option_row_context($ref);
+        if (!is_array($context) || empty($context['valid'])) {
+            return array(
+                'valid'   => false,
+                'message' => is_array($context) && isset($context['message'])
+                    ? (string) $context['message']
+                    : __('The planned WordPress option identity could not be verified.', 'ultracache'),
+            );
+        }
+
+        return array('valid' => true, 'message' => '', 'context' => $context);
+    }
+
+    private function is_media_replacement_option_autoloaded($autoload)
+    {
+        $autoload = (string) $autoload;
+        if (function_exists('wp_autoload_values_to_autoload')) {
+            return in_array($autoload, (array) wp_autoload_values_to_autoload(), true);
+        }
+
+        return in_array($autoload, array('yes', 'on', 'auto-on', 'auto'), true);
     }
 
     private function invalidate_media_replacement_option_runtime_cache($option_name)
     {
         $option_name = (string) $option_name;
-        $warnings = array();
         if ('' === $option_name) {
-            return $warnings;
+            return;
         }
 
-        foreach (array($option_name, 'alloptions', 'notoptions') as $key) {
-            try { wp_cache_delete($key, 'options'); }
-            catch (Throwable $error) {
-                $warnings[] = array('code' => 'database_runtime_refresh_failed', 'message' => sprintf(
-                    __('WordPress option cache entry %1$s could not be cleared: %2$s', 'ultracache'), $key, $error->getMessage()));
-            }
-        }
-        return $warnings;
+        wp_cache_delete($option_name, 'options');
+        wp_cache_delete('alloptions', 'options');
+        wp_cache_delete('notoptions', 'options');
     }
 
-    private function filter_media_replacement_option_value($option_name, $old_raw_value, $new_raw_value)
+    private function prepare_media_replacement_option_lifecycle_value($option_name, $old_raw_value, $new_raw_value)
     {
         $option_name = (string) $option_name;
         $old_value = maybe_unserialize((string) $old_raw_value);
@@ -185,10 +252,17 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
         $new_value = apply_filters('pre_update_option', $new_value, $option_name, $old_value);
         $filtered_raw_value = maybe_serialize($new_value);
 
+        if (!is_string($filtered_raw_value) || !hash_equals((string) $new_raw_value, $filtered_raw_value)) {
+            return array(
+                'valid'   => false,
+                'message' => __('A WordPress option sanitization or pre-update filter changed the planned replacement value. No database value was written.', 'ultracache'),
+            );
+        }
+
         return array(
+            'valid'     => true,
             'old_value' => $old_value,
             'new_value' => $new_value,
-            'raw_value' => (string) $filtered_raw_value,
         );
     }
 
@@ -217,27 +291,32 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
             );
         }
 
+        $lifecycle = $this->prepare_media_replacement_option_lifecycle_value(
+            (string) $context['option_name'],
+            (string) $expected_value,
+            (string) $new_value
+        );
+        if (empty($lifecycle['valid'])) {
+            return array(
+                'updated'  => false,
+                'conflict' => false,
+                'error'    => true,
+                'message'  => isset($lifecycle['message']) ? (string) $lifecycle['message'] : __('The WordPress option lifecycle rejected the planned value.', 'ultracache'),
+            );
+        }
+
         /*
          * Match the native update_option() lifecycle: the generic pre-update
          * action runs immediately before the database mutation, while the
          * option-specific and generic updated actions are published only after
-         * the actual write succeeds and runtime invalidation is attempted.
+         * the atomic write and runtime cache verification succeed.
          */
-        try {
-            $lifecycle = $this->filter_media_replacement_option_value((string) $context['option_name'], (string) $expected_value, (string) $new_value);
-            $new_value = $lifecycle['raw_value'];
-            // Native filters can keep the current value. This is a no-op,
-            // not a write conflict or permission failure.
-            if ((string) $expected_value === $new_value) {
-                return array('updated' => false, 'unchanged' => true, 'conflict' => false, 'error' => false,
-                    'option_name' => (string) $context['option_name'], 'written_value' => $new_value,
-                    'message' => __('WordPress option filters retained the current value; no update was made.', 'ultracache'));
-            }
-            do_action('update_option', (string) $context['option_name'], $lifecycle['old_value'], $lifecycle['new_value']);
-        } catch (Throwable $error) {
-            return array('updated' => false, 'conflict' => false, 'error' => true, 'message' => sprintf(
-                __('WordPress option update failed for %1$s: %2$s', 'ultracache'), (string) $context['option_name'], $error->getMessage()));
-        }
+        do_action(
+            'update_option',
+            (string) $context['option_name'],
+            $lifecycle['old_value'],
+            $lifecycle['new_value']
+        );
 
         $updated = $wpdb->query(
             $wpdb->prepare(
@@ -251,11 +330,13 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
         );
 
         if (false === $updated) {
-            return array('updated' => false, 'conflict' => false, 'error' => true, 'message' => __('The WordPress option row could not be updated.', 'ultracache') . ' ' . (string) $wpdb->last_error);
+            return array('updated' => false, 'conflict' => false, 'error' => true, 'message' => __('The WordPress option row could not be updated.', 'ultracache'));
         }
         if (0 === (int) $updated) {
             return array('updated' => false, 'conflict' => true, 'error' => false, 'message' => __('The WordPress option row changed before the atomic update. The newer value was preserved.', 'ultracache'));
         }
+
+        $this->invalidate_media_replacement_option_runtime_cache((string) $context['option_name']);
 
         return array(
             'updated'        => true,
@@ -270,6 +351,51 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
             'written_value'  => (string) $new_value,
             'message'        => '',
         );
+    }
+
+    private function verify_media_replacement_option_runtime_state(array $ref, $expected_raw_value)
+    {
+        if (!$this->is_media_replacement_options_database_ref($ref)) {
+            return array('verified' => true, 'message' => '');
+        }
+
+        $context = $this->get_media_replacement_option_row_context($ref);
+        if (!is_array($context) || empty($context['valid'])) {
+            return array(
+                'verified' => false,
+                'message'  => is_array($context) && isset($context['message'])
+                    ? (string) $context['message']
+                    : __('The WordPress option identity could not be verified.', 'ultracache'),
+            );
+        }
+
+        $expected_raw_value = (string) $expected_raw_value;
+        if (!hash_equals($expected_raw_value, (string) $context['option_value'])) {
+            return array('verified' => false, 'message' => __('The WordPress option database value does not match the expected replacement value.', 'ultracache'));
+        }
+
+        $option_name = (string) $context['option_name'];
+
+        if ($this->is_media_replacement_option_autoloaded((string) $context['autoload'])) {
+            $alloptions = wp_load_alloptions();
+            if (!is_array($alloptions) || !array_key_exists($option_name, $alloptions) || !hash_equals($expected_raw_value, (string) $alloptions[$option_name])) {
+                return array('verified' => false, 'message' => __('The autoloaded WordPress option cache did not contain the exact replacement value.', 'ultracache'));
+            }
+        } else {
+            get_option($option_name, null);
+            $found = false;
+            $cached_value = wp_cache_get($option_name, 'options', false, $found);
+            if (!$found || !hash_equals($expected_raw_value, (string) $cached_value)) {
+                return array('verified' => false, 'message' => __('The WordPress option cache did not contain the exact replacement value.', 'ultracache'));
+            }
+        }
+
+        $notoptions = wp_cache_get('notoptions', 'options');
+        if (is_array($notoptions) && isset($notoptions[$option_name])) {
+            return array('verified' => false, 'message' => __('The WordPress notoptions cache still marked the replaced option as missing.', 'ultracache'));
+        }
+
+        return array('verified' => true, 'message' => '');
     }
 
     private function finalize_media_replacement_option_write(array $write_result)
@@ -517,6 +643,11 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
         );
     }
 
+    private function clear_media_replacement_database_reference_specs()
+    {
+        $this->clear_media_replacement_workflow_section('database_reference_specs');
+    }
+
     private function get_media_replacement_database_reference_specs()
     {
         global $wpdb;
@@ -526,8 +657,8 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
         }
 
         $table_rows = $wpdb->get_results('SHOW FULL TABLES', ARRAY_N);
-        if (!is_array($table_rows) || '' !== (string) $wpdb->last_error) {
-            throw new Ultra_Cache_Media_Replacement_Storage_Exception('Database table discovery failed.');
+        if (!is_array($table_rows)) {
+            return array();
         }
 
         $specs = array();
@@ -539,8 +670,8 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
             }
 
             $columns = $wpdb->get_results($wpdb->prepare('SHOW FULL COLUMNS FROM %i', $table_name), ARRAY_A);
-            if (!is_array($columns) || empty($columns) || '' !== (string) $wpdb->last_error) {
-                throw new Ultra_Cache_Media_Replacement_Storage_Exception('Database column discovery failed.');
+            if (!is_array($columns) || empty($columns)) {
+                continue;
             }
 
             $primary_columns = array();
@@ -599,31 +730,6 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
     }
 
 
-    /** Only configured site/language/uploads origins can own replacement references. */
-    private function media_replacement_reference_url_is_owned($url)
-    {
-        $authority = static function ($value) {
-            if (0 === strpos((string) $value, '//')) { $value = (string) wp_parse_url(home_url('/'), PHP_URL_SCHEME) . ':' . $value; }
-            $parts = wp_parse_url((string) $value);
-            if (!is_array($parts) || empty($parts['host']) || !empty($parts['user']) || !empty($parts['pass'])) { return ''; }
-            $scheme = strtolower((string) ($parts['scheme'] ?? ''));
-            if (!in_array($scheme, array('http', 'https'), true)) { return ''; }
-            $default = 'https' === $scheme ? 443 : 80;
-            $port = (int) ($parts['port'] ?? $default);
-            return strtolower(rtrim((string) $parts['host'], '.')) . '|' . ($port === $default ? 'default' : $port);
-        };
-        $uploads = function_exists('ultracache_uploads_base_info') ? ultracache_uploads_base_info() : wp_upload_dir(null, false);
-        $origins = array(home_url('/'), site_url('/'), (string) ($uploads['baseurl'] ?? ''));
-        $topology = function_exists('ultracache_get_public_site_topology') ? ultracache_get_public_site_topology() : array();
-        foreach ((array) ($topology['multilingualPublicUrls'] ?? array()) as $key => $entry) {
-            if (is_string($key) && preg_match('~^https?://~i', $key)) { $origins[] = $key; }
-            $origins[] = is_array($entry) ? (string) ($entry['url'] ?? '') : (string) $entry;
-        }
-        $origins = (array) apply_filters('ultracache_media_replacement_reference_origins', $origins);
-        $candidate = $authority($url);
-        return '' !== $candidate && in_array($candidate, array_map($authority, $origins), true);
-    }
-
     private function normalize_media_replacement_reference_fragment_for_index($fragment)
     {
         $raw = $this->clean_media_replacement_reference_fragment($fragment);
@@ -631,25 +737,18 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
             return array('raw' => '', 'normalized' => '', 'match' => '', 'type' => '');
         }
 
-        $normalized = $this->normalize_media_replacement_slash_escapes($raw);
+        $normalized = str_replace(array(chr(92) . chr(92) . '/', chr(92) . '/'), '/', $raw);
         $normalized = html_entity_decode($normalized, ENT_QUOTES, get_bloginfo('charset') ? get_bloginfo('charset') : 'UTF-8');
         $normalized = trim($normalized);
-        $reference_url = '';
-        if (preg_match('~(?:https?:)?//[^\s"\'<>]+~i', $normalized, $url_match)) {
-            $reference_url = (string) $url_match[0];
-            if (!$this->media_replacement_reference_url_is_owned($reference_url)) {
-                return array('raw' => '', 'normalized' => '', 'match' => '', 'type' => '');
-            }
-        }
         $normalized = preg_replace('/[?#].*$/', '', $normalized);
         $normalized = str_replace(chr(92), '/', (string) $normalized);
         $normalized = preg_replace('#(?<!:)//+#', '/', (string) $normalized);
 
         $type = 'relative_path';
         $path_for_match = $normalized;
-        if ('' !== $reference_url) {
+        if (preg_match('#^(?:https?:)?//#i', $normalized)) {
             $type = 'url';
-            $parsed_path = wp_parse_url($reference_url, PHP_URL_PATH);
+            $parsed_path = wp_parse_url($normalized, PHP_URL_PATH);
             $path_for_match = is_string($parsed_path) ? $parsed_path : $normalized;
         } elseif (0 === strpos($normalized, '/')) {
             $type = 'absolute_path';
@@ -667,7 +766,7 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
         if ('' !== $upload_base_path) {
             $needle = trim($upload_base_path, '/') . '/';
             $pos = strpos($match, $needle);
-            if (false !== $pos && ('url' !== $type || 0 === $pos)) {
+            if (false !== $pos) {
                 $match = substr($match, $pos + strlen($needle));
                 $type = 'uploads_relative_path';
             }
@@ -710,6 +809,7 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
 
         $references = array();
         $position = 0;
+        $max_fragment_length = 2000;
 
         while ($position < $value_length) {
             $dot_offset = strpos($value, '.', $position);
@@ -731,11 +831,12 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
             }
 
             $fragment_end = $dot_offset + $extension_length;
+            $forward_limit = min($value_length, $dot_offset + $max_fragment_length + 1);
             $cursor = $fragment_end;
 
             if ($cursor < $value_length && '?' === $value[$cursor]) {
                 $cursor++;
-                while ($cursor < $value_length
+                while ($cursor < $forward_limit
                     && '#' !== $value[$cursor]
                     && !$this->is_media_replacement_reference_token_delimiter($value[$cursor])) {
                     $cursor++;
@@ -744,22 +845,34 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
 
             if ($cursor < $value_length && '#' === $value[$cursor]) {
                 $cursor++;
-                while ($cursor < $value_length
+                while ($cursor < $forward_limit
                     && !$this->is_media_replacement_reference_token_delimiter($value[$cursor])) {
                     $cursor++;
                 }
             }
 
+            if ($cursor >= $forward_limit && $cursor < $value_length
+                && !$this->is_media_replacement_reference_token_delimiter($value[$cursor])) {
+                $position = $dot_offset + $extension_length;
+                continue;
+            }
             $fragment_end = $cursor;
 
             $fragment_start = $dot_offset;
-            while ($fragment_start > 0
+            $backward_limit = max(0, $fragment_end - $max_fragment_length);
+            while ($fragment_start > $backward_limit
                 && !$this->is_media_replacement_reference_token_delimiter($value[$fragment_start - 1])) {
                 $fragment_start--;
             }
 
+            if ($fragment_start === $backward_limit && $backward_limit > 0
+                && !$this->is_media_replacement_reference_token_delimiter($value[$backward_limit - 1])) {
+                $position = $dot_offset + $extension_length;
+                continue;
+            }
+
             $fragment_length = $fragment_end - $fragment_start;
-            if ($fragment_length <= 0) {
+            if ($fragment_length <= 0 || $fragment_length > $max_fragment_length) {
                 $position = $dot_offset + $extension_length;
                 continue;
             }
@@ -794,6 +907,13 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
                 $match_has_image_extension = '.jpeg' === strtolower(substr($match, -5));
             }
             if (!$match_has_image_extension) {
+                $position = $dot_offset + $extension_length;
+                continue;
+            }
+
+            if (strlen($raw) > $max_fragment_length
+                || strlen((string) $normalized['normalized']) > $max_fragment_length
+                || $match_length > $max_fragment_length) {
                 $position = $dot_offset + $extension_length;
                 continue;
             }
@@ -1338,6 +1458,9 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
         }
 
         $args = is_array($args) ? $args : array();
+        if (!$this->media_replacement_has_registry_rows()) {
+            return $this->build_media_replacement_empty_registry_response(__('No Media Library replacement registry rows are available for database reference scanning.', 'ultracache'));
+        }
 
         $limit = isset($args['limit']) ? absint($args['limit']) : 250;
         $limit = max(25, min(1000, $limit));
@@ -1694,13 +1817,15 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
     private function get_media_replacement_ref_match_summary()
     {
         global $wpdb;
+
         $ref_index_table = $this->get_media_replacement_ref_index_table_name();
-        $refs_table = $this->get_media_replacement_refs_table_name();
+        $refs_table      = $this->get_media_replacement_refs_table_name();
         if ('' === $ref_index_table || '' === $refs_table || !($wpdb instanceof wpdb)) {
-            return array('statisticsAvailable' => false, 'indexStatisticsAvailable' => false, 'plannedStatisticsAvailable' => false);
+            return array();
         }
-        $queries = array(
-            'index' => $wpdb->prepare(
+
+        $index_row = $wpdb->get_row(
+            $wpdb->prepare(
                 'SELECT COUNT(*) AS total_indexed, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS indexed_pending, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS matched_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS unmatched_refs, SUM(CASE WHEN status = %s AND matched_item_id = 0 THEN 1 ELSE 0 END) AS unmatched_ignored, SUM(CASE WHEN status = %s AND matched_item_id > 0 THEN 1 ELSE 0 END) AS unmatched_relevant, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS failed_refs, SUM(serialized) AS serialized_refs, SUM(json_detected) AS json_refs FROM %i WHERE status <> %s',
                 'indexed',
                 'matched',
@@ -1711,46 +1836,32 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
                 $ref_index_table,
                 'excluded'
             ),
-            'planned' => $wpdb->prepare(
+            ARRAY_A
+        );
+
+        $refs_row = $wpdb->get_row(
+            $wpdb->prepare(
                 'SELECT COUNT(*) AS planned_refs, SUM(serialized) AS planned_serialized, SUM(json_detected) AS planned_json FROM %i WHERE status <> %s',
                 $refs_table,
                 'excluded'
             ),
+            ARRAY_A
         );
-        $rows = array(); $available = array();
-        foreach ($queries as $kind => $query) {
-            $row = null; $cause = '';
-            try { $row = $wpdb->get_row($query, ARRAY_A); $cause = (string) $wpdb->last_error; }
-            catch (Throwable $error) { $cause = $error->getMessage(); }
-            $available[$kind] = is_array($row) && '' === $cause;
-            $rows[$kind] = $row;
-            if (!$available[$kind]) {
-                $message = __('Database reference statistics could not be read.', 'ultracache') . ' ' . $kind . ': ' . $cause;
-                $this->record_media_replacement_resource_failure('database-match-statistics', 'database_match_statistics_read_failed', array(), array('code' => 'database_match_statistics_read_failed', 'message' => $message));
-            }
-        }
-        $summary = array('statisticsAvailable' => $available['index'] && $available['planned'],
-            'indexStatisticsAvailable' => $available['index'], 'plannedStatisticsAvailable' => $available['planned']);
-        $summary['indexedTotal'] = $available['index'] ? max(0, (int) ($rows['index']['total_indexed'] ?? 0)) : null;
-        $summary['indexedPending'] = $available['index'] ? max(0, (int) ($rows['index']['indexed_pending'] ?? 0)) : null;
-        $summary['matchedIndexed'] = $available['index'] ? max(0, (int) ($rows['index']['matched_refs'] ?? 0)) : null;
-        $summary['unmatchedIndexed'] = $available['index'] ? max(0, (int) ($rows['index']['unmatched_refs'] ?? 0)) : null;
-        $summary['unmatchedIgnored'] = $available['index'] ? max(0, (int) ($rows['index']['unmatched_ignored'] ?? 0)) : null;
-        $summary['unmatchedRelevant'] = $available['index'] ? max(0, (int) ($rows['index']['unmatched_relevant'] ?? 0)) : null;
-        $summary['failedIndexed'] = $available['index'] ? max(0, (int) ($rows['index']['failed_refs'] ?? 0)) : null;
-        $summary['indexedSerialized'] = $available['index'] ? max(0, (int) ($rows['index']['serialized_refs'] ?? 0)) : null;
-        $summary['indexedJson'] = $available['index'] ? max(0, (int) ($rows['index']['json_refs'] ?? 0)) : null;
-        $summary['plannedRefs'] = $available['planned'] ? max(0, (int) ($rows['planned']['planned_refs'] ?? 0)) : null;
-        $summary['plannedSerialized'] = $available['planned'] ? max(0, (int) ($rows['planned']['planned_serialized'] ?? 0)) : null;
-        $summary['plannedJson'] = $available['planned'] ? max(0, (int) ($rows['planned']['planned_json'] ?? 0)) : null;
-        return $summary;
-    }
 
-    private function get_media_replacement_failed_reference_matching_work()
-    {
-        global $wpdb;
-        $rows = $wpdb->get_results($wpdb->prepare('SELECT id, error_message FROM %i WHERE status = %s ORDER BY id ASC LIMIT 1', $this->get_media_replacement_ref_index_table_name(), 'failed'), ARRAY_A);
-        return $this->require_media_replacement_work_rows($rows, 'database-match-failure');
+        return array(
+            'indexedTotal'      => is_array($index_row) && isset($index_row['total_indexed']) ? max(0, (int) $index_row['total_indexed']) : 0,
+            'indexedPending'    => is_array($index_row) && isset($index_row['indexed_pending']) ? max(0, (int) $index_row['indexed_pending']) : 0,
+            'matchedIndexed'    => is_array($index_row) && isset($index_row['matched_refs']) ? max(0, (int) $index_row['matched_refs']) : 0,
+            'unmatchedIndexed'  => is_array($index_row) && isset($index_row['unmatched_refs']) ? max(0, (int) $index_row['unmatched_refs']) : 0,
+            'unmatchedIgnored'  => is_array($index_row) && isset($index_row['unmatched_ignored']) ? max(0, (int) $index_row['unmatched_ignored']) : 0,
+            'unmatchedRelevant' => is_array($index_row) && isset($index_row['unmatched_relevant']) ? max(0, (int) $index_row['unmatched_relevant']) : 0,
+            'failedIndexed'     => is_array($index_row) && isset($index_row['failed_refs']) ? max(0, (int) $index_row['failed_refs']) : 0,
+            'indexedSerialized' => is_array($index_row) && isset($index_row['serialized_refs']) ? max(0, (int) $index_row['serialized_refs']) : 0,
+            'indexedJson'       => is_array($index_row) && isset($index_row['json_refs']) ? max(0, (int) $index_row['json_refs']) : 0,
+            'plannedRefs'       => is_array($refs_row) && isset($refs_row['planned_refs']) ? max(0, (int) $refs_row['planned_refs']) : 0,
+            'plannedSerialized' => is_array($refs_row) && isset($refs_row['planned_serialized']) ? max(0, (int) $refs_row['planned_serialized']) : 0,
+            'plannedJson'       => is_array($refs_row) && isset($refs_row['planned_json']) ? max(0, (int) $refs_row['planned_json']) : 0,
+        );
     }
 
     private function get_media_replacement_ref_index_match_rows($limit = 250)
@@ -1766,37 +1877,58 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
 
         $rows = $wpdb->get_results(
             $wpdb->prepare(
-                // Known output addresses do not require copy/metadata status approval.
-                // Unresolved blockers without an address remain for the user decision.
-                'SELECT x.id AS index_id, x.ref_hash AS index_ref_hash, x.table_name, x.primary_key_column, x.primary_key_value, x.row_identity, x.column_name, x.reference_type, x.raw_fragment, x.normalized_fragment, x.url_path_hash, x.serialized, x.json_detected, i.id AS item_id, i.attachment_id, i.old_relative_path, i.old_url, i.new_relative_path, i.new_url FROM %i x LEFT JOIN %i i ON i.old_path_hash = x.url_path_hash AND i.status <> %s AND (i.decision IS NULL OR i.decision <> %s) AND LENGTH(i.new_relative_path) > 0 AND LENGTH(i.new_url) > 0 WHERE x.status = %s ORDER BY x.id ASC LIMIT %d',
+                'SELECT x.id AS index_id, x.ref_hash AS index_ref_hash, x.table_name, x.primary_key_column, x.primary_key_value, x.row_identity, x.column_name, x.reference_type, x.raw_fragment, x.normalized_fragment, x.url_path_hash, x.serialized, x.json_detected, i.id AS item_id, i.attachment_id, i.old_relative_path, i.old_url, i.new_relative_path, i.new_url FROM %i x LEFT JOIN %i i ON i.old_path_hash = x.url_path_hash AND i.status IN (%s, %s, %s, %s) WHERE x.status = %s ORDER BY x.id ASC LIMIT %d',
                 $ref_index_table,
                 $items_table,
-                'excluded',
-                'exclude_attachment',
+                'metadata_ready',
+                'metadata_updated',
+                'refs_scanned',
+                'copied',
                 'indexed',
                 $limit
             ),
             ARRAY_A
         );
 
-        return $this->require_media_replacement_work_rows($rows, 'database-match');
+        return is_array($rows) ? $rows : array();
     }
 
     private function build_media_replacement_new_fragment_for_index(array $index_row, array $item_row)
     {
-        $raw = (string) ($index_row['raw_fragment'] ?? '');
-        if ('' === $raw) { return ''; }
-        $fragments = $this->get_media_replacement_reference_fragments($item_row);
-        $fragments[] = array('old' => (string) ($item_row['old_relative_path'] ?? ''), 'new' => (string) ($item_row['new_relative_path'] ?? ''));
-        usort($fragments, static fn($a, $b) => strlen((string) ($b['old'] ?? '')) <=> strlen((string) ($a['old'] ?? '')));
-        foreach ($fragments as $fragment) {
-            $old = $this->get_media_replacement_logical_image_base((string) ($fragment['old'] ?? ''));
-            $new = $this->get_media_replacement_logical_image_base((string) ($fragment['new'] ?? ''));
-            if ('' === $old || '' === $new || $old === $new) { continue; }
-            $count = 0;
-            $value = $this->replace_media_replacement_image_text($raw, $old, $new, $count);
-            if ($count) { return $value; }
+        $raw = isset($index_row['raw_fragment']) ? (string) $index_row['raw_fragment'] : '';
+        if ('' === $raw) {
+            return '';
         }
+
+        $fragments = $this->get_media_replacement_reference_fragments($item_row);
+        $old_relative = isset($item_row['old_relative_path']) ? ltrim(str_replace('\\', '/', (string) $item_row['old_relative_path']), '/') : '';
+        $new_relative = isset($item_row['new_relative_path']) ? ltrim(str_replace('\\', '/', (string) $item_row['new_relative_path']), '/') : '';
+        if ('' !== $old_relative && '' !== $new_relative) {
+            $fragments[] = array('old' => str_replace('/', '\\/', $old_relative), 'new' => str_replace('/', '\\/', $new_relative));
+        }
+
+        usort($fragments, static function ($a, $b) {
+            $left  = isset($a['old']) ? strlen((string) $a['old']) : 0;
+            $right = isset($b['old']) ? strlen((string) $b['old']) : 0;
+            return $right <=> $left;
+        });
+
+        foreach ($fragments as $fragment) {
+            $old = isset($fragment['old']) ? (string) $fragment['old'] : '';
+            $new = isset($fragment['new']) ? (string) $fragment['new'] : '';
+            if ('' === $old || '' === $new || $old === $new) {
+                continue;
+            }
+
+            if (false !== strpos($raw, $old)) {
+                return str_replace($old, $new, $raw);
+            }
+        }
+
+        if ('' !== $old_relative && '' !== $new_relative && $raw === $old_relative) {
+            return $new_relative;
+        }
+
         return '';
     }
 
@@ -1955,7 +2087,7 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
             return false;
         }
 
-        $updated = $wpdb->update(
+        return false !== $wpdb->update(
             $ref_index_table,
             array(
                 'matched_item_id' => $matched_item_id,
@@ -1967,10 +2099,6 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
             array('%d', '%s', '%s', '%s'),
             array('%d')
         );
-        if (false === $updated) {
-            throw new Ultra_Cache_Media_Replacement_Storage_Exception(__('Database reference match state could not be saved.', 'ultracache') . ' ' . (string) $wpdb->last_error);
-        }
-        return true;
     }
 
     public function match_media_library_replacement_database_references($args = array())
@@ -1983,6 +2111,9 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
         }
 
         $args = is_array($args) ? $args : array();
+        if (!$this->media_replacement_has_registry_rows()) {
+            return $this->build_media_replacement_empty_registry_response(__('No Media Library replacement registry rows are available for database reference matching.', 'ultracache'));
+        }
 
         $limit = isset($args['limit']) ? absint($args['limit']) : 250;
         $limit = max(25, min(1000, $limit));
@@ -1991,78 +2122,65 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
         $batch_processed = 0;
         $batch_matched = 0;
         $batch_unmatched = 0;
-        $batch_failed = 0; $match_failures = array();
+        $batch_failed = 0;
         foreach ($rows as $row) {
             $batch_processed++;
-            try {
-                $index_id = isset($row['index_id']) ? absint($row['index_id']) : 0;
-                $item_id = isset($row['item_id']) ? absint($row['item_id']) : 0;
-                $table_name = isset($row['table_name']) ? (string) $row['table_name'] : '';
-                $primary_column = isset($row['primary_key_column']) ? (string) $row['primary_key_column'] : '';
-                if ('' !== $table_name && !$this->is_media_replacement_allowed_database_table_name($table_name)) {
-                    $this->update_media_replacement_ref_index_match_result($index_id, 0, 'failed', __('Indexed reference table is outside the current WordPress table prefix scope.', 'ultracache'));
-                    $batch_failed++;
-                    continue;
-                }
-                if ('' === $primary_column) {
-                    $this->update_media_replacement_ref_index_match_result($index_id, 0, 'failed', __('Indexed reference belongs to a table without a primary key and cannot be replaced deterministically.', 'ultracache'));
-                    $batch_failed++;
-                    continue;
-                }
-                if ($index_id <= 0 || $item_id <= 0) {
-                    $this->update_media_replacement_ref_index_match_result($index_id, 0, 'unmatched', __('Indexed reference does not match a prepared Media Library replacement item.', 'ultracache'));
-                    $batch_unmatched++;
-                    continue;
-                }
+            $index_id = isset($row['index_id']) ? absint($row['index_id']) : 0;
+            $item_id = isset($row['item_id']) ? absint($row['item_id']) : 0;
+            $table_name = isset($row['table_name']) ? (string) $row['table_name'] : '';
+            $primary_column = isset($row['primary_key_column']) ? (string) $row['primary_key_column'] : '';
+            if ('' !== $table_name && !$this->is_media_replacement_allowed_database_table_name($table_name)) {
+                $this->update_media_replacement_ref_index_match_result($index_id, 0, 'failed', __('Indexed reference table is outside the current WordPress table prefix scope.', 'ultracache'));
+                $batch_failed++;
+                continue;
+            }
+            if ('' === $primary_column) {
+                $this->update_media_replacement_ref_index_match_result($index_id, 0, 'failed', __('Indexed reference belongs to a table without a primary key and cannot be replaced deterministically.', 'ultracache'));
+                $batch_failed++;
+                continue;
+            }
+            if ($index_id <= 0 || $item_id <= 0) {
+                $this->update_media_replacement_ref_index_match_result($index_id, 0, 'unmatched', __('Indexed reference does not match a prepared Media Library replacement item.', 'ultracache'));
+                $batch_unmatched++;
+                continue;
+            }
 
                 $new_fragment = $this->build_media_replacement_new_fragment_for_index($row, $row);
-                if ('' === $new_fragment) {
-                    $this->update_media_replacement_ref_index_match_result($index_id, $item_id, 'failed', __('Could not build a same-style replacement fragment for the indexed reference.', 'ultracache'));
-                    $batch_failed++;
-                    continue;
-                }
-
-                if ($this->insert_media_replacement_reference_row_from_index($row, $new_fragment)) {
-                    $this->update_media_replacement_ref_index_match_result($index_id, $item_id, 'matched', '');
-                    $batch_matched++;
-                } else {
-                    global $wpdb;
-                    $message = __('Could not write the planned database replacement reference.', 'ultracache') . ' ' . (string) $wpdb->last_error;
-                    $match_failures[] = $this->record_media_replacement_resource_failure('database-match', 'reference_match_write_failed', $row, array('code' => 'reference_match_write_failed', 'message' => $message));
-                    $this->update_media_replacement_ref_index_match_result($index_id, $item_id, 'failed', $message);
-                    $batch_failed++;
-                }
-            } catch (Throwable $error) {
+            if ('' === $new_fragment) {
+                $this->update_media_replacement_ref_index_match_result($index_id, $item_id, 'failed', __('Could not build a same-style replacement fragment for the indexed reference.', 'ultracache'));
                 $batch_failed++;
-                $match_failures[] = $this->record_media_replacement_resource_failure('database-match', 'reference_match_state_write_failed', $row,
-                    array('code' => 'reference_match_state_write_failed', 'message' => $error->getMessage()));
+                continue;
+            }
+
+            if ($this->insert_media_replacement_reference_row_from_index($row, $new_fragment)) {
+                $this->update_media_replacement_ref_index_match_result($index_id, $item_id, 'matched', '');
+                $batch_matched++;
+            } else {
+                $this->update_media_replacement_ref_index_match_result($index_id, $item_id, 'failed', __('Could not write the planned database replacement reference.', 'ultracache'));
+                $batch_failed++;
             }
         }
 
         $duplicates_removed = $this->deduplicate_media_replacement_database_reference_rows();
         $summary = $this->get_media_replacement_ref_match_summary();
-        $index_known = !empty($summary['indexStatisticsAvailable']);
-        $planned_known = !empty($summary['plannedStatisticsAvailable']);
-        $pending = !empty($this->get_media_replacement_ref_index_match_rows(1));
-        $failed_work = $this->get_media_replacement_failed_reference_matching_work();
-        $actual_failed = $batch_failed > 0 || !empty($failed_work);
-        $remaining = $index_known ? max(0, (int) $summary['indexedPending']) : null;
-        $total = $index_known ? max(0, (int) $summary['indexedTotal']) : null;
-        $failed_total = $index_known ? max($batch_failed, (int) $summary['failedIndexed']) : null;
-        $processed = $index_known ? max(0, $total - $remaining) : null;
-        $progress = !$index_known ? null : ($total > 0 ? min(100, round(($processed / $total) * 100, 1)) : 100);
-        $has_more = $pending && !$actual_failed;
+        $remaining = max(0, (int) ($summary['indexedPending'] ?? 0));
+        $total = max(0, (int) ($summary['indexedTotal'] ?? 0));
+        $failed_total = max(0, (int) ($summary['failedIndexed'] ?? 0));
+        $processed = max(0, $total - $remaining);
+        $progress = $total > 0 ? min(100, round(($processed / $total) * 100, 1)) : 100;
+        $has_more = $remaining > 0 && 0 === $failed_total;
 
         return array(
-            'success'              => !$actual_failed,
-            'message'              => $actual_failed
-                ? __('Database reference matching could not complete selected work.', 'ultracache') . ' ' . (string) ($match_failures[0]['message'] ?? $failed_work[0]['error_message'] ?? '')
-                : ((!$index_known || !$planned_known) ? __('Database references are processed from actual indexed work. Some reference statistics are unavailable; see Error History.', 'ultracache') : ($has_more
+            'success'              => 0 === $failed_total,
+            'message'              => $failed_total > 0
+                /* translators: %d: failed indexed row count. */
+                ? sprintf(__('Database reference matching stopped with %d failed indexed rows.', 'ultracache'), $failed_total)
+                : ($has_more
                     /* translators: %1$d: planned replacement count; %2$d: indexed reference count. */
                     ? sprintf(__('Database reference matching: %1$d planned replacements from %2$d indexed references.', 'ultracache'), (int) $summary['plannedRefs'], $total)
                     /* translators: %1$d: planned replacement count; %2$d: indexed reference count. */
-                    : sprintf(__('Database reference matching completed with %1$d planned replacements from %2$d indexed references.', 'ultracache'), (int) $summary['plannedRefs'], $total))),
-            'status'               => $actual_failed ? 'refs_match_failed' : ($has_more ? 'refs_matching' : 'refs_matched'),
+                    : sprintf(__('Database reference matching completed with %1$d planned replacements from %2$d indexed references.', 'ultracache'), (int) $summary['plannedRefs'], $total)),
+            'status'               => $failed_total > 0 ? 'refs_match_failed' : ($has_more ? 'refs_matching' : 'refs_matched'),
             'hasMore'              => $has_more,
             'batchSize'            => $limit,
             'batchProcessedRefs'   => $batch_processed,
@@ -2071,24 +2189,20 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
             'batchFailedRefs'      => $batch_failed,
             'duplicateRefsSkipped' => (int) $duplicates_removed,
             'referencesFound'      => $total,
-            'matchedRefs'          => $planned_known ? (int) $summary['plannedRefs'] : null,
-            'unmatchedRefs'        => $index_known ? (int) $summary['unmatchedIndexed'] : null,
+            'matchedRefs'          => (int) $summary['plannedRefs'],
+            'unmatchedRefs'        => (int) $summary['unmatchedIndexed'],
             'failedIndexedRefs'    => $failed_total,
             'remainingRefsMatch'   => $remaining,
-            'serializedRefs'       => $planned_known ? (int) $summary['plannedSerialized'] : null,
-            'jsonRefs'             => $planned_known ? (int) $summary['plannedJson'] : null,
+            'serializedRefs'       => (int) $summary['plannedSerialized'],
+            'jsonRefs'             => (int) $summary['plannedJson'],
             'refsScanned'          => $processed,
             'remainingRefsScan'    => 0,
-            'statisticsAvailable' => $index_known,
-            'plannedStatisticsAvailable' => $planned_known,
             'progressPercent'      => $progress,
-            'databaseReferencesMatched' => !$has_more && !$actual_failed,
+            'databaseReferencesMatched' => !$has_more && 0 === $failed_total,
             'databaseReplaced'     => false,
-            'nextStep'             => $actual_failed
-                ? __('Correct the reported database reference failure before continuing Prepare.', 'ultracache')
-                : ($has_more
+            'nextStep'             => $has_more
                 ? __('Continue matching indexed references. Site content has not been changed.', 'ultracache')
-                : __('Continue Prepare with the database replacement preview. Site content has not been changed.', 'ultracache')),
+                : __('Continue Prepare with the database replacement preview. Site content has not been changed.', 'ultracache'),
         );
     }
 
@@ -2109,48 +2223,68 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
         );
     }
 
-    private function get_media_replacement_database_apply_groups($limit = 50, array $deferred_ref_ids = array())
+    private function get_media_replacement_database_apply_groups($limit = 50)
     {
         global $wpdb;
-        $refs_table = $this->get_media_replacement_refs_table_name();
-        $limit = max(1, min(250, absint($limit)));
-        if ('' === $refs_table || !($wpdb instanceof wpdb)) { return array(); }
-        $deferred_ref_ids = array_filter(array_map('absint', $deferred_ref_ids));
-        $skip = $deferred_ref_ids ? ' AND id NOT IN (' . implode(',', $deferred_ref_ids) . ')' : '';
-        $skip_rows = $deferred_ref_ids ? ' AND r.id NOT IN (' . implode(',', $deferred_ref_ids) . ')' : '';
 
-        // Budgets are resumable request quanta. A physical value can span several
-        // atomic CAS writes; its unselected references remain pending for next time.
-        // Read sizes before bodies and always admit one complete reference, even
-        // when that single reference exceeds the byte quantum.
-        $max_refs = max(1, min(10000, (int) apply_filters('ultracache_media_replacement_apply_max_references', 1000)));
-        $max_bytes = max(65536, min(16 * MB_IN_BYTES, (int) apply_filters('ultracache_media_replacement_apply_max_fragment_bytes', 4 * MB_IN_BYTES)));
-        $join = $wpdb->prepare(
-            'FROM %i r INNER JOIN (
-                SELECT seed.table_name, seed.primary_key_column, seed.primary_key_value, seed.row_identity, seed.column_name, MIN(seed.id) AS first_id
-                FROM (SELECT id, table_name, primary_key_column, primary_key_value, row_identity, column_name FROM %i WHERE status = %s' . $skip . ' ORDER BY id ASC LIMIT %d) seed
-                GROUP BY seed.table_name, seed.primary_key_column, seed.primary_key_value, seed.row_identity, seed.column_name
-             ) grouped ON grouped.table_name = r.table_name AND grouped.primary_key_column = r.primary_key_column AND grouped.primary_key_value = r.primary_key_value AND grouped.row_identity = r.row_identity AND grouped.column_name = r.column_name WHERE r.status = %s' . $skip_rows,
-            $refs_table, $refs_table, 'pending', $limit, 'pending'
-        );
-        $sizes = $wpdb->get_results('SELECT r.id, OCTET_LENGTH(r.old_fragment) + OCTET_LENGTH(r.new_fragment) AS fragment_bytes ' . $join . ' ORDER BY grouped.first_id ASC, r.id ASC LIMIT ' . $max_refs, ARRAY_A);
-        if (!is_array($sizes) || '' !== (string) $wpdb->last_error) { throw new Ultra_Cache_Media_Replacement_Storage_Exception('Prepared row budgets could not be read.'); }
-        $selected = array(); $bytes = 0;
-        foreach ($sizes as $row) {
-            $next_bytes = max(0, (int) $row['fragment_bytes']);
-            if (!empty($selected) && $bytes + $next_bytes > $max_bytes) { break; }
-            $selected[] = absint($row['id']);
-            $bytes += $next_bytes;
+        $refs_table = $this->get_media_replacement_refs_table_name();
+        $limit      = max(1, min(250, absint($limit)));
+
+        if ('' === $refs_table || !($wpdb instanceof wpdb)) {
+            return array();
         }
-        if (empty($selected)) { return array(); }
-        $selected_ids = implode(',', $selected);
-        $rows = $wpdb->get_results('SELECT r.id, r.item_id, r.table_name, r.primary_key_column, r.primary_key_value, r.row_identity, r.column_name, r.old_fragment, r.new_fragment, r.serialized, r.json_detected, r.status ' . $join . " AND r.id IN ($selected_ids) ORDER BY grouped.first_id ASC, r.id ASC", ARRAY_A);
-        if (!is_array($rows) || '' !== (string) $wpdb->last_error) { throw new Ultra_Cache_Media_Replacement_Storage_Exception('Prepared row groups could not be read.'); }
+
+        /*
+         * Keep the existing reference limit as the batch seed, but expand every
+         * seeded physical row to include all of its pending prepared references.
+         * This prevents one database value from being read and written repeatedly
+         * merely because it contains several image references.
+         */
+        $rows = $wpdb->get_results(
+            $wpdb->prepare(
+                'SELECT r.id, r.item_id, r.table_name, r.primary_key_column, r.primary_key_value, r.row_identity, r.column_name, r.old_fragment, r.new_fragment, r.serialized, r.json_detected, r.status
+                 FROM %i r
+                 INNER JOIN (
+                     SELECT seed.table_name, seed.primary_key_column, seed.primary_key_value, seed.row_identity, seed.column_name, MIN(seed.id) AS first_id
+                     FROM (
+                         SELECT id, table_name, primary_key_column, primary_key_value, row_identity, column_name
+                         FROM %i
+                         WHERE status = %s
+                         ORDER BY id ASC
+                         LIMIT %d
+                     ) seed
+                     GROUP BY seed.table_name, seed.primary_key_column, seed.primary_key_value, seed.row_identity, seed.column_name
+                 ) grouped
+                   ON grouped.table_name = r.table_name
+                  AND grouped.primary_key_column = r.primary_key_column
+                  AND grouped.primary_key_value = r.primary_key_value
+                  AND grouped.row_identity = r.row_identity
+                  AND grouped.column_name = r.column_name
+                 WHERE r.status = %s
+                 ORDER BY grouped.first_id ASC, r.id ASC',
+                $refs_table,
+                $refs_table,
+                'pending',
+                $limit,
+                'pending'
+            ),
+            ARRAY_A
+        );
+
+        if (!is_array($rows) || empty($rows)) {
+            return array();
+        }
+
         $groups = array();
         foreach ($rows as $row) {
+            $row = is_array($row) ? $row : array();
             $key = $this->get_media_replacement_database_physical_row_key($row);
+            if (!isset($groups[$key])) {
+                $groups[$key] = array();
+            }
             $groups[$key][] = $row;
         }
+
         return array_values($groups);
     }
 
@@ -2160,7 +2294,7 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
 
         $refs_table = $this->get_media_replacement_refs_table_name();
         $ref_id     = absint($ref_id);
-        $status     = in_array((string) $status, array('replaced', 'failed', 'excluded', 'not_needed'), true) ? (string) $status : 'failed';
+        $status     = in_array((string) $status, array('replaced', 'failed', 'excluded'), true) ? (string) $status : 'failed';
 
         if ('' === $refs_table || $ref_id <= 0 || !($wpdb instanceof wpdb)) {
             return false;
@@ -2247,7 +2381,7 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
         return $excluded;
     }
 
-    private function retry_media_replacement_failed_database_references(array &$errors = array())
+    private function retry_media_replacement_failed_database_references()
     {
         global $wpdb;
 
@@ -2266,12 +2400,6 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
             ),
             ARRAY_A
         );
-        if (!is_array($rows) || '' !== $wpdb->last_error) {
-            $message = __('Failed database replacement work could not be read.', 'ultracache') . ' ' . $wpdb->last_error;
-            $errors[] = $message;
-            $this->record_media_replacement_resource_failure('database-retry', 'database_retry_read_failed', array('table_name' => $refs_table), array('code' => 'database_retry_read_failed', 'message' => $message));
-            return 0;
-        }
         foreach ((array) $rows as $row) {
             if ($this->is_media_replacement_internal_database_ref((array) $row)) {
                 continue;
@@ -2288,187 +2416,396 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
                 array('%d')
             )) {
                 $retried++;
-            } else {
-                $message = __('Failed database replacement work could not be queued.', 'ultracache') . ' ' . $wpdb->last_error;
-                $errors[] = $message;
-                $this->record_media_replacement_resource_failure('database-retry', 'database_retry_write_failed', $row, array('code' => 'database_retry_write_failed', 'message' => $message));
             }
         }
 
         return $retried;
     }
 
-    private function validate_media_replacement_database_built_value($value, $old_fragment, $new_fragment)
+    private function reset_media_replacement_database_plan_for_restart()
     {
-        if ($this->media_replacement_database_value_uses_image($value, $old_fragment)) {
+        if (!$this->reset_media_replacement_ref_index_registry()) {
+            return false;
+        }
+
+        $this->clear_media_replacement_workflow_section('database_index_scan');
+        $this->clear_media_replacement_database_reference_specs();
+        $this->clear_media_replacement_destructive_authorization('database_apply');
+        return true;
+    }
+
+    private function media_replacement_value_contains_object($value)
+    {
+        if (is_object($value)) {
+            return true;
+        }
+
+        if (!is_array($value)) {
+            return false;
+        }
+
+        foreach ($value as $item) {
+            if ($this->media_replacement_value_contains_object($item)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function safe_unserialize_media_replacement_database_value($serialized_value)
+    {
+        $serialized_value = (string) $serialized_value;
+
+        if (!function_exists('is_serialized') || !is_serialized($serialized_value)) {
+            return array(
+                'success' => false,
+                'data'    => null,
+                'message' => __('The serialized database value is not valid serialized data.', 'ultracache'),
+            );
+        }
+
+        if ('b:0;' === $serialized_value) {
+            return array(
+                'success' => true,
+                'data'    => false,
+                'message' => '',
+            );
+        }
+
+        $data = @unserialize($serialized_value, array('allowed_classes' => false));
+        if (false === $data) {
+            return array(
+                'success' => false,
+                'data'    => null,
+                'message' => __('The serialized database value could not be decoded.', 'ultracache'),
+            );
+        }
+
+        if ($this->media_replacement_value_contains_object($data)) {
+            return array(
+                'success' => false,
+                'data'    => null,
+                'message' => __('The serialized database value contains object data and was skipped.', 'ultracache'),
+                'object'  => true,
+            );
+        }
+
+        return array(
+            'success' => true,
+            'data'    => $data,
+            'message' => '',
+        );
+    }
+
+    private function replace_media_replacement_fragment_recursive($value, $old_fragment, $new_fragment, &$count)
+    {
+        if (is_string($value)) {
+            $local_count = 0;
+            $new_value   = str_replace((string) $old_fragment, (string) $new_fragment, $value, $local_count);
+            $count      += absint($local_count);
+            return $new_value;
+        }
+
+        if (is_array($value)) {
+            foreach ($value as $key => $item) {
+                $value[$key] = $this->replace_media_replacement_fragment_recursive($item, $old_fragment, $new_fragment, $count);
+            }
+            return $value;
+        }
+
+        return $value;
+    }
+
+    private function resolve_media_replacement_database_value_encoding($stored_value, $planned_serialized = false, $planned_json_detected = false)
+    {
+        $stored_value          = (string) $stored_value;
+        $planned_serialized    = !empty($planned_serialized);
+        $planned_json_detected = !empty($planned_json_detected);
+
+        if (function_exists('is_serialized') && is_serialized($stored_value)) {
+            return array(
+                'mode'          => 'serialized',
+                'serialized'    => true,
+                'json_detected' => false,
+            );
+        }
+
+        if ($this->is_media_replacement_json_like_value($stored_value)) {
+            return array(
+                'mode'          => 'json',
+                'serialized'    => false,
+                'json_detected' => true,
+            );
+        }
+
+        // Preserve the stricter planned mode when a previously structured value is now malformed.
+        if ($planned_serialized) {
+            return array(
+                'mode'          => 'serialized',
+                'serialized'    => true,
+                'json_detected' => false,
+            );
+        }
+
+        if ($planned_json_detected) {
+            return array(
+                'mode'          => 'json',
+                'serialized'    => false,
+                'json_detected' => true,
+            );
+        }
+
+        return array(
+            'mode'          => 'raw',
+            'serialized'    => false,
+            'json_detected' => false,
+        );
+    }
+
+    private function validate_media_replacement_database_prepared_encoding($stored_value, $planned_serialized = false, $planned_json_detected = false)
+    {
+        $stored_value          = (string) $stored_value;
+        $planned_serialized    = !empty($planned_serialized);
+        $planned_json_detected = !empty($planned_json_detected);
+
+        if ($planned_serialized && $planned_json_detected) {
+            return array(
+                'valid'         => false,
+                'serialized'    => false,
+                'json_detected' => false,
+                'message'       => __('The prepared database row has inconsistent structured-value flags.', 'ultracache'),
+            );
+        }
+
+        $current_serialized = function_exists('is_serialized') && is_serialized($stored_value);
+        $current_json       = !$current_serialized && $this->is_media_replacement_json_like_value($stored_value);
+
+        if ($planned_serialized) {
+            if (!function_exists('is_serialized')) {
+                return array(
+                    'valid'         => false,
+                    'serialized'    => true,
+                    'json_detected' => false,
+                    'message'       => __('Serialized database value support is not available.', 'ultracache'),
+                );
+            }
+
+            if (!$current_serialized) {
+                return array(
+                    'valid'         => false,
+                    'serialized'    => true,
+                    'json_detected' => false,
+                    'message'       => __('The database row no longer matches the serialized representation recorded by Prepare. The prepared plan is stale and the current value was preserved.', 'ultracache'),
+                );
+            }
+
+            return array('valid' => true, 'serialized' => true, 'json_detected' => false, 'message' => '');
+        }
+
+        if ($planned_json_detected) {
+            if (!$current_json) {
+                return array(
+                    'valid'         => false,
+                    'serialized'    => false,
+                    'json_detected' => true,
+                    'message'       => __('The database row no longer matches the JSON representation recorded by Prepare. The prepared plan is stale and the current value was preserved.', 'ultracache'),
+                );
+            }
+
+            return array('valid' => true, 'serialized' => false, 'json_detected' => true, 'message' => '');
+        }
+
+        if ($current_serialized || $current_json) {
+            return array(
+                'valid'         => false,
+                'serialized'    => false,
+                'json_detected' => false,
+                'message'       => __('The database row no longer matches the raw representation recorded by Prepare. The prepared plan is stale and the current value was preserved.', 'ultracache'),
+            );
+        }
+
+        return array('valid' => true, 'serialized' => false, 'json_detected' => false, 'message' => '');
+    }
+
+    private function validate_media_replacement_database_built_value($replacement_value, $old_fragment, $new_fragment, $serialized, $json_detected)
+    {
+        $replacement_value = (string) $replacement_value;
+        $old_fragment      = (string) $old_fragment;
+        $new_fragment      = (string) $new_fragment;
+
+        if ('' === $replacement_value || '' === $old_fragment || '' === $new_fragment || $old_fragment === $new_fragment) {
+            return array('valid' => false, 'message' => __('Invalid database replacement value validation request.', 'ultracache'));
+        }
+
+        if (false !== strpos($replacement_value, $old_fragment)) {
             return array('valid' => false, 'message' => __('The old image reference is still present in the built database replacement value.', 'ultracache'));
         }
-        if (!$this->media_replacement_database_value_uses_image($value, $new_fragment)) {
+
+        if (false === strpos($replacement_value, $new_fragment)) {
             return array('valid' => false, 'message' => __('The new image reference is missing from the built database replacement value.', 'ultracache'));
         }
+
+        if (!empty($serialized)) {
+            $serialized_check = $this->verify_media_replacement_serialized_database_value($replacement_value);
+            if (empty($serialized_check['verified'])) {
+                return array('valid' => false, 'message' => __('The built serialized database replacement value could not be decoded before writing.', 'ultracache'));
+            }
+
+            if (!empty($serialized_check['repaired'])) {
+                return array('valid' => false, 'message' => __('The built serialized database replacement value required string-length repair before writing.', 'ultracache'));
+            }
+        }
+
+        if (!empty($json_detected)) {
+            json_decode($replacement_value, true);
+            if (JSON_ERROR_NONE !== json_last_error()) {
+                return array('valid' => false, 'message' => __('The built JSON-like database replacement value could not be decoded before writing.', 'ultracache'));
+            }
+        }
+
         return array('valid' => true, 'message' => '');
     }
 
-    private function is_media_replacement_image_reference_end($text, $end)
+    private function build_media_replacement_database_value($stored_value, $old_fragment, $new_fragment, $serialized, $json_detected)
     {
-        return $end === strlen($text) || ord($text[$end]) <= 32
-            || false !== strpos("?#\"'`<>[](){};," . chr(92), $text[$end]);
-    }
+        $stored_value  = (string) $stored_value;
+        $old_fragment  = (string) $old_fragment;
+        $new_fragment  = (string) $new_fragment;
+        $serialized    = !empty($serialized);
+        $json_detected = !empty($json_detected);
 
-    /** Resolve the actual URL surrounding a selected uploads path, without changing its spelling. */
-    private function media_replacement_image_path_context_is_owned($text, $start, $relative_prefix)
-    {
-        $offset = $start;
-        while ($offset > 0) {
-            $character = $text[$offset - 1];
-            if (ord($character) <= 32 || false !== strpos("\"'`<>(){};,", $character)) { break; }
-            $offset--;
-        }
-        $prefix = $this->normalize_media_replacement_slash_escapes(substr($text, $offset, $start - $offset));
-        // An unquoted attribute/assignment can introduce the URL. An equals
-        // sign within an existing URL query does not start a new local path.
-        $prefix = (string) preg_replace('/^[a-zA-Z_$][a-zA-Z0-9_$:.-]*=/', '', $prefix);
-        if ('' === $prefix || $prefix === $relative_prefix) { return true; }
-        if (!preg_match('~^(?:https?:)?//~i', $prefix)) { return false; }
-        $parts = wp_parse_url($prefix);
-        return is_array($parts) && (string) ($parts['path'] ?? '') === $relative_prefix
-            && empty($parts['query']) && empty($parts['fragment'])
-            && $this->media_replacement_reference_url_is_owned($prefix);
-    }
-
-    /** Replace the selected image path while retaining the current query/fragment. */
-    private function replace_media_replacement_image_text($text, $old, $new, &$count)
-    {
-        $old_url = wp_parse_url($old); $new_url = wp_parse_url($new);
-        $path_identity = is_array($old_url) && !empty($old_url['host']) && !empty($old_url['path'])
-            && is_array($new_url) && !empty($new_url['host']) && !empty($new_url['path']);
-        if ($path_identity) { $old = $old_url['path']; $new = $new_url['path']; }
-        $relative_prefix = '';
-        if ('/' !== $old[0]) {
-            $uploads = function_exists('ultracache_uploads_base_info') ? ultracache_uploads_base_info() : wp_upload_dir(null, false);
-            $relative_prefix = rtrim((string) wp_parse_url((string) ($uploads['baseurl'] ?? ''), PHP_URL_PATH), '/') . '/';
-        }
-        $old_length = strlen($old); $new_length = strlen($new);
-        $prefix = 0; $suffix = 0;
-        while ($prefix < min($old_length, $new_length) && $old[$prefix] === $new[$prefix]) { $prefix++; }
-        while ($suffix < min($old_length, $new_length) - $prefix
-            && $old[$old_length - $suffix - 1] === $new[$new_length - $suffix - 1]) { $suffix++; }
-        $parts = explode('/', $old);
-        $anchor = '' !== $parts[0] ? $parts[0] : '/';
-        $text_length = strlen($text); $search = 0; $copied = 0; $result = '';
-        while (false !== ($found = strpos($text, $anchor, $search))) {
-            $start = $found;
-            if ('/' === $old[0]) {
-                while ($start > $copied && chr(92) === $text[$start - 1]) { $start--; }
-            }
-            $cursor = $start; $logical = 0; $matched = true;
-            $change_start = null; $change_end = null; $slash_style = null;
-            foreach ($parts as $part_index => $part) {
-                $bytes = strlen($part);
-                if ($cursor + $bytes > $text_length || ($bytes && 0 !== substr_compare($text, $part, $cursor, $bytes))) {
-                    $matched = false; break;
-                }
-                if ($prefix >= $logical && $prefix <= $logical + $bytes) { $change_start = $cursor + $prefix - $logical; }
-                $end_boundary = $old_length - $suffix;
-                if ($end_boundary >= $logical && $end_boundary <= $logical + $bytes) { $change_end = $cursor + $end_boundary - $logical; }
-                $cursor += $bytes; $logical += $bytes;
-                if ($part_index === count($parts) - 1) { continue; }
-                $slash_start = $cursor;
-                while ($cursor < $text_length && chr(92) === $text[$cursor]) { $cursor++; }
-                if ($cursor >= $text_length || '/' !== $text[$cursor]) { $matched = false; break; }
-                if (null === $slash_style) { $slash_style = substr($text, $slash_start, $cursor - $slash_start); }
-                $cursor++; $logical++;
-            }
-            if ($matched && $this->is_media_replacement_image_reference_end($text, $cursor)
-                && $this->media_replacement_image_path_context_is_owned($text, $start, $relative_prefix)) {
-                if ($old === $new) { $count++; return $text; }
-                $middle = substr($new, $prefix, $new_length - $prefix - $suffix);
-                if (null !== $slash_style) { $middle = str_replace('/', $slash_style . '/', $middle); }
-                $result .= substr($text, $copied, $change_start - $copied) . $middle;
-                $copied = $change_end; $count++; $search = $cursor;
-            } else {
-                $search = $found + strlen($anchor);
-            }
-        }
-        return $result . substr($text, $copied);
-    }
-
-    /** Edit actual string leaves; keep JSON containers and PHP object/reference graphs as bytes. */
-    private function replace_media_replacement_current_text($text, $old, $new, &$count)
-    {
-        if (!$this->media_replacement_database_value_uses_image($text, $old)) {
-            return $text;
-        }
-        $length = strlen($text); $result = ''; $offset = 0;
-        for ($i = 0; $i < $length; $i++) {
-            // Recognize complete local PHP tokens. A textual prefix does not
-            // declare the representation of the entire database value.
-            if ('s' === $text[$i] && preg_match('/\Gs:([0-9]+):"/', $text, $match, 0, $i)) {
-                $start = $i + strlen($match[0]); $bytes = (int) $match[1];
-                if ($bytes <= $length - $start - 2 && '";' === substr($text, $start + $bytes, 2)) {
-                    $end = $start + $bytes + 2; $local = 0;
-                    $leaf = $this->replace_media_replacement_current_text(substr($text, $start, $bytes), $old, $new, $local);
-                    $result .= $this->replace_media_replacement_image_text(substr($text, $offset, $i - $offset), $old, $new, $count)
-                        . ($local ? 's:' . strlen($leaf) . ':"' . $leaf . '";' : substr($text, $i, $end - $i));
-                    $count += $local; $offset = $end; $i = $end - 1;
-                    continue;
-                }
-            }
-            if ('C' === $text[$i] && preg_match('/\GC:([0-9]+):"/', $text, $match, 0, $i)) {
-                $class_start = $i + strlen($match[0]); $class_bytes = (int) $match[1];
-                $class_end = $class_start + $class_bytes;
-                if ($class_bytes <= $length - $class_start && preg_match('/\G":([0-9]+):\{/', $text, $payload, 0, $class_end)) {
-                    $start = $class_end + strlen($payload[0]); $bytes = (int) $payload[1];
-                    if ($bytes <= $length - $start - 1 && '}' === $text[$start + $bytes]) {
-                        $end = $start + $bytes + 1; $local = 0;
-                        $leaf = $this->replace_media_replacement_current_text(substr($text, $start, $bytes), $old, $new, $local);
-                        $result .= $this->replace_media_replacement_image_text(substr($text, $offset, $i - $offset), $old, $new, $count)
-                            . ($local ? substr($text, $i, $class_end - $i) . '":' . strlen($leaf) . ':{' . $leaf . '}' : substr($text, $i, $end - $i));
-                        $count += $local; $offset = $end; $i = $end - 1;
-                        continue;
-                    }
-                }
-            }
-
-            if ('"' !== $text[$i]) { continue; }
-            $start = $i++;
-            while ($i < $length) {
-                if (chr(92) === $text[$i]) { $i += 2; continue; }
-                if ('"' === $text[$i]) { break; }
-                $i++;
-            }
-            if ($i >= $length) { break; }
-            $token = substr($text, $start, $i - $start + 1);
-            $decoded = json_decode($token, true); $local = 0;
-            if (JSON_ERROR_NONE === json_last_error() && is_string($decoded)) {
-                $leaf = $this->replace_media_replacement_current_text($decoded, $old, $new, $local);
-                if ($local) {
-                    $token = json_encode($leaf, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-                    if (false === $token) { throw new RuntimeException(json_last_error_msg()); }
-                    $count += $local;
-                }
-            } else {
-                $token = $this->replace_media_replacement_image_text($token, $old, $new, $count);
-            }
-            $result .= $this->replace_media_replacement_image_text(substr($text, $offset, $start - $offset), $old, $new, $count) . $token;
-            $offset = $i + 1;
-        }
-        return $result . $this->replace_media_replacement_image_text(substr($text, $offset), $old, $new, $count);
-    }
-
-    private function build_media_replacement_database_value($stored_value, $old_fragment, $new_fragment)
-    {
-        $stored_value = (string) $stored_value;
-        $old = $this->get_media_replacement_logical_image_base($old_fragment);
-        $new = $this->get_media_replacement_logical_image_base($new_fragment);
-        if ('' === $old || '' === $new || $old === $new) {
+        if ('' === $stored_value || '' === $old_fragment || '' === $new_fragment || $old_fragment === $new_fragment) {
             return array('changed' => false, 'value' => $stored_value, 'count' => 0, 'message' => __('Invalid database replacement fragment.', 'ultracache'));
         }
+
+        if ($serialized) {
+            if (!function_exists('is_serialized')) {
+                return array('changed' => false, 'value' => $stored_value, 'count' => 0, 'message' => __('Serialized database value support is not available.', 'ultracache'));
+            }
+
+            $serialized_value = $stored_value;
+            if (!is_serialized($serialized_value)) {
+                $repaired_serialized_value = $this->repair_media_replacement_serialized_string_lengths($serialized_value);
+                if ('' !== $repaired_serialized_value) {
+                    $serialized_value = $repaired_serialized_value;
+                }
+            }
+
+            if (!is_serialized($serialized_value)) {
+                return array('changed' => false, 'value' => $stored_value, 'count' => 0, 'message' => __('The planned serialized database value could not be decoded before replacement.', 'ultracache'));
+            }
+
+            $decoded_serialized = $this->safe_unserialize_media_replacement_database_value($serialized_value);
+            if (empty($decoded_serialized['success'])) {
+                return array('changed' => false, 'value' => $stored_value, 'count' => 0, 'message' => isset($decoded_serialized['message']) ? (string) $decoded_serialized['message'] : __('The planned serialized database value could not be decoded before replacement.', 'ultracache'));
+            }
+
+            $count = 0;
+            $data  = $this->replace_media_replacement_fragment_recursive($decoded_serialized['data'], $old_fragment, $new_fragment, $count);
+            if ($count <= 0) {
+                return array('changed' => false, 'value' => $stored_value, 'count' => 0, 'message' => __('The old image reference was not found inside the decoded serialized value.', 'ultracache'));
+            }
+
+            $new_value = serialize($data);
+            if (!is_string($new_value) || '' === $new_value || !is_serialized($new_value)) {
+                return array('changed' => false, 'value' => $stored_value, 'count' => 0, 'message' => __('The serialized database value could not be re-encoded after replacement.', 'ultracache'));
+            }
+
+            $verify_data = $this->safe_unserialize_media_replacement_database_value($new_value);
+            if (empty($verify_data['success'])) {
+                return array('changed' => false, 'value' => $stored_value, 'count' => 0, 'message' => __('The re-encoded serialized database value could not be decoded after replacement.', 'ultracache'));
+            }
+
+            if (false !== strpos($new_value, $old_fragment)) {
+                return array('changed' => false, 'value' => $stored_value, 'count' => 0, 'message' => __('The old image reference is still present in the serialized replacement value.', 'ultracache'));
+            }
+
+            if (false === strpos($new_value, $new_fragment)) {
+                return array('changed' => false, 'value' => $stored_value, 'count' => 0, 'message' => __('The new image reference is missing from the serialized replacement value.', 'ultracache'));
+            }
+
+            return array('changed' => true, 'value' => $new_value, 'count' => $count, 'message' => '');
+        }
+
+        if ($json_detected) {
+            if (!$this->is_media_replacement_json_like_value($stored_value)) {
+                return array('changed' => false, 'value' => $stored_value, 'count' => 0, 'message' => __('The planned JSON-like database value is no longer JSON-like.', 'ultracache'));
+            }
+
+            if (false === strpos($stored_value, $old_fragment)) {
+                return array('changed' => false, 'value' => $stored_value, 'count' => 0, 'message' => __('The prepared image reference is no longer present in the JSON-like database value.', 'ultracache'));
+            }
+
+            $count     = 0;
+            $new_value = str_replace($old_fragment, $new_fragment, $stored_value, $count);
+            if ($count <= 0 || $new_value === $stored_value) {
+                return array('changed' => false, 'value' => $stored_value, 'count' => 0, 'message' => __('The prepared image reference could not be replaced in the JSON-like database value.', 'ultracache'));
+            }
+
+            json_decode($new_value, true);
+            if (JSON_ERROR_NONE !== json_last_error()) {
+                return array('changed' => false, 'value' => $stored_value, 'count' => 0, 'message' => __('The JSON-like database value became invalid after applying the prepared replacement.', 'ultracache'));
+            }
+
+            if (false !== strpos($new_value, $old_fragment)) {
+                return array('changed' => false, 'value' => $stored_value, 'count' => 0, 'message' => __('The old image reference is still present in the JSON-like replacement value.', 'ultracache'));
+            }
+
+            if (false === strpos($new_value, $new_fragment)) {
+                return array('changed' => false, 'value' => $stored_value, 'count' => 0, 'message' => __('The new image reference is missing from the JSON-like replacement value.', 'ultracache'));
+            }
+
+            return array('changed' => true, 'value' => $new_value, 'count' => $count, 'message' => '');
+        }
+
+        if (false === strpos($stored_value, $old_fragment)) {
+            return array('changed' => false, 'value' => $stored_value, 'count' => 0, 'message' => __('The old image reference is no longer present in the database row.', 'ultracache'));
+        }
+
         $count = 0;
-        try { $value = $this->replace_media_replacement_current_text($stored_value, $old, $new, $count); }
-        catch (Throwable $error) { return array('changed' => false, 'value' => $stored_value, 'count' => 0, 'message' => $error->getMessage()); }
-        return array('changed' => $count > 0, 'value' => $value, 'count' => $count,
-            'message' => $count ? '' : __('The selected image was not found in the current database value.', 'ultracache'));
+        $new_value = str_replace($old_fragment, $new_fragment, $stored_value, $count);
+        return array(
+            'changed' => $count > 0 && $new_value !== $stored_value,
+            'value'   => $new_value,
+            'count'   => $count,
+            'message' => $count > 0 ? '' : __('The old image reference could not be replaced.', 'ultracache'),
+        );
+    }
+
+    private function get_media_replacement_database_row_value(array $ref)
+    {
+        global $wpdb;
+
+        $table_name     = isset($ref['table_name']) ? $this->sanitize_media_replacement_db_identifier((string) $ref['table_name'], 191) : '';
+        $primary_column = isset($ref['primary_key_column']) ? $this->sanitize_media_replacement_db_identifier((string) $ref['primary_key_column'], 64) : '';
+        $primary_value  = isset($ref['primary_key_value']) ? (string) $ref['primary_key_value'] : '';
+        $column_name    = isset($ref['column_name']) ? $this->sanitize_media_replacement_db_identifier((string) $ref['column_name'], 64) : '';
+
+        if ('' === $table_name || '' === $primary_column || '' === $primary_value || '' === $column_name || !($wpdb instanceof wpdb)) {
+            return null;
+        }
+
+        if (!$this->is_media_replacement_allowed_database_table_name($table_name)) {
+            return null;
+        }
+
+        if ($this->is_media_replacement_options_database_ref($ref)) {
+            $context = $this->get_media_replacement_option_row_context($ref);
+            return is_array($context) && !empty($context['valid'])
+                ? (string) $context['option_value']
+                : null;
+        }
+
+        return $wpdb->get_var(
+            $wpdb->prepare(
+                'SELECT %i FROM %i WHERE %i = %s LIMIT 1',
+                $column_name,
+                $table_name,
+                $primary_column,
+                $primary_value
+            )
+        );
     }
 
     private function compare_and_swap_media_replacement_database_row_value(array $ref, $expected_value, $new_value)
@@ -2506,7 +2843,7 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
         );
 
         if (false === $updated) {
-            return array('updated' => false, 'conflict' => false, 'error' => true, 'message' => __('The database row could not be updated.', 'ultracache') . ' ' . (string) $wpdb->last_error);
+            return array('updated' => false, 'conflict' => false, 'error' => true);
         }
 
         if (0 === (int) $updated) {
@@ -2553,6 +2890,15 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
                 continue;
             }
 
+            $identity = $this->validate_media_replacement_database_ref_identity($ref);
+            if (empty($identity['valid'])) {
+                $results[$ref_id] = array(
+                    'status'  => 'failed',
+                    'message' => isset($identity['message']) ? (string) $identity['message'] : __('The planned database-row identity could not be verified.', 'ultracache'),
+                );
+                continue;
+            }
+
             $work_refs[] = $ref;
         }
 
@@ -2561,21 +2907,39 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
         }
 
         $base_ref     = $work_refs[0];
-        $source = $this->get_media_replacement_database_source($base_ref);
-        if (empty($source['success'])) {
-            $message = !empty($source['message']) ? (string) $source['message'] : __('The selected database source does not currently exist.', 'ultracache');
+        $stored_value = $this->get_media_replacement_database_row_value($base_ref);
+        if (null === $stored_value) {
             foreach ($work_refs as $ref) {
-                $results[absint($ref['id'])] = array('status' => 'failed', 'message' => $message);
+                $results[absint($ref['id'])] = array('status' => 'failed', 'message' => __('The database row for this replacement could not be read.', 'ultracache'));
             }
             return array('results' => $results);
         }
 
-        if (empty($source['exists'])) {
-            foreach ($work_refs as $ref) $results[(int) $ref['id']] = array('status' => 'not_needed', 'message' => __('The source no longer exists; no replacement is needed.', 'ultracache'));
-            return array('results' => $results);
+        $stored_value       = (string) $stored_value;
+        $planned_serialized = !empty($base_ref['serialized']);
+        $planned_json       = !empty($base_ref['json_detected']);
+
+        foreach ($work_refs as $ref) {
+            if ((!empty($ref['serialized'])) !== $planned_serialized || (!empty($ref['json_detected'])) !== $planned_json) {
+                foreach ($work_refs as $row_ref) {
+                    $results[absint($row_ref['id'])] = array('status' => 'failed', 'message' => __('The prepared references for this database row disagree about its stored representation. The current value was preserved.', 'ultracache'));
+                }
+                return array('results' => $results);
+            }
         }
 
-        $stored_value       = (string) $source['value'];
+        $encoding = $this->validate_media_replacement_database_prepared_encoding(
+            $stored_value,
+            $planned_serialized,
+            $planned_json
+        );
+        if (empty($encoding['valid'])) {
+            $message = isset($encoding['message']) ? (string) $encoding['message'] : __('The database row no longer matches the representation recorded by Prepare. The current value was preserved.', 'ultracache');
+            foreach ($work_refs as $ref) {
+                $results[absint($ref['id'])] = array('status' => 'failed', 'message' => $message, 'conflict' => true);
+            }
+            return array('results' => $results);
+        }
 
         $working_value   = $stored_value;
         $changed_ref_ids = array();
@@ -2586,25 +2950,14 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
             $old_fragment = (string) $ref['old_fragment'];
             $new_fragment = (string) $ref['new_fragment'];
 
-            $uses_old = $this->media_replacement_database_value_uses_image($working_value, $old_fragment);
-            $uses_new = !$uses_old && $this->media_replacement_database_value_uses_image($working_value, $new_fragment);
-            if (!$uses_old && !$uses_new) {
-                $results[$ref_id] = array('status' => 'not_needed', 'message' => __('The selected image reference is no longer present; the current value was retained.', 'ultracache'));
-                continue;
-            }
-            try { $resource = $this->get_media_replacement_reference_resource($ref); }
-            catch (Throwable $error) { $resource = array('available' => false, 'message' => $error->getMessage()); }
-            if (empty($resource['available'])) {
-                $failure = $this->record_media_replacement_resource_failure('database-apply', 'replacement_unavailable_for_reference', $resource['row'] ?? $ref, $resource);
-                $results[$ref_id] = array('status' => 'failed', 'message' => $failure['message']);
-                continue;
-            }
-            if (!$uses_old) {
-                if ($this->media_replacement_database_value_uses_image($working_value, $new_fragment)) {
+            if (false === strpos($working_value, $old_fragment)) {
+                if (false !== strpos($working_value, $new_fragment)) {
                     $already_validation = $this->validate_media_replacement_database_built_value(
                         $working_value,
                         $old_fragment,
-                        $new_fragment
+                        $new_fragment,
+                        $encoding['serialized'],
+                        $encoding['json_detected']
                     );
                     if (!empty($already_validation['valid'])) {
                         $already_ref_ids[$ref_id] = true;
@@ -2623,7 +2976,9 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
             $replacement = $this->build_media_replacement_database_value(
                 $working_value,
                 $old_fragment,
-                $new_fragment
+                $new_fragment,
+                $encoding['serialized'],
+                $encoding['json_detected']
             );
 
             if (empty($replacement['changed'])) {
@@ -2638,7 +2993,9 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
             $prewrite_validation = $this->validate_media_replacement_database_built_value(
                 $candidate,
                 $old_fragment,
-                $new_fragment
+                $new_fragment,
+                $encoding['serialized'],
+                $encoding['json_detected']
             );
             if (empty($prewrite_validation['valid'])) {
                 $results[$ref_id] = array(
@@ -2653,19 +3010,24 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
         }
 
         if ($working_value === $stored_value) {
-            if ($already_ref_ids) {
-                foreach ($this->refresh_media_replacement_row_runtime($base_ref, array()) as $warning) {
-                    $this->record_media_replacement_resource_failure('database-apply', (string) $warning['code'], $base_ref, $warning);
-                }
-                foreach (array_keys($already_ref_ids) as $ref_id) {
-                    $results[$ref_id] = array('status' => 'replaced', 'message' => '', 'already_applied' => true);
+            if (!empty($already_ref_ids)) {
+                $runtime_verification = $this->verify_media_replacement_option_runtime_state($base_ref, $stored_value);
+                if (empty($runtime_verification['verified'])) {
+                    $message = isset($runtime_verification['message']) ? (string) $runtime_verification['message'] : __('The WordPress option runtime cache could not be verified for the already-applied value.', 'ultracache');
+                    foreach (array_keys($already_ref_ids) as $ref_id) {
+                        $results[$ref_id] = array('status' => 'failed', 'message' => $message);
+                    }
+                } else {
+                    foreach (array_keys($already_ref_ids) as $ref_id) {
+                        $results[$ref_id] = array('status' => 'replaced', 'message' => '', 'already_applied' => true);
+                    }
                 }
             }
             return array('results' => $results);
         }
 
         $write_result = $this->compare_and_swap_media_replacement_database_row_value($base_ref, $stored_value, $working_value);
-        if (empty($write_result['updated']) && empty($write_result['unchanged'])) {
+        if (empty($write_result['updated'])) {
             $message = !empty($write_result['conflict'])
                 ? __('The database row changed after it was read. No grouped replacement was written; run the database replacement step again with a fresh plan.', 'ultracache')
                 : (!empty($write_result['message']) ? (string) $write_result['message'] : __('The database row could not be updated.', 'ultracache'));
@@ -2675,22 +3037,71 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
             return array('results' => $results);
         }
 
-        foreach ($this->refresh_media_replacement_row_runtime($base_ref, $write_result) as $warning) {
-            $this->record_media_replacement_resource_failure('database-apply', (string) $warning['code'], $base_ref, $warning);
-        }
+        $restore_and_fail = function ($message) use ($base_ref, $stored_value, $working_value, &$results, $changed_ref_ids, $already_ref_ids) {
+            $restore_result = $this->compare_and_swap_media_replacement_database_row_value($base_ref, $working_value, $stored_value);
+            $final_message = !empty($restore_result['updated'])
+                ? (string) $message
+                : sprintf(
+                    /* translators: %s: failure reason. */
+                    __('%s The original database value was not restored because the row changed again or the restore query failed.', 'ultracache'),
+                    (string) $message
+                );
 
-        $written_value = (string) ($write_result['written_value'] ?? $working_value);
+            foreach (array_keys($changed_ref_ids) as $ref_id) {
+                $results[$ref_id] = array('status' => 'failed', 'message' => $final_message);
+            }
+            foreach (array_keys($already_ref_ids) as $ref_id) {
+                $results[$ref_id] = array('status' => 'replaced', 'message' => '', 'already_applied' => true);
+            }
+
+            return array('results' => $results);
+        };
+
+        $verified_value = $this->get_media_replacement_database_row_value($base_ref);
+        if (null === $verified_value) {
+            return $restore_and_fail(__('The grouped database row update could not be read back for verification.', 'ultracache'));
+        }
+        $verified_value = (string) $verified_value;
+
         foreach ($work_refs as $ref) {
-            $ref_id = (int) $ref['id'];
-            if (!isset($changed_ref_ids[$ref_id]) && !isset($already_ref_ids[$ref_id])) { continue; }
-            if ($written_value !== $working_value && ($this->media_replacement_database_value_uses_image($written_value, $ref['old_fragment'])
-                || !$this->media_replacement_database_value_uses_image($written_value, $ref['new_fragment']))) {
-                $message = !empty($write_result['unchanged']) ? (string) $write_result['message']
-                    : __('WordPress option filters did not apply this selected image replacement to the saved value:', 'ultracache') . ' ' . $this->get_media_replacement_logical_image_base($ref['old_fragment']);
-                $results[$ref_id] = array('status' => 'failed', 'message' => $message);
+            $ref_id = absint($ref['id']);
+            if (!isset($changed_ref_ids[$ref_id]) && !isset($already_ref_ids[$ref_id])) {
                 continue;
             }
-            $results[$ref_id] = array('status' => 'replaced', 'message' => '', 'already_applied' => isset($already_ref_ids[$ref_id]));
+            if (false === strpos($verified_value, (string) $ref['new_fragment']) || false !== strpos($verified_value, (string) $ref['old_fragment'])) {
+                return $restore_and_fail(__('One or more prepared image references could not be verified after the grouped database row update.', 'ultracache'));
+            }
+        }
+
+        if (!empty($encoding['serialized'])) {
+            $serialized_check = $this->verify_media_replacement_serialized_database_value($verified_value);
+            if (empty($serialized_check['verified'])) {
+                return $restore_and_fail(__('The serialized database value could not be decoded immediately after the grouped replacement.', 'ultracache'));
+            }
+            if (!empty($serialized_check['repaired'])) {
+                return $restore_and_fail(__('The serialized database value required repair immediately after the grouped replacement and was not marked as applied.', 'ultracache'));
+            }
+        }
+
+        if (!empty($encoding['json_detected'])) {
+            json_decode($verified_value, true);
+            if (JSON_ERROR_NONE !== json_last_error()) {
+                return $restore_and_fail(__('The JSON-like database value could not be decoded immediately after the grouped replacement.', 'ultracache'));
+            }
+        }
+
+        $runtime_verification = $this->verify_media_replacement_option_runtime_state($base_ref, $verified_value);
+        if (empty($runtime_verification['verified'])) {
+            return $restore_and_fail(isset($runtime_verification['message']) ? (string) $runtime_verification['message'] : __('The WordPress option runtime cache could not be verified after replacement.', 'ultracache'));
+        }
+
+        $this->finalize_media_replacement_option_write($write_result);
+
+        foreach (array_keys($changed_ref_ids) as $ref_id) {
+            $results[$ref_id] = array('status' => 'replaced', 'message' => '');
+        }
+        foreach (array_keys($already_ref_ids) as $ref_id) {
+            $results[$ref_id] = array('status' => 'replaced', 'message' => '', 'already_applied' => true);
         }
 
         return array('results' => $results);
@@ -2698,7 +3109,6 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
 
     public function apply_media_library_replacement_database_replacements($args = array())
     {
-        global $wpdb;
         if (!$this->ensure_media_replacement_tables()) {
             return array(
                 'success' => false,
@@ -2707,6 +3117,9 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
         }
 
         $args = is_array($args) ? $args : array();
+        if (!$this->media_replacement_has_registry_rows()) {
+            return $this->build_media_replacement_empty_registry_response(__('No Media Library replacement registry rows are available for database replacement apply. Restore the database backup or roll back attachment metadata, then run Restart Replacement Plan again.', 'ultracache'));
+        }
 
         $authorization = $this->authorize_media_replacement_destructive_action('database_apply', $args);
         if (empty($authorization['success'])) {
@@ -2716,22 +3129,15 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
         $limit = isset($args['limit']) ? absint($args['limit']) : 50;
         $limit = max(10, min(250, $limit));
         $duplicates_removed = $this->deduplicate_media_replacement_database_reference_rows();
-        // Only failed progress writes are deferred within this attempt. Their
-        // actual source writes stand; later resources must not queue behind
-        // these still-pending registry rows forever. Explicit Retry starts fresh.
-        $deferred = array_values(array_unique(array_filter(array_map('absint', (array) ($args['deferred_ref_ids'] ?? array())))));
-        $groups = $this->get_media_replacement_database_apply_groups($limit, $deferred);
+        $groups = $this->get_media_replacement_database_apply_groups($limit);
 
         $batch_processed = 0;
         $batch_replaced  = 0;
         $batch_failed    = 0;
         $batch_excluded  = 0;
-        $batch_not_needed = 0;
         $registry_sync_failed = 0;
-        $failures = array();
 
         foreach ($groups as $group) {
-            $reported_failures = array();
             $group_result = $this->apply_media_replacement_database_row_group((array) $group);
             $ref_results  = isset($group_result['results']) && is_array($group_result['results']) ? $group_result['results'] : array();
 
@@ -2748,67 +3154,61 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
                 $status  = isset($result['status']) ? (string) $result['status'] : 'failed';
                 $message = isset($result['message']) ? (string) $result['message'] : '';
 
-                if ('replaced' === $status) { $batch_replaced++; }
-                elseif ('not_needed' === $status) { $batch_not_needed++; }
-                elseif ('excluded' === $status) { $batch_excluded++; }
-                else {
-                    $status = 'failed'; $batch_failed++;
-                    $message = '' !== $message ? $message : __('Database replacement failed.', 'ultracache');
-                    if (!isset($reported_failures[$message])) {
-                        $this->record_media_replacement_resource_failure('database-apply', 'database_reference_apply_failed', $row, array('code' => 'database_reference_apply_failed', 'message' => $message));
-                        $reported_failures[$message] = true;
+                if ('replaced' === $status) {
+                    if ($this->update_media_replacement_database_apply_ref_result($ref_id, 'replaced', '')) {
+                        $batch_replaced++;
+                    } else {
+                        $registry_sync_failed++;
                     }
-                }
-                if (!$this->update_media_replacement_database_apply_ref_result($ref_id, $status, $message)) {
-                    $registry_sync_failed++; $deferred[] = $ref_id;
-                    $detail = __('The database value was processed, but its replacement progress could not be saved.', 'ultracache') . ' ' . (string) $wpdb->last_error;
-                    $failures[] = $this->record_media_replacement_resource_failure('database-apply', 'database_apply_result_write_failed', $row,
-                        array('code' => 'database_apply_result_write_failed', 'message' => $detail));
+                } elseif ('excluded' === $status) {
+                    if ($this->update_media_replacement_database_apply_ref_result($ref_id, 'excluded', $message)) {
+                        $batch_excluded++;
+                    } else {
+                        $registry_sync_failed++;
+                    }
+                } else {
+                    if ($this->update_media_replacement_database_apply_ref_result($ref_id, 'failed', '' !== $message ? $message : __('Database replacement failed.', 'ultracache'))) {
+                        $batch_failed++;
+                    } else {
+                        $registry_sync_failed++;
+                    }
                 }
             }
         }
 
         $summary = $this->get_media_replacement_database_apply_summary();
-        $known = !isset($summary['statisticsAvailable']) || $summary['statisticsAvailable'];
         $summary['duplicateRefsSkipped'] = (int) $duplicates_removed;
         $total = isset($summary['totalRefs']) ? max(0, (int) $summary['totalRefs']) : 0;
         $pending = isset($summary['pendingRefs']) ? max(0, (int) $summary['pendingRefs']) : 0;
         $replaced = isset($summary['replacedRefs']) ? max(0, (int) $summary['replacedRefs']) : 0;
         $failed = isset($summary['failedRefs']) ? max(0, (int) $summary['failedRefs']) : 0;
         $processed = max(0, $total - $pending);
-        $skip = $deferred ? ' AND id NOT IN (' . implode(',', $deferred) . ')' : '';
-        $next = $wpdb->get_var($wpdb->prepare('SELECT id FROM %i WHERE status = %s' . $skip . ' ORDER BY id ASC LIMIT 1', $this->get_media_replacement_refs_table_name(), 'pending'));
-        if ('' !== (string) $wpdb->last_error) { throw new Ultra_Cache_Media_Replacement_Storage_Exception(__('Pending database replacements could not be read.', 'ultracache') . ' ' . $wpdb->last_error); }
-        $has_more = null !== $next;
+        $has_more = $pending > 0;
         $progress = $total > 0 ? min(100, round(($processed / $total) * 100, 1)) : 100;
 
-        if ($registry_sync_failed > 0 || $deferred) {
+        if ($registry_sync_failed > 0) {
             return array(
                 'success'            => false,
-                'statisticsAvailable'=> false,
-                'partial'            => true,
-                'message'            => $failures[0]['message'] ?? __('Replacement progress from this attempt still needs reconciliation. Other selected resources were processed; retry the failed database phase after restoring registry storage.', 'ultracache'),
+                'blocked'            => true,
+                'retryRequired'      => true,
+                'message'            => __('Database values were processed, but one or more replacement registry rows could not be persisted. Resume Do to reconcile the current database values.', 'ultracache'),
                 'status'             => 'database_reconcile_required',
-                'hasMore'            => $has_more,
+                'hasMore'            => true,
                 'batchProcessedRefs' => $batch_processed,
                 'batchReplacedRefs'  => $batch_replaced,
-                'batchNotNeededRefs' => $batch_not_needed,
                 'batchFailedRefs'    => $batch_failed,
                 'batchExcludedRefs'  => $batch_excluded,
                 'registrySyncFailed' => $registry_sync_failed,
-                'deferredRefIds'     => $deferred,
-                'failures'           => $failures,
             );
         }
 
-        if (!$has_more && 0 === $failed) {
+        if (!$has_more) {
             $this->clear_media_replacement_destructive_authorization('database_apply');
         }
 
         return array(
-            'success'              => 0 === $batch_failed && (!$known || 0 === $failed),
-            'statisticsAvailable'  => $known,
-            'message'              => !$known ? __('Database replacement work was processed; its statistics are unavailable. See Error History.', 'ultracache') : ((0 === $failed && $has_more)
+            'success'              => true,
+            'message'              => $has_more
                 ? sprintf(
                     /* translators: 1: replaced references, 2: total planned references. */
                     __('Media Library replacement database replacement is in progress: %1$d of %2$d planned changes applied.', 'ultracache'),
@@ -2820,29 +3220,27 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
                     __('Media Library replacement applied %1$d database replacements. Failed: %2$d.', 'ultracache'),
                     (int) $replaced,
                     (int) $failed
-                )) . ($known && !empty($summary['notNeededRefs']) ? ' ' . sprintf(__('No longer needed: %d.', 'ultracache'), (int) $summary['notNeededRefs']) : ''),
-            'status'               => $failed > 0 ? 'db_replace_failed' : ($has_more ? 'db_replacing' : 'db_replaced'),
+                ),
+            'status'               => $has_more ? 'db_replacing' : 'db_replaced',
             'hasMore'              => $has_more,
             'batchSize'            => $limit,
             'batchProcessedRefs'   => $batch_processed,
             'batchReplacedRefs'    => $batch_replaced,
-            'batchNotNeededRefs'   => $batch_not_needed,
             'batchFailedRefs'      => $batch_failed,
             'duplicateRefsSkipped' => (int) $duplicates_removed,
-            'referencesFound'      => $known ? ($total) : null,
-            'matchedRefs'          => $known ? ($total) : null,
-            'pendingRefs'          => $known ? ($pending) : null,
-            'replacedRefs'         => $known ? ($replaced) : null,
-            'notNeededRefs'        => $known ? (int) ($summary['notNeededRefs'] ?? 0) : null,
-            'failedRefs'           => $known ? ($failed) : null,
-            'excludedRefs'         => $known ? (isset($summary['excludedRefs']) ? (int) $summary['excludedRefs'] : 0) : null,
-            'serializedRefs'       => $known ? (isset($summary['serializedRefs']) ? (int) $summary['serializedRefs'] : 0) : null,
-            'jsonRefs'             => $known ? (isset($summary['jsonRefs']) ? (int) $summary['jsonRefs'] : 0) : null,
-            'refsScanned'          => $known ? ($processed) : null,
+            'referencesFound'      => $total,
+            'matchedRefs'          => $total,
+            'pendingRefs'          => $pending,
+            'replacedRefs'         => $replaced,
+            'failedRefs'           => $failed,
+            'excludedRefs'         => isset($summary['excludedRefs']) ? (int) $summary['excludedRefs'] : 0,
+            'serializedRefs'       => isset($summary['serializedRefs']) ? (int) $summary['serializedRefs'] : 0,
+            'jsonRefs'             => isset($summary['jsonRefs']) ? (int) $summary['jsonRefs'] : 0,
+            'refsScanned'          => $processed,
             'remainingRefsScan'    => 0,
-            'progressPercent'      => $known ? ($progress) : null,
+            'progressPercent'      => $progress,
             'databaseReferencesMatched' => true,
-            'databaseReplaced'     => $known ? (!$has_more && 0 === $failed) : null,
+            'databaseReplaced'     => !$has_more,
             'nextStep'             => $has_more
                 ? __('Continue applying database replacements in chunks. Do not interrupt this step on large sites.', 'ultracache')
                 : __('Next step: verify replaced database references before cleanup preview.', 'ultracache'),
@@ -2850,7 +3248,7 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
     }
 
 
-    private function get_media_replacement_database_verify_rows($limit = 50, $after_ref_id = 0)
+    private function get_media_replacement_database_verify_rows($limit = 50)
     {
         global $wpdb;
 
@@ -2863,16 +3261,16 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
 
         $rows = $wpdb->get_results(
             $wpdb->prepare(
-                'SELECT id, item_id, table_name, primary_key_column, primary_key_value, row_identity, column_name, old_fragment, new_fragment, serialized, json_detected, status FROM %i WHERE status <> %s AND id > %d ORDER BY id ASC LIMIT %d',
+                'SELECT id, item_id, table_name, primary_key_column, primary_key_value, row_identity, column_name, old_fragment, new_fragment, serialized, json_detected, status FROM %i WHERE status IN (%s, %s) ORDER BY id ASC LIMIT %d',
                 $refs_table,
-                'excluded',
-                max(0, absint($after_ref_id)),
+                'replaced',
+                'verify_failed',
                 $limit
             ),
             ARRAY_A
         );
 
-        return $this->require_media_replacement_work_rows($rows, 'database-verify');
+        return is_array($rows) ? $rows : array();
     }
 
     private function update_media_replacement_database_verify_ref_result($ref_id, $status, $message = '')
@@ -2881,7 +3279,7 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
 
         $refs_table = $this->get_media_replacement_refs_table_name();
         $ref_id     = absint($ref_id);
-        $status     = in_array((string) $status, array('verified', 'verify_failed', 'not_needed'), true) ? (string) $status : 'verify_failed';
+        $status     = in_array((string) $status, array('verified', 'verify_failed'), true) ? (string) $status : 'verify_failed';
 
         if ('' === $refs_table || $ref_id <= 0 || !($wpdb instanceof wpdb)) {
             return false;
@@ -2906,35 +3304,26 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
 
         $refs_table = $this->get_media_replacement_refs_table_name();
         if ('' === $refs_table || !($wpdb instanceof wpdb)) {
-            return array_fill_keys(array('totalRefs', 'pendingVerify', 'verifiedRefs', 'verifyFailedRefs', 'pendingRefs', 'failedRefs', 'serializedRefs', 'jsonRefs', 'notNeededRefs'), null) + array('statisticsAvailable' => false);
+            return array();
         }
 
         $row = $wpdb->get_row(
             $wpdb->prepare(
-                'SELECT COUNT(*) AS total_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS pending_verify, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS verified_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS verify_failed_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS pending_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS failed_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS not_needed_refs, SUM(serialized) AS serialized_refs, SUM(json_detected) AS json_refs FROM %i WHERE status <> %s',
+                'SELECT COUNT(*) AS total_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS pending_verify, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS verified_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS verify_failed_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS pending_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS failed_refs, SUM(serialized) AS serialized_refs, SUM(json_detected) AS json_refs FROM %i WHERE status <> %s',
                 'replaced',
                 'verified',
                 'verify_failed',
                 'pending',
                 'failed',
-                'not_needed',
                 $refs_table,
                 'excluded'
             ),
             ARRAY_A
         );
 
-        if (!is_array($row) || '' !== (string) $wpdb->last_error) {
-            $message = __('Database verification statistics could not be read.', 'ultracache') . ' ' . (string) $wpdb->last_error;
-            $this->record_media_replacement_resource_failure('database-verify-statistics', 'database_verify_statistics_read_failed', array(), array('code' => 'database_verify_statistics_read_failed', 'message' => $message));
-            return array_fill_keys(array('totalRefs', 'pendingVerify', 'verifiedRefs', 'verifyFailedRefs', 'pendingRefs', 'failedRefs', 'serializedRefs', 'jsonRefs', 'notNeededRefs'), null) + array('statisticsAvailable' => false);
-        }
-
         return array(
-            'statisticsAvailable' => true,
             'totalRefs'        => is_array($row) && isset($row['total_refs']) ? max(0, (int) $row['total_refs']) : 0,
             'pendingVerify'    => is_array($row) && isset($row['pending_verify']) ? max(0, (int) $row['pending_verify']) : 0,
-            'notNeededRefs'    => (int) ($row['not_needed_refs'] ?? 0),
             'verifiedRefs'     => is_array($row) && isset($row['verified_refs']) ? max(0, (int) $row['verified_refs']) : 0,
             'verifyFailedRefs' => is_array($row) && isset($row['verify_failed_refs']) ? max(0, (int) $row['verify_failed_refs']) : 0,
             'pendingRefs'      => is_array($row) && isset($row['pending_refs']) ? max(0, (int) $row['pending_refs']) : 0,
@@ -2944,117 +3333,102 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
         );
     }
 
-    /** Read the current source once; an absent row/value is not a failed SQL read. */
-    private function get_media_replacement_database_source(array $ref)
+    private function repair_media_replacement_serialized_string_lengths($stored_value)
     {
-        global $wpdb;
-        $table = $this->sanitize_media_replacement_db_identifier((string) ($ref['table_name'] ?? ''), 191);
-        $key = $this->sanitize_media_replacement_db_identifier((string) ($ref['primary_key_column'] ?? ''), 64);
-        $column = $this->sanitize_media_replacement_db_identifier((string) ($ref['column_name'] ?? ''), 64);
-        $value = (string) ($ref['primary_key_value'] ?? '');
-        if (!($wpdb instanceof wpdb) || '' === $table || '' === $key || '' === $column || '' === $value) {
-            return array('success' => false, 'message' => __('The database reference source is missing its connection, table, key, or column.', 'ultracache'));
+        $stored_value = (string) $stored_value;
+        $length       = strlen($stored_value);
+
+        if ('' === $stored_value || false === strpos($stored_value, 's:')) {
+            return '';
         }
 
-        $option = $this->is_media_replacement_options_database_ref($ref);
-        if ($option) {
-            // WordPress options are identified by their name. An ordinary
-            // delete/add can change the physical ID without changing the source.
-            $name = (string) ($ref['row_identity'] ?? '');
-            if ('' !== $name) { $key = 'option_name'; $value = $name; }
-            $sql = $wpdb->prepare('SELECT option_id, option_name, option_value AS replacement_value, autoload FROM %i WHERE %i = %s LIMIT 1', $table, $key, $value);
-        } else {
-            $sql = $wpdb->prepare('SELECT %i AS replacement_value FROM %i WHERE %i = %s LIMIT 1', $column, $table, $key, $value);
-        }
-        $rows = $wpdb->get_results($sql, ARRAY_A);
-        if (!is_array($rows) || '' !== (string) $wpdb->last_error) {
-            return array('success' => false, 'message' => __('The database reference source could not be read.', 'ultracache') . ' ' . (string) $wpdb->last_error);
-        }
-        if (empty($rows)) { return array('success' => true, 'exists' => false, 'value' => '', 'optionContext' => null); }
-        $row = $rows[0];
-        if (!array_key_exists('replacement_value', $row)) {
-            return array('success' => false, 'message' => __('The database reference read did not return its value column.', 'ultracache'));
-        }
-        $current_value = null === $row['replacement_value'] ? '' : (string) $row['replacement_value'];
-        $context = $option ? array('valid' => true, 'option_id' => (int) $row['option_id'], 'option_name' => (string) $row['option_name'],
-            'option_value' => $current_value, 'autoload' => (string) $row['autoload']) : null;
-        return array('success' => true, 'exists' => true, 'value' => $current_value, 'optionContext' => $context);
-    }
+        $offset  = 0;
+        $output  = '';
+        $changed = false;
 
-    private function normalize_media_replacement_slash_escapes($text)
-    {
-        return (string) preg_replace('~' . preg_quote(chr(92), '~') . '+/~', '/', (string) $text);
-    }
+        while (preg_match('/s:(\d+):"/', $stored_value, $matches, PREG_OFFSET_CAPTURE, $offset)) {
+            $match_start = (int) $matches[0][1];
+            $header      = (string) $matches[0][0];
+            $declared    = absint($matches[1][0]);
+            $value_start = $match_start + strlen($header);
+            $expected_end = $value_start + $declared;
+            $value_end    = -1;
 
-    /** A selected image keeps its identity when its query string or text encoding changes. */
-    private function get_media_replacement_logical_image_base($fragment)
-    {
-        $fragment = html_entity_decode((string) $fragment, ENT_QUOTES | ENT_HTML5, 'UTF-8');
-        $decoded = json_decode('"' . $fragment . '"', true);
-        if (JSON_ERROR_NONE === json_last_error() && is_string($decoded)) {
-            $fragment = $decoded;
-        }
-        $fragment = $this->normalize_media_replacement_slash_escapes($fragment);
-        return (string) preg_replace('/[?#].*$/s', '', $fragment);
-    }
-
-    /** Inspect text leaves, including JSON/PHP string encodings, without executing objects or imposing a depth cap. */
-    private function media_replacement_database_value_uses_image($value, $fragment)
-    {
-        $needle = $this->get_media_replacement_logical_image_base($fragment);
-        if ('' === $needle) {
-            return false;
-        }
-        $pending = array((string) $value);
-        while ($pending) {
-            $text = array_pop($pending);
-            $normalized = html_entity_decode($this->normalize_media_replacement_slash_escapes($text), ENT_QUOTES | ENT_HTML5, 'UTF-8');
-            $matches = 0;
-            $this->replace_media_replacement_image_text($normalized, $needle, $needle, $matches);
-            if ($matches) { return true; }
-
-            // Decode individual JSON string tokens, so deeply nested data does
-            // not depend on a whole-document JSON nesting allowance.
-            $length = strlen($text);
-            for ($i = 0; $i < $length; $i++) {
-                if ('"' !== $text[$i]) {
-                    continue;
-                }
-                $start = $i++;
-                while ($i < $length) {
-                    if (chr(92) === $text[$i]) {
-                        $i += 2;
-                        continue;
-                    }
-                    if ('"' === $text[$i]) {
-                        $decoded = json_decode(substr($text, $start, $i - $start + 1), true);
-                        if (JSON_ERROR_NONE === json_last_error() && is_string($decoded)) {
-                            $pending[] = $decoded;
-                        }
+            if ($expected_end + 1 < $length && '";' === substr($stored_value, $expected_end, 2)) {
+                $value_end = $expected_end;
+            } else {
+                $search_start = max($value_start, $expected_end - 16);
+                $search_end   = min($length - 2, $expected_end + 128);
+                for ($candidate = $search_start; $candidate <= $search_end; $candidate++) {
+                    if ('";' === substr($stored_value, $candidate, 2)) {
+                        $value_end = $candidate;
                         break;
                     }
-                    $i++;
                 }
             }
-            // PHP serialization describes string lengths explicitly. Reading
-            // those leaves also handles reference cycles without unserializing.
-            $offset = 0;
-            while (preg_match('/s:([0-9]+):"/', $text, $match, PREG_OFFSET_CAPTURE, $offset)) {
-                $start = $match[0][1] + strlen($match[0][0]);
-                $bytes = (int) $match[1][0];
-                if ($bytes < 0 || $bytes > $length - $start - 2) {
-                    break;
-                }
-                $end = $start + $bytes;
-                if ('";' !== substr($text, $end, 2)) {
-                    $offset = $start;
-                    continue;
-                }
-                $pending[] = substr($text, $start, $bytes);
-                $offset = $end + 2;
+
+            if ($value_end < $value_start) {
+                return '';
             }
+
+            $value  = substr($stored_value, $value_start, $value_end - $value_start);
+            $actual = strlen($value);
+
+            $output .= substr($stored_value, $offset, $match_start - $offset);
+            $output .= 's:' . (string) $actual . ':"' . $value . '";';
+
+            if ($actual !== $declared) {
+                $changed = true;
+            }
+
+            $offset = $value_end + 2;
         }
-        return false;
+
+        if (!$changed) {
+            return '';
+        }
+
+        $output .= substr($stored_value, $offset);
+
+        if (!function_exists('is_serialized') || !is_serialized($output)) {
+            return '';
+        }
+
+        if ('b:0;' === $output) {
+            return $output;
+        }
+
+        $decoded = $this->safe_unserialize_media_replacement_database_value($output);
+        return !empty($decoded['success']) ? $output : '';
+    }
+
+    private function verify_media_replacement_serialized_database_value($stored_value)
+    {
+        $stored_value = (string) $stored_value;
+        if (!function_exists('is_serialized') || !is_serialized($stored_value)) {
+            $repaired = $this->repair_media_replacement_serialized_string_lengths($stored_value);
+            return '' !== $repaired
+                ? array('verified' => true, 'repaired' => true, 'value' => $repaired)
+                : array('verified' => false, 'repaired' => false, 'value' => $stored_value);
+        }
+
+        if ('b:0;' === $stored_value) {
+            return array('verified' => true, 'repaired' => false, 'value' => $stored_value);
+        }
+
+        $decoded = $this->safe_unserialize_media_replacement_database_value($stored_value);
+        if (!empty($decoded['success'])) {
+            return array('verified' => true, 'repaired' => false, 'value' => $stored_value);
+        }
+
+        if (!empty($decoded['object'])) {
+            return array('verified' => false, 'repaired' => false, 'value' => $stored_value);
+        }
+
+        $repaired = $this->repair_media_replacement_serialized_string_lengths($stored_value);
+        return '' !== $repaired
+            ? array('verified' => true, 'repaired' => true, 'value' => $repaired)
+            : array('verified' => false, 'repaired' => false, 'value' => $stored_value);
     }
 
     private function verify_media_replacement_database_ref(array $ref)
@@ -3063,24 +3437,59 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
         $old_fragment = isset($ref['old_fragment']) ? (string) $ref['old_fragment'] : '';
         $new_fragment = isset($ref['new_fragment']) ? (string) $ref['new_fragment'] : '';
 
-        if ($ref_id <= 0 || '' === $old_fragment) {
+        if ($ref_id <= 0 || '' === $old_fragment || '' === $new_fragment || $old_fragment === $new_fragment) {
             return array('verified' => false, 'message' => __('Invalid planned database replacement row.', 'ultracache'));
         }
 
-        // Verification observes the selected current source; write-time row
-        // identity and table admission are not another permission to read it.
-        $source = $this->get_media_replacement_database_source($ref);
-        if (empty($source['success'])) {
-            return array('verified' => false, 'message' => (string) $source['message']);
-        }
-        $stored_value = (string) $source['value'];
-        if ($this->media_replacement_database_value_uses_image($stored_value, $old_fragment)) {
-            return array('verified' => false, 'message' => __('The old image reference is still present in the current database value:', 'ultracache') . ' ' . $this->get_media_replacement_logical_image_base($old_fragment));
+        $identity = $this->validate_media_replacement_database_ref_identity($ref);
+        if (empty($identity['valid'])) {
+            return array('verified' => false, 'message' => isset($identity['message']) ? (string) $identity['message'] : __('The planned database-row identity could not be verified.', 'ultracache'));
         }
 
-        if (empty($source['exists']) || '' === $new_fragment || !$this->media_replacement_database_value_uses_image($stored_value, $new_fragment)) {
-            return array('verified' => false, 'not_needed' => true, 'message' => __('The selected image reference is no longer present; no verification of a replacement is needed.', 'ultracache'));
+        $stored_value = $this->get_media_replacement_database_row_value($ref);
+        if (null === $stored_value) {
+            return array('verified' => false, 'message' => __('The database row for this replacement could not be read.', 'ultracache'));
         }
+
+        $stored_value = (string) $stored_value;
+        $encoding     = $this->resolve_media_replacement_database_value_encoding(
+            $stored_value,
+            !empty($ref['serialized']),
+            !empty($ref['json_detected'])
+        );
+        if (false !== strpos($stored_value, $old_fragment)) {
+            return array('verified' => false, 'message' => __('The old image reference is still present in the database row.', 'ultracache'));
+        }
+
+        if (false === strpos($stored_value, $new_fragment)) {
+            return array('verified' => false, 'message' => __('The new image reference is missing from the database row.', 'ultracache'));
+        }
+
+        if (!empty($encoding['serialized'])) {
+            if (!function_exists('is_serialized') || !is_serialized($stored_value)) {
+                return array('verified' => false, 'message' => __('The serialized database value is invalid after replacement. Verify does not modify site content.', 'ultracache'));
+            }
+
+            if ('b:0;' !== $stored_value) {
+                $decoded_serialized = $this->safe_unserialize_media_replacement_database_value($stored_value);
+                if (empty($decoded_serialized['success'])) {
+                    return array('verified' => false, 'message' => __('The serialized database value could not be decoded after replacement. Verify does not modify site content.', 'ultracache'));
+                }
+            }
+        }
+
+        if (!empty($encoding['json_detected'])) {
+            json_decode($stored_value, true);
+            if (JSON_ERROR_NONE !== json_last_error()) {
+                return array('verified' => false, 'message' => __('The JSON database value could not be decoded after replacement.', 'ultracache'));
+            }
+        }
+
+        $runtime_verification = $this->verify_media_replacement_option_runtime_state($ref, $stored_value);
+        if (empty($runtime_verification['verified'])) {
+            return array('verified' => false, 'message' => isset($runtime_verification['message']) ? (string) $runtime_verification['message'] : __('The WordPress option runtime cache could not be verified.', 'ultracache'));
+        }
+
         return array('verified' => true, 'message' => '');
     }
 
@@ -3094,109 +3503,77 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
         }
 
         $args = is_array($args) ? $args : array();
+        if (!$this->media_replacement_has_registry_rows()) {
+            return $this->build_media_replacement_empty_registry_response(__('No Media Library replacement registry rows are available for database replacement verification. Restore the database backup or roll back attachment metadata, then run Restart Replacement Plan again.', 'ultracache'));
+        }
 
         $limit = isset($args['limit']) ? absint($args['limit']) : 50;
         $limit = max(10, min(250, $limit));
-        $cursor = max(0, absint($args['after_ref_id'] ?? 0));
-        $rows  = $this->get_media_replacement_database_verify_rows($limit, $cursor);
+        $rows  = $this->get_media_replacement_database_verify_rows($limit);
 
         $batch_processed = 0;
         $batch_verified  = 0;
-        $batch_not_needed = 0;
         $batch_failed    = 0;
 
-        $errors = array();
         foreach ($rows as $row) {
             $batch_processed++;
             $ref_id = isset($row['id']) ? absint($row['id']) : 0;
-            $cursor = max($cursor, $ref_id);
-            try { $result = $this->verify_media_replacement_database_ref($row); }
-            catch (Throwable $error) { $result = array('verified' => false, 'message' => $error->getMessage()); }
-            $verified = !empty($result['verified']);
-            $not_needed = !empty($result['not_needed']);
-            $message = $verified ? '' : (string) ($result['message'] ?? __('Database replacement verification failed.', 'ultracache'));
-            global $wpdb;
-            $write_cause = '';
-            try { $saved = $this->update_media_replacement_database_verify_ref_result($ref_id, $not_needed ? 'not_needed' : ($verified ? 'verified' : 'verify_failed'), $not_needed ? (string) $result['message'] : $message); }
-            catch (Throwable $error) { $saved = false; $write_cause = $error->getMessage(); }
-            if (!$saved) {
-                $message = __('Database verification result could not be saved.', 'ultracache') . ' ' . ($write_cause ?: (string) $wpdb->last_error);
-                $errors[] = $this->record_media_replacement_resource_failure('database-verify', 'database_verify_result_write_failed', $row, array('code' => 'database_verify_result_write_failed', 'message' => $message));
-                $batch_failed++;
-            } elseif ($not_needed) {
-                $batch_not_needed++;
-            } elseif ($verified) {
+            $result = $this->verify_media_replacement_database_ref($row);
+            if (!empty($result['verified'])) {
+                $this->update_media_replacement_database_verify_ref_result($ref_id, 'verified', '');
                 $batch_verified++;
             } else {
-                $errors[] = $this->record_media_replacement_resource_failure('database-verify', 'database_reference_verify_failed', $row, array('code' => 'database_reference_verify_failed', 'message' => $message));
+                $this->update_media_replacement_database_verify_ref_result($ref_id, 'verify_failed', isset($result['message']) ? (string) $result['message'] : __('Database replacement verification failed.', 'ultracache'));
                 $batch_failed++;
             }
         }
 
-        // Read actual remaining work, independently of the optional count query.
-        $has_more = !empty($this->get_media_replacement_database_verify_rows(1, $cursor));
-
         $summary = $this->get_media_replacement_database_verify_summary();
-        $known = !isset($summary['statisticsAvailable']) || $summary['statisticsAvailable'];
         $total = isset($summary['totalRefs']) ? max(0, (int) $summary['totalRefs']) : 0;
         $pending_verify = isset($summary['pendingVerify']) ? max(0, (int) $summary['pendingVerify']) : 0;
         $verified = isset($summary['verifiedRefs']) ? max(0, (int) $summary['verifiedRefs']) : 0;
         $verify_failed = isset($summary['verifyFailedRefs']) ? max(0, (int) $summary['verifyFailedRefs']) : 0;
-        $not_needed = max(0, (int) ($summary['notNeededRefs'] ?? 0));
         $processed = max(0, $total - $pending_verify);
-        if (array_key_exists('checked_refs', $args)) {
-            $processed = max(0, (int) $args['checked_refs']) + $batch_processed;
-            $verify_failed = max(0, (int) ($args['failed_refs'] ?? 0)) + $batch_failed;
-            $not_needed = max(0, (int) ($args['not_needed_refs'] ?? 0)) + $batch_not_needed;
-            $verified = max(0, $processed - $verify_failed - $not_needed);
-            $pending_verify = max(0, $total - $processed);
-        }
+        $has_more = $pending_verify > 0;
         $progress = $total > 0 ? min(100, round(($processed / $total) * 100, 1)) : 100;
 
-        if (!empty($errors)) {
-            $message = (string) ($errors[0]['message'] ?? __('Database verification failed.', 'ultracache'));
-        } elseif (!$known) {
-            $message = $has_more ? __('Database verification is continuing through the remaining references; totals are unavailable.', 'ultracache') : __('Database reference checks are complete; totals are unavailable.', 'ultracache');
-        } elseif ($has_more) {
-            /* translators: 1: verified references, 2: total references. */
-            $message = sprintf(__('Media Library replacement database verification is in progress: %1$d of %2$d replacements verified.', 'ultracache'), $verified, $total);
-        } else {
-            /* translators: 1: verified references, 2: failed references. */
-            $message = sprintf(__('Media Library replacement verified %1$d database replacements. Failed: %2$d.', 'ultracache'), $verified, $verify_failed);
-        }
-
-        if ($known && $not_needed > 0) $message .= ' ' . sprintf(__('No longer needed: %d.', 'ultracache'), $not_needed);
-
         return array(
-            'success'              => empty($errors),
-            'statisticsAvailable'  => $known,
-            'errors'               => $errors,
-            'message'              => $message,
-            'status'               => !empty($errors) ? 'db_verify_failed' : ($has_more ? 'db_verifying' : 'db_verified'),
+            'success'              => true,
+            'message'              => $has_more
+                ? sprintf(
+                    /* translators: 1: verified references, 2: total references. */
+                    __('Media Library replacement database verification is in progress: %1$d of %2$d replacements verified.', 'ultracache'),
+                    (int) $verified,
+                    (int) $total
+                )
+                : sprintf(
+                    /* translators: 1: verified references, 2: failed references. */
+                    __('Media Library replacement verified %1$d database replacements. Failed: %2$d.', 'ultracache'),
+                    (int) $verified,
+                    (int) $verify_failed
+                ),
+            'status'               => $has_more ? 'db_verifying' : 'db_verified',
             'hasMore'              => $has_more,
-            'nextCursor'           => $cursor,
             'batchSize'            => $limit,
             'batchProcessedRefs'   => $batch_processed,
             'batchVerifiedRefs'    => $batch_verified,
-            'batchNotNeededRefs'   => $batch_not_needed,
             'batchVerifyFailedRefs'=> $batch_failed,
-            'referencesFound'      => $known ? $total : null,
-            'matchedRefs'          => $known ? $total : null,
-            'pendingRefs'          => $known ? (int) ($summary['pendingRefs'] ?? 0) : null,
-            'replacedRefs'         => $known ? $verified + (int) ($summary['pendingVerify'] ?? 0) : null,
-            'notNeededRefs'        => $known ? $not_needed : null,
-            'failedRefs'           => $known ? (int) ($summary['failedRefs'] ?? 0) : null,
-            'verifiedRefs'         => $known ? $verified : null,
-            'pendingVerifyRefs'    => $known ? $pending_verify : null,
-            'verifyFailedRefs'     => $known ? $verify_failed : null,
-            'serializedRefs'       => $known ? (int) ($summary['serializedRefs'] ?? 0) : null,
-            'jsonRefs'             => $known ? (int) ($summary['jsonRefs'] ?? 0) : null,
-            'refsScanned'          => $known ? $processed : null,
+            'referencesFound'      => $total,
+            'matchedRefs'          => $total,
+            'pendingRefs'          => isset($summary['pendingRefs']) ? (int) $summary['pendingRefs'] : 0,
+            'replacedRefs'         => $total,
+            'failedRefs'           => isset($summary['failedRefs']) ? (int) $summary['failedRefs'] : 0,
+            'verifiedRefs'         => $verified,
+            'pendingVerifyRefs'    => $pending_verify,
+            'verifyFailedRefs'     => $verify_failed,
+            'serializedRefs'       => isset($summary['serializedRefs']) ? (int) $summary['serializedRefs'] : 0,
+            'jsonRefs'             => isset($summary['jsonRefs']) ? (int) $summary['jsonRefs'] : 0,
+            'refsScanned'          => $processed,
             'remainingRefsScan'    => 0,
-            'progressPercent'      => $known ? $progress : null,
+            'progressPercent'      => $progress,
             'databaseReferencesMatched' => true,
             'databaseReplaced'     => true,
-            'databaseVerified'     => !$has_more && empty($errors),
+            'databaseVerified'     => !$has_more,
             'nextStep'             => $has_more
                 ? __('Continue verifying database replacements in chunks. Do not interrupt this step on large sites.', 'ultracache')
                 : __('Next step: run Cleanup Preview, then use Delete Originals only after reviewing the candidates.', 'ultracache'),
@@ -3210,7 +3587,7 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
 
         $refs_table = $this->get_media_replacement_refs_table_name();
         $ref_id     = absint($ref_id);
-        $status     = in_array((string) $status, array('restored', 'rollback_failed', 'not_needed'), true) ? (string) $status : 'rollback_failed';
+        $status     = in_array((string) $status, array('restored', 'rollback_failed'), true) ? (string) $status : 'rollback_failed';
 
         if ('' === $refs_table || $ref_id <= 0 || !($wpdb instanceof wpdb)) {
             return false;
@@ -3240,7 +3617,7 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
 
         $row = $wpdb->get_row(
             $wpdb->prepare(
-                'SELECT COUNT(*) AS total_refs, SUM(CASE WHEN status IN (%s, %s, %s) THEN 1 ELSE 0 END) AS pending_rollback, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS restored_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS rollback_failed_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS pending_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS failed_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS not_needed_refs, SUM(serialized) AS serialized_refs, SUM(json_detected) AS json_refs FROM %i WHERE status <> %s',
+                'SELECT COUNT(*) AS total_refs, SUM(CASE WHEN status IN (%s, %s, %s) THEN 1 ELSE 0 END) AS pending_rollback, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS restored_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS rollback_failed_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS pending_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS failed_refs, SUM(serialized) AS serialized_refs, SUM(json_detected) AS json_refs FROM %i WHERE status <> %s',
                 'verified',
                 'replaced',
                 'verify_failed',
@@ -3248,23 +3625,15 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
                 'rollback_failed',
                 'pending',
                 'failed',
-                'not_needed',
                 $refs_table,
                 'excluded'
             ),
             ARRAY_A
         );
 
-        if (!is_array($row) || '' !== (string) $wpdb->last_error) {
-            $message = __('Database rollback statistics could not be read.', 'ultracache') . ' ' . (string) $wpdb->last_error;
-            $this->record_media_replacement_resource_failure('rollback-database', 'rollback_database_statistics_read_failed', array(), array('code' => 'rollback_database_statistics_read_failed', 'message' => $message));
-            return array_fill_keys(array('totalRefs', 'pendingRollback', 'restoredRefs', 'rollbackFailedRefs', 'pendingRefs', 'failedRefs', 'serializedRefs', 'jsonRefs', 'notNeededRefs'), null) + array('readError' => $message);
-        }
-
         return array(
             'totalRefs'          => is_array($row) && isset($row['total_refs']) ? max(0, (int) $row['total_refs']) : 0,
             'pendingRollback'    => is_array($row) && isset($row['pending_rollback']) ? max(0, (int) $row['pending_rollback']) : 0,
-            'notNeededRefs'      => (int) ($row['not_needed_refs'] ?? 0),
             'restoredRefs'       => is_array($row) && isset($row['restored_refs']) ? max(0, (int) $row['restored_refs']) : 0,
             'rollbackFailedRefs' => is_array($row) && isset($row['rollback_failed_refs']) ? max(0, (int) $row['rollback_failed_refs']) : 0,
             'pendingRefs'        => is_array($row) && isset($row['pending_refs']) ? max(0, (int) $row['pending_refs']) : 0,
@@ -3274,191 +3643,385 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
         );
     }
 
-    private function get_media_replacement_database_rollback_groups($limit = 50, $before_group_id = 0)
+    private function get_media_replacement_database_rollback_groups($limit = 50)
     {
         global $wpdb;
-        $table = $this->get_media_replacement_refs_table_name();
-        $rows = $wpdb->get_results($wpdb->prepare(
-            'SELECT r.id, r.item_id, r.table_name, r.primary_key_column, r.primary_key_value, r.row_identity, r.column_name, r.old_fragment, r.new_fragment, r.serialized, r.json_detected, r.status, grouped.first_id AS rollback_group_id
-             FROM %i r INNER JOIN (
-                SELECT table_name, primary_key_column, primary_key_value, row_identity, column_name, MIN(id) AS first_id
-                FROM %i WHERE status <> %s
-                GROUP BY table_name,primary_key_column,primary_key_value,row_identity,column_name
-                HAVING (%d = 0 OR MIN(id) < %d) ORDER BY first_id DESC LIMIT %d
-             ) grouped ON grouped.table_name=r.table_name AND grouped.primary_key_column=r.primary_key_column
-                AND grouped.primary_key_value=r.primary_key_value AND grouped.row_identity=r.row_identity AND grouped.column_name=r.column_name
-             WHERE r.status <> %s ORDER BY grouped.first_id DESC,r.id DESC',
-            $table, $table, 'excluded', max(0,(int)$before_group_id),max(0,(int)$before_group_id),max(1,min(251,(int)$limit)), 'excluded'
-        ), ARRAY_A);
-        if (!is_array($rows) || '' !== (string)$wpdb->last_error) {
-            $message = __('Database rollback work could not be read.', 'ultracache') . ' ' . (string)$wpdb->last_error;
-            $this->record_media_replacement_resource_failure('rollback-database','rollback_database_items_read_failed',array(),array('code'=>'rollback_database_items_read_failed','message'=>$message));
-            throw new Ultra_Cache_Media_Replacement_Storage_Exception($message);
-        }
-        $groups = array();
-        foreach ($rows as $row) { $key = $this->get_media_replacement_database_physical_row_key($row); $groups[$key][] = $row; }
-        return array_values($groups);
-    }
 
-    /** Update WordPress runtime data after the actual SQL write, without cache-copy approval. */
-    private function refresh_media_replacement_row_runtime(array $ref, array $write_result)
-    {
-        global $wpdb;
-        $warnings = array();
-        try {
-            if ($this->is_media_replacement_options_database_ref($ref)) {
-                $option_name = (string) ($write_result['option_name'] ?? $this->get_media_replacement_database_ref_option_name($ref));
-                $warnings = array_merge($warnings, $this->invalidate_media_replacement_option_runtime_cache($option_name));
-                $this->finalize_media_replacement_option_write($write_result);
-            } elseif ((string) $ref['table_name'] === $wpdb->posts && 'ID' === (string) $ref['primary_key_column']) {
-                clean_post_cache((int) $ref['primary_key_value']);
-            } elseif ((string) $ref['table_name'] === $wpdb->postmeta && 'meta_id' === (string) $ref['primary_key_column']) {
-                $post_id = $wpdb->get_var($wpdb->prepare('SELECT post_id FROM %i WHERE meta_id = %d', $wpdb->postmeta, (int) $ref['primary_key_value']));
-                if ('' !== (string) $wpdb->last_error) { $warnings[] = array('code' => 'database_runtime_refresh_failed', 'message' => __('Post metadata cache identity could not be read.', 'ultracache') . ' ' . (string) $wpdb->last_error); }
-                elseif ($post_id) { clean_post_cache((int) $post_id); }
-            }
-        } catch (Throwable $error) {
-            $warnings[] = array('code' => 'database_runtime_refresh_failed', 'message' => $error->getMessage());
+        $refs_table = $this->get_media_replacement_refs_table_name();
+        $limit = max(1, min(250, absint($limit)));
+        if ('' === $refs_table || !($wpdb instanceof wpdb)) {
+            return array();
         }
-        return $warnings;
+
+        $rows = $wpdb->get_results(
+            $wpdb->prepare(
+                'SELECT r.id, r.item_id, r.table_name, r.primary_key_column, r.primary_key_value, r.row_identity, r.column_name, r.old_fragment, r.new_fragment, r.serialized, r.json_detected, r.status
+                 FROM %i r
+                 INNER JOIN (
+                     SELECT seed.table_name, seed.primary_key_column, seed.primary_key_value, seed.row_identity, seed.column_name, MIN(seed.id) AS first_id
+                     FROM (
+                         SELECT id, table_name, primary_key_column, primary_key_value, row_identity, column_name
+                         FROM %i
+                         WHERE status IN (%s, %s, %s)
+                         ORDER BY id DESC
+                         LIMIT %d
+                     ) seed
+                     GROUP BY seed.table_name, seed.primary_key_column, seed.primary_key_value, seed.row_identity, seed.column_name
+                 ) grouped
+                   ON grouped.table_name = r.table_name
+                  AND grouped.primary_key_column = r.primary_key_column
+                  AND grouped.primary_key_value = r.primary_key_value
+                  AND grouped.row_identity = r.row_identity
+                  AND grouped.column_name = r.column_name
+                 WHERE r.status IN (%s, %s, %s, %s)
+                 ORDER BY grouped.first_id DESC, r.id DESC',
+                $refs_table,
+                $refs_table,
+                'verified',
+                'replaced',
+                'verify_failed',
+                $limit,
+                'verified',
+                'replaced',
+                'verify_failed',
+                'restored'
+            ),
+            ARRAY_A
+        );
+
+        if (!is_array($rows) || empty($rows)) {
+            return array();
+        }
+
+        $groups = array();
+        foreach ($rows as $row) {
+            $key = $this->get_media_replacement_database_physical_row_key((array) $row);
+            if (!isset($groups[$key])) {
+                $groups[$key] = array();
+            }
+            $groups[$key][] = (array) $row;
+        }
+
+        return array_values($groups);
     }
 
     private function rollback_media_replacement_database_row_group(array $refs)
     {
-        global $wpdb;
         $refs = array_values(array_filter($refs, 'is_array'));
-        if (empty($refs)) { return array('results' => array()); }
-        $group_key = $this->get_media_replacement_database_physical_row_key($refs[0]);
-        $results = array(); $work_refs = array(); $source_warnings = array();
+        if (empty($refs)) {
+            return array('results' => array());
+        }
+
+        $first_ref = $refs[0];
+        $group_key = $this->get_media_replacement_database_physical_row_key($first_ref);
+        $results = array();
+        $work_refs = array();
+
         foreach ($refs as $ref) {
-            $id = absint($ref['id'] ?? 0);
-            if ($id <= 0 || '' === (string) $ref['old_fragment'] || '' === (string) $ref['new_fragment'] || $ref['old_fragment'] === $ref['new_fragment']) {
-                $results[$id] = array('status' => 'rollback_failed', 'message' => __('Invalid planned database rollback reference.', 'ultracache')); continue;
+            $ref_id = absint($ref['id'] ?? 0);
+            if ('restored' === (string) ($ref['status'] ?? '')) {
+                if ($ref_id > 0) {
+                    $results[$ref_id] = array('status' => 'restored', 'message' => '', 'already_restored' => true);
+                }
+                continue;
+            }
+
+            $old_fragment = (string) ($ref['old_fragment'] ?? '');
+            $new_fragment = (string) ($ref['new_fragment'] ?? '');
+            if ($ref_id <= 0 || '' === $old_fragment || '' === $new_fragment || $old_fragment === $new_fragment) {
+                if ($ref_id > 0) {
+                    $results[$ref_id] = array('status' => 'rollback_failed', 'message' => __('Invalid planned database rollback row.', 'ultracache'));
+                }
+                continue;
             }
             if (!hash_equals($group_key, $this->get_media_replacement_database_physical_row_key($ref))) {
-                $results[$id] = array('status' => 'rollback_failed', 'message' => __('The reference belongs to a different physical database row.', 'ultracache')); continue;
+                $results[$ref_id] = array('status' => 'rollback_failed', 'message' => __('The database rollback batch mixed different physical rows.', 'ultracache'));
+                continue;
+            }
+            $identity = $this->validate_media_replacement_database_ref_identity($ref);
+            if (empty($identity['valid'])) {
+                $results[$ref_id] = array('status' => 'rollback_failed', 'message' => (string) ($identity['message'] ?? __('The planned database-row identity could not be verified.', 'ultracache')));
+                continue;
             }
             $work_refs[] = $ref;
         }
-        if (!$work_refs) { return array('results' => $results); }
+
+        if (empty($work_refs)) {
+            return array('results' => $results);
+        }
+
         $base_ref = $work_refs[0];
-        $source = $this->get_media_replacement_database_source($base_ref);
-        if (empty($source['success'])) {
-            $cause = !empty($source['message']) ? (string) $source['message'] : __('The selected database source does not currently exist.', 'ultracache');
-            foreach ($work_refs as $ref) { $results[(int) $ref['id']] = array('status' => 'rollback_failed', 'message' => $cause); }
+        $stored_value = $this->get_media_replacement_database_row_value($base_ref);
+        if (null === $stored_value) {
+            foreach ($work_refs as $ref) {
+                $results[absint($ref['id'])] = array('status' => 'rollback_failed', 'message' => __('The database row for this rollback could not be read.', 'ultracache'));
+            }
             return array('results' => $results);
         }
-        if (empty($source['exists'])) {
-            foreach ($work_refs as $ref) $results[(int) $ref['id']] = array('status' => 'not_needed', 'message' => __('The source no longer exists; no reference needs restoring.', 'ultracache'));
-            return array('results' => $results);
-        }
-        $stored = (string) $source['value'];
-        // The current physical value supplies its representation. Prepared copies
-        // need not agree, and no unrelated reference grants permission to this one.
-        $working = $stored; $successful = array(); $already = array();
+        $stored_value = (string) $stored_value;
+
+        $planned_serialized = !empty($base_ref['serialized']);
+        $planned_json = !empty($base_ref['json_detected']);
         foreach ($work_refs as $ref) {
-            $id = (int) $ref['id']; $old = (string) $ref['old_fragment']; $new = (string) $ref['new_fragment'];
-            if (!$this->media_replacement_database_value_uses_image($working, $new) && !$this->media_replacement_database_value_uses_image($working, $old)) {
-                $results[$id] = array('status' => 'not_needed', 'message' => __('The selected image reference is no longer present; the current value was retained.', 'ultracache')); continue;
-            }
-            $original = $this->get_media_replacement_rollback_original_resource($ref);
-            if (empty($original['available'])) {
-                $results[$id] = array('status' => 'rollback_failed', 'message' => $original['message'], 'code' => $original['code'], 'resource' => $original['row'] ?? array('id' => $ref['item_id'])); continue;
-            }
-            $source_warnings[$id] = $original['warnings'];
-            if (!$this->media_replacement_database_value_uses_image($working, $new) && $this->media_replacement_database_value_uses_image($working, $old)) {
-                $already[$id] = true; $successful[$id] = $ref; continue;
-            }
-            if (!$this->media_replacement_database_value_uses_image($working, $new)) {
-                $results[$id] = array('status' => 'rollback_failed', 'message' => __('This replacement reference is no longer present; other references and the current unrelated value were preserved.', 'ultracache')); continue;
-            }
-            $built = $this->build_media_replacement_database_value($working, $new, $old);
-            if (empty($built['changed'])) { $results[$id] = array('status' => 'rollback_failed', 'message' => (string) $built['message']); continue; }
-            $candidate = (string) $built['value'];
-            $valid = $this->validate_media_replacement_database_built_value($candidate, $new, $old);
-            if (empty($valid['valid'])) { $results[$id] = array('status' => 'rollback_failed', 'message' => (string) $valid['message']); continue; }
-            $working = $candidate; $successful[$id] = $ref;
-        }
-        $warnings = array();
-        if ($working !== $stored) {
-            $written = $this->compare_and_swap_media_replacement_database_row_value($base_ref, $stored, $working);
-            if (empty($written['updated']) && empty($written['unchanged'])) {
-                $cause = !empty($written['conflict'])
-                    ? __('This database row changed during its write; the current value was retained.', 'ultracache')
-                    : ((string) ($written['message'] ?? __('The database row could not be restored.', 'ultracache')) . ' ' . (string) $wpdb->last_error);
-                foreach ($successful as $id => $ref) {
-                    if (!isset($already[$id])) { $results[$id] = array('status' => 'rollback_failed', 'message' => $cause); unset($successful[$id]); }
+            if ((!empty($ref['serialized'])) !== $planned_serialized || (!empty($ref['json_detected'])) !== $planned_json) {
+                $message = __('The prepared references for this database row disagree about its stored representation. The current value was preserved.', 'ultracache');
+                foreach ($work_refs as $row_ref) {
+                    $results[absint($row_ref['id'])] = array('status' => 'rollback_failed', 'message' => $message);
                 }
-            } else {
-                // Actual successful SQL is not undone by a diagnostic readback or
-                // a missing cache entry. Refresh the WordPress runtime separately.
-                $warnings = $this->refresh_media_replacement_row_runtime($base_ref, $written);
+                return array('results' => $results);
             }
-        } else { $warnings = $this->refresh_media_replacement_row_runtime($base_ref, array()); }
-        foreach ($successful as $id => $ref) {
-            if (isset($written['written_value']) && $written['written_value'] !== $working
-                && ($this->media_replacement_database_value_uses_image($written['written_value'], $ref['new_fragment'])
-                    || !$this->media_replacement_database_value_uses_image($written['written_value'], $ref['old_fragment']))) {
-                $message = !empty($written['unchanged']) ? (string) $written['message']
-                    : __('WordPress option filters did not restore this selected image reference in the saved value:', 'ultracache') . ' ' . $this->get_media_replacement_logical_image_base($ref['old_fragment']);
-                $results[$id] = array('status' => 'rollback_failed', 'message' => $message);
+        }
+
+        $encoding = $this->validate_media_replacement_database_prepared_encoding($stored_value, $planned_serialized, $planned_json);
+        if (empty($encoding['valid'])) {
+            $message = (string) ($encoding['message'] ?? __('The database row no longer matches the representation recorded by Prepare. The current value was preserved.', 'ultracache'));
+            foreach ($work_refs as $ref) {
+                $results[absint($ref['id'])] = array('status' => 'rollback_failed', 'message' => $message, 'conflict' => true);
+            }
+            return array('results' => $results);
+        }
+
+        $working_value = $stored_value;
+        $changed_ref_ids = array();
+        $already_ref_ids = array();
+
+        /* Validate the whole physical row before producing any rollback write. */
+        foreach ($work_refs as $ref) {
+            $ref_id = absint($ref['id']);
+            $old_fragment = (string) $ref['old_fragment'];
+            $new_fragment = (string) $ref['new_fragment'];
+            $has_old = false !== strpos($working_value, $old_fragment);
+            $has_new = false !== strpos($working_value, $new_fragment);
+
+            if (!$has_new && $has_old) {
+                $already_ref_ids[$ref_id] = true;
                 continue;
             }
-            $results[$id] = array('status' => 'restored', 'message' => '', 'already_restored' => isset($already[$id]), 'warnings' => array_merge($source_warnings[$id] ?? array(), $warnings));
+            if (!$has_new) {
+                $message = __('A prepared replacement reference is no longer present in this database row. The newer row was preserved and no grouped rollback was written.', 'ultracache');
+                foreach ($work_refs as $row_ref) {
+                    $row_id = absint($row_ref['id']);
+                    if ('restored' !== (string) ($row_ref['status'] ?? '')) {
+                        $results[$row_id] = array('status' => 'rollback_failed', 'message' => $message, 'conflict' => true);
+                    }
+                }
+                return array('results' => $results);
+            }
+
+            $replacement = $this->build_media_replacement_database_value(
+                $working_value,
+                $new_fragment,
+                $old_fragment,
+                $encoding['serialized'],
+                $encoding['json_detected']
+            );
+            if (empty($replacement['changed'])) {
+                $message = (string) ($replacement['message'] ?? __('No grouped database rollback value was produced.', 'ultracache'));
+                foreach ($work_refs as $row_ref) {
+                    $row_id = absint($row_ref['id']);
+                    if ('restored' !== (string) ($row_ref['status'] ?? '')) {
+                        $results[$row_id] = array('status' => 'rollback_failed', 'message' => $message);
+                    }
+                }
+                return array('results' => $results);
+            }
+
+            $candidate = (string) ($replacement['value'] ?? '');
+            $validation = $this->validate_media_replacement_database_built_value(
+                $candidate,
+                $new_fragment,
+                $old_fragment,
+                $encoding['serialized'],
+                $encoding['json_detected']
+            );
+            if (empty($validation['valid'])) {
+                $message = (string) ($validation['message'] ?? __('The grouped database rollback value failed pre-write validation.', 'ultracache'));
+                foreach ($work_refs as $row_ref) {
+                    $row_id = absint($row_ref['id']);
+                    if ('restored' !== (string) ($row_ref['status'] ?? '')) {
+                        $results[$row_id] = array('status' => 'rollback_failed', 'message' => $message);
+                    }
+                }
+                return array('results' => $results);
+            }
+
+            $working_value = $candidate;
+            $changed_ref_ids[$ref_id] = true;
+        }
+
+        if ($working_value !== $stored_value) {
+            $write_result = $this->compare_and_swap_media_replacement_database_row_value($base_ref, $stored_value, $working_value);
+            if (empty($write_result['updated'])) {
+                $message = !empty($write_result['conflict'])
+                    ? __('The database row changed after it was read. The newer value was preserved and no grouped rollback was written.', 'ultracache')
+                    : (string) ($write_result['message'] ?? __('The database row could not be restored.', 'ultracache'));
+                foreach ($work_refs as $ref) {
+                    $results[absint($ref['id'])] = array('status' => 'rollback_failed', 'message' => $message, 'conflict' => !empty($write_result['conflict']));
+                }
+                return array('results' => $results);
+            }
+
+            $verified_value = $this->get_media_replacement_database_row_value($base_ref);
+            if (null === $verified_value) {
+                $this->compare_and_swap_media_replacement_database_row_value($base_ref, $working_value, $stored_value);
+                foreach ($work_refs as $ref) {
+                    $results[absint($ref['id'])] = array('status' => 'rollback_failed', 'message' => __('The grouped database rollback could not be read back for verification.', 'ultracache'));
+                }
+                return array('results' => $results);
+            }
+            $verified_value = (string) $verified_value;
+            foreach ($work_refs as $ref) {
+                if (false === strpos($verified_value, (string) $ref['old_fragment']) || false !== strpos($verified_value, (string) $ref['new_fragment'])) {
+                    $this->compare_and_swap_media_replacement_database_row_value($base_ref, $working_value, $stored_value);
+                    foreach ($work_refs as $row_ref) {
+                        $results[absint($row_ref['id'])] = array('status' => 'rollback_failed', 'message' => __('One or more prepared references could not be verified after the grouped database rollback.', 'ultracache'));
+                    }
+                    return array('results' => $results);
+                }
+            }
+
+            if (!empty($encoding['serialized'])) {
+                $serialized_check = $this->verify_media_replacement_serialized_database_value($verified_value);
+                if (empty($serialized_check['verified']) || !empty($serialized_check['repaired'])) {
+                    $this->compare_and_swap_media_replacement_database_row_value($base_ref, $working_value, $stored_value);
+                    foreach ($work_refs as $ref) {
+                        $results[absint($ref['id'])] = array('status' => 'rollback_failed', 'message' => __('The serialized database value did not verify cleanly after grouped rollback.', 'ultracache'));
+                    }
+                    return array('results' => $results);
+                }
+            }
+            if (!empty($encoding['json_detected'])) {
+                json_decode($verified_value, true);
+                if (JSON_ERROR_NONE !== json_last_error()) {
+                    $this->compare_and_swap_media_replacement_database_row_value($base_ref, $working_value, $stored_value);
+                    foreach ($work_refs as $ref) {
+                        $results[absint($ref['id'])] = array('status' => 'rollback_failed', 'message' => __('The JSON-like database value did not verify after grouped rollback.', 'ultracache'));
+                    }
+                    return array('results' => $results);
+                }
+            }
+
+            $runtime = $this->verify_media_replacement_option_runtime_state($base_ref, $verified_value);
+            if (empty($runtime['verified'])) {
+                $this->compare_and_swap_media_replacement_database_row_value($base_ref, $working_value, $stored_value);
+                foreach ($work_refs as $ref) {
+                    $results[absint($ref['id'])] = array('status' => 'rollback_failed', 'message' => (string) ($runtime['message'] ?? __('The WordPress option runtime cache did not verify after grouped rollback.', 'ultracache')));
+                }
+                return array('results' => $results);
+            }
+            $this->finalize_media_replacement_option_write($write_result);
+        } else {
+            $runtime = $this->verify_media_replacement_option_runtime_state($base_ref, $stored_value);
+            if (empty($runtime['verified'])) {
+                foreach ($work_refs as $ref) {
+                    $results[absint($ref['id'])] = array('status' => 'rollback_failed', 'message' => (string) ($runtime['message'] ?? __('The WordPress option runtime cache did not verify for the already-restored database row.', 'ultracache')));
+                }
+                return array('results' => $results);
+            }
+        }
+
+        foreach ($work_refs as $ref) {
+            $results[absint($ref['id'])] = array('status' => 'restored', 'message' => '', 'already_restored' => isset($already_ref_ids[absint($ref['id'])]));
         }
         return array('results' => $results);
     }
 
     public function rollback_media_library_replacement_database_replacements($args = array())
     {
-        if (!$this->ensure_media_replacement_tables()) { return array('success'=>false,'message'=>__('Media replacement storage is unavailable.', 'ultracache')); }
-        global $wpdb;
-        $args = is_array($args) ? $args : array(); $limit = max(1,min(250,(int)($args['limit']??50)));
-        $cursor = max(0,(int)($args['before_group_id']??0));
-        $groups = $this->get_media_replacement_database_rollback_groups($limit+1,$cursor);
-        $more = count($groups)>$limit; $groups = array_slice($groups,0,$limit);
-        $processed=0; $restored=0; $not_needed=0; $failed=0; $sync_failed=0; $errors=array(); $warnings=array(); $state_error='';
+        if (!$this->ensure_media_replacement_tables()) {
+            return array('success' => false, 'message' => __('Media Library replacement registry tables are not available.', 'ultracache'));
+        }
+
+        $args = is_array($args) ? $args : array();
+        if (!$this->media_replacement_has_registry_rows()) {
+            return $this->build_media_replacement_empty_registry_response(__('No Media Library replacement registry rows are available for database rollback. Restore the database backup, then run Restart Replacement Plan again.', 'ultracache'));
+        }
+
+        $limit = max(10, min(250, absint($args['limit'] ?? 50)));
+        $groups = $this->get_media_replacement_database_rollback_groups($limit);
+        $batch_processed = 0;
+        $batch_restored = 0;
+        $batch_failed = 0;
+        $registry_sync_failed = 0;
+
         foreach ($groups as $group) {
-            $cursor = (int)$group[0]['rollback_group_id'];
-            $outcome = $this->rollback_media_replacement_database_row_group($group);
-            foreach ($group as $ref) {
-                $processed++; $id=(int)$ref['id'];
-                $result = $outcome['results'][$id] ?? array('status'=>'rollback_failed','message'=>__('No result was returned for the database reference.', 'ultracache'));
-                $resource = $result['resource'] ?? array('id'=>$ref['item_id']);
-                foreach ((array)($result['warnings']??array()) as $warning) {
-                    $warnings[]=$this->record_media_replacement_resource_failure('rollback-database',(string)$warning['code'],$resource,$warning);
+            $group_result = $this->rollback_media_replacement_database_row_group((array) $group);
+            $ref_results = isset($group_result['results']) && is_array($group_result['results']) ? $group_result['results'] : array();
+            foreach ((array) $group as $ref) {
+                $ref_id = absint($ref['id'] ?? 0);
+                if ($ref_id <= 0 || 'restored' === (string) ($ref['status'] ?? '')) {
+                    continue;
                 }
-                if ('not_needed' === $result['status']) {
-                    $ok=$this->update_media_replacement_database_rollback_ref_result($id,'not_needed',(string)$result['message']);
-                    $not_needed++;
-                } elseif ('restored' === $result['status']) {
-                    $ok=$this->update_media_replacement_database_rollback_ref_result($id,'restored','');
-                    $restored++;
+                $batch_processed++;
+                $result = isset($ref_results[$ref_id]) ? (array) $ref_results[$ref_id] : array('status' => 'rollback_failed', 'message' => __('Database rollback did not return a result for this prepared reference.', 'ultracache'));
+                $status = (string) ($result['status'] ?? 'rollback_failed');
+                $message = (string) ($result['message'] ?? '');
+                if ('restored' === $status) {
+                    if ($this->update_media_replacement_database_rollback_ref_result($ref_id, 'restored', '')) {
+                        $batch_restored++;
+                    } else {
+                        $registry_sync_failed++;
+                    }
                 } else {
-                    $failed++;
-                    $detail = sprintf(__('Database reference %1$d in %2$s.%3$s:', 'ultracache'),$id,(string)$ref['table_name'],(string)$ref['column_name']) . ' ' . (string)$result['message'];
-                    $error=$this->record_media_replacement_resource_failure('rollback-database','rollback_database_reference_failed',$resource,array('code'=>$result['code']??'rollback_database_reference_failed','message'=>$detail));
-                    $errors[]=$error;
-                    $ok=$this->update_media_replacement_database_rollback_ref_result($id,'rollback_failed',$error['message']);
-                }
-                if (!$ok) {
-                    $sync_failed++; $state_error=__('Database rollback progress could not be stored.', 'ultracache') . ' ' . (string)$wpdb->last_error;
-                    $errors[]=$this->record_media_replacement_resource_failure('rollback-database','rollback_database_progress_write_failed',$resource,array('code'=>'rollback_database_progress_write_failed','message'=>$state_error));
+                    if ($this->update_media_replacement_database_rollback_ref_result($ref_id, 'rollback_failed', '' !== $message ? $message : __('Database rollback failed.', 'ultracache'))) {
+                        $batch_failed++;
+                    } else {
+                        $registry_sync_failed++;
+                    }
                 }
             }
         }
-        $summary=$this->get_media_replacement_database_rollback_summary(); $known=empty($summary['readError']);
-        $cause=$errors ? $errors[0]['message'] : (string)($args['prior_error']??'');
-        $phase_failed=''!==$cause || ($known && !empty($summary['rollbackFailedRefs']));
-        return array('success'=>''===$cause,'blocked'=>''!==$cause,'hasMore'=>$more,'cursorGroupId'=>$cursor,
-            'message'=>(''!==$cause?$cause.' ':'').sprintf(__('Processed %d database references in this chunk.', 'ultracache'),$processed),
-            'status'=>$more?'db_rollback_running':($phase_failed?'db_rollback_failed':'db_rollback_complete'),
-            'errors'=>$errors,'warnings'=>$warnings,'batchProcessedRefs'=>$processed,'batchRestoredRefs'=>$restored,'batchNotNeededRefs'=>$not_needed,'batchRollbackFailedRefs'=>$failed,
-            'registrySyncFailed'=>$sync_failed,'failureStateWriteError'=>$state_error,'referencesFound'=>$summary['totalRefs']??null,
-            'restoredRefs'=>$summary['restoredRefs']??null,'notNeededRefs'=>$summary['notNeededRefs']??null,'pendingRollbackRefs'=>$summary['pendingRollback']??null,'rollbackFailedRefs'=>$summary['rollbackFailedRefs']??null,
-            'summaryReadError'=>(string)($summary['readError']??''),'databaseRolledBack'=>$known?!$more&&!$phase_failed:null,
-            'progressPercent'=>!$known?null:((int)$summary['totalRefs']>0?round(100*((int)$summary['restoredRefs']+(int)$summary['rollbackFailedRefs']+(int)$summary['notNeededRefs'])/(int)$summary['totalRefs'],1):100));
+
+        $summary = $this->get_media_replacement_database_rollback_summary();
+        $total = max(0, (int) ($summary['totalRefs'] ?? 0));
+        $pending = max(0, (int) ($summary['pendingRollback'] ?? 0));
+        $restored = max(0, (int) ($summary['restoredRefs'] ?? 0));
+        $rollback_failed = max(0, (int) ($summary['rollbackFailedRefs'] ?? 0));
+        $has_more = $pending > 0;
+
+        if ($registry_sync_failed > 0) {
+            return array(
+                'success' => false,
+                'blocked' => true,
+                'retryRequired' => true,
+                'status' => 'database_rollback_reconcile_required',
+                'hasMore' => true,
+                'message' => __('Database rows were restored, but one or more rollback registry statuses could not be persisted. Resume Rollback Replacement to reconcile the current values.', 'ultracache'),
+                'registrySyncFailed' => $registry_sync_failed,
+                'rollbackFailedRefs' => $rollback_failed,
+            );
+        }
+
+        return array(
+            'success' => true,
+            'message' => $has_more
+                ? sprintf(
+                    /* translators: 1: number of restored references, 2: number of references remaining. */
+                    __('Media Library replacement database rollback is in progress: %1$d references restored; %2$d remain.', 'ultracache'),
+                    $restored,
+                    $pending
+                )
+                : sprintf(
+                    /* translators: 1: number of restored references, 2: number of references that failed to roll back. */
+                    __('Media Library replacement database rollback restored %1$d references. Failed: %2$d.', 'ultracache'),
+                    $restored,
+                    $rollback_failed
+                ),
+            'status' => $has_more ? 'db_rollback_running' : 'db_rollback_complete',
+            'hasMore' => $has_more,
+            'batchSize' => $limit,
+            'batchProcessedRefs' => $batch_processed,
+            'batchRestoredRefs' => $batch_restored,
+            'batchRollbackFailedRefs' => $batch_failed,
+            'referencesFound' => $total,
+            'restoredRefs' => $restored,
+            'pendingRollbackRefs' => $pending,
+            'rollbackFailedRefs' => $rollback_failed,
+            'databaseRolledBack' => !$has_more && 0 === $rollback_failed,
+            'progressPercent' => ($restored + $rollback_failed + $pending) > 0 ? min(100, round((($restored + $rollback_failed) / ($restored + $rollback_failed + $pending)) * 100, 1)) : 100,
+        );
     }
+
 
     private function get_media_replacement_database_preview_summary()
     {
@@ -3474,7 +4037,6 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
             'pendingRefs'      => 0,
             'replacedRefs'     => 0,
             'verifiedRefs'     => 0,
-            'notNeededRefs'    => 0,
             'failedRefs'       => 0,
             'verifyFailedRefs' => 0,
             'restoredRefs'     => 0,
@@ -3486,24 +4048,14 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
             'tables'           => array(),
         );
 
-        $read_error = ''; $rows = null;
-        try {
-            $rows = $wpdb->get_results(
-                $wpdb->prepare(
-                    'SELECT status, COUNT(*) AS ref_count, SUM(serialized) AS serialized_refs, SUM(json_detected) AS json_refs FROM %i GROUP BY status',
-                    $refs_table
-                ),
-                ARRAY_A
-            );
+        $rows = $wpdb->get_results(
+            $wpdb->prepare(
+                'SELECT status, COUNT(*) AS ref_count, SUM(serialized) AS serialized_refs, SUM(json_detected) AS json_refs FROM %i GROUP BY status',
+                $refs_table
+            ),
+            ARRAY_A
+        );
 
-            $read_error = (string) $wpdb->last_error;
-        } catch (Throwable $error) { $read_error = $error->getMessage(); }
-        if (!is_array($rows) || '' !== $read_error) {
-            $message = __('Database replacement statistics are unavailable.', 'ultracache') . ' ' . $read_error;
-            $this->record_media_replacement_resource_failure('database-statistics', 'database_statistics_read_failed', array(), array('code' => 'database_statistics_read_failed', 'message' => $message));
-            return array_fill_keys(array_keys($summary), null) + array('statisticsAvailable' => false, 'tableStatisticsAvailable' => false);
-        }
-        $summary['statisticsAvailable'] = true;
         foreach ((array) $rows as $row) {
             $status = isset($row['status']) ? sanitize_key((string) $row['status']) : '';
             $count  = isset($row['ref_count']) ? max(0, (int) $row['ref_count']) : 0;
@@ -3520,8 +4072,6 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
                 if ('verified' === $status) {
                     $summary['verifiedRefs'] += $count;
                 }
-            } elseif ('not_needed' === $status) {
-                $summary['notNeededRefs'] += $count;
             } elseif ('restored' === $status) {
                 $summary['restoredRefs'] += $count;
             } elseif (in_array($status, array('failed', 'verify_failed', 'rollback_failed'), true)) {
@@ -3539,27 +4089,16 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
 
         $summary['plainRefs'] = max(0, (int) $summary['totalRefs'] - (int) $summary['serializedRefs'] - (int) $summary['jsonRefs']);
 
-        $read_error = ''; $table_rows = null;
-        try {
-            $table_rows = $wpdb->get_results(
-                $wpdb->prepare(
-                    'SELECT table_name, COUNT(*) AS ref_count FROM %i WHERE status <> %s GROUP BY table_name ORDER BY ref_count DESC, table_name ASC',
-                    $refs_table,
-                    'excluded'
-                ),
-                ARRAY_A
-            );
+        $table_rows = $wpdb->get_results(
+            $wpdb->prepare(
+                'SELECT table_name, COUNT(*) AS ref_count FROM %i WHERE status <> %s GROUP BY table_name ORDER BY ref_count DESC, table_name ASC',
+                $refs_table,
+                'excluded'
+            ),
+            ARRAY_A
+        );
 
-            $read_error = (string) $wpdb->last_error;
-        } catch (Throwable $error) { $read_error = $error->getMessage(); }
-        $summary['tableStatisticsAvailable'] = is_array($table_rows) && '' === $read_error;
-        if (!$summary['tableStatisticsAvailable']) {
-            $summary['tables'] = null;
-            $message = __('Database replacement table statistics are unavailable.', 'ultracache') . ' ' . $read_error;
-            $this->record_media_replacement_resource_failure('database-table-statistics', 'database_table_statistics_read_failed', array(), array('code' => 'database_table_statistics_read_failed', 'message' => $message));
-            return $summary;
-        }
-        foreach ($table_rows as $row) {
+        foreach ((array) $table_rows as $row) {
             $table_name = isset($row['table_name']) ? $this->sanitize_media_replacement_db_identifier((string) $row['table_name'], 191) : '';
             $count      = isset($row['ref_count']) ? max(0, (int) $row['ref_count']) : 0;
             if ('' === $table_name || $count <= 0) {
@@ -3644,6 +4183,11 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
 
         $args = is_array($args) ? $args : array();
         $issue_confirmation_token = !array_key_exists('issue_confirmation_token', $args) || !empty($args['issue_confirmation_token']);
+        if (!$this->media_replacement_has_registry_rows()) {
+            $empty = $this->build_media_replacement_empty_registry_response(__('No Media Library replacement registry rows are available for database replacement preview. Restore the database backup or roll back attachment metadata, then run Restart Replacement Plan again.', 'ultracache'));
+            $empty['hasReplacementPreview'] = false;
+            return $empty;
+        }
 
         $limit  = isset($args['limit']) ? absint($args['limit']) : 200;
         $offset = isset($args['offset']) ? absint($args['offset']) : 0;
@@ -3660,19 +4204,17 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
             );
         }
 
-        $known = !isset($summary['statisticsAvailable']) || $summary['statisticsAvailable'];
         $summary['duplicateRefsSkipped'] = (int) $duplicates_removed;
         $total = isset($summary['totalRefs']) ? max(0, (int) $summary['totalRefs']) : 0;
         $pending_refs = isset($summary['pendingRefs']) ? max(0, (int) $summary['pendingRefs']) : 0;
         $verified_refs = isset($summary['verifiedRefs']) ? max(0, (int) $summary['verifiedRefs']) : 0;
-        $not_needed_refs = max(0, (int) ($summary['notNeededRefs'] ?? 0));
         $verify_failed_refs = isset($summary['verifyFailedRefs']) ? max(0, (int) $summary['verifyFailedRefs']) : 0;
         $restored_refs = isset($summary['restoredRefs']) ? max(0, (int) $summary['restoredRefs']) : 0;
         $rollback_failed_refs = isset($summary['rollbackFailedRefs']) ? max(0, (int) $summary['rollbackFailedRefs']) : 0;
         $replaced_refs = isset($summary['replacedRefs']) ? max(0, (int) $summary['replacedRefs']) : 0;
         $pending_verify_refs = max(0, $replaced_refs - $verified_refs);
-        $items = $this->get_media_replacement_database_preview_rows($limit, $offset);
-        $has_more = $known ? ($offset + count($items)) < $total : !empty($this->get_media_replacement_database_preview_rows(1, $offset + count($items)));
+        $items = $total > 0 ? $this->get_media_replacement_database_preview_rows($limit, $offset) : array();
+        $has_more = ($offset + count($items)) < $total;
         $database_replaced = $total > 0 && 0 === $pending_refs;
 
         if ($pending_refs > 0) {
@@ -3687,7 +4229,7 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
             $message = sprintf(
                 /* translators: %d: database reference count. */
                 __('Media Library replacement has applied %d database replacements. Verification is still pending for some rows.', 'ultracache'),
-                $replaced_refs
+                $total
             );
         } elseif ($verify_failed_refs > 0) {
             $next_step = __('Review failed database verification rows before cleanup. Verify does not repair or modify site content.', 'ultracache');
@@ -3703,7 +4245,7 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
                 __('Media Library replacement database rollback found %d row that still needs attention.', 'ultracache'),
                 $rollback_failed_refs
             );
-        } elseif ($total > 0 && $restored_refs + $not_needed_refs === $total) {
+        } elseif ($total > 0 && $restored_refs === $total) {
             $next_step = __('Database reference rollback is complete. Original files and attachment metadata still remain; cleanup should not run yet.', 'ultracache');
             $message = sprintf(
                 /* translators: %d: restored database reference count. */
@@ -3722,18 +4264,10 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
             $message = __('Media Library replacement database replacement preview found no old image references to apply. No database content changes are needed for this workflow.', 'ultracache');
         }
 
-        if ($known && $not_needed_refs > 0) $message .= ' ' . sprintf(__('No longer needed: %d.', 'ultracache'), $not_needed_refs);
-
-        if (!$known) {
-            $message = __('Database replacement rows are available; their statistics could not be read. See Error History.', 'ultracache');
-            $next_step = __('The selected database replacement action remains available.', 'ultracache');
-        }
-
         $response = array(
             'success'               => true,
             'message'               => $message,
             'hasReplacementPreview' => true,
-            'statisticsAvailable'   => $known,
             'summary'               => $summary,
             'items'                 => $items,
             'limit'                 => $limit,
@@ -3743,13 +4277,13 @@ trait Ultra_Cache_Media_Replacement_Database_Trait
             'nextOffset'            => $has_more ? $offset + count($items) : $offset,
             'previousOffset'        => max(0, $offset - $limit),
             'databasePreviewOnly'   => !$database_replaced,
-            'databaseReplaced'      => $known ? ($database_replaced) : null,
-            'databaseVerified'      => $known ? ($total > 0 && $verified_refs + $not_needed_refs === $total) : null,
-            'databaseRolledBack'    => $known ? ($total > 0 && $restored_refs + $not_needed_refs === $total) : null,
+            'databaseReplaced'      => $database_replaced,
+            'databaseVerified'      => $total > 0 && $verified_refs === $total,
+            'databaseRolledBack'    => $total > 0 && $restored_refs === $total,
             'nextStep'              => $next_step,
         );
 
-        return $this->add_media_replacement_confirmation_token_to_response($response, 'database_apply', $issue_confirmation_token);
+        return $this->add_media_replacement_confirmation_token_to_response($response, 'database_apply', $issue_confirmation_token && $pending_refs > 0);
     }
 
 }

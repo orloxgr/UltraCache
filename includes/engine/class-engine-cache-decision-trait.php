@@ -5,28 +5,6 @@ if (!defined('ABSPATH')) {
 
 trait Ultra_Cache_Engine_Cache_Decision_Trait
 {
-        private $session_bound_nonce_actions = array();
-
-        /** Observe the real nonce identity without changing the token or session. */
-        public function record_session_bound_nonce_identity($uid, $action)
-        {
-            if (!empty($uid) && !is_user_logged_in()) {
-                $this->session_bound_nonce_actions[(string) $action] = true;
-            }
-            return $uid;
-        }
-
-        /** Only a nonce retained in the public body prevents sharing that body. */
-        private function get_session_bound_nonce_action($html)
-        {
-            foreach (array_keys($this->session_bound_nonce_actions) as $action) {
-                if (false !== strpos($html, wp_create_nonce($action))) {
-                    return sanitize_key($action);
-                }
-            }
-            return '';
-        }
-
         private function get_dynamic_query_args()
         {
             $args = array(
@@ -56,6 +34,13 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
             return array_values($normalized);
         }
 
+        private function get_hard_security_excluded_query_args()
+        {
+            return function_exists('ultracache_get_query_cache_hard_blocked_defaults')
+                ? ultracache_get_query_cache_hard_blocked_defaults()
+                : array();
+        }
+
         private function get_hard_security_excluded_paths()
         {
             $paths = array(
@@ -69,8 +54,7 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
                 '/ultracache-varnishtest/',
             );
 
-            $settings = $this->get_settings();
-            if (!empty($settings['woo_safe_mode']) && function_exists('ultracache_get_woocommerce_dynamic_paths')) {
+            if (function_exists('ultracache_get_woocommerce_dynamic_paths')) {
                 $paths = array_merge($paths, ultracache_get_woocommerce_dynamic_paths());
             }
 
@@ -80,6 +64,54 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
         private function merge_hard_security_excluded_paths(array $excluded_paths)
         {
             return array_values(array_unique(array_merge($excluded_paths, $this->get_hard_security_excluded_paths())));
+        }
+
+        private function get_hard_security_unsafe_cookie_patterns()
+        {
+            return array(
+                'wordpress_logged_in_',
+                'wordpress_sec_',
+                'wp-postpass_',
+                'comment_author_',
+                'woocommerce_items_in_cart',
+                'woocommerce_cart_hash',
+                'wp_woocommerce_session_',
+            );
+        }
+
+        private function normalize_cookie_pattern_list($patterns)
+        {
+            return function_exists('ultracache_normalize_cookie_pattern_list')
+                ? ultracache_normalize_cookie_pattern_list($patterns)
+                : array();
+        }
+
+        private function get_unsafe_cache_cookie_patterns(array $settings)
+        {
+            $configured = !empty($settings['unsafe_cache_cookie_patterns']) && is_array($settings['unsafe_cache_cookie_patterns'])
+                ? $settings['unsafe_cache_cookie_patterns']
+                : array();
+            $patterns = array_merge($configured, $this->get_hard_security_unsafe_cookie_patterns());
+
+            /**
+             * Filter incoming cookie-name patterns that force public HTML cache bypass.
+             *
+             * This filter is intentionally request-state based. Response Set-Cookie headers
+             * use the separate ultracache_response_cookie_reject_patterns policy.
+             *
+             * @param array $patterns Normalized later by UltraCache.
+             * @param array $settings Runtime cache settings.
+             */
+            $patterns = apply_filters('ultracache_cache_bypass_cookie_patterns', $patterns, $settings);
+
+            return $this->normalize_cookie_pattern_list($patterns);
+        }
+
+        private function get_response_cookie_reject_patterns(array $settings)
+        {
+            return function_exists('ultracache_get_response_cookie_reject_patterns')
+                ? ultracache_get_response_cookie_reject_patterns($settings)
+                : array();
         }
 
         private function get_response_cookie_cache_policy(array $cookie_names, array $settings)
@@ -94,6 +126,15 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
                 );
         }
 
+        private function get_safe_tracking_cookie_patterns(array $settings)
+        {
+            return $this->normalize_cookie_pattern_list(
+                !empty($settings['safe_tracking_cookie_patterns']) && is_array($settings['safe_tracking_cookie_patterns'])
+                    ? $settings['safe_tracking_cookie_patterns']
+                    : array()
+            );
+        }
+
         private function cookie_name_matches_pattern($cookie_name, $pattern)
         {
             return function_exists('ultracache_cookie_name_matches_pattern')
@@ -104,6 +145,12 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
         {
             return function_exists('ultracache_cookie_name_matches_any_pattern')
                 && ultracache_cookie_name_matches_any_pattern($cookie_name, $patterns);
+        }
+
+        private function all_cookie_names_match_patterns(array $cookie_names, array $patterns)
+        {
+            return function_exists('ultracache_all_cookie_names_match_patterns')
+                && ultracache_all_cookie_names_match_patterns($cookie_names, $patterns);
         }
 
         /** Whether one incoming cookie is part of the WooCommerce LiteSpeed ESI shared-parent contract. */
@@ -163,12 +210,129 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
             return class_exists('WooCommerce') || function_exists('WC');
         }
 
+        /**
+         * Whether a clean anonymous response may still seed UltraCache's local
+         * page cache when WooCommerce creates only its session/cart cookie while
+         * the finalized document is a verified native LiteSpeed mini-cart ESI
+         * parent. The cookie-bearing response itself remains no-cache for
+         * LiteSpeed/shared caches; only the HTML body is stored locally so a
+         * later clean/advanced-cache handoff can publish the verified parent.
+         *
+         * This exception is deliberately unavailable to requests that arrived
+         * with Woo/auth state, query strings, dynamic Woo endpoints, or another
+         * cache-forbidding response header.
+         *
+         * @param string $skip_reason Current page-store rejection reason.
+         * @param array  $litespeed_esi_metadata Finalized native LiteSpeed ESI metadata.
+         * @return bool
+         */
+        private function can_store_anonymous_litespeed_woocommerce_esi_parent_with_response_cookie($skip_reason, array $litespeed_esi_metadata)
+        {
+            if (0 !== strpos((string) $skip_reason, 'set-cookie-private:')) {
+                return false;
+            }
+
+            if (
+                empty($litespeed_esi_metadata['woocommerceMiniCart'])
+                || (int) ($litespeed_esi_metadata['fragmentCount'] ?? 0) <= 0
+                || !function_exists('ultracache_litespeed_esi_is_enabled')
+                || !ultracache_litespeed_esi_is_enabled()
+                || !empty($this->litespeed_woocommerce_esi_provisional_request)
+            ) {
+                return false;
+            }
+
+            $method = strtoupper(trim((string) ultracache_server_value('REQUEST_METHOD')));
+            if ('GET' !== $method && 'HEAD' !== $method) {
+                return false;
+            }
+
+            if ('' !== trim((string) ultracache_server_value('QUERY_STRING'))) {
+                return false;
+            }
+
+            if (function_exists('is_user_logged_in') && is_user_logged_in()) {
+                return false;
+            }
+
+            foreach (array_keys((array) $_COOKIE) as $cookie_name) {
+                $cookie_name = (string) $cookie_name;
+                if (
+                    $this->is_litespeed_woocommerce_esi_session_cookie_name($cookie_name)
+                    || $this->cookie_name_matches_any_pattern(
+                        $cookie_name,
+                        array('wordpress_logged_in_', 'wordpress_sec_', 'wp-postpass_', 'comment_author_')
+                    )
+                ) {
+                    return false;
+                }
+            }
+
+            $response_cookie_names = method_exists($this, 'get_response_set_cookie_names')
+                ? $this->get_response_set_cookie_names()
+                : array();
+            if (empty($response_cookie_names)) {
+                return false;
+            }
+            $settings = $this->get_settings();
+            $safe_tracking_patterns = !empty($settings['cache_safe_tracking_cookies'])
+                ? $this->get_safe_tracking_cookie_patterns($settings)
+                : array();
+            $woocommerce_session_cookie_seen = false;
+
+            foreach ($response_cookie_names as $cookie_name) {
+                $cookie_name = trim((string) $cookie_name);
+                $cookie_name_lc = strtolower($cookie_name);
+
+                if (0 === strpos($cookie_name_lc, 'wp_woocommerce_session_')) {
+                    $woocommerce_session_cookie_seen = true;
+                    continue;
+                }
+
+                if (!empty($safe_tracking_patterns) && $this->cookie_name_matches_any_pattern($cookie_name, $safe_tracking_patterns)) {
+                    continue;
+                }
+
+                return false;
+            }
+
+            if (!$woocommerce_session_cookie_seen) {
+                return false;
+            }
+
+            foreach (headers_list() as $header_line) {
+                $header_line = (string) $header_line;
+                if (0 === stripos($header_line, 'Pragma:') && false !== stripos($header_line, 'no-cache')) {
+                    return false;
+                }
+                if (0 === stripos($header_line, 'Surrogate-Control:')
+                    && 1 === preg_match('/(?:^|[,\s])(private|no-store)(?:$|[,=\s])/', strtolower($header_line))) {
+                    return false;
+                }
+                if (0 === stripos($header_line, 'Cache-Control:')) {
+                    $value = strtolower(trim(substr($header_line, strlen('Cache-Control:'))));
+                    if (1 === preg_match('/(?:^|[,\s])(private|no-store|no-cache)(?:$|[,=\s])/', $value)) {
+                        return false;
+                    }
+                }
+                if (0 === stripos($header_line, 'X-LiteSpeed-Cache-Control:')) {
+                    $value = strtolower(trim(substr($header_line, strlen('X-LiteSpeed-Cache-Control:'))));
+                    if (1 === preg_match('/(?:^|[,\s])(private|no-store|no-cache)(?:$|[,=\s])/', $value)) {
+                        return false;
+                    }
+                }
+            }
+
+            return true;
+        }
+
         private function get_internal_control_query_args()
         {
             return array(
                 'ultracache_revalidate',
                 'ultracache_rt',
                 'ultracache_rv',
+                'ultracache_bucket',
                 'ultracache_store_profile',
                 'ultracache_callback_profile',
                 'ultracache_store_profile_verbose',
@@ -197,7 +361,7 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
 
             $lookup = array_fill_keys($this->get_internal_control_query_args(), true);
             foreach (array_keys($query_vars) as $query_key) {
-                $normalized_key = (string) $query_key;
+                $normalized_key = sanitize_key((string) $query_key);
                 if (isset($lookup[$normalized_key])) {
                     return true;
                 }
@@ -213,11 +377,7 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
             }
 
             $headers = array(
-                'HTTP_X_ULTRACACHE_DELIVERY_PHASE',
-                'HTTP_X_ULTRACACHE_DELIVERY_MANIFEST',
-                'HTTP_X_ULTRACACHE_DELIVERY_AUTHORIZATION',
                 'HTTP_X_ULTRACACHE_REVALIDATE',
-                'HTTP_X_ULTRACACHE_RUNTIME_TOKEN',
                 'HTTP_X_ULTRACACHE_TOKEN',
                 'HTTP_X_ULTRACACHE_PROFILE_BYPASS',
                 'HTTP_X_ULTRACACHE_STORE_PROFILE',
@@ -226,8 +386,6 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
                 'HTTP_X_ULTRACACHE_CALLBACK_PROFILE',
             );
             foreach ($headers as $header) {
-                if (Ultra_Cache_Varnish_Public_Selection::is_request()
-                    && in_array($header, array('HTTP_X_ULTRACACHE_DELIVERY_PHASE', 'HTTP_X_ULTRACACHE_DELIVERY_AUTHORIZATION'), true)) { continue; }
                 if ('' !== trim((string) ultracache_server_value($header))) {
                     return true;
                 }
@@ -265,14 +423,14 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
             return true;
         }
 
-        private function normalize_configured_excluded_query_args(array $excluded_query_args)
+        private function merge_hard_security_excluded_query_args(array $excluded_query_args)
         {
             if (function_exists('ultracache_build_query_cache_policy')) {
                 $policy = ultracache_build_query_cache_policy(false, array(), $excluded_query_args);
                 return (array) ($policy['hard_blocked_keys'] ?? array());
             }
 
-            return array_values(array_unique($excluded_query_args));
+            return array_values(array_unique(array_merge($excluded_query_args, $this->get_hard_security_excluded_query_args())));
         }
 
         private function query_contains_excluded_keys($query, array $excluded_query_args)
@@ -283,7 +441,7 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
 
             $lookup = array();
             foreach ($excluded_query_args as $excluded_query_arg) {
-                $normalized_arg = (string) $excluded_query_arg;
+                $normalized_arg = sanitize_key((string) $excluded_query_arg);
                 if ('' !== $normalized_arg) {
                     $lookup[$normalized_arg] = true;
                 }
@@ -295,7 +453,7 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
 
             parse_str((string) $query, $query_vars);
             foreach (array_keys($query_vars) as $query_key) {
-                $normalized_key = (string) $query_key;
+                $normalized_key = sanitize_key((string) $query_key);
                 if ('' !== $normalized_key && isset($lookup[$normalized_key])) {
                     return true;
                 }
@@ -319,12 +477,12 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
                 return array();
             }
 
-            return array_values(array_unique(array_filter(array_map('strval', $settings['cache_query_allowlist']), 'strlen')));
+            return array_values(array_unique(array_filter(array_map('sanitize_key', $settings['cache_query_allowlist']))));
         }
 
         private function get_wpml_parameter_cache_contract()
         {
-            if (!function_exists('ultracache_multilingual_get_parameter_cache_contract')) {
+            if (!function_exists('ultracache_wpml_get_parameter_cache_contract')) {
                 return array(
                     'version' => 1,
                     'enabled' => false,
@@ -335,7 +493,7 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
                 );
             }
 
-            $contract = ultracache_multilingual_get_parameter_cache_contract();
+            $contract = ultracache_wpml_get_parameter_cache_contract();
             if (function_exists('ultracache_wpml_normalize_parameter_cache_contract')) {
                 $contract = ultracache_wpml_normalize_parameter_cache_contract($contract);
             }
@@ -392,7 +550,7 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
             $generic_allowlist = $this->get_query_allowlist($settings);
             $generic_lookup = array();
             foreach ($generic_allowlist as $allowed_key) {
-                $allowed_key = (string) $allowed_key;
+                $allowed_key = sanitize_key((string) $allowed_key);
                 if ('' !== $allowed_key) {
                     $generic_lookup[$allowed_key] = true;
                 }
@@ -411,7 +569,7 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
 
             foreach ($query_vars as $query_key => $query_value) {
                 $raw_key = (string) $query_key;
-                $normalized_key = $raw_key;
+                $normalized_key = sanitize_key($raw_key);
                 if ('' === $normalized_key) {
                     return array(
                         'cacheable' => false,
@@ -521,7 +679,10 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
             }
 
             if (array_keys($value) === range(0, count($value) - 1)) {
-                return array_values($value);
+                usort($value, static function ($a, $b) {
+                    return strcmp((string) wp_json_encode($a), (string) wp_json_encode($b));
+                });
+                return $value;
             }
 
             ksort($value);
@@ -544,7 +705,7 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
 
             $lookup = array();
             foreach ($allowlist as $allowed_key) {
-                $allowed_key = (string) $allowed_key;
+                $allowed_key = sanitize_key((string) $allowed_key);
                 if ('' !== $allowed_key) {
                     $lookup[$allowed_key] = true;
                 }
@@ -552,8 +713,7 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
 
             $filtered = array();
             foreach ($query_vars as $query_key => $query_value) {
-                $raw_key = (string) $query_key;
-                $normalized_key = $raw_key;
+                $normalized_key = sanitize_key((string) $query_key);
                 if ('' === $normalized_key) {
                     continue;
                 }
@@ -611,7 +771,7 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
 
             $lookup = array();
             foreach ($allowlist as $allowed_key) {
-                $allowed_key = (string) $allowed_key;
+                $allowed_key = sanitize_key((string) $allowed_key);
                 if ('' !== $allowed_key) {
                     $lookup[$allowed_key] = true;
                 }
@@ -622,10 +782,9 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
             }
 
             foreach (array_keys($query_vars) as $query_key) {
-                $raw_key = (string) $query_key;
-                $normalized_key = $raw_key;
+                $normalized_key = sanitize_key((string) $query_key);
                 if ('' === $normalized_key || !isset($lookup[$normalized_key])) {
-                    return '' !== $normalized_key ? $normalized_key : $raw_key;
+                    return '' !== $normalized_key ? $normalized_key : (string) $query_key;
                 }
             }
 
@@ -664,7 +823,7 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
 
             $lookup = array();
             foreach ($candidate_args as $candidate_arg) {
-                $normalized_arg = (string) $candidate_arg;
+                $normalized_arg = sanitize_key((string) $candidate_arg);
                 if ('' !== $normalized_arg) {
                     $lookup[$normalized_arg] = true;
                 }
@@ -676,7 +835,7 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
 
             parse_str((string) $query, $query_vars);
             foreach (array_keys($query_vars) as $query_key) {
-                $normalized_key = (string) $query_key;
+                $normalized_key = sanitize_key((string) $query_key);
                 if ('' !== $normalized_key && isset($lookup[$normalized_key])) {
                     return $normalized_key;
                 }
@@ -742,30 +901,35 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
                 $settings = $this->get_settings();
             }
 
-            $safe_mode = !empty($settings['woo_safe_mode']);
+            if (function_exists('ultracache_woocommerce_endpoint_contract_requires_fail_closed')
+                && ultracache_woocommerce_endpoint_contract_requires_fail_closed()
+            ) {
+                $this->last_bypass_reason = 'woocommerce-contract-unavailable';
+                return true;
+            }
 
             /*
-             * Safe Mode adds route exclusions. WooCommerce's own no-cache
-             * response and private-session checks remain in the shared evaluator.
-             * Cart-changing/query actions below must still reach WooCommerce
-             * rather than being replaced by a cache hit in either mode.
+             * Public cache-safety hardening: core WooCommerce dynamic endpoints are
+             * never eligible for static HTML cache. The woo_safe_mode setting may
+             * still control broader WooCommerce tuning elsewhere, but cart, checkout,
+             * account, endpoint, and Woo query/cookie requests remain hard bypasses.
              */
-            if ($safe_mode && function_exists('is_cart') && is_cart()) {
+            if (function_exists('is_cart') && is_cart()) {
                 $this->last_bypass_reason = 'woocommerce-cart';
                 return true;
             }
 
-            if ($safe_mode && function_exists('is_checkout') && is_checkout()) {
+            if (function_exists('is_checkout') && is_checkout()) {
                 $this->last_bypass_reason = 'woocommerce-checkout';
                 return true;
             }
 
-            if ($safe_mode && function_exists('is_account_page') && is_account_page()) {
+            if (function_exists('is_account_page') && is_account_page()) {
                 $this->last_bypass_reason = 'woocommerce-account';
                 return true;
             }
 
-            if ($safe_mode && function_exists('is_wc_endpoint_url') && is_wc_endpoint_url()) {
+            if (function_exists('is_wc_endpoint_url') && is_wc_endpoint_url()) {
                 $this->last_bypass_reason = 'woocommerce-endpoint';
                 return true;
             }
@@ -786,12 +950,12 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
                 ? ultracache_get_woocommerce_dynamic_paths()
                 : array();
 
-            if ($safe_mode && $this->path_matches_any_rule($path, $dynamic_paths)) {
+            if ($this->path_matches_any_rule($path, $dynamic_paths)) {
                 $this->last_bypass_reason = 'woocommerce-dynamic-path';
                 return true;
             }
 
-            if ($safe_mode && function_exists('ultracache_match_woocommerce_dynamic_query_rule')
+            if (function_exists('ultracache_match_woocommerce_dynamic_query_rule')
                 && '' !== ultracache_match_woocommerce_dynamic_query_rule($url)
             ) {
                 $this->last_bypass_reason = 'woocommerce-dynamic-query';
@@ -833,7 +997,7 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
 
             $token = sanitize_text_field(ultracache_query_value('ultracache_rt'));
             if ('' === $token) {
-                $token = ultracache_runtime_control_request_token();
+                $token = sanitize_text_field(ultracache_server_value('HTTP_X_ULTRACACHE_TOKEN'));
             }
 
             if ('' === $token) {
@@ -858,20 +1022,6 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
             return $css_scan_request ? false : $redirect_url;
         }
 
-        /** Core's router must describe the public page, not its authenticated Warm transport URL. */
-        public function filter_internal_source_interactivity_data($data)
-        {
-            if (!is_array($data) || !$this->is_internal_revalidate_request()
-                || !is_string($data['state']['core/router']['url'] ?? null) || !function_exists('get_self_link')) { return $data; }
-            $native_url = get_self_link();
-            // Only Core's own current-request URL is transport metadata. Leave
-            // another provider's deliberate router state and all other fields.
-            if ($data['state']['core/router']['url'] === $native_url) {
-                $data['state']['core/router']['url'] = remove_query_arg($this->get_internal_control_query_args(), $native_url);
-            }
-            return $data;
-        }
-
         private function is_profile_bypass_request()
         {
             $header_flag = sanitize_text_field(ultracache_server_value('HTTP_X_ULTRACACHE_PROFILE_BYPASS'));
@@ -880,7 +1030,7 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
                 return false;
             }
 
-            $token = ultracache_runtime_control_request_token();
+            $token = sanitize_text_field(ultracache_server_value('HTTP_X_ULTRACACHE_TOKEN'));
             if ('' === $token) {
                 $token = sanitize_text_field(ultracache_query_value('ultracache_rt'));
             }
@@ -889,6 +1039,14 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
             }
 
             return $this->is_valid_revalidate_token($token);
+        }
+
+        private function clear_revalidate_lock($url)
+        {
+            $lock = $this->get_revalidate_lock_path($url);
+            if ($lock && file_exists($lock)) {
+                ultracache_safe_unlink($lock);
+            }
         }
 
         /**
@@ -991,25 +1149,16 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
          * Evaluate the current request and return one canonical cache eligibility object.
          *
          * @param string $url Optional request URL override.
-         * @param bool $require_page_cache False checks public content admission independently of HTML caching.
          * @return array<string,mixed>
          */
-        public function get_cache_eligibility_decision($url = '', $require_page_cache = true)
+        public function get_cache_eligibility_decision($url = '')
         {
-            $previous_reason = $this->last_bypass_reason;
-            $previous_esi = $this->litespeed_woocommerce_esi_provisional_request;
-            try {
-                $bypass = $this->evaluate_request_cache_bypass($url, $require_page_cache);
-                $reason = $bypass ? (string) $this->last_bypass_reason : 'cacheable';
-                $decision = $this->build_cache_eligibility_decision(!$bypass, $reason, $require_page_cache ? 'request' : 'public-asset');
-                return $require_page_cache ? $this->remember_cache_eligibility_decision($decision) : $decision;
-            } finally {
-                if (!$require_page_cache) {
-                    // A public asset check is not a new HTML-cache decision.
-                    $this->last_bypass_reason = $previous_reason;
-                    $this->litespeed_woocommerce_esi_provisional_request = $previous_esi;
-                }
-            }
+            $bypass = $this->evaluate_request_cache_bypass($url);
+            $reason = $bypass ? (string) $this->last_bypass_reason : 'cacheable';
+
+            return $this->remember_cache_eligibility_decision(
+                $this->build_cache_eligibility_decision(!$bypass, $reason, 'request')
+            );
         }
 
         /**
@@ -1031,7 +1180,7 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
          * @param string $url Optional request URL override.
          * @return bool
          */
-        private function evaluate_request_cache_bypass($url = '', $require_page_cache = true)
+        private function evaluate_request_cache_bypass($url = '')
         {
             $this->profile_request_checkpoint('should_bypass_start');
             $this->last_bypass_reason = '';
@@ -1043,11 +1192,7 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
             ));
 
             $this->profile_request_checkpoint('should_bypass_before_basic_checks');
-            // Authenticated raw warm requests only render a source document;
-            // cache_output_callback returns it without frontend storage. Keep
-            // all actual page/request checks below for that render as well.
-            if ($require_page_cache && empty($settings['enabled']) && empty($settings['build_cache_on_visit'])
-                && !$this->is_warm_raw_source_loopback_request()) {
+            if (empty($settings['enabled'])) {
                 $this->last_bypass_reason = 'disabled';
                 $this->profile_request_checkpoint('should_bypass_return', array('reason' => $this->last_bypass_reason));
                 return true;
@@ -1055,13 +1200,6 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
 
             if (defined('DONOTCACHEPAGE') && DONOTCACHEPAGE) {
                 $this->last_bypass_reason = 'donotcachepage';
-                $this->profile_request_checkpoint('should_bypass_return', array('reason' => $this->last_bypass_reason));
-                return true;
-            }
-
-            $application_private_reason = $this->get_application_private_reason();
-            if ('' !== $application_private_reason) {
-                $this->last_bypass_reason = $application_private_reason;
                 $this->profile_request_checkpoint('should_bypass_return', array('reason' => $this->last_bypass_reason));
                 return true;
             }
@@ -1102,12 +1240,6 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
                 $this->profile_request_checkpoint('should_bypass_return', array('reason' => $this->last_bypass_reason));
                 return true;
             }
-            // The early drop-in and full WordPress HIT path serve the same HTML
-            // publication. Explicit JSON/XML requests retain application delivery.
-            if (!ultracache_page_cache_accepts_html(ultracache_server_value('HTTP_ACCEPT'))) {
-                $this->last_bypass_reason = 'non-html-request';
-                return true;
-            }
             $this->profile_request_checkpoint('should_bypass_after_basic_checks', array('request_method' => $request_method));
 
             $authorization = trim((string) ultracache_server_value('HTTP_AUTHORIZATION'));
@@ -1124,8 +1256,6 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
                 $this->profile_request_checkpoint('should_bypass_return', array('reason' => 'internal-revalidate-allowed'));
                 return false;
             }
-            // Browser revalidation does not make application HTML private;
-            // authenticated internal sources keep their own explicit contract.
             if ($this->has_invalid_internal_control_request(ultracache_server_value('QUERY_STRING'))) {
                 $this->last_bypass_reason = 'invalid-internal-control';
                 $this->profile_request_checkpoint('should_bypass_return', array('reason' => $this->last_bypass_reason));
@@ -1148,20 +1278,33 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
             }
             $this->profile_request_checkpoint('should_bypass_after_user_check');
 
+            $cookies_to_bypass = $this->get_unsafe_cache_cookie_patterns($settings);
             $allow_litespeed_woo_esi_provisional = $this->can_provision_litespeed_woocommerce_esi_shared_parent($settings);
-            // Saved policy owns cookie eligibility. ESI changes fragment delivery,
-            // never the administrator's Private/Shared/variant decision.
-            foreach (ultracache_page_cache_cookie_policy_request_names((array) $_COOKIE, ultracache_server_value('HTTP_COOKIE')) as $cookie_name) {
-                $panel_rule = ultracache_cookie_policy_rule_for_name($cookie_name, (array) ($settings['cookie_policy_rules'] ?? array()));
-                if ('private' === ($panel_rule['action'] ?? '')) {
-                    $this->last_bypass_reason = 'cookie-policy-private-' . $panel_rule['scope'] . '-' . $cookie_name;
+
+            $this->profile_request_checkpoint('should_bypass_before_cookie_checks', array(
+                'cookie_count' => count((array) $_COOKIE),
+                'unsafe_cookie_rule_count' => count($cookies_to_bypass),
+                'litespeed_woo_esi_provisional' => $allow_litespeed_woo_esi_provisional ? 'yes' : 'no',
+            ));
+            foreach ((array) $_COOKIE as $cookie_name => $cookie_value) {
+                foreach ($cookies_to_bypass as $needle) {
+                    if (!$this->cookie_name_matches_pattern($cookie_name, $needle)) {
+                        continue;
+                    }
+
+                    if ($allow_litespeed_woo_esi_provisional && $this->is_litespeed_woocommerce_esi_session_cookie_name($cookie_name)) {
+                        $this->litespeed_woocommerce_esi_provisional_request = true;
+                        continue;
+                    }
+
+                    $this->last_bypass_reason = 'cookie-' . preg_replace('/[^A-Za-z0-9_\-.]/', '', (string) $needle);
+                    $this->profile_request_checkpoint('should_bypass_return', array('reason' => $this->last_bypass_reason));
                     return true;
                 }
-                if ($allow_litespeed_woo_esi_provisional && 'variant' !== ($panel_rule['action'] ?? '')
-                    && $this->is_litespeed_woocommerce_esi_session_cookie_name($cookie_name)) {
-                    $this->litespeed_woocommerce_esi_provisional_request = true;
-                }
             }
+            $this->profile_request_checkpoint('should_bypass_after_cookie_checks', array(
+                'litespeed_woo_esi_provisional' => $this->litespeed_woocommerce_esi_provisional_request ? 'yes' : 'no',
+            ));
 
             if (empty($url)) {
                 $this->profile_request_checkpoint('should_bypass_before_current_url');
@@ -1192,6 +1335,7 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
                     $ultracache_query_vars_for_cacheability['ultracache_revalidate'],
                     $ultracache_query_vars_for_cacheability['ultracache_rt'],
                     $ultracache_query_vars_for_cacheability['ultracache_rv'],
+                    $ultracache_query_vars_for_cacheability['ultracache_bucket'],
                     $ultracache_query_vars_for_cacheability['ultracache_store_profile'],
                     $ultracache_query_vars_for_cacheability['ultracache_callback_profile'],
                     $ultracache_query_vars_for_cacheability['ultracache_store_profile_verbose'],
@@ -1214,7 +1358,7 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
             $this->profile_request_checkpoint('should_bypass_after_excluded_path_rules');
 
             $excluded_query_args = !empty($settings['excluded_query_args']) && is_array($settings['excluded_query_args']) ? $settings['excluded_query_args'] : array();
-            $excluded_query_args = $this->normalize_configured_excluded_query_args($excluded_query_args);
+            $excluded_query_args = $this->merge_hard_security_excluded_query_args($excluded_query_args);
             if ('' !== $query) {
                 $this->profile_request_checkpoint('should_bypass_before_excluded_query_args', array('rule_count' => count($excluded_query_args)));
                 if ($this->query_contains_excluded_keys($query, $excluded_query_args)) {
@@ -1257,6 +1401,7 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
             }
 
             $settings = $this->get_settings();
+            $allowlist = $this->get_query_allowlist($settings);
 
             $scheme = !empty($parts['scheme']) ? strtolower((string) $parts['scheme']) : 'http';
             $host = function_exists('ultracache_normalize_host')
@@ -1271,10 +1416,18 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
 
             if (!empty($parts['query'])) {
                 $query_evaluation = $this->evaluate_query_for_cache((string) $parts['query'], $settings);
-                if (empty($query_evaluation['cacheable'])) {
+                if (!empty($query_evaluation['cacheable'])) {
+                    $query = (string) ($query_evaluation['normalized_query'] ?? '');
+                } elseif (!empty($query_evaluation['wpml_parameter_candidate'])) {
+                    // Never alias an invalid/mixed WPML language-parameter request
+                    // to a base cache object. The normal bypass path will render it.
                     return '';
+                } elseif (!empty($settings['cache_query_strings'])) {
+                    // Preserve the pre-3.04.28 generic normalization behavior for
+                    // non-WPML query strings. Cacheability is still decided by the
+                    // existing bypass policy before storage/retrieval.
+                    $query = $this->build_normalized_query_string_for_cache((string) $parts['query'], $allowlist);
                 }
-                $query = (string) ($query_evaluation['normalized_query'] ?? '');
             }
 
             return $scheme . '://' . $host . $port . $path . ($query ? '?' . $query : '');
@@ -1321,8 +1474,8 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
 
             $excluded_paths = !empty($settings['excluded_paths']) && is_array($settings['excluded_paths']) ? $settings['excluded_paths'] : array();
             $excluded_query_args = !empty($settings['excluded_query_args']) && is_array($settings['excluded_query_args']) ? $settings['excluded_query_args'] : array();
-            $excluded_query_args = $this->normalize_configured_excluded_query_args($excluded_query_args);
-            $dynamic_paths = !empty($settings['woo_safe_mode']) && function_exists('ultracache_get_woocommerce_dynamic_paths')
+            $excluded_query_args = $this->merge_hard_security_excluded_query_args($excluded_query_args);
+            $dynamic_paths = function_exists('ultracache_get_woocommerce_dynamic_paths')
                 ? ultracache_get_woocommerce_dynamic_paths()
                 : array();
             $dynamic_query_args = $this->get_dynamic_query_args();
@@ -1333,12 +1486,11 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
             $query_evaluation = '' !== $query
                 ? $this->evaluate_query_for_cache($query, $settings)
                 : array('cacheable' => true, 'reason' => '', 'rejected_key' => '', 'wpml_parameter_language' => '');
-            $query_rejection_reason = (string) ($query_evaluation['reason'] ?? '');
-            $matched_non_allowlisted_query_arg = 'query-arg-not-allowlisted' === $query_rejection_reason
+            $matched_non_allowlisted_query_arg = 'query-arg-not-allowlisted' === (string) ($query_evaluation['reason'] ?? '')
                 ? (string) ($query_evaluation['rejected_key'] ?? '')
                 : '';
             $matched_woo_path_rule = '' !== $absolute_url ? $this->get_matching_path_rule($path, $dynamic_paths) : '';
-            $matched_woo_query_route = !empty($settings['woo_safe_mode']) && '' !== $absolute_url && function_exists('ultracache_match_woocommerce_dynamic_query_rule')
+            $matched_woo_query_route = '' !== $absolute_url && function_exists('ultracache_match_woocommerce_dynamic_query_rule')
                 ? ultracache_match_woocommerce_dynamic_query_rule($absolute_url)
                 : '';
             $matched_woo_query_arg = '' !== $query ? $this->get_matching_query_arg($query, $dynamic_query_args) : '';
@@ -1353,6 +1505,8 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
                 $reason = 'disabled';
             } elseif (!$this->is_cacheable_local_url($absolute_url)) {
                 $reason = 'non-local-url';
+            } elseif (function_exists('ultracache_woocommerce_endpoint_contract_requires_fail_closed') && ultracache_woocommerce_endpoint_contract_requires_fail_closed()) {
+                $reason = 'woocommerce-contract-unavailable';
             } elseif ('' !== $matched_woo_path_rule) {
                 $reason = 'woocommerce-dynamic-path';
                 $matched_woo_rule = $matched_woo_path_rule;
@@ -1377,7 +1531,9 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
             $cache_paths = array();
             if ($cacheable && '' !== $normalized_url) {
                 $cache_paths = array(
-                    'html' => $this->get_cache_path($normalized_url),
+                    'orig' => $this->get_cache_path($normalized_url, 'orig'),
+                    'webp' => $this->get_cache_path($normalized_url, 'webp'),
+                    'avif' => $this->get_cache_path($normalized_url, 'avif'),
                 );
             }
 
@@ -1458,23 +1614,19 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
 
         private function get_current_request_url()
         {
-            if (!empty($this->collector_request_url)) { return $this->collector_request_url; }
             if (empty($_SERVER['HTTP_HOST']) || empty($_SERVER['REQUEST_URI'])) {
                 return '';
             }
 
             $scheme_value = $this->get_current_request_scheme();
             $scheme = $scheme_value . '://';
-            $raw_host = ultracache_server_value('HTTP_HOST');
-            $host = ultracache_get_validated_http_host($raw_host, 'engine_current_request_url');
+            $host = ultracache_get_validated_http_host(ultracache_server_value('HTTP_HOST'), 'engine_current_request_url');
             if ('' === $host) {
                 return '';
             }
 
             $uri = ultracache_server_value('REQUEST_URI');
-            $authority = wp_parse_url($scheme . $raw_host);
-            $port = is_array($authority) && !empty($authority['port']) ? ':' . (int) $authority['port'] : '';
-            $url = $scheme . $host . $port . $uri;
+            $url = $scheme . $host . $uri;
             $parts = wp_parse_url($url);
             if (!is_array($parts) || empty($parts['host'])) {
                 return esc_url_raw($url);
@@ -1484,7 +1636,7 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
             $query = '';
             if (!empty($parts['query'])) {
                 parse_str((string) $parts['query'], $query_vars);
-                unset($query_vars['ultracache_revalidate'], $query_vars['ultracache_rt'], $query_vars['ultracache_rv'], $query_vars['ultracache_store_profile'], $query_vars['ultracache_callback_profile'], $query_vars['ultracache_store_profile_verbose'], $query_vars['ultracache_store_profile_verbose_settings'], $query_vars['ultracache_profile_bypass'], $query_vars['ultracache_profile_run'], $query_vars['ultracache_runtime_js_scan'], $query_vars['ultracache_runtime_js_scan_id'], $query_vars['ultracache_runtime_js_scan_token'], $query_vars['ultracache_runtime_js_scan_nonce'], $query_vars['ultracache_runtime_js_scan_mode'], $query_vars['ultracache_runtime_js_scan_context']);
+                unset($query_vars['ultracache_revalidate'], $query_vars['ultracache_rt'], $query_vars['ultracache_rv'], $query_vars['ultracache_bucket'], $query_vars['ultracache_store_profile'], $query_vars['ultracache_callback_profile'], $query_vars['ultracache_store_profile_verbose'], $query_vars['ultracache_store_profile_verbose_settings'], $query_vars['ultracache_profile_bypass'], $query_vars['ultracache_profile_run'], $query_vars['ultracache_runtime_js_scan'], $query_vars['ultracache_runtime_js_scan_id'], $query_vars['ultracache_runtime_js_scan_token'], $query_vars['ultracache_runtime_js_scan_nonce'], $query_vars['ultracache_runtime_js_scan_mode'], $query_vars['ultracache_runtime_js_scan_context']);
                 if (!empty($query_vars)) {
                     ksort($query_vars);
                     $query = http_build_query($query_vars);
@@ -1500,8 +1652,11 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
             $settings = $this->get_settings();
             $ignore_runtime_bypass = !empty($args['ignore_runtime_bypass']);
 
-            // Preloading is requested work. The automatic frontend delivery
-            // switch is checked by its request path, not by this URL policy.
+            if (empty($settings['enabled'])) {
+                $this->last_bypass_reason = 'disabled';
+                return true;
+            }
+
             if (!$ignore_runtime_bypass && defined('DONOTCACHEPAGE') && DONOTCACHEPAGE) {
                 $this->last_bypass_reason = 'donotcachepage';
                 return true;
@@ -1532,7 +1687,7 @@ trait Ultra_Cache_Engine_Cache_Decision_Trait
             }
 
             $excluded_query_args = !empty($settings['excluded_query_args']) && is_array($settings['excluded_query_args']) ? $settings['excluded_query_args'] : array();
-            $excluded_query_args = $this->normalize_configured_excluded_query_args($excluded_query_args);
+            $excluded_query_args = $this->merge_hard_security_excluded_query_args($excluded_query_args);
             if ('' !== $query) {
                 if ($this->query_contains_excluded_keys($query, $excluded_query_args)) {
                     $this->last_bypass_reason = 'excluded-query-arg';

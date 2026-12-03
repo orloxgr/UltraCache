@@ -170,7 +170,7 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
         $started = microtime(true);
         $response = ultracache_safe_loopback_remote_request($url, array(
             'method'      => 'GET',
-            'timeout'     => max(1, (int) $timeout),
+            'timeout'     => max(2, min(10, (int) $timeout)),
             'redirection' => 0,
             'headers'     => $headers,
             'cookies'     => array(),
@@ -259,7 +259,7 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
         $started = microtime(true);
         $response = ultracache_safe_configured_infrastructure_remote_request($target_url, array(
             'method'      => 'GET',
-            'timeout'     => max(1, (int) $timeout),
+            'timeout'     => max(2, min(10, (int) $timeout)),
             'redirection' => 0,
             'headers'     => $headers,
             'cookies'     => array(),
@@ -391,6 +391,7 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
      * @param int      $generation         Expected generation.
      * @param array    $written_generation Optional exact written artifact identity.
      * @param int      $required_matches   Required matching successful observations.
+     * @param int      $max_attempts       Maximum total observations.
      * @return array<string,mixed>
      */
     private static function run_varnish_canary_post_operation_proof(
@@ -398,57 +399,64 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
         $identifier,
         $generation,
         array $written_generation = array(),
-        $required_matches = 2
-    ) {
-        $state = array();
-        do {
-            $batch = self::run_varnish_canary_post_operation_proof_step($request, $identifier,
-                $generation, $written_generation, $required_matches, $state);
-            $state = $batch['state'];
-        } while (empty($batch['done']));
-        return $batch['result'];
-    }
-
-    /** One real public observation; the same accumulator serves resumed and direct callers. */
-    private static function run_varnish_canary_post_operation_proof_step(
-        callable $request,
-        $identifier,
-        $generation,
-        array $written_generation = array(),
         $required_matches = 2,
-        array $state = array()
+        $max_attempts = 4
     ) {
         $required_matches = max(1, min(2, absint($required_matches)));
-        $attempts = is_array($state['attempts'] ?? null) ? $state['attempts'] : array();
-        $step = call_user_func($request, count($attempts));
-        $attempts[] = is_array($step) ? $step : array();
-        $matching_count = $mismatching_count = $successful_count = $failed_count = 0;
-        foreach ($attempts as $step) {
-            if (empty($step['success'])) { ++$failed_count; continue; }
-            ++$successful_count;
-            $matches = !empty($written_generation)
-                ? self::varnish_canary_step_matches_written_generation($step, $identifier, $generation, $written_generation)
-                : self::varnish_canary_step_matches($step, $identifier, $generation);
-            if ($matches) { ++$matching_count; } else { ++$mismatching_count; }
+        $max_attempts = max($required_matches, min(4, absint($max_attempts)));
+        $attempts = array();
+        $matching_count = 0;
+        $mismatching_count = 0;
+        $successful_count = 0;
+        $failed_count = 0;
+
+        for ($attempt_index = 0; $attempt_index < $max_attempts; $attempt_index++) {
+            $step = call_user_func($request, $attempt_index);
+            if (!is_array($step)) {
+                $step = array();
+            }
+            $attempts[] = $step;
+
+            if (empty($step['success'])) {
+                $failed_count++;
+            } else {
+                $successful_count++;
+                $matches = !empty($written_generation)
+                    ? self::varnish_canary_step_matches_written_generation(
+                        $step,
+                        $identifier,
+                        $generation,
+                        $written_generation
+                    )
+                    : self::varnish_canary_step_matches($step, $identifier, $generation);
+                if ($matches) {
+                    $matching_count++;
+                } else {
+                    $mismatching_count++;
+                }
+            }
+
+            if ($mismatching_count > 0 || $matching_count >= $required_matches) {
+                break;
+            }
         }
+
         $verified = $matching_count >= $required_matches && 0 === $mismatching_count;
         $conclusive = $verified || $mismatching_count > 0;
-        $done = $conclusive || $failed_count >= 3;
-        $failure_message = '';
-        if ($done && !$conclusive && $failed_count > 0) {
-            $last = end($attempts);
-            $failure_message = self::maybe_translate_sprintf('Canary observation failed: %s', (string) ($last['message'] ?? 'Request failed.'));
-            Ultra_Cache_Error_History::record('varnish', 'canary_observation_failed', $failure_message,
-                array('stage' => (string) ($last['step'] ?? 'canary-refill'),
-                    'detail' => wp_json_encode(array('canary' => $identifier, 'httpCode' => (int) ($last['httpCode'] ?? 0), 'failedAttempts' => $failed_count))));
-        }
-        $proof = array('verified' => $verified, 'conclusive' => $conclusive,
-            'behaviorMismatchObserved' => $mismatching_count > 0, 'observationIncomplete' => !$conclusive,
-            'failureMessage' => $failure_message, 'requiredMatchingObservationCount' => $required_matches,
-            'matchingObservationCount' => $matching_count, 'mismatchingObservationCount' => $mismatching_count,
-            'successfulObservationCount' => $successful_count, 'failedObservationCount' => $failed_count,
-            'attemptCount' => count($attempts), 'attempts' => $attempts);
-        return array('done' => $done, 'state' => array('attempts' => $attempts), 'result' => $proof);
+
+        return array(
+            'verified' => $verified,
+            'conclusive' => $conclusive,
+            'behaviorMismatchObserved' => $mismatching_count > 0,
+            'observationIncomplete' => !$conclusive,
+            'requiredMatchingObservationCount' => $required_matches,
+            'matchingObservationCount' => $matching_count,
+            'mismatchingObservationCount' => $mismatching_count,
+            'successfulObservationCount' => $successful_count,
+            'failedObservationCount' => $failed_count,
+            'attemptCount' => count($attempts),
+            'attempts' => $attempts,
+        );
     }
 
     /**
@@ -467,65 +475,61 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
      */
     private static function probe_varnish_canary_route($identifier, $route, $url, $timeout, $endpoint = '')
     {
-        $state = array();
-        do {
-            $batch = self::probe_varnish_canary_route_step($identifier, $route, $url, $timeout, $endpoint, $state);
-            $state = $batch['state'];
-        } while (empty($batch['done']));
-        return $batch['result'];
-    }
-
-    /** Persist each real route request instead of repeating an entire route after interruption. */
-    private static function probe_varnish_canary_route_step($identifier, $route, $url, $timeout, $endpoint = '', array $state = array())
-    {
         $route = sanitize_key((string) $route);
         $url = esc_url_raw((string) $url);
         $endpoint = self::normalize_varnish_registry_endpoint($endpoint);
-        if (empty($state)) {
-            $result = array('route' => $route, 'url' => $url, 'available' => false,
-                'cacheable' => false, 'status' => 'unavailable', 'message' => '', 'steps' => array());
-            if ('' === $url || !ultracache_is_trusted_loopback_url($url)) {
-                $result['status'] = 'untrusted-url';
-                $result['message'] = __('The canary route is not a trusted local frontend URL.', 'ultracache');
-                return array('done' => true, 'state' => array(), 'result' => $result);
-            }
-            $generation_one = self::write_varnish_canary_generation($identifier, 1);
-            if (is_wp_error($generation_one)) {
-                $result['status'] = 'write-failed'; $result['message'] = self::sanitize_varnish_string($generation_one->get_error_message());
-                return array('done' => true, 'state' => array(), 'result' => $result);
-            }
-            return array('done' => false, 'state' => array('phase' => 'warm', 'result' => $result));
+        $result = array(
+            'route' => $route,
+            'url' => $url,
+            'available' => false,
+            'cacheable' => false,
+            'status' => 'unavailable',
+            'message' => '',
+            'steps' => array(),
+        );
+
+        if ('' === $url || !ultracache_is_trusted_loopback_url($url)) {
+            $result['status'] = 'untrusted-url';
+            $result['message'] = __('The canary route is not a trusted local frontend URL.', 'ultracache');
+            return $result;
         }
-        $result = $state['result'];
-        $phase = $state['phase'];
-        // A resumed job owns the same canary. Recreate its actual missing file;
-        // elapsed job age is not permission to discard the work.
-        if (!is_file(self::get_varnish_canary_path($identifier)) || 'beforeInvalidation' === $phase) {
-            $written = self::write_varnish_canary_generation($identifier, 'beforeInvalidation' === $phase ? 2 : 1);
-            if (is_wp_error($written)) {
-                $result['status'] = 'write-failed'; $result['message'] = self::sanitize_varnish_string($written->get_error_message());
-                return array('done' => true, 'state' => $state, 'result' => $result);
+
+        $generation_one = self::write_varnish_canary_generation($identifier, 1);
+        if (is_wp_error($generation_one)) {
+            $result['status'] = 'write-failed';
+            $result['message'] = self::sanitize_varnish_string($generation_one->get_error_message());
+            return $result;
+        }
+
+        $request = static function ($request_url, $request_step) use ($endpoint, $timeout) {
+            if ('' !== $endpoint) {
+                return self::run_varnish_endpoint_behavior_request($endpoint, $request_url, $request_step, $timeout);
             }
+
+            return self::run_varnish_behavior_request($request_url, $request_step, $timeout);
+        };
+
+        $result['steps']['warm'] = $request($url, 'canary_' . $route . '_warm');
+        $result['steps']['warmVerification'] = $request($url, 'canary_' . $route . '_warm_verification');
+        if (!self::varnish_canary_step_matches($result['steps']['warm'], $identifier, 1)
+            || !self::varnish_canary_step_matches($result['steps']['warmVerification'], $identifier, 1)) {
+            $result['status'] = 'route-not-served';
+            $result['message'] = __('The public route did not return the expected Varnish canary response.', 'ultracache');
+            return $result;
         }
-        $step = 'canary_' . $route . ('warm' === $phase ? '_warm' : ('warmVerification' === $phase ? '_warm_verification' : '_before_invalidation'));
-        $result['steps'][$phase] = '' !== $endpoint
-            ? self::run_varnish_endpoint_behavior_request($endpoint, $url, $step, $timeout)
-            : self::run_varnish_behavior_request($url, $step, $timeout);
-        if ('warm' === $phase) {
-            return array('done' => false, 'state' => array('phase' => 'warmVerification', 'result' => $result));
+
+        $result['available'] = true;
+        $generation_two = self::write_varnish_canary_generation($identifier, 2);
+        if (is_wp_error($generation_two)) {
+            $result['status'] = 'write-failed';
+            $result['message'] = self::sanitize_varnish_string($generation_two->get_error_message());
+            return $result;
         }
-        if ('warmVerification' === $phase) {
-            if (!self::varnish_canary_step_matches($result['steps']['warm'], $identifier, 1)
-                || !self::varnish_canary_step_matches($result['steps']['warmVerification'], $identifier, 1)) {
-                $result['status'] = 'route-not-served';
-                $result['message'] = __('The public route did not return the expected Varnish canary response.', 'ultracache');
-                return array('done' => true, 'state' => $state, 'result' => $result);
-            }
-            $result['available'] = true;
-            return array('done' => false, 'state' => array('phase' => 'beforeInvalidation', 'result' => $result));
-        }
+
+        $result['steps']['beforeInvalidation'] = $request($url, 'canary_' . $route . '_before_invalidation');
         if (self::varnish_canary_step_matches($result['steps']['beforeInvalidation'], $identifier, 1)) {
-            $result['cacheable'] = true; $result['status'] = 'cached';
+            $result['cacheable'] = true;
+            $result['status'] = 'cached';
             $result['message'] = __('The public route retained generation 1 after the origin canary changed to generation 2.', 'ultracache');
         } elseif (self::varnish_canary_step_matches($result['steps']['beforeInvalidation'], $identifier, 2)) {
             $result['status'] = 'not-cached';
@@ -534,7 +538,8 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
             $result['status'] = 'unexpected-response';
             $result['message'] = __('The public route returned an unexpected response after the canary generation changed.', 'ultracache');
         }
-        return array('done' => true, 'state' => $state, 'result' => $result);
+
+        return $result;
     }
 
     /**
@@ -592,28 +597,6 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
         );
     }
 
-    /** The existing production-target identity check, shared with resumed preparation. */
-    private static function get_varnish_production_canary_normalization($url, array $reserved_dedupe_keys = array())
-    {
-        $normalized = self::normalize_varnish_invalidation_url($url);
-        $input = ultracache_safe_wp_parse_url($url, -1, 'select_varnish_production_canary_route input');
-        $canonical = ultracache_safe_wp_parse_url((string) ($normalized['url'] ?? ''), -1, 'select_varnish_production_canary_route normalized');
-        $input_target = is_array($input)
-            ? ((string) ($input['path'] ?? '/') . (!empty($input['query']) ? '?' . (string) $input['query'] : '')) : '';
-        $canonical_target = is_array($canonical)
-            ? ((string) ($canonical['path'] ?? '/') . (!empty($canonical['query']) ? '?' . (string) $canonical['query'] : '')) : '';
-        $identity_preserved = !empty($normalized['valid']) && is_array($input) && is_array($canonical)
-            && strtolower(rtrim((string) ($input['host'] ?? ''), '.')) === strtolower(rtrim((string) ($canonical['host'] ?? ''), '.'))
-            && $input_target === $canonical_target;
-        $dedupe_key = (string) ($normalized['dedupeKey'] ?? '');
-        $eligible = $identity_preserved && '' !== $dedupe_key && !in_array($dedupe_key, $reserved_dedupe_keys, true);
-        return array('normalized' => $normalized, 'identityPreserved' => $identity_preserved, 'eligible' => $eligible,
-            'status' => !$identity_preserved ? 'production-normalization-changed-target' : 'production-target-duplicate',
-            'message' => !$identity_preserved
-                ? self::maybe_translate('The cacheable canary route is not an identity-preserving production invalidation target.')
-                : self::maybe_translate('The cacheable canary route normalized to a target already selected for this batch proof.'));
-    }
-
     /**
      * Select a cacheable WordPress-served canary route that is also a valid,
      * identity-preserving production invalidation target.
@@ -644,10 +627,21 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
             $attempt['runtimeEligible'] = true;
             $attempt['runtimeNormalization'] = array();
             if (!empty($attempt['cacheable'])) {
-                $normalization = self::get_varnish_production_canary_normalization($url, $reserved_dedupe_keys);
-                $normalized = $normalization['normalized'];
+                $normalized = self::normalize_varnish_invalidation_url($url);
                 $attempt['runtimeNormalization'] = $normalized;
-                $identity_preserved = $normalization['identityPreserved'];
+                $input = ultracache_safe_wp_parse_url($url, -1, 'select_varnish_production_canary_route input');
+                $canonical = ultracache_safe_wp_parse_url((string) ($normalized['url'] ?? ''), -1, 'select_varnish_production_canary_route normalized');
+                $input_target = is_array($input)
+                    ? ((string) ($input['path'] ?? '/') . (!empty($input['query']) ? '?' . (string) $input['query'] : ''))
+                    : '';
+                $canonical_target = is_array($canonical)
+                    ? ((string) ($canonical['path'] ?? '/') . (!empty($canonical['query']) ? '?' . (string) $canonical['query'] : ''))
+                    : '';
+                $identity_preserved = !empty($normalized['valid'])
+                    && is_array($input)
+                    && is_array($canonical)
+                    && strtolower(rtrim((string) ($input['host'] ?? ''), '.')) === strtolower(rtrim((string) ($canonical['host'] ?? ''), '.'))
+                    && $input_target === $canonical_target;
                 $dedupe_key = (string) ($normalized['dedupeKey'] ?? '');
 
                 if ($identity_preserved && '' !== $dedupe_key && !isset($reserved[$dedupe_key])) {
@@ -766,6 +760,12 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
     {
         $endpoint = self::normalize_varnish_registry_endpoint($endpoint);
         $settings = self::get_varnish_cli_settings();
+        if ('admin' === self::sanitize_varnish_mode($settings['mode'] ?? 'http')) {
+            // Capability detection is an administrator-triggered diagnostic operation.
+            // Give the Varnish admin socket enough time to complete without changing
+            // the user's normal production invalidation timeout.
+            $settings['timeout'] = 20;
+        }
         $probe_endpoints = '' !== $endpoint
             ? array($endpoint)
             : (array) ($settings['servers'] ?? array());
@@ -833,7 +833,7 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
                     );
                 }
 
-                self::record_varnish_http_contract_failure($endpoint, $response, $settings);
+                self::maybe_downgrade_varnish_http_contract_profile($endpoint, $response, $settings);
                 $fallback = self::varnish_flush_url_batch(
                     array($url),
                     'behavior-endpoint-contract-fallback',
@@ -886,46 +886,6 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
     }
 
 
-    /** Prepare an unrelated cached object; it must survive a targeted invalidation. */
-    private static function prepare_varnish_scope_control($timeout, array $reserved_dedupe_keys = array())
-    {
-        $control = array('identifier' => self::generate_varnish_canary_identifier(), 'available' => false,
-            'verified' => false, 'changed' => false, 'status' => 'not-prepared');
-        try {
-            $canary = self::write_varnish_canary_generation($control['identifier'], 1);
-            if (is_wp_error($canary)) { throw new RuntimeException($canary->get_error_message()); }
-            $control['routeSelection'] = self::select_varnish_production_canary_route(
-                $control['identifier'], $canary, $timeout, '', $reserved_dedupe_keys
-            );
-            $control['available'] = !empty($control['routeSelection']['success']);
-            $control['status'] = $control['available'] ? 'cached-before-operation' : 'control-not-cacheable';
-        } catch (Throwable $error) {
-            $control['status'] = 'control-prepare-failed';
-            $control['message'] = self::sanitize_varnish_string($error->getMessage());
-            Ultra_Cache_Error_History::record('varnish', 'scope_control_prepare_failed', $control['message'], array('stage' => 'scope-control'));
-        }
-        return $control;
-    }
-
-    /** Observe the control immediately after the command, before target refill or cleanup. */
-    private static function observe_varnish_scope_control(array $control, $timeout)
-    {
-        if (empty($control['available'])) { return $control; }
-        $control['after'] = self::run_varnish_public_capability_observation_request(
-            (string) $control['routeSelection']['url'], 'scope_control_after_invalidation', $timeout
-        );
-        $control['verified'] = self::varnish_canary_step_matches($control['after'], $control['identifier'], 1);
-        $control['changed'] = self::varnish_canary_step_matches($control['after'], $control['identifier'], 2);
-        $control['status'] = $control['verified'] ? 'unrelated-object-preserved'
-            : ($control['changed'] ? 'unrelated-object-refreshed' : 'scope-observation-incomplete');
-        if (empty($control['after']['success'])) {
-            Ultra_Cache_Error_History::record('varnish', 'scope_control_observation_failed',
-                self::sanitize_varnish_string((string) ($control['after']['message'] ?? 'The scope control could not be observed.')),
-                array('stage' => 'scope-control'));
-        }
-        return $control;
-    }
-
     /**
      * Run one exact-invalidation canary through one configured HTTP endpoint.
      *
@@ -939,7 +899,7 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
      * @param int    $timeout  Request timeout.
      * @return array<string,mixed>
      */
-    private static function run_varnish_endpoint_exact_canary($endpoint, array $settings, $timeout, $strategy_override = '', ?array $completed_probe = null)
+    private static function run_varnish_endpoint_exact_canary($endpoint, array $settings, $timeout, $strategy_override = '')
     {
         $endpoint = self::normalize_varnish_registry_endpoint($endpoint);
         $strategy_override = sanitize_key((string) $strategy_override);
@@ -948,25 +908,103 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
         }
         $tested_exact_capability = 'purge' === $strategy_override ? 'exactPurge' : 'exactBan';
         $tested_method = 'purge' === $strategy_override ? 'PURGE' : 'BAN';
-        if (null === $completed_probe) {
-            $state = array();
-            do {
-                $batch = self::run_varnish_http_endpoint_probe_step($state, $endpoint, $settings, $timeout, $strategy_override);
-                $state = $batch['state'];
-            } while (empty($batch['done']));
-            $completed_probe = $state;
+        $tested_at = time();
+        $identifier = self::generate_varnish_canary_identifier();
+        $canary = self::write_varnish_canary_generation($identifier, 1);
+        if (is_wp_error($canary)) {
+            return array(
+                'endpoint' => $endpoint,
+                'success' => false,
+                'verified' => false,
+                'exactInvalidationVerified' => false,
+                'reachable' => false,
+                'status' => 'canary-create-failed',
+                'message' => self::sanitize_varnish_string($canary->get_error_message()),
+                'time' => $tested_at,
+                'steps' => array(),
+                'details' => array(),
+                'cleanup' => array(
+                    'localFileRemoved' => false,
+                    'cachedObjectPurgeAttempted' => false,
+                    'cachedObjectPurgeAccepted' => false,
+                ),
+            );
         }
-        $tested_at = $completed_probe['testedAt'];
-        $identifier = (string) ($completed_probe['target']['identifier'] ?? '');
-        $route_selection = $completed_probe['route_selection'];
-        $steps = $completed_probe['steps'];
-        $invalidation = $completed_probe['invalidation'];
-        $cleanup_results = $completed_probe['cleanup_results'];
-        $contract = $completed_probe['contract'];
-        $observation_proof = $completed_probe['observation_proof'];
-        $scope_control = $completed_probe['scope_control'];
-        $url = $completed_probe['url']; $route = $completed_probe['route'];
-        $local_cleanup = $completed_probe['local_cleanup'];
+
+        $route_selection = array('attempts' => array());
+        $steps = array();
+        $invalidation = array();
+        $cleanup_results = array();
+        $contract = array();
+        $observation_proof = array();
+        $url = '';
+        $route = '';
+        $local_cleanup = false;
+
+        self::begin_varnish_test_run();
+        try {
+            $route_selection = self::select_varnish_canary_route($identifier, $canary, $timeout, '');
+            $contract = self::probe_varnish_http_contract($endpoint, $settings, $timeout);
+            if (!empty($route_selection['success'])) {
+                $url = esc_url_raw((string) ($route_selection['url'] ?? ''));
+                $route = sanitize_key((string) ($route_selection['route'] ?? ''));
+                $selected_attempt = is_array($route_selection['attempt'] ?? null) ? $route_selection['attempt'] : array();
+                $steps = is_array($selected_attempt['steps'] ?? null) ? $selected_attempt['steps'] : array();
+
+                $invalidation = self::run_varnish_basic_test_invalidation($url, $endpoint, $contract, $strategy_override);
+                if (!empty($invalidation['contractFallbackUsed']) && is_array($invalidation['contract'] ?? null)) {
+                    $contract = $invalidation['contract'];
+                }
+                if (!empty($invalidation['success'])) {
+                    $observation_proof = self::run_varnish_canary_post_operation_proof(
+                        static function ($attempt_index) use ($endpoint, $url, $timeout) {
+                            $step = 0 === $attempt_index
+                                ? 'endpoint_canary_after_invalidation'
+                                : (1 === $attempt_index
+                                    ? 'endpoint_canary_refill_verification'
+                                    : 'endpoint_canary_observation_retry_' . ($attempt_index - 1));
+
+                            return self::run_varnish_public_capability_observation_request(
+                                $url,
+                                $step,
+                                $timeout
+                            );
+                        },
+                        $identifier,
+                        2
+                    );
+                    foreach ((array) ($observation_proof['attempts'] ?? array()) as $attempt_index => $observation_step) {
+                        if (0 === $attempt_index) {
+                            $steps['afterInvalidation'] = $observation_step;
+                        } elseif (1 === $attempt_index) {
+                            $steps['verification'] = $observation_step;
+                        } else {
+                            $steps['observationRetry' . ($attempt_index - 1)] = $observation_step;
+                        }
+                    }
+                }
+            }
+
+            $cleanup_urls = array();
+            foreach ((array) ($route_selection['attempts'] ?? array()) as $cleanup_attempt) {
+                if (!is_array($cleanup_attempt)) {
+                    continue;
+                }
+                $cleanup_url = esc_url_raw((string) ($cleanup_attempt['url'] ?? ''));
+                if ('' !== $cleanup_url) {
+                    $cleanup_urls[$cleanup_url] = true;
+                }
+            }
+            if ('' !== $url) {
+                $cleanup_urls[$url] = true;
+            }
+            foreach (array_keys($cleanup_urls) as $cleanup_url) {
+                $cleanup_results[] = self::run_varnish_basic_test_invalidation($cleanup_url, $endpoint, $contract, $strategy_override);
+            }
+        } finally {
+            $local_cleanup = self::delete_varnish_canary($identifier);
+            self::end_varnish_test_run();
+        }
 
         $attempt_summaries = array();
         $any_route_available = false;
@@ -986,13 +1024,13 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
             );
         }
 
-        // Public canary GETs may pass through a different Varnish instance.
-        // Only responses from this configured control endpoint prove it reachable.
-        $network_reachable = absint($contract['code'] ?? 0) > 0;
-        foreach ((array) ($invalidation['details'] ?? array()) as $detail) {
-            if (is_array($detail) && absint($detail['code'] ?? 0) > 0) {
-                $network_reachable = true;
-                break;
+        $network_reachable = false;
+        foreach ((array) ($route_selection['attempts'] ?? array()) as $reachability_attempt) {
+            foreach ((array) ($reachability_attempt['steps'] ?? array()) as $reachability_step) {
+                if (is_array($reachability_step) && absint($reachability_step['httpCode'] ?? 0) > 0) {
+                    $network_reachable = true;
+                    break 2;
+                }
             }
         }
 
@@ -1005,7 +1043,7 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
         $behavior_verified = $route_verified
             && $invalidation_success
             && $verification_matches;
-        $exact_verified = $behavior_verified && $runtime_route_eligible && !empty($scope_control['verified']);
+        $exact_verified = $behavior_verified && $runtime_route_eligible;
         $verified_exact_capability = $exact_verified
             ? self::normalize_varnish_behavior_exact_capability($invalidation['verifiedExactCapability'] ?? '')
             : '';
@@ -1026,7 +1064,7 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
         unset($observation_summary['attempts']);
         $observation_mismatch = !empty($observation_proof['behaviorMismatchObserved']);
         $transport_accepted = !empty($invalidation['success']);
-        $reachable = $network_reachable || $control_connection_accepted || $transport_accepted;
+        $reachable = $network_reachable || $any_route_available || $route_verified || $control_connection_accepted || $transport_accepted;
 
         if (!$route_verified) {
             if ($any_route_available) {
@@ -1042,12 +1080,6 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
             $message = 'authentication-failed' === $status
                 ? __('This endpoint rejected or could not authenticate the exact canary invalidation.', 'ultracache')
                 : __('This endpoint accepted no successful exact invalidation request for its cached canary.', 'ultracache');
-            foreach ((array) ($invalidation['details'] ?? array()) as $detail) {
-                if (is_array($detail) && empty($detail['success']) && !empty($detail['detail'])) {
-                    $message .= ' ' . self::sanitize_varnish_string($detail['detail']);
-                    break;
-                }
-            }
             $success = false;
         } elseif (!$after_matches) {
             $status = $observation_mismatch ? 'invalidation-not-observed' : 'observation-incomplete';
@@ -1065,12 +1097,6 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
             $status = 'static-route-only';
             $message = __('This endpoint proved static-file invalidation only; WordPress page invalidation remains unverified.', 'ultracache');
             $success = false;
-        } elseif (empty($scope_control['verified'])) {
-            $status = !empty($scope_control['changed']) ? 'scope-not-exact' : 'scope-observation-incomplete';
-            $message = !empty($scope_control['changed'])
-                ? __('The target was invalidated, but an unrelated cached object also refreshed during the same operation. Exact URL scope was not verified.', 'ultracache')
-                : __('The target was invalidated and refilled, but preservation of an unrelated cached object could not be observed. Exact URL scope remains unverified.', 'ultracache');
-            $success = false;
         } else {
             $status = $hit_verified ? 'working' : 'working-signals-hidden';
             $message = $hit_verified
@@ -1084,9 +1110,6 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
             'success' => $success,
             'verified' => $exact_verified,
             'exactInvalidationVerified' => $exact_verified,
-            'tested' => $route_verified && $runtime_route_eligible && $transport_accepted,
-            'conclusive' => $exact_verified || ($route_verified && $runtime_route_eligible && $transport_accepted
-                && ($observation_mismatch || !empty($scope_control['changed']))),
             'testedExactCapabilities' => self::normalize_varnish_behavior_exact_capabilities((array) ($invalidation['testedExactCapabilities'] ?? array($tested_exact_capability))),
             'verifiedExactCapability' => $verified_exact_capability,
             'sharedCacheVerified' => $route_verified,
@@ -1108,8 +1131,6 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
             'canaryAttempts' => $attempt_summaries,
             'steps' => $steps,
             'observationProof' => $observation_summary,
-            'exactScopeVerified' => !empty($scope_control['verified']),
-            'scopeControl' => $scope_control,
             'details' => is_array($invalidation['details'] ?? null) ? $invalidation['details'] : array(),
             'cleanup' => array(
                 'localFileRemoved' => $local_cleanup,
@@ -1122,23 +1143,16 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
         );
     }
 
-    /** Observe one endpoint/method without cancelling independent probes. */
-    private static function run_varnish_endpoint_exact_observation($endpoint, array $settings, $timeout, $strategy)
-    {
-        try {
-            return self::run_varnish_endpoint_exact_canary($endpoint, $settings, $timeout, $strategy);
-        } catch (Throwable $error) {
-            return array_merge(self::varnish_probe_exception_result('endpoint', $error,
-                array('detail' => wp_json_encode(array('endpoint' => $endpoint, 'strategy' => $strategy)))),
-                array('endpoint' => $endpoint, 'method' => strtoupper($strategy)));
-        }
-    }
-
-    /** Run or assemble isolated exact-canary observations for all configured endpoints. */
-    private static function run_varnish_multi_endpoint_exact_canaries(array $settings, ?array $endpoint_proofs = null)
+    /**
+     * Run isolated exact-canary proofs for every configured HTTP endpoint.
+     *
+     * @param array $settings Normalized Varnish settings.
+     * @return array<string,mixed>
+     */
+    private static function run_varnish_multi_endpoint_exact_canaries(array $settings)
     {
         $tested_at = time();
-        $timeout = max(1, (int) ($settings['timeout'] ?? 5));
+        $timeout = max(2, min(10, (int) ($settings['timeout'] ?? 5)));
         $endpoint_results = array();
         $verified_count = 0;
         $exact_purge_verified_count = 0;
@@ -1148,7 +1162,7 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
         $shared_cache_count = 0;
         $details = array();
         $endpoint_summaries = array();
-        $probe_errors = array();
+        $site_flush_method_overrides = array();
 
         foreach ((array) ($settings['servers'] ?? array()) as $endpoint) {
             $endpoint = self::normalize_varnish_registry_endpoint($endpoint);
@@ -1157,30 +1171,22 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
             }
             $configured_strategy = 'PURGE' === strtoupper((string) ($settings['method'] ?? 'BAN')) ? 'purge' : 'ban';
             $secondary_strategy = 'purge' === $configured_strategy ? 'ban' : 'purge';
-            $endpoint_result = null === $endpoint_proofs
-                ? self::run_varnish_endpoint_exact_observation($endpoint, $settings, $timeout, $configured_strategy)
-                : $endpoint_proofs[$endpoint][$configured_strategy];
-            $secondary_result = null === $endpoint_proofs
-                ? self::run_varnish_endpoint_exact_observation($endpoint, $settings, $timeout, $secondary_strategy)
-                : $endpoint_proofs[$endpoint][$secondary_strategy];
-            // The configured unit also supplies identity for older resumed
-            // exception records that did not retain an endpoint field.
-            $endpoint_result['endpoint'] = $endpoint;
+            $endpoint_result = self::run_varnish_endpoint_exact_canary($endpoint, $settings, $timeout, $configured_strategy);
+            $secondary_result = self::run_varnish_endpoint_exact_canary($endpoint, $settings, $timeout, $secondary_strategy);
             $endpoint_result['exactCapabilityResults'] = array(
                 'exactPurge' => 'purge' === $configured_strategy ? $endpoint_result : $secondary_result,
                 'exactBan' => 'ban' === $configured_strategy ? $endpoint_result : $secondary_result,
             );
-            if (null === $endpoint_proofs) {
-                foreach ($endpoint_result['exactCapabilityResults'] as $exact_result) {
-                    if (!empty($exact_result['probeException'])) {
-                        $probe_errors[] = array('phase' => 'endpoint', 'endpoint' => $endpoint,
-                            'method' => (string) ($exact_result['method'] ?? ''), 'message' => $exact_result['message']);
-                    }
-                }
-            }
             $purge_verified = !empty($endpoint_result['exactCapabilityResults']['exactPurge']['exactInvalidationVerified']);
             $ban_verified = !empty($endpoint_result['exactCapabilityResults']['exactBan']['exactInvalidationVerified']);
             $endpoint_any_exact_verified = $purge_verified || $ban_verified;
+            if ($purge_verified || $ban_verified) {
+                $site_flush_method_overrides[$endpoint] = $purge_verified && !$ban_verified
+                    ? 'PURGE'
+                    : ($ban_verified && !$purge_verified
+                        ? 'BAN'
+                        : ('purge' === $configured_strategy ? 'PURGE' : 'BAN'));
+            }
             $endpoint_reachable = !empty($endpoint_result['reachable']) || !empty($secondary_result['reachable']);
             $endpoint_transport_accepted = !empty($endpoint_result['transportAccepted']) || !empty($secondary_result['transportAccepted']);
             $endpoint_shared_cache_verified = !empty($endpoint_result['sharedCacheVerified']) || !empty($secondary_result['sharedCacheVerified']);
@@ -1284,8 +1290,34 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
             $message = __('No configured Varnish endpoint independently proved exact WordPress-page invalidation.', 'ultracache');
         }
 
-        $esi_capability = $batch_ban_capability = $flush_topology_capability = $soft_purge_capability
-            = array('tested' => false, 'supported' => false, 'status' => 'pending');
+        if ($reachable_count > 0) {
+            $esi_probe = self::run_varnish_esi_capability_probe($timeout);
+            self::set_varnish_esi_capability($esi_probe);
+            $esi_capability = self::get_varnish_esi_capability_status();
+        } else {
+            $esi_capability = self::mark_varnish_esi_capability_unverified(
+                'probe-skipped',
+                __('The public-path ESI probe was skipped because no configured HTTP endpoint was reachable.', 'ultracache')
+            );
+        }
+        $html_variant_capability = $all_verified
+            ? self::run_varnish_html_variant_capability_probe($timeout)
+            : array(
+                'supported' => false,
+                'applicable' => true,
+                'tested' => false,
+                'status' => 'not-tested',
+                'message' => __('HTML variants were not tested because exact invalidation was not verified on every configured HTTP endpoint.', 'ultracache'),
+                'time' => $tested_at,
+                'url' => home_url('/'),
+                'activeBuckets' => array(),
+                'verifiedBucketCount' => 0,
+                'details' => array(),
+            );
+        $batch_ban_capability = self::run_varnish_batch_ban_capability_probe($settings, $timeout, $all_exact_ban_verified);
+        $flush_topology_capability = self::run_varnish_flush_topology_capability_probe($settings, $timeout, $site_flush_method_overrides);
+        $flush_topology_capability['exactInvalidationVerified'] = $any_exact_verified;
+        $soft_purge_capability = self::run_varnish_soft_purge_capability_probe($settings, $timeout);
 
         return array(
             'success' => $all_verified,
@@ -1318,7 +1350,6 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
             'sharedCacheVerified' => $shared_cache_count > 0,
             'endpointSummaries' => $endpoint_summaries,
             'endpointResults' => $endpoint_results,
-            'probeErrors' => $probe_errors,
             'connectionDetails' => $details,
             'details' => $details,
             'esiTested' => !empty($esi_capability['tested']),
@@ -1328,6 +1359,8 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
             'esiStatus' => (string) ($esi_capability['status'] ?? 'not-tested'),
             'esiMessage' => (string) ($esi_capability['message'] ?? ''),
             'esiCapability' => $esi_capability,
+            'htmlVariantsSupported' => !empty($html_variant_capability['supported']),
+            'htmlVariantCapability' => $html_variant_capability,
             'batchBanSupported' => !empty($batch_ban_capability['supported']),
             'batchBanCapability' => $batch_ban_capability,
             'htmlFlushSupported' => !empty($flush_topology_capability['htmlInvalidationVerified']),
@@ -1340,7 +1373,211 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
         );
     }
 
+    /**
+     * Verify active Varnish HTML variants through the canonical page warm pipeline.
+     *
+     * The diagnostic reuses UltraCache's existing HTML warm, invalidation, and
+     * public refill stages. It only adds bounded public verification requests
+     * after the canonical pipeline has completed.
+     *
+     * @param int $timeout Request timeout.
+     * @return array<string,mixed>
+     */
+    private static function run_varnish_html_variant_capability_probe($timeout)
+    {
+        $tested_at = time();
+        $dashboard_settings = self::get_dashboard_settings();
+        $policy = function_exists('ultracache_get_html_variant_policy')
+            ? ultracache_get_html_variant_policy($dashboard_settings)
+            : array('buckets' => array('orig'), 'vary_accept' => false);
+        $buckets = array_values(array_intersect(
+            array('orig', 'webp', 'avif'),
+            (array) ($policy['buckets'] ?? array('orig'))
+        ));
+        if (empty($buckets)) {
+            $buckets = array('orig');
+        }
 
+        if (count($buckets) < 2 || empty($policy['vary_accept'])) {
+            return array(
+                'tested' => false,
+                'supported' => false,
+                'applicable' => false,
+                'status' => 'unavailable-current-html-mode',
+                'message' => __('HTML variant separation is unavailable because the current media configuration uses one HTML bucket.', 'ultracache'),
+                'time' => $tested_at,
+                'url' => home_url('/'),
+                'activeBuckets' => $buckets,
+                'verifiedBucketCount' => 0,
+                'details' => array(),
+            );
+        }
+
+        $url = esc_url_raw((string) home_url('/'));
+        if ('' === $url
+            || !function_exists('ultracache_is_strict_frontend_loopback_url')
+            || !ultracache_is_strict_frontend_loopback_url($url)
+            || !class_exists('Ultra_Cache_Engine')
+            || !method_exists('Ultra_Cache_Engine', 'get_instance')) {
+            return array(
+                'tested' => false,
+                'supported' => false,
+                'applicable' => true,
+                'status' => 'precondition-unavailable',
+                'message' => __('The canonical front-page warm pipeline is unavailable for the HTML variant test.', 'ultracache'),
+                'time' => $tested_at,
+                'url' => $url,
+                'activeBuckets' => $buckets,
+                'verifiedBucketCount' => 0,
+                'details' => array(),
+            );
+        }
+
+        $timeout = max(2, min(10, (int) $timeout));
+        $warm_result = array();
+        $details = array();
+        $verified_count = 0;
+        $refill_settings = self::get_varnish_cli_settings();
+        $refill_probe_token = self::begin_varnish_capability_probe(array(
+            'operation' => 'refill',
+            'strategy' => 'refill',
+            'requestedScope' => 'html-variants',
+            'endpoints' => (array) ($refill_settings['servers'] ?? array()),
+            'urls' => array($url),
+        ));
+
+        self::begin_varnish_test_run();
+        try {
+            $engine = Ultra_Cache_Engine::get_instance();
+            if (!$engine || !method_exists($engine, 'warm_page_pipeline')) {
+                return array(
+                    'tested' => false,
+                    'supported' => false,
+                    'applicable' => true,
+                    'status' => 'precondition-unavailable',
+                    'message' => __('The canonical front-page warm pipeline is unavailable for the HTML variant test.', 'ultracache'),
+                    'time' => $tested_at,
+                    'url' => $url,
+                    'activeBuckets' => $buckets,
+                    'verifiedBucketCount' => 0,
+                    'details' => array(),
+                );
+            }
+
+            $warm_result = $engine->warm_page_pipeline($url, array(
+                'force_refresh' => true,
+                'ignore_runtime_bypass' => true,
+                'buckets' => $buckets,
+                'build_css_bundle' => false,
+                'include_varnish' => true,
+                'include_litespeed' => false,
+                'warm_context' => 'diagnostic',
+                'required_stages' => array('html', 'varnish'),
+                'time_budget' => 60,
+            ));
+
+            if (empty($warm_result['success'])) {
+                $failed_stage = sanitize_key((string) ($warm_result['failedStage'] ?? ''));
+                $failure_class = sanitize_key((string) ($warm_result['failureClass'] ?? ''));
+                $failure_message = self::sanitize_varnish_string((string) ($warm_result['failureMessage'] ?? ($warm_result['message'] ?? '')));
+                $failure_details = is_array($warm_result['failureDetails'] ?? null) ? $warm_result['failureDetails'] : array();
+                $pipeline_message = __('The canonical warm/refill pipeline did not reach HTML variant observation.', 'ultracache');
+                if ('' !== $failed_stage) {
+                    $pipeline_message .= ' ' . self::maybe_translate_sprintf('Failed stage: %s.', $failed_stage);
+                }
+                if ('' !== $failure_message) {
+                    $pipeline_message .= ' ' . $failure_message;
+                }
+
+                return array(
+                    'tested' => true,
+                    'supported' => false,
+                    'applicable' => true,
+                    'conclusive' => false,
+                    'status' => 'observation-incomplete',
+                    'message' => self::sanitize_varnish_string($pipeline_message),
+                    'time' => $tested_at,
+                    'url' => $url,
+                    'activeBuckets' => $buckets,
+                    'verifiedBucketCount' => 0,
+                    'warmPipeline' => array(
+                        'success' => false,
+                        'failedStage' => $failed_stage,
+                        'failureClass' => $failure_class,
+                        'message' => $failure_message,
+                        'details' => $failure_details,
+                    ),
+                    'details' => array(),
+                );
+            }
+
+            foreach ($buckets as $bucket) {
+                $accept = function_exists('ultracache_get_accept_header_for_html_bucket')
+                    ? ultracache_get_accept_header_for_html_bucket($bucket)
+                    : 'text/html,application/xhtml+xml';
+                $first = self::run_varnish_behavior_request(
+                    $url,
+                    'variant_' . $bucket . '_first',
+                    $timeout,
+                    $accept
+                );
+                $second = self::run_varnish_behavior_request(
+                    $url,
+                    'variant_' . $bucket . '_second',
+                    $timeout,
+                    $accept
+                );
+                $first_variant = sanitize_key((string) ($first['headers']['ultraCacheVariant'] ?? ''));
+                $second_variant = sanitize_key((string) ($second['headers']['ultraCacheVariant'] ?? ''));
+                $second_cache_status = strtoupper((string) ($second['status'] ?? ''));
+                $bucket_verified = !empty($first['success'])
+                    && !empty($second['success'])
+                    && $bucket === $first_variant
+                    && $bucket === $second_variant
+                    && !empty($second['varnishDetected'])
+                    && in_array($second_cache_status, array('HIT', 'STALE'), true);
+                if ($bucket_verified) {
+                    ++$verified_count;
+                }
+                $details[] = array(
+                    'bucket' => $bucket,
+                    'supported' => $bucket_verified,
+                    'firstStatus' => sanitize_key((string) ($first['status'] ?? '')),
+                    'secondStatus' => sanitize_key((string) ($second['status'] ?? '')),
+                    'secondCacheVerified' => in_array($second_cache_status, array('HIT', 'STALE'), true),
+                    'firstVariant' => $first_variant,
+                    'secondVariant' => $second_variant,
+                    'varnishDetected' => !empty($first['varnishDetected']) || !empty($second['varnishDetected']),
+                    'firstHttpCode' => absint($first['httpCode'] ?? 0),
+                    'secondHttpCode' => absint($second['httpCode'] ?? 0),
+                );
+            }
+        } finally {
+            self::end_varnish_capability_probe($refill_probe_token);
+            self::end_varnish_test_run();
+        }
+
+        $supported = count($buckets) === $verified_count;
+        return array(
+            'tested' => true,
+            'supported' => $supported,
+            'applicable' => true,
+            'status' => $supported ? 'supported' : 'not-supported',
+            'message' => $supported
+                ? __('Varnish served the correct cached HTML object for every active original, WebP, and AVIF bucket after the canonical warm pipeline completed.', 'ultracache')
+                : __('Varnish did not preserve the correct cached HTML object for every active variant bucket.', 'ultracache'),
+            'time' => $tested_at,
+            'url' => $url,
+            'activeBuckets' => $buckets,
+            'verifiedBucketCount' => $verified_count,
+            'proofExpiresAt' => 0,
+            'warmPipeline' => array(
+                'success' => !empty($warm_result['success']),
+                'message' => self::sanitize_varnish_string((string) ($warm_result['message'] ?? '')),
+            ),
+            'details' => $details,
+        );
+    }
 
     /**
      * Observe one public canary for a configured control endpoint.
@@ -1406,7 +1643,6 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
         $selected_dedupe_keys = array();
         $generation_two_artifacts = array();
         $transport = array();
-        $scope_control = array();
         try {
             $route_endpoint = '';
             foreach ($canaries as $index => $canary) {
@@ -1479,8 +1715,6 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
                 $generation_two_artifacts[$identifier] = $generation_two;
             }
 
-            $scope_control = self::prepare_varnish_scope_control($timeout, $selected_dedupe_keys);
-
             $probe_token = self::begin_varnish_capability_probe(array(
                 'operation' => 'targeted',
                 'strategy' => 'batch-ban',
@@ -1541,7 +1775,6 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
                 );
             }
 
-            $scope_control = self::observe_varnish_scope_control($scope_control, $timeout);
             $verified = true;
             $conclusive = true;
             $behavior_mismatch = false;
@@ -1617,32 +1850,20 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
                 }
             }
 
-            $targets_verified = $verified;
-            $status = $verified ? 'verified' : ($conclusive ? 'invalidation-not-observed' : 'observation-incomplete');
-            $message = $verified
-                ? self::maybe_translate('One batch BAN expression invalidated both selected canary URLs and preserved an unrelated cached object.')
-                : ($conclusive && $behavior_mismatch
-                    ? self::maybe_translate('The batch BAN command was accepted, but a successful public observation returned a stale or mismatched canary artifact.')
-                    : self::maybe_translate('The batch BAN command was accepted, but public observations could not verify matching refills for every selected canary.'));
-            if ($targets_verified && empty($scope_control['verified'])) {
-                $status = !empty($scope_control['changed']) ? 'scope-not-exact' : 'scope-observation-incomplete';
-                $message = !empty($scope_control['changed'])
-                    ? self::maybe_translate('Both selected targets were invalidated, but an unrelated cached object also refreshed. Selected-URL batch scope was not verified.')
-                    : self::maybe_translate('Both selected targets were invalidated, but preservation of an unrelated cached object could not be observed. Batch scope remains unverified.');
-                $conclusive = !empty($scope_control['changed']);
-            }
-            $verified = $targets_verified && !empty($scope_control['verified']);
             return array(
                 'endpoint' => $endpoint,
                 'batchBan' => $verified,
                 'tested' => true,
                 'conclusive' => $verified || $conclusive,
                 'reachable' => true,
-                'status' => $status,
-                'message' => $message,
-                'invalidationVerified' => $targets_verified,
-                'exactScopeVerified' => !empty($scope_control['verified']),
-                'scopeControl' => $scope_control,
+                'status' => $verified
+                    ? 'verified'
+                    : ($conclusive ? 'invalidation-not-observed' : 'observation-incomplete'),
+                'message' => $verified
+                    ? self::maybe_translate('One batch BAN expression invalidated both isolated canary URLs and both refills matched the exact written generation 2 artifacts.')
+                    : ($conclusive && $behavior_mismatch
+                        ? self::maybe_translate('The batch BAN command was accepted, but a successful public observation returned a stale or mismatched canary artifact.')
+                        : self::maybe_translate('The batch BAN command was accepted, but bounded public transport failures prevented two successful matching observations for every canary.')),
                 'testedAt' => $tested_at,
                 'steps' => $steps,
                 'verification' => $verification,
@@ -1652,7 +1873,6 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
             foreach ($identifiers as $identifier) {
                 self::delete_varnish_canary($identifier);
             }
-            if (!empty($scope_control['identifier'])) { self::delete_varnish_canary($scope_control['identifier']); }
         }
     }
 
@@ -1661,15 +1881,48 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
      *
      * @param array $settings                    Normalized Varnish settings.
      * @param int   $timeout                     Request timeout.
+     * @param bool  $exact_invalidation_verified Whether the same production endpoint set already passed exact invalidation.
      * @return array<string,mixed>
      */
-    private static function run_varnish_batch_ban_capability_probe(array $settings, $timeout)
+    private static function run_varnish_batch_ban_capability_probe(array $settings, $timeout, $exact_invalidation_verified)
     {
         $tested_at = time();
         $mode = self::sanitize_varnish_mode($settings['mode'] ?? 'http');
         $configured_endpoints = array_values(array_unique(array_filter(array_map(static function ($endpoint) {
             return self::normalize_varnish_registry_endpoint($endpoint);
         }, (array) ($settings['servers'] ?? array())))));
+        $skip_result = static function ($status, $message) use ($configured_endpoints, $tested_at) {
+            return array(
+                'supported' => false,
+                'verified' => false,
+                'tested' => false,
+                'testedAllEndpoints' => false,
+                'status' => sanitize_key((string) $status),
+                'message' => $message,
+                'testedAt' => $tested_at,
+                'configuredEndpointCount' => count($configured_endpoints),
+                'verifiedEndpointCount' => 0,
+                'testedEndpointCount' => 0,
+                'controlEndpointSetTested' => false,
+                'endpointCapabilities' => array_map(static function ($endpoint) use ($status, $message, $tested_at) {
+                    return array(
+                        'endpoint' => $endpoint,
+                        'batchBan' => false,
+                        'tested' => false,
+                        'reachable' => false,
+                        'status' => sanitize_key((string) $status),
+                        'message' => $message,
+                        'testedAt' => $tested_at,
+                    );
+                }, $configured_endpoints),
+            );
+        };
+        if (!$exact_invalidation_verified) {
+            return $skip_result(
+                'exact-prerequisite-unverified',
+                self::maybe_translate('Batch BAN was not tested because the same production endpoint set did not first verify Exact BAN behavior.')
+            );
+        }
         $endpoint_capabilities = array();
         $verified = 0;
         $tested = 0;
@@ -2106,13 +2359,8 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
                     || absint($transport['successfulEndpointRequestCount'] ?? 0) > 0
                     || absint($transport['failedEndpointRequestCount'] ?? 0) > 0);
             $reachable = !empty($transport['success'])
-                || absint($transport['successfulEndpointRequestCount'] ?? 0) > 0;
-            foreach ((array) ($transport['details'] ?? array()) as $detail) {
-                if (is_array($detail) && (!empty($detail['connectionAccepted']) || absint($detail['code'] ?? 0) > 0)) {
-                    $reachable = true;
-                    break;
-                }
-            }
+                || absint($transport['successfulEndpointRequestCount'] ?? 0) > 0
+                || absint($transport['failedEndpointRequestCount'] ?? 0) > 0;
             if (!$tested) {
                 return array(
                     'endpoint' => $observation_endpoint,
@@ -2301,49 +2549,6 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
         }
     }
 
-    /** Independent scope/method units, not conditional on an exact-URL proof. */
-    private static function get_varnish_flush_topology_probe_units(array $settings, array $method_overrides = array())
-    {
-        $mode = self::sanitize_varnish_mode($settings['mode'] ?? 'http');
-        $normalized_overrides = array();
-        foreach ($method_overrides as $endpoint => $method) {
-            $normalized_overrides[self::normalize_varnish_registry_endpoint($endpoint)] = strtoupper((string) $method);
-        }
-        $endpoints = array_values(array_unique(array_filter(array_map(
-            static fn($endpoint) => self::normalize_varnish_registry_endpoint($endpoint), (array) ($settings['servers'] ?? array())
-        ))));
-        $groups = 'admin' === $mode && $endpoints ? array($endpoints) : array_map(static fn($endpoint) => array($endpoint), $endpoints);
-        $units = array();
-        foreach ($groups as $index => $endpoints_in_group) {
-            $endpoint = $endpoints_in_group[0];
-            $first = strtoupper((string) ($normalized_overrides[$endpoint] ?? $settings['method'] ?? 'PURGE'));
-            $first = 'BAN' === $first ? 'BAN' : 'PURGE';
-            $methods = 'admin' === $mode ? array('BAN') : array($first, 'BAN' === $first ? 'PURGE' : 'BAN');
-            foreach ($methods as $method) {
-                foreach (array('html', 'host') as $scope) {
-                    $units[] = array('group' => $index, 'scope' => $scope, 'method' => $method,
-                        'observationEndpoint' => 'admin' === $mode ? '' : $endpoint,
-                        'transportEndpoints' => $endpoints_in_group, 'registryEndpoints' => $endpoints_in_group);
-                }
-            }
-        }
-        return $units;
-    }
-
-    private static function run_varnish_flush_topology_probe_unit(array $unit, array $settings, $timeout)
-    {
-        try {
-            return self::run_varnish_flush_scope_canary($unit['scope'], $unit['observationEndpoint'], $settings,
-                $timeout, $unit['transportEndpoints'], $unit['method']);
-        } catch (Throwable $error) {
-            $message = self::sanitize_varnish_string($error->getMessage());
-            Ultra_Cache_Error_History::record('varnish', 'flush_scope_probe_failed', $message,
-                array('stage' => 'flush-topology', 'scope' => $unit['scope'], 'method' => $unit['method'], 'endpoints' => $unit['transportEndpoints']));
-            return array('verified' => false, 'tested' => false, 'conclusive' => false,
-                'status' => 'probe-failed', 'message' => $message, 'testedAt' => time());
-        }
-    }
-
     /**
      * Prove HTML-only and entire-host capability through the production site-flush runtime.
      *
@@ -2357,13 +2562,21 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
      * @param array $method_overrides Per-endpoint HTTP methods proven during the current exact-capability probe.
      * @return array<string,mixed>
      */
-    private static function run_varnish_flush_topology_capability_probe(array $settings, $timeout, array $method_overrides = array(), ?array $unit_results = null)
+    private static function run_varnish_flush_topology_capability_probe(array $settings, $timeout, array $method_overrides = array())
     {
         $tested_at = time();
         $mode = self::sanitize_varnish_mode($settings['mode'] ?? 'http');
         $configured_endpoints = array_values(array_unique(array_filter(array_map(static function ($endpoint) {
             return self::normalize_varnish_registry_endpoint($endpoint);
         }, (array) ($settings['servers'] ?? array())))));
+        $normalized_method_overrides = array();
+        foreach ($method_overrides as $method_endpoint => $method_override) {
+            $method_endpoint = self::normalize_varnish_registry_endpoint($method_endpoint);
+            $method_override = strtoupper(sanitize_key((string) $method_override));
+            if ('' !== $method_endpoint && in_array($method_override, array('PURGE', 'BAN'), true)) {
+                $normalized_method_overrides[$method_endpoint] = $method_override;
+            }
+        }
         if (empty($configured_endpoints)) {
             return array(
                 'supported' => false,
@@ -2400,58 +2613,105 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
             );
         }
 
-        $units = self::get_varnish_flush_topology_probe_units($settings, $method_overrides);
-        if (null === $unit_results) {
-            $unit_results = array();
-            foreach ($units as $unit) {
-                $unit_results[] = array('unit' => $unit, 'result' => self::run_varnish_flush_topology_probe_unit($unit, $settings, $timeout));
-            }
-        }
         $groups = array();
-        foreach ($unit_results as $entry) {
-            $unit = $entry['unit']; $key = $unit['group'];
-            $groups[$key]['unit'] = $unit;
-            $groups[$key][$unit['scope']][$unit['method']] = $entry['result'];
+        if ('admin' === $mode) {
+            $groups[] = array(
+                'observationEndpoint' => '',
+                'transportEndpoints' => $configured_endpoints,
+                'registryEndpoints' => $configured_endpoints,
+                'transportMethod' => 'BAN',
+            );
+        } else {
+            foreach ($configured_endpoints as $endpoint) {
+                $groups[] = array(
+                    'observationEndpoint' => $endpoint,
+                    'transportEndpoints' => array($endpoint),
+                    'registryEndpoints' => array($endpoint),
+                    'transportMethod' => (string) ($normalized_method_overrides[$endpoint] ?? ''),
+                );
+            }
         }
-        $select = static function (array $attempts) {
-            foreach ($attempts as $method => $attempt) {
-                if (!empty($attempt['verified'])) { return array($method, $attempt); }
-            }
-            foreach ($attempts as $method => $attempt) {
-                if (empty($attempt['conclusive']) && (!array_key_exists('applicable', $attempt) || $attempt['applicable'])) {
-                    return array($method, $attempt);
-                }
-            }
-            foreach ($attempts as $method => $attempt) { return array($method, $attempt); }
-            return array('', array('tested' => false, 'status' => 'not-tested'));
-        };
+
         $endpoint_capabilities = array();
         foreach ($groups as $group) {
-            list($html_method, $html) = $select($group['html'] ?? array());
-            list($host_method, $host) = $select($group['host'] ?? array());
-            $html_verified = !empty($html['verified']); $host_verified = !empty($host['verified']);
-            $html_tested = !empty($html['tested']); $host_tested = !empty($host['tested']);
+            $observation_endpoint = (string) ($group['observationEndpoint'] ?? '');
+            $transport_endpoints = (array) ($group['transportEndpoints'] ?? array());
+            $transport_method = strtoupper(sanitize_key((string) ($group['transportMethod'] ?? '')));
+            if ('http' === $mode && !in_array($transport_method, array('PURGE', 'BAN'), true)) {
+                $prerequisite_message = self::maybe_translate('HTML-only and entire-host flush were not tested because this endpoint did not first verify an exact PURGE or BAN control method.');
+                $html = array(
+                    'endpoint' => $observation_endpoint,
+                    'controlEndpointSet' => $transport_endpoints,
+                    'scope' => 'html',
+                    'verified' => false,
+                    'tested' => false,
+                    'conclusive' => false,
+                    'applicable' => true,
+                    'reachable' => false,
+                    'status' => 'exact-method-prerequisite-unverified',
+                    'message' => $prerequisite_message,
+                    'testedAt' => 0,
+                    'steps' => array(),
+                    'transport' => array(),
+                );
+                $host = array_merge($html, array('scope' => 'host'));
+            } else {
+                $html = self::run_varnish_flush_scope_canary(
+                    'html',
+                    $observation_endpoint,
+                    $settings,
+                    $timeout,
+                    $transport_endpoints,
+                    $transport_method
+                );
+                $host = self::run_varnish_flush_scope_canary(
+                    'host',
+                    $observation_endpoint,
+                    $settings,
+                    $timeout,
+                    $transport_endpoints,
+                    $transport_method
+                );
+            }
+            $html_verified = !empty($html['verified']);
+            $host_verified = !empty($host['verified']);
+            $html_tested = !empty($html['tested']);
+            $host_tested = !empty($host['tested']);
             $html_conclusive = $html_verified || !empty($html['conclusive']);
             $host_conclusive = $host_verified || !empty($host['conclusive']);
-            $incomplete = ($html_tested && !$html_conclusive) || ($host_tested && !$host_conclusive);
-            $endpoint_status = $html_verified && $host_verified ? 'verified'
-                : (($html_verified || $host_verified) ? 'partially-supported'
-                    : ((!$html_tested && !$host_tested) ? 'not-tested'
-                        : ($incomplete ? 'observation-incomplete' : (($html_tested && $host_tested) ? 'not-supported' : 'partially-tested'))));
-            foreach ($group['unit']['registryEndpoints'] as $registry_endpoint) {
+            $endpoint_observation_incomplete = ($html_tested && !$html_conclusive)
+                || ($host_tested && !$host_conclusive);
+            $endpoint_status = $html_verified && $host_verified
+                ? 'verified'
+                : (($html_verified || $host_verified)
+                    ? 'partially-supported'
+                    : ((!$html_tested && !$host_tested)
+                        ? 'not-tested'
+                        : ($endpoint_observation_incomplete
+                            ? 'observation-incomplete'
+                            : (($html_tested && $host_tested) ? 'not-supported' : 'partially-tested'))));
+
+            foreach ((array) ($group['registryEndpoints'] ?? array()) as $registry_endpoint) {
+                $registry_endpoint = self::normalize_varnish_registry_endpoint($registry_endpoint);
+                if ('' === $registry_endpoint) {
+                    continue;
+                }
                 $endpoint_capabilities[] = array(
                     'endpoint' => $registry_endpoint,
-                    'controlEndpointSet' => $group['unit']['transportEndpoints'],
-                    'transportMethod' => $html_verified ? $html_method : $host_method,
-                    'htmlTransportMethod' => $html_method, 'hostTransportMethod' => $host_method,
+                    'controlEndpointSet' => $transport_endpoints,
+                    'transportMethod' => $transport_method,
                     'reachable' => !empty($html['reachable']) || !empty($host['reachable']),
-                    'htmlFlush' => $html_verified, 'hostFlush' => $host_verified,
-                    'htmlTested' => $html_tested, 'hostTested' => $host_tested,
-                    'htmlConclusive' => $html_conclusive, 'hostConclusive' => $host_conclusive,
-                    'observationIncomplete' => $incomplete, 'status' => $endpoint_status,
-                    'message' => self::sanitize_varnish_string(($html['message'] ?? '') . ' ' . ($host['message'] ?? '')),
-                    'htmlTest' => $html, 'hostTest' => $host,
-                    'htmlTestsByMethod' => $group['html'] ?? array(), 'hostTestsByMethod' => $group['host'] ?? array(),
+                    'htmlFlush' => $html_verified,
+                    'hostFlush' => $host_verified,
+                    'htmlTested' => $html_tested,
+                    'hostTested' => $host_tested,
+                    'htmlConclusive' => $html_conclusive,
+                    'hostConclusive' => $host_conclusive,
+                    'observationIncomplete' => $endpoint_observation_incomplete,
+                    'status' => $endpoint_status,
+                    'message' => self::sanitize_varnish_string((string) ($html['message'] ?? '') . ' ' . (string) ($host['message'] ?? '')),
+                    'htmlTest' => $html,
+                    'hostTest' => $host,
                     'staticRoute' => sanitize_key((string) ($html['staticRoute'] ?? $host['staticRoute'] ?? 'not-tested')),
                     'staticPreservation' => sanitize_key((string) ($html['staticPreservation'] ?? 'not-tested')),
                     'entireHostStatus' => sanitize_key((string) ($host['entireHostStatus'] ?? $html['entireHostStatus'] ?? 'not-tested')),
@@ -2602,185 +2862,196 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
      */
     private static function run_varnish_endpoint_soft_purge_canary($endpoint, array $settings, $timeout)
     {
-        $state = array();
-        do {
-            $batch = self::run_varnish_endpoint_soft_purge_canary_step($endpoint, $settings, $timeout, $state);
-            $state = $batch['state'] ?? array();
-            if (empty($batch['done'])) { usleep(250000); }
-        } while (empty($batch['done']));
-        return $batch['result'];
-    }
-
-    /** One persisted observation; an old cached response is waiting, not a failed attempt. */
-    private static function run_varnish_endpoint_soft_purge_canary_step($endpoint, array $settings, $timeout, array $state = array())
-    {
         $endpoint = self::normalize_varnish_registry_endpoint($endpoint);
+        $tested_at = time();
+        $identifier = self::generate_varnish_canary_identifier();
+        $canary = self::write_varnish_canary_generation($identifier, 1);
+        if (is_wp_error($canary)) {
+            return array(
+                'endpoint' => $endpoint,
+                'tested' => false,
+                'reachable' => false,
+                'softPurge' => false,
+                'staleVerified' => false,
+                'freshHitVerified' => false,
+                'verificationAttemptCount' => 0,
+                'status' => 'canary-create-failed',
+                'message' => self::sanitize_varnish_string($canary->get_error_message()),
+                'testedAt' => $tested_at,
+                'steps' => array(),
+                'transport' => array(),
+            );
+        }
+
+        $selection = array('attempts' => array());
+        $steps = array();
+        $transport = array();
+        $cleanup = array();
+        $url = '';
+        $tested = false;
+        $reachable = false;
+        $stale_verified = false;
+        $fresh_hit_verified = false;
+        $verification_attempt_count = 0;
+
         self::begin_varnish_test_run();
         try {
-            if (empty($state)) {
-                $tested_at = time();
-                $identifier = self::generate_varnish_canary_identifier();
-                $canary = self::write_varnish_canary_generation($identifier, 1);
-                $selection = array('attempts' => array()); $steps = $transport = array(); $url = '';
-                if (is_wp_error($canary)) {
-                    return array('done' => true, 'result' => array('endpoint' => $endpoint, 'tested' => false,
-                        'reachable' => false, 'softPurge' => false, 'staleVerified' => false, 'freshHitVerified' => false,
-                        'verificationAttemptCount' => 0, 'status' => 'canary-create-failed', 'testedAt' => $tested_at,
-                        'message' => self::sanitize_varnish_string($canary->get_error_message()), 'steps' => array(), 'transport' => array()));
-                }
-                $selection = self::select_varnish_production_canary_route($identifier, $canary, $timeout, '');
-                if (!empty($selection['success']) && !empty($selection['runtimeEligible'])) {
-                    $url = esc_url_raw((string) ($selection['normalizedUrl'] ?? $selection['url'] ?? ''));
-                    $selected_attempt = is_array($selection['attempt'] ?? null) ? $selection['attempt'] : array();
-                    $steps = is_array($selected_attempt['steps'] ?? null) ? $selected_attempt['steps'] : array();
-                    $generation_two = self::write_varnish_canary_generation($identifier, 2);
-                    if (is_wp_error($generation_two)) {
+            $selection = self::select_varnish_production_canary_route($identifier, $canary, $timeout, '');
+            if (!empty($selection['success']) && !empty($selection['runtimeEligible'])) {
+                $url = esc_url_raw((string) ($selection['normalizedUrl'] ?? $selection['url'] ?? ''));
+                $selected_attempt = is_array($selection['attempt'] ?? null) ? $selection['attempt'] : array();
+                $steps = is_array($selected_attempt['steps'] ?? null) ? $selected_attempt['steps'] : array();
+                $reachable = true;
+                $generation_two = self::write_varnish_canary_generation($identifier, 2);
+                if (is_wp_error($generation_two)) {
+                    $transport = array(
+                        'attempted' => false,
+                        'ok' => false,
+                        'code' => 0,
+                        'detail' => self::sanitize_varnish_string($generation_two->get_error_message()),
+                    );
+                } else {
+                    $soft_probe_token = self::begin_varnish_capability_probe(array(
+                        'operation' => 'targeted',
+                        'strategy' => 'soft-purge',
+                        'requestedScope' => 'exact-url',
+                        'endpoints' => array($endpoint),
+                        'urls' => array($url),
+                    ));
+                    if ('' === $soft_probe_token) {
                         $transport = array(
                             'attempted' => false,
+                            'operationAttempted' => false,
                             'ok' => false,
+                            'status' => 'probe-context-unavailable',
+                            'detail' => self::maybe_translate('The production soft-purge capability probe could not be bound to this endpoint and URL.'),
                             'code' => 0,
-                            'detail' => self::sanitize_varnish_string($generation_two->get_error_message()),
                         );
                     } else {
-                        $soft_probe_token = self::begin_varnish_capability_probe(array(
-                            'operation' => 'targeted',
-                            'strategy' => 'soft-purge',
-                            'requestedScope' => 'exact-url',
-                            'endpoints' => array($endpoint),
-                            'urls' => array($url),
-                        ));
-                        if ('' === $soft_probe_token) {
-                            $transport = array(
-                                'attempted' => false,
-                                'operationAttempted' => false,
-                                'ok' => false,
-                                'status' => 'probe-context-unavailable',
-                                'detail' => self::maybe_translate('The production soft-purge capability probe could not be bound to this endpoint and URL.'),
-                                'code' => 0,
+                        try {
+                            $runtime_result = self::varnish_flush_url_batch(
+                                array($url),
+                                'diagnostic-soft-purge',
+                                'soft',
+                                array($endpoint),
+                                $settings
                             );
-                        } else {
-                            try {
-                                $runtime_result = self::varnish_flush_url_batch(
-                                    array($url),
-                                    'diagnostic-soft-purge',
-                                    'soft',
-                                    array($endpoint),
-                                    $settings
-                                );
-                            } finally {
-                                self::end_varnish_capability_probe($soft_probe_token);
-                            }
-                            $request_count = absint($runtime_result['requestCount'] ?? 0);
-                            $selected_strategy = sanitize_key((string) ($runtime_result['runtimePlan']['selectedStrategy'] ?? ''));
-                            $runtime_strategy = sanitize_key((string) ($runtime_result['invalidationStrategy'] ?? ''));
-                            $soft_operation = 'soft-purge' === $selected_strategy && 'soft' === $runtime_strategy;
-                            $response_code = 0;
-                            foreach ((array) ($runtime_result['details'] ?? array()) as $detail) {
-                                if (is_array($detail)) { $response_code = max($response_code, absint($detail['code'] ?? 0)); }
-                            }
-                            $transport = array(
-                                'attempted' => $soft_operation && $request_count > 0,
-                                'operationAttempted' => $request_count > 0,
-                                'ok' => $soft_operation && !empty($runtime_result['success']),
-                                'status' => $soft_operation
-                                    ? sanitize_key((string) ($runtime_result['runtimeOutcome'] ?? ($runtime_result['status'] ?? 'inconclusive')))
-                                    : 'runtime-strategy-mismatch',
-                                'detail' => self::sanitize_varnish_string((string) ($runtime_result['message'] ?? '')),
-                                'code' => $response_code,
-                                'requestCount' => $request_count,
-                                'successfulEndpointRequestCount' => absint($runtime_result['successfulEndpointRequestCount'] ?? 0),
-                                'failedEndpointRequestCount' => absint($runtime_result['failedEndpointRequestCount'] ?? 0),
-                                'fullyInvalidatedUrlCount' => absint($runtime_result['fullyInvalidatedUrlCount'] ?? 0),
-                                'selectedStrategy' => $selected_strategy,
-                                'invalidationStrategy' => $runtime_strategy,
-                                'attemptedEndpointTargets' => array_values((array) ($runtime_result['attemptedEndpointTargets'] ?? array())),
-                            );
+                        } finally {
+                            self::end_varnish_capability_probe($soft_probe_token);
                         }
+                        $request_count = absint($runtime_result['requestCount'] ?? 0);
+                        $selected_strategy = sanitize_key((string) ($runtime_result['runtimePlan']['selectedStrategy'] ?? ''));
+                        $runtime_strategy = sanitize_key((string) ($runtime_result['invalidationStrategy'] ?? ''));
+                        $soft_operation = 'soft-purge' === $selected_strategy && 'soft' === $runtime_strategy;
+                        $transport = array(
+                            'attempted' => $soft_operation && $request_count > 0,
+                            'operationAttempted' => $request_count > 0,
+                            'ok' => $soft_operation && !empty($runtime_result['success']),
+                            'status' => $soft_operation
+                                ? sanitize_key((string) ($runtime_result['runtimeOutcome'] ?? ($runtime_result['status'] ?? 'inconclusive')))
+                                : 'runtime-strategy-mismatch',
+                            'detail' => self::sanitize_varnish_string((string) ($runtime_result['message'] ?? '')),
+                            'code' => 0,
+                            'requestCount' => $request_count,
+                            'successfulEndpointRequestCount' => absint($runtime_result['successfulEndpointRequestCount'] ?? 0),
+                            'failedEndpointRequestCount' => absint($runtime_result['failedEndpointRequestCount'] ?? 0),
+                            'fullyInvalidatedUrlCount' => absint($runtime_result['fullyInvalidatedUrlCount'] ?? 0),
+                            'selectedStrategy' => $selected_strategy,
+                            'invalidationStrategy' => $runtime_strategy,
+                            'attemptedEndpointTargets' => array_values((array) ($runtime_result['attemptedEndpointTargets'] ?? array())),
+                        );
                     }
-
                 }
-                $state = compact('identifier', 'selection', 'steps', 'transport', 'url', 'tested_at');
-                $state['observations'] = 0; $state['oldGenerationObserved'] = false;
-                $state['freshHits'] = 0; $state['consecutiveFailures'] = 0;
+                $tested = !empty($transport['attempted']);
+                $reachable = $reachable || absint($transport['code'] ?? 0) > 0 || !empty($transport['ok']);
                 if (!empty($transport['ok'])) {
-                    // The probe's own advertised freshness defines causality:
-                    // a later natural expiry cannot prove this soft PURGE.
-                    $before = (array) ($steps['beforeInvalidation'] ?? array());
-                    $headers = (array) ($before['headers'] ?? array());
-                    $ttl = 120;
-                    if (preg_match('/(?:^|[,\s])s-maxage\s*=\s*(\d+)/i', (string) ($headers['cacheControl'] ?? ''), $match)
-                        || preg_match('/(?:^|[,\s])max-age\s*=\s*(\d+)/i', (string) ($headers['cacheControl'] ?? ''), $match)) { $ttl = (int) $match[1]; }
-                    $state['freshnessDeadline'] = microtime(true) + max(0, $ttl - (int) ($headers['age'] ?? 0));
-                }
-            }
-            $identifier = $state['identifier']; $url = $state['url'];
-            $transport = $state['transport']; $steps = $state['steps'];
-            if (!empty($transport['ok'])) {
-                if (microtime(true) >= $state['freshnessDeadline']) {
-                    $state['failureStatus'] = 'freshness-window-ended';
-                    $state['failureMessage'] = self::maybe_translate('The original canary freshness interval ended before a stable new generation was observed. A later natural expiry cannot prove the soft PURGE.');
-                } else {
-                    $index = ++$state['observations'];
-                    $poll = self::run_varnish_public_capability_observation_request($url, 'soft_purge_observation_' . $index, $timeout);
-                    $steps[1 === $index ? 'stale' : 'revalidation' . $index] = $poll;
-                    $old = self::varnish_canary_step_matches($poll, $identifier, 1);
-                    $fresh = self::varnish_canary_step_matches($poll, $identifier, 2);
-                    $hit = 'HIT' === strtoupper((string) ($poll['status'] ?? ''))
-                        && 'high' === strtolower((string) ($poll['confidence'] ?? ''));
-                    if ($old || $fresh) {
-                        $state['consecutiveFailures'] = 0;
-                        $state['oldGenerationObserved'] = $state['oldGenerationObserved'] || $old;
-                        $state['freshHits'] = $fresh && $hit ? $state['freshHits'] + 1 : 0;
-                    } else {
-                        $state['freshHits'] = 0;
-                        $state['consecutiveFailures']++;
-                        if ($state['consecutiveFailures'] >= 3) {
-                            $state['failureStatus'] = 'observation-failed';
-                            $state['failureMessage'] = self::sanitize_varnish_string(sprintf(
-                                'Soft-purge observation failed three consecutive times. HTTP %d. %s',
-                                (int) ($poll['httpCode'] ?? 0), (string) ($poll['message'] ?? 'The response did not contain this canary generation.')));
+                    $steps['stale'] = self::run_varnish_public_capability_observation_request(
+                        $url,
+                        'soft_purge_stale',
+                        $timeout
+                    );
+                    $stale_verified = self::varnish_canary_step_matches((array) $steps['stale'], $identifier, 1)
+                        && 'STALE' === strtoupper((string) ($steps['stale']['status'] ?? ''))
+                        && 'high' === strtolower((string) ($steps['stale']['confidence'] ?? ''));
+
+                    if ($stale_verified) {
+                        $deadline = microtime(true) + max(2, min(8, max(2, (int) $timeout) * 2));
+                        $max_attempts = 8;
+                        while ($verification_attempt_count < $max_attempts && microtime(true) < $deadline) {
+                            $verification_attempt_count++;
+                            usleep(250000);
+                            $poll = self::run_varnish_public_capability_observation_request(
+                                $url,
+                                'soft_purge_revalidation_' . $verification_attempt_count,
+                                $timeout
+                            );
+                            $steps['revalidation' . $verification_attempt_count] = $poll;
+                            $fresh_candidate = self::varnish_canary_step_matches($poll, $identifier, 2)
+                                && 'HIT' === strtoupper((string) ($poll['status'] ?? ''))
+                                && 'high' === strtolower((string) ($poll['confidence'] ?? ''));
+                            if (!$fresh_candidate) {
+                                continue;
+                            }
+                            $steps['freshVerification'] = self::run_varnish_public_capability_observation_request(
+                                $url,
+                                'soft_purge_fresh_verification',
+                                $timeout
+                            );
+                            $fresh_hit_verified = self::varnish_canary_step_matches((array) $steps['freshVerification'], $identifier, 2)
+                                && 'HIT' === strtoupper((string) ($steps['freshVerification']['status'] ?? ''))
+                                && 'high' === strtolower((string) ($steps['freshVerification']['confidence'] ?? ''));
+                            break;
                         }
                     }
-                    $state['steps'] = $steps;
-                    if ($state['freshHits'] < 2 && empty($state['failureStatus'])) {
-                        return array('done' => false, 'state' => $state);
-                    }
                 }
             }
-            $fresh_hit_verified = $state['freshHits'] >= 2;
-            $stale_verified = $fresh_hit_verified && $state['oldGenerationObserved'];
-            $tested = !empty($transport['attempted']); $cleanup = array();
-            // Observing the new stable object also lets its background fetch
-            // finish before we remove the origin canary. An interrupted/failed
-            // observation leaves it for the existing abandoned-canary cleanup.
-            $retained = !empty($transport['ok']) && !$fresh_hit_verified;
-            if (!$retained) {
-                if ('' !== $url) { $cleanup = self::run_varnish_basic_test_invalidation($url, $endpoint); }
-                self::delete_varnish_canary($identifier);
+
+            if ('' !== $url) {
+                $cleanup = self::run_varnish_basic_test_invalidation($url, $endpoint);
             }
-            if (!empty($state['failureStatus'])) {
-                $status = $state['failureStatus']; $message = $state['failureMessage'];
-            } elseif (!$tested) {
-                $status = 'not-tested';
-                $message = (string) (($transport['detail'] ?? '') ?: self::maybe_translate('No stable production-eligible canary route was available for this endpoint.'));
-            } elseif (empty($transport['ok'])) {
-                $status = 'transport-rejected';
-                $message = (string) (($transport['detail'] ?? '') ?: self::maybe_translate('The production targeted runtime did not complete the soft PURGE on this endpoint.'));
-            } elseif (!$stale_verified) {
-                $status = 'stale-not-observed';
-                $message = self::maybe_translate('The new generation became a stable HIT, but delivery of the previous cached generation during refresh was not observed.');
-            } else {
-                $status = 'verified';
-                $message = self::maybe_translate('After the production soft PURGE, the previous cached generation was delivered during refresh and the new origin generation became a stable HIT before natural expiry.');
-            }
-            return array('done' => true, 'result' => array('endpoint' => $endpoint, 'tested' => $tested,
-                'reachable' => !empty($transport['ok']) || absint($transport['code'] ?? 0) > 0, 'transportAccepted' => !empty($transport['ok']),
-                'softPurge' => $stale_verified && $fresh_hit_verified, 'staleVerified' => $stale_verified,
-                'freshHitVerified' => $fresh_hit_verified, 'verificationAttemptCount' => $state['observations'],
-                'status' => $status, 'message' => self::sanitize_varnish_string($message), 'testedAt' => $state['tested_at'],
-                'steps' => $steps, 'transport' => $transport,
-                'cleanup' => array('attempted' => '' !== $url && !$retained, 'accepted' => !empty($cleanup['success']), 'originCanaryRetained' => $retained)));
-        } finally { self::end_varnish_test_run(); }
+        } finally {
+            self::delete_varnish_canary($identifier);
+            self::end_varnish_test_run();
+        }
+
+        if (!$tested) {
+            $status = 'not-tested';
+            $message = !empty($transport['detail'])
+                ? self::sanitize_varnish_string((string) $transport['detail'])
+                : self::maybe_translate('Soft purge was not tested because no stable production-eligible cacheable canary route was available for this endpoint.');
+        } elseif (empty($transport['ok'])) {
+            $status = 'transport-rejected';
+            $message = self::maybe_translate('The production targeted runtime did not complete the soft PURGE request on this endpoint.');
+        } elseif (!$stale_verified) {
+            $status = 'stale-not-observed';
+            $message = self::maybe_translate('The production soft PURGE was accepted, but the next response did not expose the cached first generation as a high-confidence STALE/grace response.');
+        } elseif (!$fresh_hit_verified) {
+            $status = 'fresh-refill-not-observed';
+            $message = self::maybe_translate('The endpoint exposed a stale response after soft PURGE, but bounded polling did not reach a stable high-confidence HIT for the new origin generation.');
+        } else {
+            $status = 'verified';
+            $message = self::maybe_translate('The production targeted runtime passed the soft-purge sequence: cached generation 1 became STALE, revalidated at origin, and returned generation 2 as a stable HIT.');
+        }
+
+        return array(
+            'endpoint' => $endpoint,
+            'tested' => $tested,
+            'reachable' => $reachable,
+            'transportAccepted' => !empty($transport['ok']),
+            'softPurge' => $stale_verified && $fresh_hit_verified,
+            'staleVerified' => $stale_verified,
+            'freshHitVerified' => $fresh_hit_verified,
+            'verificationAttemptCount' => $verification_attempt_count,
+            'status' => $status,
+            'message' => $message,
+            'testedAt' => $tested_at,
+            'steps' => $steps,
+            'transport' => $transport,
+            'cleanup' => array(
+                'attempted' => '' !== $url,
+                'accepted' => !empty($cleanup['success']),
+            ),
+        );
     }
 
     /**
@@ -2790,11 +3061,11 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
      * @param int   $timeout  Request timeout.
      * @return array<string,mixed>
      */
-    private static function run_varnish_soft_purge_capability_probe(array $settings, $timeout, $completed_endpoints = null)
+    private static function run_varnish_soft_purge_capability_probe(array $settings, $timeout)
     {
         $tested_at = time();
         $mode = self::sanitize_varnish_mode($settings['mode'] ?? 'http');
-        $stale_seconds = max(0, absint($settings['staleWhileRevalidateSeconds'] ?? 0));
+        $stale_seconds = max(0, min(86400, absint($settings['staleWhileRevalidateSeconds'] ?? 0)));
         $endpoints = array_values(array_unique(array_filter(array_map(static function ($endpoint) {
             return self::normalize_varnish_registry_endpoint($endpoint);
         }, (array) ($settings['servers'] ?? array())))));
@@ -2858,7 +3129,7 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
             foreach ($endpoints as $endpoint) {
                 $endpoint_capabilities[] = array(
                     'endpoint' => $endpoint,
-                    'reachable' => false,
+                    'reachable' => $origin_tested,
                     'softPurge' => false,
                     'originRevalidation' => !empty($origin['verified']),
                     'swr' => false,
@@ -2922,9 +3193,8 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
         $all_stale = !empty($endpoints);
         $all_fresh = !empty($endpoints);
         $attempt_count = 0;
-        foreach ($endpoints as $index => $endpoint) {
-            $endpoint_result = null !== $completed_endpoints ? $completed_endpoints[$index]
-                : self::run_varnish_endpoint_soft_purge_canary($endpoint, $settings, $timeout);
+        foreach ($endpoints as $endpoint) {
+            $endpoint_result = self::run_varnish_endpoint_soft_purge_canary($endpoint, $settings, $timeout);
             $endpoint_results[] = $endpoint_result;
             $any_tested = $any_tested || !empty($endpoint_result['tested']);
             $all_stale = $all_stale && !empty($endpoint_result['staleVerified']);
@@ -3034,65 +3304,7 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
         );
     }
 
-    public static function varnish_test_behavior(array $settings = array(), $defer_secondary = false)
-    {
-        if (empty($settings)) {
-            self::reset_settings_cache();
-            $settings = self::get_varnish_cli_settings();
-        }
-        $errors = array();
-        try {
-            $primary = self::run_varnish_primary_behavior_test($settings);
-        } catch (Throwable $error) {
-            $primary = self::varnish_probe_exception_result('primary', $error);
-            $errors[] = array('phase' => 'primary', 'message' => $primary['message']);
-        }
-        $errors = array_merge($primary['probeErrors'] ?? array(), $errors);
-        // The disabled integration remains disabled. Otherwise each diagnostic
-        // measures its own requirements, independently of the primary canary.
-        if ($defer_secondary || empty($settings['enabled'])) {
-            $primary['probeErrors'] = $errors;
-            return $primary;
-        }
-        $secondary = array();
-        foreach (array('esi', 'batch_ban', 'flush_topology', 'soft_purge') as $phase) {
-            try {
-                $secondary[$phase] = self::run_varnish_secondary_capability_probe($phase, $settings);
-            } catch (Throwable $error) {
-                $secondary[$phase] = self::varnish_probe_exception_result($phase, $error);
-                $errors[] = array('phase' => $phase, 'message' => $secondary[$phase]['message']);
-            }
-        }
-        $secondary['flush_topology']['exactInvalidationVerified'] = !empty($primary['anyExactInvalidationVerified'])
-            || !empty($primary['exactInvalidationVerified']);
-        return self::complete_varnish_test_capability_results($primary, $secondary, $errors);
-    }
-
-    /** Shared execution for independent probe families in both test entry points. */
-    private static function run_varnish_secondary_capability_probe($phase, array $settings)
-    {
-        $timeout = max(1, (int) ($settings['timeout'] ?? 5));
-        switch ($phase) {
-            case 'esi':
-                self::set_varnish_esi_capability(self::run_varnish_esi_capability_probe($timeout));
-                return self::get_varnish_esi_capability_status();
-            case 'batch_ban': return self::run_varnish_batch_ban_capability_probe($settings, $timeout);
-            case 'flush_topology': return self::run_varnish_flush_topology_capability_probe($settings, $timeout);
-            case 'soft_purge': return self::run_varnish_soft_purge_capability_probe($settings, $timeout);
-        }
-        throw new InvalidArgumentException('Unknown Varnish probe phase: ' . (string) $phase);
-    }
-
-    /** An interrupted diagnostic is not a conclusive unsupported capability. */
-    private static function varnish_probe_exception_result($phase, Throwable $error, array $context = array())
-    {
-        $message = self::sanitize_varnish_string($error->getMessage());
-        Ultra_Cache_Error_History::record('varnish', 'capability_probe_failed', $message, array_merge($context, array('stage' => $phase)));
-        return array('success' => false, 'verified' => false, 'supported' => false, 'tested' => false,
-            'conclusive' => false, 'probeException' => true, 'status' => 'observation-incomplete', 'message' => $message, 'time' => time());
-    }
-
-    private static function run_varnish_primary_behavior_test(array $settings, ?array $completed_probe = null)
+    public static function varnish_test_behavior(array $settings = array())
     {
         if (empty($settings)) {
             self::reset_settings_cache();
@@ -3112,6 +3324,10 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
                 'message' => self::sanitize_varnish_string((string) ($support['message'] ?? 'Varnish integration is unavailable.')),
                 'time' => $tested_at,
             );
+            $result['esiCapability'] = self::mark_varnish_esi_capability_unverified(
+                'configuration-incomplete',
+                (string) $result['message']
+            );
             return $result;
         }
 
@@ -3125,6 +3341,10 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
                 'status' => 'configuration-incomplete',
                 'message' => __('Varnish integration is disabled.', 'ultracache'),
                 'time' => $tested_at,
+            );
+            $result['esiCapability'] = self::mark_varnish_esi_capability_unverified(
+                'configuration-incomplete',
+                (string) $result['message']
             );
             return $result;
         }
@@ -3140,48 +3360,92 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
                 'message' => __('No Varnish endpoints are configured.', 'ultracache'),
                 'time' => $tested_at,
             );
-            return $result;
-        }
-
-        if ('admin' === self::sanitize_varnish_mode($settings['mode'] ?? 'http') && empty($settings['secretConfigured'])) {
-            $capability = self::get_varnish_exact_invalidation_capability($settings);
-            return array(
-                'success' => false,
-                'verified' => false,
-                'testType' => 'basic',
-                'capabilityTest' => 'exact-url-canary',
-                'operationType' => 'diagnostic-exact-url-test',
-                'status' => 'configuration-incomplete',
-                'reason' => 'admin-secret-missing',
-                'message' => (string) $capability['message'],
-                'time' => $tested_at,
-                'invalidationAttempted' => false,
-                'transportAccepted' => false,
+            $result['esiCapability'] = self::mark_varnish_esi_capability_unverified(
+                'configuration-incomplete',
+                (string) $result['message']
             );
+            return $result;
         }
 
         if ('http' === self::sanitize_varnish_mode($settings['mode'] ?? 'http')) {
             return self::run_varnish_multi_endpoint_exact_canaries($settings);
         }
 
-        if (null === $completed_probe) {
-            $state = array();
-            do {
-                $batch = self::run_varnish_admin_primary_probe_step($state, $settings);
-                $state = $batch['state'];
-            } while (empty($batch['done']));
-            $completed_probe = $state;
+        $timeout = max(2, min(5, (int) ($settings['timeout'] ?? 5)));
+        $identifier = self::generate_varnish_canary_identifier();
+        $canary = self::write_varnish_canary_generation($identifier, 1);
+        if (is_wp_error($canary)) {
+            $result = array(
+                'success' => false,
+                'verified' => false,
+                'testType' => 'basic',
+                'capabilityTest' => 'exact-url-canary',
+                'operationType' => 'diagnostic-exact-url-test',
+                'status' => 'canary-write-failed',
+                'message' => self::sanitize_varnish_string($canary->get_error_message()),
+                'time' => $tested_at,
+            );
+            $result['esiCapability'] = self::mark_varnish_esi_capability_unverified(
+                'probe-skipped',
+                __('The ESI probe was skipped because the Varnish canary could not be created.', 'ultracache')
+            );
+            return $result;
         }
-        if (isset($completed_probe['errorResult'])) { return $completed_probe['errorResult']; }
-        $tested_at = $completed_probe['testedAt'];
-        $identifier = $completed_probe['identifier'];
-        $route_selection = $completed_probe['route_selection'];
-        $invalidation = $completed_probe['invalidation'];
-        $cleanup_invalidation = $completed_probe['cleanup_invalidation'];
-        $steps = $completed_probe['steps'];
-        $observation_proof = $completed_probe['observation_proof'];
-        $url = $completed_probe['url']; $route = $completed_probe['route'];
-        $contract = $completed_probe['contract']; $local_cleanup = $completed_probe['local_cleanup'];
+
+        $route_selection = array('success' => false, 'attempts' => array());
+        $invalidation = array('success' => false, 'details' => array());
+        $cleanup_invalidation = array();
+        $steps = array();
+        $observation_proof = array();
+        $url = '';
+        $route = '';
+        $contract = array();
+        $local_cleanup = false;
+
+        self::begin_varnish_test_run();
+        try {
+            $route_selection = self::select_varnish_canary_route($identifier, $canary, $timeout);
+            if (!empty($route_selection['success'])) {
+                $url = esc_url_raw((string) ($route_selection['url'] ?? ''));
+                $route = sanitize_key((string) ($route_selection['route'] ?? ''));
+                $selected_attempt = is_array($route_selection['attempt'] ?? null) ? $route_selection['attempt'] : array();
+                $steps = is_array($selected_attempt['steps'] ?? null) ? $selected_attempt['steps'] : array();
+
+                $invalidation = self::run_varnish_basic_test_invalidation($url);
+                $contract = is_array($invalidation['contract'] ?? null) ? $invalidation['contract'] : array();
+                if (!empty($invalidation['success'])) {
+                    $observation_proof = self::run_varnish_canary_post_operation_proof(
+                        static function ($attempt_index) use ($url, $timeout) {
+                            $step = 0 === $attempt_index
+                                ? 'canary_after_invalidation'
+                                : (1 === $attempt_index
+                                    ? 'canary_refill_verification'
+                                    : 'canary_observation_retry_' . ($attempt_index - 1));
+
+                            return self::run_varnish_behavior_request($url, $step, $timeout);
+                        },
+                        $identifier,
+                        2
+                    );
+                    foreach ((array) ($observation_proof['attempts'] ?? array()) as $attempt_index => $observation_step) {
+                        if (0 === $attempt_index) {
+                            $steps['afterInvalidation'] = $observation_step;
+                        } elseif (1 === $attempt_index) {
+                            $steps['verification'] = $observation_step;
+                        } else {
+                            $steps['observationRetry' . ($attempt_index - 1)] = $observation_step;
+                        }
+                    }
+                }
+            }
+
+            if ('' !== $url) {
+                $cleanup_invalidation = self::run_varnish_basic_test_invalidation($url);
+            }
+        } finally {
+            $local_cleanup = self::delete_varnish_canary($identifier);
+            self::end_varnish_test_run();
+        }
 
         $attempt_summaries = array();
         $any_route_available = false;
@@ -3302,12 +3566,37 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
             $success = true;
         }
 
-        if (!empty($observation_proof['failureMessage'])) {
-            $message .= ' ' . (string) $observation_proof['failureMessage'];
+        $esi_probe_allowed = $route_verified || $any_route_available;
+        if ($esi_probe_allowed) {
+            $esi_probe = self::run_varnish_esi_capability_probe($timeout);
+            self::set_varnish_esi_capability($esi_probe);
+            $esi_capability = self::get_varnish_esi_capability_status();
+        } else {
+            $esi_capability = self::mark_varnish_esi_capability_unverified(
+                'probe-skipped',
+                __('The ESI probe was skipped because no public canary route reached the frontend application.', 'ultracache')
+            );
         }
 
-        $esi_capability = $batch_ban_capability = $flush_topology_capability = $soft_purge_capability
-            = array('tested' => false, 'supported' => false, 'status' => 'pending');
+        $html_variant_capability = $exact_invalidation_verified
+            ? self::run_varnish_html_variant_capability_probe($timeout)
+            : array(
+                'supported' => false,
+                'applicable' => true,
+                'tested' => false,
+                'status' => 'not-tested',
+                'message' => __('HTML variants were not tested because the exact Varnish invalidation and refill test did not complete.', 'ultracache'),
+                'time' => $tested_at,
+                'url' => home_url('/'),
+                'activeBuckets' => array(),
+                'verifiedBucketCount' => 0,
+                'details' => array(),
+            );
+
+        $batch_ban_capability = self::run_varnish_batch_ban_capability_probe($settings, $timeout, $exact_invalidation_verified);
+        $flush_topology_capability = self::run_varnish_flush_topology_capability_probe($settings, $timeout);
+        $flush_topology_capability['exactInvalidationVerified'] = $exact_invalidation_verified;
+        $soft_purge_capability = self::run_varnish_soft_purge_capability_probe($settings, $timeout);
 
         $endpoint_results = array();
         $configured_endpoints = array();
@@ -3364,7 +3653,6 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
                     'success' => $admin_set_verified,
                     'verified' => $admin_set_verified,
                     'exactInvalidationVerified' => $admin_set_verified,
-                    'conclusive' => !empty($observation_proof['conclusive']),
                     'testedExactCapabilities' => $tested_exact_capabilities,
                     'verifiedExactCapability' => $admin_set_verified ? 'exactBan' : '',
                     'reachable' => $endpoint_connection_accepted,
@@ -3376,7 +3664,9 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
                     'refillVerified' => $admin_set_verified && $verification_matches,
                     'hitVerified' => $admin_set_verified && $hit_verified,
                     'status' => $admin_set_verified ? $status : 'admin-endpoint-set-unverified',
-                    'message' => $message,
+                    'message' => $admin_set_verified
+                        ? $message
+                        : self::maybe_translate('The complete configured Admin endpoint set did not accept the exact BAN and expose the verified public refill behavior.'),
                     'time' => $tested_at,
                     'method' => 'BAN',
                     'contract' => array(),
@@ -3410,7 +3700,6 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
         return array(
             'success' => $success,
             'verified' => $exact_invalidation_verified,
-            'conclusive' => !empty($observation_proof['conclusive']),
             'testType' => 'basic',
             'capabilityTest' => 'exact-url-canary',
             'operationType' => 'diagnostic-exact-url-test',
@@ -3452,6 +3741,8 @@ trait Ultra_Cache_WP_Varnish_Behavior_Test_Trait
             'esiStatus' => (string) ($esi_capability['status'] ?? 'not-tested'),
             'esiMessage' => (string) ($esi_capability['message'] ?? ''),
             'esiCapability' => $esi_capability,
+            'htmlVariantsSupported' => !empty($html_variant_capability['supported']),
+            'htmlVariantCapability' => $html_variant_capability,
             'batchBanSupported' => !empty($batch_ban_capability['supported']),
             'batchBanCapability' => $batch_ban_capability,
             'htmlFlushSupported' => !empty($flush_topology_capability['htmlInvalidationVerified']),

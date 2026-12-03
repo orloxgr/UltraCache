@@ -34,6 +34,16 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
     }
 
     /**
+     * Maximum attempts for one persistent Varnish queue row.
+     *
+     * @return int
+     */
+    private static function get_varnish_queue_max_attempts()
+    {
+        return 3;
+    }
+
+    /**
      * Bounded retry delay for a failed queue attempt.
      *
      * @param int $attempt_number Attempt number that just failed.
@@ -352,10 +362,9 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
      *
      * @param array  $urls  Candidate URLs.
      * @param string $scope Invalidation scope.
-     * @param bool $refill Whether this operation also requested an HTML rebuild/refill.
      * @return array<string,mixed>
      */
-    private static function maybe_queue_varnish_invalidation(array $urls, $scope = 'batch', $refill = true)
+    private static function maybe_queue_varnish_invalidation(array $urls, $scope = 'batch')
     {
         $settings = self::get_varnish_cli_settings();
         $runtime_plan = self::plan_varnish_runtime_operation('targeted');
@@ -420,7 +429,7 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
         $queued = self::insert_cron_warm_queue_urls(
             $canonical_urls,
             0,
-            $refill ? 'varnish_invalidate' : 'varnish_invalidate_only',
+            'varnish_invalidate',
             '',
             false,
             $accepted_queue_urls,
@@ -501,87 +510,8 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
         );
     }
 
-    /** Read existing queue storage without creating/upgrading it. */
-    private static function varnish_queue_diagnostic_table_exists()
-    {
-        global $wpdb;
-        if (!($wpdb instanceof wpdb)) { throw new RuntimeException('WordPress database is unavailable.'); }
-        if (self::cron_warm_queue_table_read_ready()) { return true; }
-        $table = self::get_cron_warm_queue_table_name();
-        $found = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table)));
-        if ('' !== (string) $wpdb->last_error) { throw new RuntimeException($wpdb->last_error); }
-        return (string) $found === $table;
-    }
-
-    private static function varnish_queue_diagnostic_failure($stage, Throwable $error)
-    {
-        $message = self::maybe_translate_sprintf('Varnish queue diagnostics failed at %1$s: %2$s', $stage, sanitize_textarea_field($error->getMessage()));
-        try {
-            Ultra_Cache_Error_History::record('varnish_queue', 'collection_failed', $message,
-                array('action' => 'read_queue', 'stage' => $stage, 'detail' => wp_json_encode(array('exceptionType' => get_class($error)))));
-        } catch (Throwable $recording_error) {
-            // Reading and independent queue operations do not depend on history storage.
-        }
-        return new WP_Error('ultracache_varnish_queue_read_failed', $message, array('status' => 500));
-    }
-
-    private static function format_varnish_queue_failure(array $row)
-    {
-        return array(
-            'id' => (int) ($row['id'] ?? 0),
-            'type' => 'varnish_invalidate' === (string) ($row['job_type'] ?? '') ? 'invalidation' : 'pipeline',
-            'url' => esc_url_raw((string) ($row['url'] ?? '')),
-            'sourceContext' => sanitize_key((string) ($row['source_context'] ?? '')),
-            'message' => sanitize_textarea_field((string) ($row['result_message'] ?? '')),
-            'attempts' => max(0, (int) ($row['attempt_count'] ?? 0)),
-            'failedAt' => max(0, (int) (($row['processed_at'] ?? 0) ?: ($row['updated_at'] ?? 0))),
-            'retryStopped' => true,
-        );
-    }
-
-    /** Complete inventory through ten-row keyset pages; new IDs appear on Refresh. */
-    public static function get_varnish_queue_failures(array $args = array())
-    {
-        global $wpdb;
-        $stage = 'schema';
-        $before = max(0, (int) ($args['beforeId'] ?? 0));
-        $snapshot = max(0, (int) ($args['snapshotId'] ?? 0));
-        $result = array('available' => true, 'items' => array(), 'total' => 0, 'pageSize' => 10,
-            'beforeId' => $before, 'snapshotId' => $snapshot, 'nextBeforeId' => 0, 'hasMore' => false);
-        try {
-            if (!self::varnish_queue_diagnostic_table_exists()) { return $result; }
-            $table = self::get_cron_warm_queue_table_name();
-            $where = $wpdb->prepare('(job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s',
-                'varnish_invalidate', 'page_warm', 'varnish', 0, 'error');
-            if (!$snapshot) {
-                $stage = 'failure_snapshot';
-                $latest = $wpdb->get_var($wpdb->prepare("SELECT MAX(id) FROM %i WHERE {$where}", $table));
-                if ('' !== (string) $wpdb->last_error) { throw new RuntimeException($wpdb->last_error); }
-                $snapshot = max(0, (int) $latest);
-                $result['snapshotId'] = $snapshot;
-                if (!$snapshot) { return $result; }
-            }
-            $stage = 'failure_count';
-            $total = $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM %i WHERE {$where} AND id <= %d", $table, $snapshot));
-            if (null === $total || '' !== (string) $wpdb->last_error) { throw new RuntimeException($wpdb->last_error ?: 'Failure count could not be read.'); }
-            $result['total'] = (int) $total;
-            $stage = 'failure_page';
-            $rows = $wpdb->get_results($wpdb->prepare(
-                "SELECT id, url, job_type, source_context, result_message, attempt_count, processed_at, updated_at FROM %i
-                WHERE {$where} AND id <= %d AND (%d = 0 OR id < %d) ORDER BY id DESC LIMIT 11",
-                $table, $snapshot, $before, $before), ARRAY_A);
-            if (!is_array($rows) || '' !== (string) $wpdb->last_error) { throw new RuntimeException($wpdb->last_error ?: 'Failure page could not be read.'); }
-            $result['hasMore'] = count($rows) > $result['pageSize'];
-            $result['items'] = array_map(array(static::class, 'format_varnish_queue_failure'), array_slice($rows, 0, $result['pageSize']));
-            if ($result['hasMore']) { $result['nextBeforeId'] = (int) end($result['items'])['id']; }
-            return $result;
-        } catch (Throwable $error) {
-            return self::varnish_queue_diagnostic_failure($stage, $error);
-        }
-    }
-
     /**
-     * Read aggregate Varnish queue counters and an explicitly partial preview.
+     * Read bounded aggregate Varnish queue counters.
      *
      * @param array<string,mixed> $status_context Optional read-only worker snapshot.
      * @return array
@@ -591,10 +521,6 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
         global $wpdb;
 
         $stats = array(
-            'available' => true,
-            'countsAvailable' => true,
-            'detailsAvailable' => true,
-            'message' => '',
             'pendingInvalidations' => 0,
             'processingInvalidations' => 0,
             'pendingRefills' => 0,
@@ -622,150 +548,137 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
                 'nextScheduledAt' => 0,
             ),
         );
-        $stage = 'schema';
-        $counts_known = false;
-        try {
-            if (!self::varnish_queue_diagnostic_table_exists()) { return $stats; }
-            $table = self::get_cron_warm_queue_table_name();
-            $stage = 'aggregate';
-            // Legacy varnish_invalidate rows remain executable only while an old processing
-            // lease drains. New work is represented by the varnish stage on one canonical
-            // page_warm row per URL.
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Reads aggregate counters from one UltraCache-owned queue table query.
-            $row = $wpdb->get_row(
+        if (!($wpdb instanceof wpdb) || !self::cron_warm_queue_table_read_ready()) {
+            return $stats;
+        }
+
+        $table = self::get_cron_warm_queue_table_name();
+        // Legacy varnish_invalidate rows remain executable only while an old processing
+        // lease drains. New work is represented by the varnish stage on one canonical
+        // page_warm row per URL.
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Reads aggregate counters from one UltraCache-owned queue table query.
+        $row = $wpdb->get_row(
+            $wpdb->prepare(
+                "SELECT
+                    SUM(CASE WHEN job_type = %s AND status = %s THEN 1 ELSE 0 END) AS pending_invalidations,
+                    SUM(CASE WHEN job_type = %s AND status = %s THEN 1 ELSE 0 END) AS processing_invalidations,
+                    SUM(CASE WHEN job_type = %s AND FIND_IN_SET(%s, required_stages) > %d AND status = %s THEN 1 ELSE 0 END) AS pending_refills,
+                    SUM(CASE WHEN job_type = %s AND FIND_IN_SET(%s, required_stages) > %d AND status = %s THEN 1 ELSE 0 END) AS processing_refills,
+                    SUM(CASE WHEN (job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s AND attempt_count = %d THEN 1 ELSE 0 END) AS planned_jobs,
+                    SUM(CASE WHEN (job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s THEN 1 ELSE 0 END) AS processing_jobs,
+                    SUM(CASE WHEN (job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s AND attempt_count > %d THEN 1 ELSE 0 END) AS retrying_jobs,
+                    SUM(CASE WHEN (job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s AND result_level = %s THEN 1 ELSE 0 END) AS partial_jobs,
+                    SUM(CASE WHEN (job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s AND result_level = %s THEN 1 ELSE 0 END) AS warning_jobs,
+                    SUM(CASE WHEN (job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s AND result_level <> %s THEN 1 ELSE 0 END) AS completed_jobs,
+                    SUM(CASE WHEN (job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s THEN 1 ELSE 0 END) AS skipped_jobs,
+                    SUM(CASE WHEN (job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s THEN 1 ELSE 0 END) AS terminal_errors,
+                    SUM(CASE WHEN job_type = %s AND status = %s THEN 1 ELSE 0 END) AS terminal_invalidation_errors,
+                    SUM(CASE WHEN job_type = %s AND FIND_IN_SET(%s, required_stages) > %d AND status = %s THEN 1 ELSE 0 END) AS terminal_refill_errors,
+                    SUM(CASE WHEN (job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s AND attempt_count > %d THEN attempt_count ELSE 0 END) AS retry_attempts,
+                    MIN(CASE WHEN (job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s AND next_attempt_at > %d THEN next_attempt_at ELSE NULL END) AS next_attempt_at
+                FROM %i
+                WHERE job_type IN (%s, %s)",
+                'varnish_invalidate', 'pending',
+                'varnish_invalidate', 'processing',
+                'page_warm', 'varnish', 0, 'pending',
+                'page_warm', 'varnish', 0, 'processing',
+                'varnish_invalidate', 'page_warm', 'varnish', 0, 'pending', 0,
+                'varnish_invalidate', 'page_warm', 'varnish', 0, 'processing',
+                'varnish_invalidate', 'page_warm', 'varnish', 0, 'pending', 0,
+                'varnish_invalidate', 'page_warm', 'varnish', 0, 'pending', 'partial',
+                'varnish_invalidate', 'page_warm', 'varnish', 0, 'done', 'warning',
+                'varnish_invalidate', 'page_warm', 'varnish', 0, 'done', 'warning',
+                'varnish_invalidate', 'page_warm', 'varnish', 0, 'skipped',
+                'varnish_invalidate', 'page_warm', 'varnish', 0, 'error',
+                'varnish_invalidate', 'error',
+                'page_warm', 'varnish', 0, 'error',
+                'varnish_invalidate', 'page_warm', 'varnish', 0, 'pending', 0,
+                'varnish_invalidate', 'page_warm', 'varnish', 0, 'pending', time(),
+                $table,
+                'varnish_invalidate',
+                'page_warm'
+            ),
+            ARRAY_A
+        );
+        if (!is_array($row)) {
+            return $stats;
+        }
+
+        $stats['pendingInvalidations'] = max(0, (int) ($row['pending_invalidations'] ?? 0));
+        $stats['processingInvalidations'] = max(0, (int) ($row['processing_invalidations'] ?? 0));
+        $stats['pendingRefills'] = max(0, (int) ($row['pending_refills'] ?? 0));
+        $stats['processingRefills'] = max(0, (int) ($row['processing_refills'] ?? 0));
+        $stats['pendingSharedPipelineRefills'] = $stats['pendingRefills'] + $stats['processingRefills'];
+        $stats['planned'] = max(0, (int) ($row['planned_jobs'] ?? 0));
+        $stats['processing'] = max(0, (int) ($row['processing_jobs'] ?? 0));
+        $stats['retrying'] = max(0, (int) ($row['retrying_jobs'] ?? 0));
+        $stats['partial'] = max(0, (int) ($row['partial_jobs'] ?? 0));
+        $stats['warnings'] = max(0, (int) ($row['warning_jobs'] ?? 0));
+        $stats['completed'] = max(0, (int) ($row['completed_jobs'] ?? 0));
+        $stats['skipped'] = max(0, (int) ($row['skipped_jobs'] ?? 0));
+        $stats['terminalErrors'] = max(0, (int) ($row['terminal_errors'] ?? 0));
+        $stats['terminalInvalidationErrors'] = max(0, (int) ($row['terminal_invalidation_errors'] ?? 0));
+        $stats['terminalRefillErrors'] = max(0, (int) ($row['terminal_refill_errors'] ?? 0));
+        $stats['failed'] = $stats['terminalErrors'];
+        $stats['retryAttempts'] = max(0, (int) ($row['retry_attempts'] ?? 0));
+        $stats['nextAttemptAt'] = max(0, (int) ($row['next_attempt_at'] ?? 0));
+
+        if ($stats['terminalErrors'] > 0) {
+            $detail_limit = 3;
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Reads a bounded current error sample from the UltraCache-owned queue for actionable dashboard output.
+            $error_rows = $wpdb->get_results(
                 $wpdb->prepare(
-                    "SELECT
-                        SUM(CASE WHEN job_type = %s AND status = %s THEN 1 ELSE 0 END) AS pending_invalidations,
-                        SUM(CASE WHEN job_type = %s AND status = %s THEN 1 ELSE 0 END) AS processing_invalidations,
-                        SUM(CASE WHEN job_type = %s AND FIND_IN_SET(%s, required_stages) > %d AND status = %s THEN 1 ELSE 0 END) AS pending_refills,
-                        SUM(CASE WHEN job_type = %s AND FIND_IN_SET(%s, required_stages) > %d AND status = %s THEN 1 ELSE 0 END) AS processing_refills,
-                        SUM(CASE WHEN (job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s AND attempt_count = %d THEN 1 ELSE 0 END) AS planned_jobs,
-                        SUM(CASE WHEN (job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s THEN 1 ELSE 0 END) AS processing_jobs,
-                        SUM(CASE WHEN (job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s AND attempt_count > %d THEN 1 ELSE 0 END) AS retrying_jobs,
-                        SUM(CASE WHEN (job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s AND result_level = %s THEN 1 ELSE 0 END) AS partial_jobs,
-                        SUM(CASE WHEN (job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s AND result_level = %s THEN 1 ELSE 0 END) AS warning_jobs,
-                        SUM(CASE WHEN (job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s AND result_level <> %s THEN 1 ELSE 0 END) AS completed_jobs,
-                        SUM(CASE WHEN (job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s THEN 1 ELSE 0 END) AS skipped_jobs,
-                        SUM(CASE WHEN (job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s THEN 1 ELSE 0 END) AS terminal_errors,
-                        SUM(CASE WHEN job_type = %s AND status = %s THEN 1 ELSE 0 END) AS terminal_invalidation_errors,
-                        SUM(CASE WHEN job_type = %s AND FIND_IN_SET(%s, required_stages) > %d AND status = %s THEN 1 ELSE 0 END) AS terminal_refill_errors,
-                        SUM(CASE WHEN (job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s AND attempt_count > %d THEN attempt_count ELSE 0 END) AS retry_attempts,
-                        MIN(CASE WHEN (job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s AND next_attempt_at > %d THEN next_attempt_at ELSE NULL END) AS next_attempt_at
+                    "SELECT url, job_type, source_context, result_message, attempt_count, processed_at, updated_at
                     FROM %i
-                    WHERE job_type IN (%s, %s)",
-                    'varnish_invalidate', 'pending',
-                    'varnish_invalidate', 'processing',
-                    'page_warm', 'varnish', 0, 'pending',
-                    'page_warm', 'varnish', 0, 'processing',
-                    'varnish_invalidate', 'page_warm', 'varnish', 0, 'pending', 0,
-                    'varnish_invalidate', 'page_warm', 'varnish', 0, 'processing',
-                    'varnish_invalidate', 'page_warm', 'varnish', 0, 'pending', 0,
-                    'varnish_invalidate', 'page_warm', 'varnish', 0, 'pending', 'partial',
-                    'varnish_invalidate', 'page_warm', 'varnish', 0, 'done', 'warning',
-                    'varnish_invalidate', 'page_warm', 'varnish', 0, 'done', 'warning',
-                    'varnish_invalidate', 'page_warm', 'varnish', 0, 'skipped',
-                    'varnish_invalidate', 'page_warm', 'varnish', 0, 'error',
-                    'varnish_invalidate', 'error',
-                    'page_warm', 'varnish', 0, 'error',
-                    'varnish_invalidate', 'page_warm', 'varnish', 0, 'pending', 0,
-                    'varnish_invalidate', 'page_warm', 'varnish', 0, 'pending', time(),
+                    WHERE (job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s
+                    ORDER BY CASE WHEN processed_at > 0 THEN processed_at ELSE updated_at END DESC, id DESC
+                    LIMIT %d",
                     $table,
                     'varnish_invalidate',
-                    'page_warm'
+                    'page_warm',
+                    'varnish',
+                    0,
+                    'error',
+                    $detail_limit
                 ),
                 ARRAY_A
             );
-            if (!is_array($row) || '' !== (string) $wpdb->last_error) {
-                throw new RuntimeException($wpdb->last_error ?: 'Queue aggregate could not be read.');
-            }
-
-            $stats['pendingInvalidations'] = max(0, (int) ($row['pending_invalidations'] ?? 0));
-            $stats['processingInvalidations'] = max(0, (int) ($row['processing_invalidations'] ?? 0));
-            $stats['pendingRefills'] = max(0, (int) ($row['pending_refills'] ?? 0));
-            $stats['processingRefills'] = max(0, (int) ($row['processing_refills'] ?? 0));
-            $stats['pendingSharedPipelineRefills'] = $stats['pendingRefills'] + $stats['processingRefills'];
-            $stats['planned'] = max(0, (int) ($row['planned_jobs'] ?? 0));
-            $stats['processing'] = max(0, (int) ($row['processing_jobs'] ?? 0));
-            $stats['retrying'] = max(0, (int) ($row['retrying_jobs'] ?? 0));
-            $stats['partial'] = max(0, (int) ($row['partial_jobs'] ?? 0));
-            $stats['warnings'] = max(0, (int) ($row['warning_jobs'] ?? 0));
-            $stats['completed'] = max(0, (int) ($row['completed_jobs'] ?? 0));
-            $stats['skipped'] = max(0, (int) ($row['skipped_jobs'] ?? 0));
-            $stats['terminalErrors'] = max(0, (int) ($row['terminal_errors'] ?? 0));
-            $stats['terminalInvalidationErrors'] = max(0, (int) ($row['terminal_invalidation_errors'] ?? 0));
-            $stats['terminalRefillErrors'] = max(0, (int) ($row['terminal_refill_errors'] ?? 0));
-            $stats['failed'] = $stats['terminalErrors'];
-            $stats['retryAttempts'] = max(0, (int) ($row['retry_attempts'] ?? 0));
-            $stats['nextAttemptAt'] = max(0, (int) ($row['next_attempt_at'] ?? 0));
-            $counts_known = true;
-
-            if ($stats['terminalErrors'] > 0) {
-                $stage = 'failure_preview';
-                try {
-                    $detail_limit = 3;
-                    // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Reads a bounded current error sample from the UltraCache-owned queue for actionable dashboard output.
-                    $error_rows = $wpdb->get_results(
-                        $wpdb->prepare(
-                            "SELECT id, url, job_type, source_context, result_message, attempt_count, processed_at, updated_at
-                            FROM %i
-                            WHERE (job_type = %s OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > %d)) AND status = %s
-                            ORDER BY CASE WHEN processed_at > 0 THEN processed_at ELSE updated_at END DESC, id DESC
-                            LIMIT %d",
-                            $table,
-                            'varnish_invalidate',
-                            'page_warm',
-                            'varnish',
-                            0,
-                            'error',
-                            $detail_limit
-                        ),
-                        ARRAY_A
+            if (is_array($error_rows)) {
+                foreach ($error_rows as $error_row) {
+                    $job_type = sanitize_key((string) ($error_row['job_type'] ?? ''));
+                    $stats['terminalErrorDetails'][] = array(
+                        'type' => ('varnish_invalidate' === $job_type) ? 'invalidation' : 'pipeline',
+                        'url' => esc_url_raw((string) ($error_row['url'] ?? '')),
+                        'sourceContext' => sanitize_key((string) ($error_row['source_context'] ?? '')),
+                        'message' => sanitize_textarea_field((string) ($error_row['result_message'] ?? '')),
+                        'attempts' => max(0, (int) ($error_row['attempt_count'] ?? 0)),
+                        'failedAt' => max(0, (int) (($error_row['processed_at'] ?? 0) ?: ($error_row['updated_at'] ?? 0))),
+                        'retryStopped' => true,
                     );
-                    if (!is_array($error_rows) || '' !== (string) $wpdb->last_error) { throw new RuntimeException($wpdb->last_error ?: 'Failure preview could not be read.'); }
-                    $stats['terminalErrorDetails'] = array_map(array(static::class, 'format_varnish_queue_failure'), $error_rows);
-                    $stats['terminalErrorDetailsTruncated'] = $stats['terminalErrors'] > count($stats['terminalErrorDetails']);
-                } catch (Throwable $error) {
-                    $failure = self::varnish_queue_diagnostic_failure($stage, $error);
-                    $stats['available'] = false;
-                    $stats['detailsAvailable'] = false;
-                    $stats['terminalErrorDetailsTruncated'] = true;
-                    $stats['message'] = $failure->get_error_message();
                 }
             }
-
-            if (method_exists(static::class, 'get_targeted_page_warm_worker_status')) {
-                $stage = 'worker_status';
-                $stats['refillWorker'] = self::get_targeted_page_warm_worker_status(
-                    $stats['pendingRefills'],
-                    false,
-                    $status_context
-                );
-            }
-            return $stats;
-        } catch (Throwable $error) {
-            $failure = self::varnish_queue_diagnostic_failure($stage, $error);
-            $stats['available'] = false;
-            $stats['countsAvailable'] = $counts_known;
-            if ('worker_status' !== $stage) { $stats['detailsAvailable'] = false; }
-            $stats['message'] = $failure->get_error_message();
-            if (!$counts_known) {
-                foreach ($stats as $key => $value) { if (is_int($value)) { $stats[$key] = null; } }
-            }
-            if (!$stats['detailsAvailable']) { $stats['terminalErrorDetailsTruncated'] = true; }
-            $stats['refillWorker'] = array('status' => 'unavailable', 'pending' => null, 'active' => null,
-                'nextScheduledAt' => null, 'message' => $stats['message']);
-            return $stats;
+            $stats['terminalErrorDetailsTruncated'] = $stats['terminalErrors'] > count($stats['terminalErrorDetails']);
         }
+
+        if (method_exists(static::class, 'get_targeted_page_warm_worker_status')) {
+            $stats['refillWorker'] = self::get_targeted_page_warm_worker_status(
+                $stats['pendingRefills'],
+                false,
+                $status_context
+            );
+        }
+        return $stats;
     }
 
     /**
      * Whether persistent Varnish work remains queued.
      *
-     * @return bool|null Actual presence, or unknown after a failed operational read.
+     * @return bool
      */
     private static function has_pending_varnish_queue_rows()
     {
-        return self::read_pending_varnish_queue_presence(false);
+        $stats = self::get_varnish_queue_stats();
+        return !empty($stats['pendingInvalidations']) || !empty($stats['pendingSharedPipelineRefills']);
     }
 
     /**
@@ -775,32 +688,12 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
      * site warm, but an invalidation must never be allowed to purge an object
      * that the same site-warm pipeline has just refreshed.
      *
-     * @return bool|null Actual presence, or unknown after a failed operational read.
+     * @return bool
      */
     private static function has_pending_varnish_invalidation_rows()
     {
-        return self::read_pending_varnish_queue_presence(true);
-    }
-
-    /** Operational existence queries must not depend on diagnostic projections. */
-    private static function read_pending_varnish_queue_presence($invalidations_only)
-    {
-        global $wpdb;
-        try {
-            if (!self::varnish_queue_diagnostic_table_exists()) { return false; }
-            $table = self::get_cron_warm_queue_table_name();
-            $where = $invalidations_only
-                ? $wpdb->prepare('job_type = %s AND status IN (%s, %s)', 'varnish_invalidate', 'pending', 'processing')
-                : $wpdb->prepare('(job_type = %s AND status = %s) OR (job_type = %s AND FIND_IN_SET(%s, required_stages) > 0 AND status IN (%s, %s))',
-                    'varnish_invalidate', 'pending', 'page_warm', 'varnish', 'pending', 'processing');
-            $id = $wpdb->get_var($wpdb->prepare("SELECT id FROM %i WHERE {$where} LIMIT 1", $table));
-            if ('' !== (string) $wpdb->last_error) { throw new RuntimeException($wpdb->last_error); }
-            return null !== $id;
-        } catch (Throwable $error) {
-            self::varnish_queue_diagnostic_failure('pending_presence', $error);
-            self::note_cron_warm_queue_read_error();
-            return null;
-        }
+        $stats = self::get_varnish_queue_stats();
+        return !empty($stats['pendingInvalidations']) || !empty($stats['processingInvalidations']);
     }
 
     /**
@@ -846,7 +739,7 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Reads ready rows from an UltraCache-owned persistent queue.
         $rows = $wpdb->get_results(
             $wpdb->prepare(
-                "SELECT id, url, job_type, attempt_count, pending_targets FROM %i WHERE status = %s AND job_type = %s AND next_attempt_at <= %d ORDER BY position ASC, id ASC LIMIT %d",
+                "SELECT id, url, job_type, attempt_count FROM %i WHERE status = %s AND job_type = %s AND next_attempt_at <= %d ORDER BY position ASC, id ASC LIMIT %d",
                 $table,
                 'pending',
                 'varnish_invalidate',
@@ -860,7 +753,7 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
     }
 
     /**
-     * Decode endpoint progress retained for one invalidation retry.
+     * Decode a bounded list of endpoint labels retained for one invalidation retry.
      *
      * @param mixed $value Stored JSON value.
      * @return array
@@ -868,7 +761,7 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
     private static function decode_varnish_queue_pending_targets($value)
     {
         $value = is_string($value) ? trim($value) : '';
-        if ('' === $value) {
+        if ('' === $value || strlen($value) > 8192) {
             return array('pending' => array(), 'required' => array(), 'phase' => '');
         }
 
@@ -881,7 +774,7 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
         $required_values = isset($decoded['required']) && is_array($decoded['required']) ? $decoded['required'] : $pending_values;
         $normalize = static function (array $values) {
             $targets = array();
-            foreach ($values as $target) {
+            foreach (array_slice($values, 0, 32) as $target) {
                 $target = trim((string) $target);
                 if ('' !== $target && strlen($target) <= 512) {
                     $targets[$target] = true;
@@ -909,13 +802,13 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
      *
      * @param array $targets          Endpoint labels still requiring invalidation.
      * @param array $required_targets Complete endpoint set required for this request generation.
-     * @return string|false
+     * @return string
      */
     private static function encode_varnish_queue_pending_targets(array $targets, array $required_targets = array(), $phase = 'purge-pending')
     {
         $normalize = static function (array $values) {
             $bounded = array();
-            foreach ($values as $target) {
+            foreach (array_slice($values, 0, 32) as $target) {
                 $target = trim((string) $target);
                 if ('' !== $target && strlen($target) <= 512) {
                     $bounded[$target] = true;
@@ -944,7 +837,7 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
             'required' => $required,
             'phase' => $phase,
         ));
-        return is_string($encoded) ? $encoded : false;
+        return is_string($encoded) && strlen($encoded) <= 8192 ? $encoded : '';
     }
 
     /**
@@ -994,7 +887,7 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
      * @param array $candidate Pending Varnish queue row.
      * @return array<string,mixed>
      */
-    private static function claim_varnish_queue_row_for_operations(array $candidate, $ready_only = true)
+    private static function claim_varnish_queue_row_for_operations(array $candidate)
     {
         global $wpdb;
 
@@ -1008,9 +901,6 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
         $claim_token = 'varnish-' . wp_generate_password(32, false, false);
         $lease_expires_at = $now + self::get_cron_warm_queue_lease_seconds();
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Conditional UPDATE is the atomic Varnish queue ownership primitive.
-        // A foreground exact invalidation can fulfill an older pending retry
-        // immediately. Ordinary workers retain their existing ready-time gate.
-        $ready_at = $ready_only ? $now : PHP_INT_MAX;
         $claimed = $wpdb->query(
             $wpdb->prepare(
                 "UPDATE %i SET status = %s, claim_token = %s, claimed_at = %d, lease_expires_at = %d, rerun_requested = %d, updated_at = %d WHERE id = %d AND status = %s AND next_attempt_at <= %d",
@@ -1023,7 +913,7 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
                 $now,
                 $row_id,
                 'pending',
-                $ready_at
+                $now
             )
         );
         if (1 !== (int) $claimed) {
@@ -1043,27 +933,6 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
         );
 
         return is_array($row) ? $row : array();
-    }
-
-    /** Reuse the exact URL's durable operation, so it cannot purge the new refill later. */
-    private static function claim_varnish_invalidation_for_warm($url)
-    {
-        $dependency = self::get_warm_refill_invalidation_dependency('varnish', $url);
-        if (is_wp_error($dependency)) {
-            return array('success' => false, 'retryable' => true, 'failureClass' => 'varnish-queue-read',
-                'message' => $dependency->get_error_message());
-        }
-        if (empty($dependency['pending'])) { return array('success' => true, 'row' => array()); }
-        $row = self::claim_varnish_queue_row_for_operations(array('id' => $dependency['id']), false);
-        if ($row) { return array('success' => true, 'row' => $row); }
-        // A concurrent worker may have just completed the exact row. No global
-        // queue gate, transaction lock across HTTP, or timestamp-only retirement.
-        $current = self::get_warm_refill_invalidation_dependency('varnish', $url);
-        if (!is_wp_error($current) && empty($current['pending'])) { return array('success' => true, 'row' => array()); }
-        return array('success' => false, 'retryable' => true, 'deferred' => true,
-            'failureClass' => 'varnish-invalidation-in-progress',
-            'nextAttemptAt' => is_array($current) ? (int) ($current['nextAttemptAt'] ?? time() + 1) : time() + 1,
-            'message' => self::maybe_translate('The same URL is being invalidated by another owner; refill will follow that operation.'));
     }
 
     /**
@@ -1142,17 +1011,12 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
         $current_targets = self::resolve_varnish_invalidation_targets($current_targets);
         sort($current_targets, SORT_STRING);
         $row_states = array();
-        $unplanned_rows = array();
         $groups = array();
 
         foreach ($rows as $row) {
             $row_id = absint($row['id'] ?? 0);
             $url = isset($row['url']) ? (string) $row['url'] : '';
-            if ($row_id < 1) {
-                continue;
-            }
-            if ('' === $url) {
-                $unplanned_rows[] = array('row' => $row, 'reason' => 'invalid-url');
+            if ($row_id < 1 || '' === $url) {
                 continue;
             }
 
@@ -1166,7 +1030,6 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
             $targets = self::resolve_varnish_invalidation_targets($current_targets, $targets);
             sort($targets, SORT_STRING);
             if (empty($targets)) {
-                $unplanned_rows[] = array('row' => $row, 'reason' => 'endpoints-unavailable');
                 continue;
             }
 
@@ -1176,7 +1039,6 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
                 : array();
             $canonical_url = (string) ($prepared_item['url'] ?? '');
             if ('' === $canonical_url) {
-                $unplanned_rows[] = array('row' => $row, 'reason' => 'url-no-longer-eligible');
                 continue;
             }
 
@@ -1266,7 +1128,6 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
 
         return array(
             'rows' => $row_states,
-            'unplannedRows' => $unplanned_rows,
             'operations' => $operations,
             'operationCount' => count($operations),
             'rowCount' => count($row_states),
@@ -1286,7 +1147,7 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
      */
     private static function select_varnish_queue_operation_dispatch(array $plan, $operation_budget)
     {
-        $operation_budget = self::sanitize_non_negative_integer_setting($operation_budget, 0);
+        $operation_budget = max(0, min(600, absint($operation_budget)));
         $operations = array_slice((array) ($plan['operations'] ?? array()), 0, $operation_budget);
         $row_ids = array();
         foreach ($operations as $operation) {
@@ -1319,7 +1180,7 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
     {
         $normalize = static function (array $targets) {
             $normalized = array();
-            foreach ($targets as $target) {
+            foreach (array_slice($targets, 0, 32) as $target) {
                 $target = trim((string) $target);
                 if ('' !== $target && strlen($target) <= 512) {
                     $normalized[$target] = true;
@@ -1341,7 +1202,8 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
         $prior_attempt_count = max(0, (int) ($row['attempt_count'] ?? 0));
         $attempt_count = $prior_attempt_count + ($transport_failed ? 1 : 0);
         $retryable = !$transport_failed || !empty($url_result['retryable']);
-        $terminal_failure = $transport_failed && !$retryable;
+        $terminal_failure = $transport_failed
+            && (!$retryable || $attempt_count >= self::get_varnish_queue_max_attempts());
 
         $status = 'pending';
         $result_level = !empty($successful_targets) ? 'partial' : '';
@@ -1417,14 +1279,6 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
             return false;
         }
 
-        $table = self::get_cron_warm_queue_table_name();
-        $storage_failure = static function ($message) use ($row_id) {
-            Ultra_Cache_Error_History::record('varnish_queue', 'endpoint_progress_write_failed', $message,
-                array('stage' => 'endpoint_progress_write', 'job_id' => 'varnish-queue-' . $row_id));
-            return array('success' => false, 'leaseLost' => false, 'storageError' => $message,
-                'status' => 'processing', 'requeued' => false);
-        };
-
         $status = sanitize_key((string) ($outcome['status'] ?? 'pending'));
         if (!in_array($status, array('pending', 'done', 'error'), true)) {
             $status = 'pending';
@@ -1441,30 +1295,12 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
                 $required_targets
             )
             : '';
-        if (false === $pending_targets) {
-            return $storage_failure('Varnish endpoint progress could not be encoded: ' . json_last_error_msg());
-        }
-        if ('' !== $pending_targets) {
-            // Read the actual column capacity at this write. A failed upgrade
-            // must not let MySQL's non-strict mode silently truncate progress.
-            $capacity = $wpdb->get_var($wpdb->prepare(
-                'SELECT CHARACTER_OCTET_LENGTH FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND COLUMN_NAME = %s',
-                $table, 'pending_targets'
-            ));
-            $capacity_error = (string) $wpdb->last_error;
-            if (null === $capacity || '' !== $capacity_error) {
-                return $storage_failure($capacity_error ?: 'The Varnish endpoint progress column capacity could not be read.');
-            }
-            if (strlen($pending_targets) > (float) $capacity) {
-                return $storage_failure(sprintf('Varnish endpoint progress requires %d bytes, but the current database column holds %s bytes. The queue schema upgrade has not completed.',
-                    strlen($pending_targets), (string) $capacity));
-            }
-        }
-        $attempt_count = max(0, (int) ($outcome['attemptCount'] ?? 0));
+        $attempt_count = max(0, min(self::get_varnish_queue_max_attempts(), (int) ($outcome['attemptCount'] ?? 0)));
         $next_attempt_at = 'pending' === $status ? max(0, (int) ($outcome['nextAttemptAt'] ?? 0)) : 0;
         $processed_at = in_array($status, array('done', 'error'), true) ? max(1, (int) ($outcome['processedAt'] ?? time())) : 0;
         $rerun_message = self::maybe_translate('A newer Varnish invalidation request arrived while this row was processing; every configured endpoint will run again.');
         $now = time();
+        $table = self::get_cron_warm_queue_table_name();
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Claim token prevents a delayed Varnish worker from overwriting newer queue ownership.
         $updated = $wpdb->query(
             $wpdb->prepare(
@@ -1502,10 +1338,6 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
             )
         );
 
-        if (false === $updated) {
-            $write_error = (string) $wpdb->last_error;
-            return $storage_failure($write_error ?: 'Varnish endpoint progress could not be saved.');
-        }
         if (1 !== (int) $updated) {
             return array('success' => false, 'leaseLost' => true, 'status' => 'processing', 'requeued' => false);
         }
@@ -1547,53 +1379,6 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
      */
     private static function process_ready_varnish_queue_rows($limit = 100)
     {
-        $result = array();
-        $totals = array();
-        $flags = array();
-        $messages = array();
-        $count_fields = array('processed', 'success', 'failed', 'partial', 'retrying',
-            'budgetDeferred', 'degraded', 'reclassified', 'configurationDeferred', 'storageFailed',
-            'plannedOperationCount', 'claimedOperationCount', 'selectedOperationCount',
-            'requestCount', 'successfulEndpointRequestCount', 'failedEndpointRequestCount');
-
-        while (true) {
-            $batch = self::process_ready_varnish_queue_batch($limit);
-            $result = array_merge($result, $batch);
-            $message = trim((string) ($batch['message'] ?? ''));
-            if ('' !== $message) { $messages[$message] = true; }
-            foreach ($count_fields as $field) {
-                if (array_key_exists($field, $batch)) {
-                    $totals[$field] = ($totals[$field] ?? 0) + (int) $batch[$field];
-                }
-            }
-            foreach (array('refillRequested', 'warning', 'yielded') as $field) {
-                if (array_key_exists($field, $batch)) {
-                    $flags[$field] = !empty($flags[$field]) || !empty($batch[$field]);
-                }
-            }
-            if (!empty($batch['storageErrors'])) {
-                $flags['storageErrors'] = array_values(array_unique(array_merge(
-                    (array) ($flags['storageErrors'] ?? array()), (array) $batch['storageErrors'])));
-            }
-            if (array_key_exists('refillSchedulingSuccess', $batch)) {
-                $flags['refillSchedulingSuccess'] = ($flags['refillSchedulingSuccess'] ?? true)
-                    && !empty($batch['refillSchedulingSuccess']);
-            }
-
-            $progress = (int) ($batch['processed'] ?? 0) + (int) ($batch['reclassified'] ?? 0)
-                + (int) ($batch['configurationDeferred'] ?? 0);
-            $remaining = $batch['rateClaim']['remaining'] ?? null;
-            if ($progress < 1 || 0 === $remaining || !empty($batch['yielded']) || !empty($batch['locked'])) {
-                break;
-            }
-        }
-
-        return array_merge($result, $totals, $flags, array('message' => implode(' ', array_keys($messages))));
-    }
-
-    /** Process one bounded chunk through the existing claim and transport path. */
-    private static function process_ready_varnish_queue_batch($limit = 100)
-    {
         if (method_exists(static::class, 'is_manual_warmup_blocking_cron') && self::is_manual_warmup_blocking_cron()) {
             return array(
                 'processed' => 0,
@@ -1630,7 +1415,6 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
         $successful_endpoint_requests = 0;
         $failed_endpoint_requests = 0;
         $completed_urls = array();
-        $refill_urls = array();
         $aggregate_details = array();
         $aggregate_details_truncated = false;
         $requires_verified_origin = false;
@@ -1641,13 +1425,6 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
         $dispatch = array();
         $yielded_to_foreground = false;
         $execution_fence_lost = false;
-        $reclassified = 0;
-        $configuration_deferred = 0;
-        $storage_failed = 0;
-        $storage_errors = array();
-        $refill_requested = false;
-        $refill_scheduling_success = true;
-        $failure_messages = array();
 
         try {
             if (method_exists(static::class, 'is_manual_warmup_blocking_cron') && self::is_manual_warmup_blocking_cron()) {
@@ -1661,57 +1438,25 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
                 );
             }
 
-            self::recover_expired_cron_warm_queue_leases($lock_token);
+            self::recover_expired_cron_warm_queue_leases();
             $candidates = self::load_ready_varnish_queue_rows($limit);
             $settings = self::get_varnish_cli_settings();
             $current_targets = self::resolve_varnish_invalidation_targets((array) ($settings['servers'] ?? array()));
             sort($current_targets, SORT_STRING);
             $operation_plan = self::build_varnish_queue_operation_plan($candidates, $settings, $current_targets);
-            foreach ((array) ($operation_plan['unplannedRows'] ?? array()) as $unplanned) {
-                if (!self::is_warm_execution_fence_current($cron_execution_fence)) { $execution_fence_lost = true; break; }
-                $row = self::claim_varnish_queue_row_for_operations((array) $unplanned['row']);
-                if (empty($row)) { continue; }
-                $defer = 'endpoints-unavailable' === $unplanned['reason'];
-                $outcome = self::commit_varnish_queue_operation_outcome($row, array(
-                    'status' => $defer ? 'pending' : 'error',
-                    'resultLevel' => $defer ? 'warning' : 'error',
-                    'attemptCount' => (int) ($row['attempt_count'] ?? 0),
-                    'nextAttemptAt' => $defer ? time() + 5 * MINUTE_IN_SECONDS : 0,
-                    'message' => $defer
-                        ? self::maybe_translate('Varnish endpoints are unavailable; this invalidation will retry after configuration recovery.')
-                        : self::maybe_translate('The queued URL is no longer eligible for local invalidation. No transport request was sent.'),
-                ));
-                if (!empty($outcome['success'])) {
-                    $defer ? ++$configuration_deferred : ++$reclassified;
-                } else {
-                    if (!empty($outcome['storageError'])) {
-                        ++$storage_failed;
-                        $storage_errors[] = (string) $outcome['storageError'];
-                    }
-                    self::release_varnish_queue_operation_claim($row, self::maybe_translate('Could not save the Varnish queue configuration outcome.'), 15);
-                }
-            }
             $planned_operation_count = max(0, (int) ($operation_plan['operationCount'] ?? 0));
-            if ($planned_operation_count < 1 || $execution_fence_lost) {
-                if ($configuration_deferred > 0 && !$execution_fence_lost) {
-                    self::ensure_cron_warm_events_scheduled(null, true);
-                }
+            if ($planned_operation_count < 1) {
                 return array(
                     'processed' => 0,
                     'success' => 0,
                     'failed' => 0,
-                    'reason' => $execution_fence_lost ? 'execution-fence-lost' : ($reclassified > 0 ? 'ineligible-rows-retired' : ($configuration_deferred > 0 ? 'configuration-deferred' : 'no-operation-plan')),
-                    'reclassified' => $reclassified,
-                    'configurationDeferred' => $configuration_deferred,
-                    'storageFailed' => $storage_failed,
-                    'storageErrors' => $storage_errors,
-                    'warning' => $storage_failed > 0,
+                    'reason' => 'no-operation-plan',
                     'queue' => self::get_varnish_queue_stats(),
                 );
             }
 
             $rate_claim = self::claim_varnish_invalidation_rate_operations(
-                $planned_operation_count,
+                min(600, $planned_operation_count),
                 time(),
                 'varnish_queue'
             );
@@ -1724,9 +1469,6 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
                     'reason' => sanitize_key((string) ($rate_claim['reason'] ?? 'minute-budget-exhausted')),
                     'rateClaim' => $rate_claim,
                     'plannedOperationCount' => $planned_operation_count,
-                    'storageFailed' => $storage_failed,
-                    'storageErrors' => $storage_errors,
-                    'warning' => $storage_failed > 0,
                     'queue' => self::get_varnish_queue_stats(),
                 );
             }
@@ -1758,9 +1500,6 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
                     'rateClaim' => $rate_claim,
                     'plannedOperationCount' => $planned_operation_count,
                     'selectedOperationCount' => max(0, (int) ($dispatch['operationCount'] ?? 0)),
-                    'storageFailed' => $storage_failed,
-                    'storageErrors' => $storage_errors,
-                    'warning' => $storage_failed > 0,
                     'queue' => self::get_varnish_queue_stats(),
                 );
             }
@@ -1857,15 +1596,9 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
                 $failed_endpoint_requests += max(0, (int) ($result['failedEndpointRequestCount'] ?? 0));
 
                 foreach ((array) ($result['details'] ?? array()) as $detail) {
-                    if (is_array($detail) && empty($detail['success'])) {
-                        $failure_key = (string) ($detail['server'] ?? $target) . '\0' . (int) ($detail['code'] ?? 0);
-                        if (!isset($failure_messages[$failure_key])) {
-                            $failure_messages[$failure_key] = (string) ($detail['server'] ?? $target) . ': ' . (string) ($detail['detail'] ?? '');
-                        }
-                    }
                     if (count($aggregate_details) >= 100) {
                         $aggregate_details_truncated = true;
-                        continue;
+                        break;
                     }
                     $aggregate_details[] = $detail;
                 }
@@ -1959,9 +1692,6 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
                     } else {
                         $message = self::maybe_translate('Varnish invalidation remains queued.');
                     }
-                    if (!empty($failed_targets) && !empty($execution['messages'])) {
-                        $message = implode(' ', array_unique((array) $execution['messages']));
-                    }
 
                     $url_result = array(
                         'url' => (string) ($execution['url'] ?? ''),
@@ -1985,10 +1715,6 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
                         $outcome
                     );
                     if (empty($commit['success'])) {
-                        if (!empty($commit['storageError'])) {
-                            ++$storage_failed;
-                            $storage_errors[] = (string) $commit['storageError'];
-                        }
                         continue;
                     }
 
@@ -2003,9 +1729,6 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
                         $completed_url = (string) ($execution['url'] ?? '');
                         if ('' !== $completed_url) {
                             $completed_urls[$completed_url] = true;
-                            if (in_array('html', self::get_cron_warm_queue_row_required_stages((array) $execution['row']), true)) {
-                                $refill_urls[$completed_url] = true;
-                            }
                         }
                         continue;
                     }
@@ -2036,15 +1759,13 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
                 $claimed_rows = array();
             }
 
-            $refill_requested = !$execution_fence_lost && !empty($refill_urls)
-                && self::should_refill_after_targeted_varnish_invalidation();
-            $pipeline_queue = $refill_requested && method_exists(static::class, 'enqueue_targeted_warm_pipeline_urls')
-                ? self::enqueue_targeted_warm_pipeline_urls(array_keys($refill_urls), $requires_verified_origin, 'queued-invalidation')
-                : array('success' => !$refill_requested, 'queued' => false, 'queuedUrlCount' => 0);
-            $refill_scheduling_success = !$refill_requested || (!empty($pipeline_queue['success'])
-                && !empty($pipeline_queue['queued']) && (int) ($pipeline_queue['queuedUrlCount'] ?? 0) >= count($refill_urls));
+            $pipeline_queue = !$execution_fence_lost && !empty($completed_urls)
+                && self::should_refill_after_targeted_varnish_invalidation()
+                && method_exists(static::class, 'enqueue_targeted_warm_pipeline_urls')
+                ? self::enqueue_targeted_warm_pipeline_urls(array_keys($completed_urls), $requires_verified_origin, 'queued-invalidation')
+                : array('success' => empty($completed_urls), 'queued' => false, 'queuedUrlCount' => 0);
 
-            if (($processed > 0 || $storage_failed > 0) && !$execution_fence_lost) {
+            if ($processed > 0 && !$execution_fence_lost) {
                 if ($degraded > 0 && $failed < 1 && $retried < 1 && $partial < 1 && $succeeded < 1 && $budget_deferred < 1) {
                     $message = self::maybe_translate_sprintf(
                         'Queued Varnish invalidation moved %d URL(s) to TTL-expiry fallback because immediate invalidation is no longer verified.',
@@ -2066,26 +1787,13 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
                     );
                 }
 
-                if ($storage_failed > 0) {
-                    $message .= ' ' . self::maybe_translate_sprintf('Endpoint progress could not be saved for %d URL(s).', $storage_failed)
-                        . ' ' . implode(' ', array_unique($storage_errors));
-                }
-
                 if (!empty($pipeline_queue['message'])) {
                     $message .= ' ' . (string) $pipeline_queue['message'];
                 }
-                if (!$refill_scheduling_success) {
-                    $message .= ' ' . self::maybe_translate('Invalidation finished, but automatic refill was not fully queued. Retry warming after queue storage recovers.');
-                }
 
-                $invalidation_success = $processed > 0 && $failed < 1 && $retried < 1 && $degraded < 1 && $budget_deferred < 1 && $storage_failed < 1;
                 $summary = array(
-                    'success' => $invalidation_success && $refill_scheduling_success,
-                    'invalidationSuccess' => $invalidation_success,
-                    'refillRequested' => $refill_requested,
-                    'refillSchedulingSuccess' => $refill_scheduling_success,
-                    'warning' => !$refill_scheduling_success || $storage_failed > 0,
-                    'partial' => $succeeded > 0 && ($failed > 0 || $retried > 0 || $partial > 0 || $budget_deferred > 0 || !$refill_scheduling_success || $storage_failed > 0),
+                    'success' => $processed > 0 && $failed < 1 && $retried < 1 && $degraded < 1 && $budget_deferred < 1,
+                    'partial' => $succeeded > 0 && ($failed > 0 || $retried > 0 || $partial > 0 || $budget_deferred > 0),
                     'degraded' => $degraded > 0,
                     'message' => $message,
                     'time' => time(),
@@ -2105,8 +1813,6 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
                     'degradedUrlCount' => $degraded,
                     'retryingUrlCount' => $retried,
                     'failedUrlCount' => $failed,
-                    'storageFailedUrlCount' => $storage_failed,
-                    'storageErrors' => $storage_errors,
                     'plannedOperationCount' => max(0, (int) ($operation_plan['operationCount'] ?? 0)),
                     'claimedOperationCount' => max(0, (int) ($rate_claim['granted'] ?? 0)),
                     'selectedOperationCount' => max(0, (int) ($dispatch['operationCount'] ?? 0)),
@@ -2134,8 +1840,7 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
 
         $foreground_active = method_exists(static::class, 'is_manual_warmup_blocking_cron')
             && self::is_manual_warmup_blocking_cron();
-        $pending_invalidations = self::has_pending_varnish_invalidation_rows();
-        if (true === $pending_invalidations && !$foreground_active) {
+        if (self::has_pending_varnish_invalidation_rows() && !$foreground_active) {
             self::ensure_cron_warm_events_scheduled(null, true);
         }
 
@@ -2147,18 +1852,8 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
             'retrying' => $retried,
             'budgetDeferred' => $budget_deferred,
             'degraded' => $degraded,
-            'reclassified' => $reclassified,
-            'configurationDeferred' => $configuration_deferred,
-            'storageFailed' => $storage_failed,
-            'storageErrors' => $storage_errors,
-            'refillRequested' => $refill_requested,
-            'refillSchedulingSuccess' => $refill_scheduling_success,
-            'message' => trim(implode(' ', $failure_messages) . ' ' . implode(' ', array_unique($storage_errors))
-                . ' ' . (!$refill_scheduling_success ? (string) ($pipeline_queue['message'] ?? 'Automatic Varnish refill could not be queued.') : '')),
-            'warning' => !$refill_scheduling_success || null === $pending_invalidations || $storage_failed > 0,
-            'queueStateAvailable' => null !== $pending_invalidations,
             'yielded' => $yielded_to_foreground || $execution_fence_lost,
-            'reason' => null === $pending_invalidations ? 'queue-read-failed' : ($yielded_to_foreground ? 'foreground-warm-priority' : ($execution_fence_lost ? 'execution-fence-lost' : '')),
+            'reason' => $yielded_to_foreground ? 'foreground-warm-priority' : ($execution_fence_lost ? 'execution-fence-lost' : ''),
             'plannedOperationCount' => max(0, (int) ($operation_plan['operationCount'] ?? 0)),
             'claimedOperationCount' => max(0, (int) ($rate_claim['granted'] ?? 0)),
             'selectedOperationCount' => max(0, (int) ($dispatch['operationCount'] ?? 0)),
@@ -2229,15 +1924,15 @@ trait Ultra_Cache_WP_Varnish_Queue_Trait
     /**
      * Resume pending Varnish jobs after another warm-up owner releases control.
      *
-     * @return bool|null Scheduler acknowledgement, no pending work, or unknown after a failed read.
+     * @return bool
      */
     private static function resume_pending_varnish_queue()
     {
-        $pending = self::has_pending_varnish_queue_rows();
-        if (true !== $pending) {
-            return $pending;
+        if (!self::has_pending_varnish_queue_rows()) {
+            return false;
         }
 
-        return self::ensure_cron_warm_events_scheduled(1, true);
+        self::ensure_cron_warm_events_scheduled(1, true);
+        return true;
     }
 }

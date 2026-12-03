@@ -24,25 +24,48 @@ trait Ultra_Cache_Media_Queue_Rebuild_Trait
 		}
 
 
-		/** Exact current-request preparation error; never an approval or persisted gate. */
-		private $media_queue_rebuild_error = '';
-
-		private function store_media_queue_rebuild_option($key, $value) {
-			if (update_option($key, $value, false)) { return true; }
-			global $wpdb;
-			$error = (string) $wpdb->last_error;
-			ultracache_invalidate_coordination_option_cache($key);
-			if (get_option($key, null) === $value) { return true; }
-			$this->media_queue_rebuild_error = $error ?: ($wpdb->last_error ?: __('Media queue progress could not be saved.', 'ultracache'));
-			return false;
+		/**
+		 * Read the authoritative rebuild generation intent.
+		 *
+		 * @return string
+		 */
+		private function get_media_queue_rebuild_generation_intent() {
+			return $this->normalize_media_queue_rebuild_generation(
+				get_option(self::MEDIA_QUEUE_REBUILD_GENERATION_OPTION, '')
+			);
 		}
 
-		private function media_queue_rebuild_failure($code, $message = '', array $details = array()) {
-			global $wpdb;
-			$message = $message ?: ($this->media_queue_rebuild_error ?: ($wpdb->last_error ?: __('Media queue preparation failed.', 'ultracache')));
-			Ultra_Cache_Error_History::record('media_queue', $code, $message, $details);
-			return array_merge($details, array('success' => false, 'complete' => false, 'code' => $code, 'message' => $message));
+
+		/**
+		 * Publish the authoritative rebuild generation intent.
+		 *
+		 * Publishing a restart generation before waiting for the rebuild lock lets
+		 * an older in-flight chunk detect that it is stale and stop safely.
+		 *
+		 * @param string $generation Generation token.
+		 * @return string
+		 */
+		private function set_media_queue_rebuild_generation_intent($generation) {
+			$generation = $this->normalize_media_queue_rebuild_generation($generation);
+			if ('' !== $generation) {
+				update_option(self::MEDIA_QUEUE_REBUILD_GENERATION_OPTION, $generation, false);
+			}
+			return $generation;
 		}
+
+
+		/**
+		 * Check whether a rebuild generation is still authoritative.
+		 *
+		 * @param string $generation Expected generation token.
+		 * @return bool
+		 */
+		private function is_media_queue_rebuild_generation_current($generation) {
+			$generation = $this->normalize_media_queue_rebuild_generation($generation);
+			$current = $this->get_media_queue_rebuild_generation_intent();
+			return '' === $generation || '' === $current || hash_equals($current, $generation);
+		}
+
 
 		/**
 		 * Acquire the dedicated media queue rebuild lock.
@@ -98,15 +121,46 @@ trait Ultra_Cache_Media_Queue_Rebuild_Trait
 		}
 
 
-		/** Restart discovery progress in place; current output and failure history remain. */
-		private function start_media_queue_rebuild($format = 'best', $generation = '', $only_missing = true) {
-			if (!$this->ensure_media_queue_table()) { return ''; }
+		/**
+		 * Return a standardized stale-generation response.
+		 *
+		 * @param string $current_generation Current authoritative generation.
+		 * @return array<string,mixed>
+		 */
+		private function get_media_queue_rebuild_stale_result($current_generation = '') {
+			return array(
+				'success' => false,
+				'staleGeneration' => true,
+				'code' => 'media_queue_rebuild_stale_generation',
+				'message' => __('This media queue rebuild request belongs to an older run and was ignored.', 'ultracache'),
+				'rebuildGeneration' => $this->normalize_media_queue_rebuild_generation($current_generation),
+			);
+		}
+
+
+		private function start_media_queue_rebuild($format = 'best', $generation = '') {
+			if (!$this->ensure_media_queue_table()) {
+				return '';
+			}
+			global $wpdb;
+			$table = $this->get_media_queue_table_name();
 			$format = $this->normalize_media_queue_format($format);
-			$generation = $this->normalize_media_queue_rebuild_generation($generation) ?: wp_generate_uuid4();
-			if (!$this->store_media_queue_rebuild_option(self::MEDIA_QUEUE_BUILD_STATE_OPTION, array(
-				'onlyMissing' => (bool) $only_missing, 'format' => $format, 'offset' => 0, 'total' => 0,
-				'complete' => false, 'mode' => 'chunked', 'generation' => $generation, 'updatedAt' => time(),
-			))) { return ''; }
+			$generation = $this->normalize_media_queue_rebuild_generation($generation);
+			if ('' === $generation) {
+				$generation = wp_generate_uuid4();
+			}
+			$generation = $this->set_media_queue_rebuild_generation_intent($generation);
+			$this->delete_media_queue_units_for_parent_format($format);
+			$wpdb->delete($table, array('source_kind' => 'attachment', 'format' => $format), array('%s', '%s'));
+			update_option(self::MEDIA_QUEUE_BUILD_STATE_OPTION, array(
+				'format' => $format,
+				'offset' => 0,
+				'total' => 0,
+				'complete' => false,
+				'mode' => 'chunked',
+				'generation' => $generation,
+				'updatedAt' => time(),
+			), false);
 			return $generation;
 		}
 
@@ -118,7 +172,6 @@ trait Ultra_Cache_Media_Queue_Rebuild_Trait
 				return array('format' => $format, 'offset' => 0, 'total' => 0, 'complete' => false, 'mode' => 'none', 'generation' => '', 'updatedAt' => 0);
 			}
 			return array(
-				'onlyMissing' => !array_key_exists('onlyMissing', $state) || !empty($state['onlyMissing']),
 				'format' => $format,
 				'offset' => max(0, (int) ($state['offset'] ?? 0)),
 				'total' => max(0, (int) ($state['total'] ?? 0)),
@@ -161,54 +214,70 @@ trait Ultra_Cache_Media_Queue_Rebuild_Trait
 		}
 
 
-		private function queue_media_rebuild_attachment($attachment_id, $format, $only_missing) {
-			global $wpdb;
-			$parent = $this->get_media_queue_unit_parent_row_for_attachment($attachment_id, $format);
-			if (is_wp_error($parent)) { $this->media_queue_rebuild_error = $parent->get_error_message(); return false; }
-			if (empty($parent)) {
-				$item_state = $this->get_media_queue_rebuild_item_state($attachment_id, $format);
-				if (!$this->upsert_media_queue_item($attachment_id, $format, $item_state['status'], $item_state['message'], 0)) {
-					$this->media_queue_rebuild_error = $wpdb->last_error ?: __('The media queue item could not be saved.', 'ultracache'); return false;
-				}
-			}
-			$inventory = $this->reconcile_media_queue_units_for_attachment($attachment_id, $format, false);
-			if (empty($inventory['success'])) { $this->media_queue_rebuild_error = $wpdb->last_error ?: ($inventory['error'] ?? 'Physical media inventory could not be prepared.'); return false; }
-			if (!$only_missing && (int) ($inventory['unitTotal'] ?? 0) > 0) {
-				$parent = $this->get_media_queue_unit_parent_row_for_attachment($attachment_id, $format);
-				if (is_wp_error($parent)) { $this->media_queue_rebuild_error = $parent->get_error_message(); return false; }
-				if (empty($parent['id']) || !$this->begin_media_queue_unit_regeneration((int) $parent['id'])) { $this->media_queue_rebuild_error = $wpdb->last_error ?: __('Physical media regeneration could not be prepared.', 'ultracache'); return false; }
-			}
-			return true;
-		}
-
-		private function append_media_queue_build_batch($format = 'best', $limit = 500, array $budget = array()) {
+		private function append_media_queue_build_batch($format = 'best', $limit = 500, array $budget = array(), $expected_generation = '') {
 			$format = $this->normalize_media_queue_format($format);
 			$limit = max(25, min(500, (int) $limit));
 			$state = $this->get_media_queue_build_state($format);
-			$generation = $this->normalize_media_queue_rebuild_generation($state['generation'] ?? '');
-			if (!empty($state['complete'])) {
-				return array('success' => true, 'scanned' => 0, 'queued' => 0, 'complete' => true, 'offset' => (int) $state['offset'], 'total' => (int) $state['total'], 'rebuildGeneration' => $generation);
+			$expected_generation = $this->normalize_media_queue_rebuild_generation($expected_generation);
+			$current_generation = $this->normalize_media_queue_rebuild_generation($state['generation'] ?? '');
+			$intent_generation = $this->get_media_queue_rebuild_generation_intent();
+			if ('' !== $expected_generation && '' !== $intent_generation && !hash_equals($intent_generation, $expected_generation)) {
+				return $this->get_media_queue_rebuild_stale_result($intent_generation);
 			}
+			if ('' !== $expected_generation && !hash_equals($current_generation, $expected_generation)) {
+				return $this->get_media_queue_rebuild_stale_result($current_generation);
+			}
+			if (!empty($state['complete'])) {
+				return array('success' => true, 'scanned' => 0, 'queued' => 0, 'complete' => true, 'offset' => (int) $state['offset'], 'total' => (int) $state['total'], 'rebuildGeneration' => $current_generation);
+			}
+
 			$batch = $this->get_media_ids_batch((int) $state['offset'], $limit, false);
-			if (isset($batch['success']) && !$batch['success']) { return $this->media_queue_rebuild_failure('media_library_read_failed', $batch['message'] ?? ''); }
 			$library_total = max(0, (int) ($batch['total'] ?? ($state['total'] ?? 0)));
 			$items = array_map('intval', (array) ($batch['items'] ?? array()));
-			$processed = 0; $pause_reason = ''; $failed_attachment = 0;
+			$queued = 0;
+			$processed = 0;
+			$pause_reason = '';
 			foreach ($items as $attachment_id) {
+				if (!$this->is_media_queue_rebuild_generation_current($expected_generation)) {
+					return $this->get_media_queue_rebuild_stale_result($this->get_media_queue_rebuild_generation_intent());
+				}
 				$pause_reason = function_exists('ultracache_operation_pause_reason') ? ultracache_operation_pause_reason($budget) : '';
-				if ('' !== $pause_reason) { break; }
-				if (!$this->queue_media_rebuild_attachment($attachment_id, $format, !array_key_exists('onlyMissing', $state) || !empty($state['onlyMissing']))) { $failed_attachment = $attachment_id; break; }
-				++$processed;
+				if ('' !== $pause_reason) {
+					break;
+				}
+				$processed++;
+				$item_state = $this->get_media_queue_rebuild_item_state($attachment_id, $format);
+				if ($this->upsert_media_queue_item($attachment_id, $format, $item_state['status'], $item_state['message'], 0, true)) {
+					$this->reconcile_media_queue_units_for_attachment($attachment_id, $format, false);
+					$queued++;
+				}
 			}
-			$next_offset = (int) $state['offset'] + $processed;
-			$complete = $failed_attachment <= 0 && '' === $pause_reason && (empty($batch['hasMore']) || empty($items));
-			if (!$this->store_media_queue_rebuild_option(self::MEDIA_QUEUE_BUILD_STATE_OPTION, array(
-				'onlyMissing' => !array_key_exists('onlyMissing', $state) || !empty($state['onlyMissing']),
-				'format' => $format, 'offset' => $next_offset, 'total' => $library_total, 'complete' => $complete,
-				'mode' => 'chunked', 'generation' => $generation, 'updatedAt' => time(),
-			))) { return $this->media_queue_rebuild_failure('media_queue_rebuild_state_failed', '', array('offset' => (int) $state['offset'], 'scanned' => $processed)); }
-			if ($failed_attachment > 0) { return $this->media_queue_rebuild_failure('media_queue_attachment_prepare_failed', '', array('failedAttachmentId' => $failed_attachment, 'offset' => $next_offset, 'scanned' => $processed)); }
-			return array('success' => true, 'scanned' => $processed, 'queued' => $processed, 'complete' => $complete, 'offset' => $next_offset, 'total' => $library_total, 'pauseReason' => $pause_reason, 'rebuildGeneration' => $generation);
+			$next_offset = '' !== $pause_reason ? ((int) $state['offset'] + $processed) : (int) ($batch['nextOffset'] ?? ((int) $state['offset'] + count($items)));
+			$complete = empty($batch['hasMore']) || empty($items);
+			if ('' !== $pause_reason && !empty($items)) {
+				$complete = false;
+			}
+			$current_state = $this->get_media_queue_build_state($format);
+			$current_generation = $this->normalize_media_queue_rebuild_generation($current_state['generation'] ?? '');
+			$intent_generation = $this->get_media_queue_rebuild_generation_intent();
+			if ('' !== $expected_generation && '' !== $intent_generation && !hash_equals($intent_generation, $expected_generation)) {
+				return $this->get_media_queue_rebuild_stale_result($intent_generation);
+			}
+			if ('' !== $expected_generation && !hash_equals($current_generation, $expected_generation)) {
+				return $this->get_media_queue_rebuild_stale_result($current_generation);
+			}
+
+			update_option(self::MEDIA_QUEUE_BUILD_STATE_OPTION, array(
+				'format' => $format,
+				'offset' => $next_offset,
+				'total' => $library_total,
+				'complete' => $complete,
+				'mode' => 'chunked',
+				'generation' => $current_generation,
+				'updatedAt' => time(),
+			), false);
+
+			return array('success' => true, 'scanned' => $processed, 'queued' => $queued, 'complete' => $complete, 'offset' => $next_offset, 'total' => $library_total, 'pauseReason' => $pause_reason, 'rebuildGeneration' => $current_generation);
 		}
 
 
@@ -223,8 +292,17 @@ trait Ultra_Cache_Media_Queue_Rebuild_Trait
 			$reset = array_key_exists('reset', $args) ? (bool) $args['reset'] : !$is_limited_sample;
 			$time_budget = isset($args['time_budget']) ? max(0, (int) $args['time_budget']) : null;
 			$requested_generation = $this->normalize_media_queue_rebuild_generation($args['generation'] ?? '');
-			$this->media_queue_rebuild_error = '';
-			if ($reset && '' === $requested_generation) { $requested_generation = wp_generate_uuid4(); }
+			if (!$is_limited_sample && $reset) {
+				if ('' === $requested_generation) {
+					$requested_generation = wp_generate_uuid4();
+				}
+				$this->set_media_queue_rebuild_generation_intent($requested_generation);
+			} elseif (!$is_limited_sample && '' !== $requested_generation) {
+				$intent_generation = $this->get_media_queue_rebuild_generation_intent();
+				if ('' !== $intent_generation && !hash_equals($intent_generation, $requested_generation)) {
+					return $this->get_media_queue_rebuild_stale_result($intent_generation);
+				}
+			}
 
 			$budget = function_exists('ultracache_get_safe_operation_budget') ? ultracache_get_safe_operation_budget('media_rebuild', $time_budget, 45) : array('started_at' => microtime(true), 'seconds' => 20);
 			$lock_token = $this->acquire_media_queue_rebuild_lock($requested_generation, $is_limited_sample ? 'limited_sample' : 'rebuild');
@@ -241,21 +319,47 @@ trait Ultra_Cache_Media_Queue_Rebuild_Trait
 			try {
 				$generation = '';
 				if (!$is_limited_sample) {
+					$intent_generation = $this->get_media_queue_rebuild_generation_intent();
+					if ('' !== $requested_generation && '' !== $intent_generation && !hash_equals($intent_generation, $requested_generation)) {
+						return $this->get_media_queue_rebuild_stale_result($intent_generation);
+					}
 					$state = $this->get_media_queue_build_state($format);
 					$current_generation = $this->normalize_media_queue_rebuild_generation($state['generation'] ?? '');
-					$generation = $current_generation;
-					// The identifier makes a retried Restart idempotent; it never
-					// approves or rejects continuation of the current queue.
-					if ($reset && ('' === $current_generation || $requested_generation !== $current_generation)) {
-						$generation = $this->start_media_queue_rebuild($format, $requested_generation, $only_missing);
-						if ('' === $generation) { return $this->media_queue_rebuild_failure('media_queue_rebuild_state_failed'); }
-					} elseif ('' === $current_generation) {
-						$generation = $requested_generation ?: wp_generate_uuid4();
-						if (!$this->store_media_queue_rebuild_option(self::MEDIA_QUEUE_BUILD_STATE_OPTION, array(
-							'onlyMissing' => (bool) $only_missing, 'format' => $format, 'offset' => max(0, (int) ($state['offset'] ?? 0)),
-							'total' => max(0, (int) ($state['total'] ?? 0)), 'complete' => !empty($state['complete']),
-							'mode' => 'chunked', 'generation' => $generation, 'updatedAt' => time(),
-						))) { return $this->media_queue_rebuild_failure('media_queue_rebuild_state_failed'); }
+
+					if ($reset) {
+						$generation = $requested_generation;
+						if ('' === $current_generation || !hash_equals($current_generation, $generation)) {
+							$generation = $this->start_media_queue_rebuild($format, $generation);
+							if ('' === $generation) {
+								return array('success' => false, 'message' => __('Media queue rebuild could not be initialized.', 'ultracache'));
+							}
+						}
+					} else {
+						$intent_generation = $this->get_media_queue_rebuild_generation_intent();
+						if ('' !== $requested_generation && '' !== $intent_generation && !hash_equals($intent_generation, $requested_generation)) {
+							return $this->get_media_queue_rebuild_stale_result($intent_generation);
+						}
+						if ('' !== $requested_generation && '' !== $current_generation && !hash_equals($current_generation, $requested_generation)) {
+							return $this->get_media_queue_rebuild_stale_result($current_generation);
+						}
+
+						$generation = '' !== $current_generation ? $current_generation : $requested_generation;
+						if ('' === $generation) {
+							$generation = wp_generate_uuid4();
+						}
+						$generation = $this->set_media_queue_rebuild_generation_intent($generation);
+
+						if ('' === $current_generation) {
+							update_option(self::MEDIA_QUEUE_BUILD_STATE_OPTION, array(
+								'format' => $format,
+								'offset' => max(0, (int) ($state['offset'] ?? 0)),
+								'total' => max(0, (int) ($state['total'] ?? 0)),
+								'complete' => !empty($state['complete']),
+								'mode' => (string) ($state['mode'] ?? 'chunked'),
+								'generation' => $generation,
+								'updatedAt' => time(),
+							), false);
+						}
 					}
 				}
 
@@ -265,7 +369,7 @@ trait Ultra_Cache_Media_Queue_Rebuild_Trait
 
 				if (!$is_limited_sample) {
 					do {
-						$chunk = $this->append_media_queue_build_batch($format, 250, $budget);
+						$chunk = $this->append_media_queue_build_batch($format, 250, $budget, $generation);
 						if (empty($chunk['success'])) {
 							return $chunk;
 						}
@@ -286,18 +390,18 @@ trait Ultra_Cache_Media_Queue_Rebuild_Trait
 							break;
 						}
 						$batch = $this->get_media_ids_batch($offset, $batch_size, false);
-						if (isset($batch['success']) && !$batch['success']) { return $this->media_queue_rebuild_failure('media_library_read_failed', $batch['message'] ?? ''); }
 						$items = array_map('intval', (array) ($batch['items'] ?? array()));
 						foreach ($items as $attachment_id) {
 							$pause_reason = function_exists('ultracache_operation_pause_reason') ? ultracache_operation_pause_reason($budget) : '';
 							if ('' !== $pause_reason || $scanned >= $limit) {
 								break 2;
 							}
-							if (!$this->queue_media_rebuild_attachment($attachment_id, $format, $only_missing)) {
-								return $this->media_queue_rebuild_failure('media_queue_attachment_prepare_failed', '', array('failedAttachmentId' => $attachment_id, 'scanned' => $scanned, 'queued' => $queued));
-							}
 							$scanned++;
+							$item_state = $this->get_media_queue_rebuild_item_state($attachment_id, $format);
+							if ($this->upsert_media_queue_item($attachment_id, $format, $item_state['status'], $item_state['message'], 0, true)) {
+								$this->reconcile_media_queue_units_for_attachment($attachment_id, $format, false);
 								$queued++;
+							}
 						}
 						$offset = (int) ($batch['nextOffset'] ?? ($offset + count($items)));
 					} while (!empty($batch['hasMore']) && !empty($items) && $scanned < $limit);

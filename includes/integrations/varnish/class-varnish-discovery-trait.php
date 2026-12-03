@@ -12,9 +12,8 @@ if (!defined('ABSPATH')) {
 trait Ultra_Cache_WP_Varnish_Discovery_Trait
 {
     /**
-     * Test configured and locally derived HTTP listener candidates with
-     * read-only requests. Control capability remains
-     * unverified until the separate isolated canary succeeds.
+     * Confirm Varnish on the public homepage, then test a bounded set of HTTP
+     * listener candidates and keep the first accepted PURGE or BAN contract.
      *
      * @return array
      */
@@ -27,8 +26,8 @@ trait Ultra_Cache_WP_Varnish_Discovery_Trait
         $site_host = self::normalize_varnish_discovery_host($home['host'] ?? '');
         $site_scheme = 'https' === strtolower((string) ($home['scheme'] ?? '')) ? 'https' : 'http';
         $home_request_target = isset($home['path']) && '' !== (string) $home['path'] ? (string) $home['path'] : '/';
-        $timeout = max(1, (int) ($settings['timeout'] ?? 2));
-        $method = 'PURGE' === strtoupper((string) ($settings['method'] ?? 'BAN')) ? 'PURGE' : 'BAN';
+        $timeout = max(2, min(4, (int) ($settings['timeout'] ?? 2)));
+        $token = (string) ($settings['key'] ?? '');
 
         if ('' === $site_host || !ultracache_is_trusted_loopback_url($home_url)) {
             return array(
@@ -36,6 +35,16 @@ trait Ultra_Cache_WP_Varnish_Discovery_Trait
                 'verified' => false,
                 'status' => 'site-url-unavailable',
                 'message' => __('The canonical site URL is unavailable for Varnish discovery.', 'ultracache'),
+            );
+        }
+
+        $homepage_probe = self::probe_varnish_discovery_homepage($home_url, $timeout);
+        if (empty($homepage_probe['success']) || empty($homepage_probe['varnishDetected'])) {
+            return array(
+                'success' => false,
+                'verified' => false,
+                'status' => 'varnish-not-detected',
+                'message' => __('The homepage response did not expose a Varnish header.', 'ultracache'),
             );
         }
 
@@ -51,6 +60,7 @@ trait Ultra_Cache_WP_Varnish_Discovery_Trait
                     continue;
                 }
                 $configured['source'] = 'configured';
+                $configured['priority'] = 130;
                 $candidates[] = $configured;
             }
         }
@@ -62,51 +72,61 @@ trait Ultra_Cache_WP_Varnish_Discovery_Trait
                     'host' => (string) ($host_info['host'] ?? ''),
                     'port' => (int) $port,
                     'source' => (string) ($host_info['source'] ?? 'server'),
+                    'priority' => (int) ($host_info['priority'] ?? 0),
                 );
             }
         }
 
-        $candidates = self::deduplicate_varnish_discovery_candidates($candidates);
+        $candidates = array_slice(self::deduplicate_varnish_discovery_candidates($candidates), 0, 36);
 
         self::begin_varnish_test_run();
         try {
             foreach ($candidates as $candidate) {
-                $result = self::probe_varnish_discovery_listener(
-                    $candidate,
-                    $site_host,
-                    $site_scheme,
-                    $home_request_target,
-                    $timeout
-                );
-
-                if (!empty($result['accepted'])) {
-                    $endpoint = (string) ($result['endpoint'] ?? '');
-                    return array(
-                        'success' => true,
-                        'verified' => false,
-                        'status' => 'candidate-found',
-                        'message' => sprintf(
-                            /* translators: %s: Varnish endpoint. */
-                            __('Found a Varnish listener candidate at %s. The control method and exact invalidation remain unverified until the isolated canary test succeeds.', 'ultracache'),
-                            $endpoint
-                        ),
-                        'configuration' => array(
-                            'varnishConnectionConfigured' => true,
-                            'varnishCliMode' => 'http',
-                            'varnishCliServers' => $endpoint,
-                            'varnishCliTimeoutSeconds' => $timeout,
-                            'varnishCliMethod' => $method,
-                            'varnishInvalidationStrategy' => (string) ($settings['invalidationStrategy'] ?? strtolower($method)),
-                            'varnishFlushScope' => (string) ($settings['flushScope'] ?? 'auto'),
-                        ),
-                    );
+                if (!self::varnish_discovery_socket_is_open((string) ($candidate['host'] ?? ''), (int) ($candidate['port'] ?? 0))) {
+                    continue;
                 }
 
-                if (empty($authentication_candidate) && !empty($result['authenticationRequired'])) {
-                    $authentication_candidate = array(
-                        'endpoint' => (string) ($result['endpoint'] ?? ''),
-                        'method' => $method,
+                foreach (array('PURGE', 'BAN') as $method) {
+                    $result = self::send_varnish_discovery_invalidation(
+                        $candidate,
+                        $site_host,
+                        $site_scheme,
+                        $home_request_target,
+                        $method,
+                        $token,
+                        $timeout
                     );
+
+                    if (!empty($result['accepted'])) {
+                        $endpoint = (string) ($result['endpoint'] ?? '');
+                        return array(
+                            'success' => true,
+                            'verified' => false,
+                            'status' => 'candidate-found',
+                            'message' => sprintf(
+                                /* translators: 1: Varnish method, 2: endpoint. */
+                                __('Found a Varnish %1$s candidate at %2$s. The request was accepted, but exact invalidation is not verified until the isolated canary test succeeds.', 'ultracache'),
+                                $method,
+                                $endpoint
+                            ),
+                            'configuration' => array(
+                                'varnishConnectionConfigured' => true,
+                                'varnishCliMode' => 'http',
+                                'varnishCliServers' => $endpoint,
+                                'varnishCliTimeoutSeconds' => 2,
+                                'varnishCliMethod' => $method,
+                                'varnishInvalidationStrategy' => strtolower($method),
+                                'varnishFlushScope' => 'auto',
+                            ),
+                        );
+                    }
+
+                    if (empty($authentication_candidate) && !empty($result['authenticationRequired'])) {
+                        $authentication_candidate = array(
+                            'endpoint' => (string) ($result['endpoint'] ?? ''),
+                            'method' => $method,
+                        );
+                    }
                 }
             }
         } finally {
@@ -126,10 +146,10 @@ trait Ultra_Cache_WP_Varnish_Discovery_Trait
                     'varnishConnectionConfigured' => true,
                     'varnishCliMode' => 'http',
                     'varnishCliServers' => (string) $authentication_candidate['endpoint'],
-                    'varnishCliTimeoutSeconds' => $timeout,
+                    'varnishCliTimeoutSeconds' => 2,
                     'varnishCliMethod' => $method,
-                    'varnishInvalidationStrategy' => (string) ($settings['invalidationStrategy'] ?? strtolower($method)),
-                    'varnishFlushScope' => (string) ($settings['flushScope'] ?? 'auto'),
+                    'varnishInvalidationStrategy' => strtolower($method),
+                    'varnishFlushScope' => 'auto',
                 ),
                 'requiresToken' => true,
             );
@@ -139,7 +159,7 @@ trait Ultra_Cache_WP_Varnish_Discovery_Trait
             'success' => false,
             'verified' => false,
             'status' => 'not-found',
-            'message' => __('No tested HTTP listener returned Varnish evidence.', 'ultracache'),
+            'message' => __('Varnish was detected on the homepage, but no tested HTTP PURGE or BAN endpoint accepted the request.', 'ultracache'),
         );
     }
 }

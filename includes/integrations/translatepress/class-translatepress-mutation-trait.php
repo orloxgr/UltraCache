@@ -20,9 +20,6 @@ trait Ultra_Cache_Engine_TranslatePress_Mutation_Trait
     /** @var bool */
     private $translatepress_rendered_mutation_purged = false;
 
-    /** Actual external operation outcomes in this request, not publication approval. */
-    private $translatepress_external_mutation_results = array();
-
     /** @var array<string,string> */
     private $translatepress_mutation_warm_urls = array();
 
@@ -91,44 +88,32 @@ trait Ultra_Cache_Engine_TranslatePress_Mutation_Trait
             return;
         }
 
-        $this->process_translatepress_mutation('translatepress_url_change', array($language_code), $explicit_url);
+        if (!$this->invalidate_translatepress_rendered_content('translatepress_url_change')) {
+            return;
+        }
+
+        $this->collect_translatepress_mutation_warm_hints(array($language_code), $explicit_url);
     }
 
     /**
      * Flush one request's accumulated TranslatePress editor warm hints.
      *
-     * Rendered-cache invalidation was attempted synchronously. An actual local
-     * deletion failure does not cancel this independent selected warm work.
+     * The full rendered-cache invalidation has already happened synchronously.
      * This only reuses the existing optional "Warm affected pages after save"
      * pipeline for URLs that can be proven from the editor/request context.
      *
-     * @return array Actual queue outcome; unsuccessful hints remain available.
+     * @return void
      */
     public function flush_translatepress_mutation_warm_hints()
     {
         if (empty($this->translatepress_mutation_warm_urls)) {
-            return array('success' => true, 'queued' => false, 'queuedUrlCount' => 0);
+            return;
         }
 
         $urls = array_values($this->translatepress_mutation_warm_urls);
-        try {
-            $plan = $this->build_affected_url_plan($urls);
-            $result = $this->queue_affected_url_plan_rebuild($plan, 'translatepress-translation');
-            $accepted = array_fill_keys((array) ($result['queuedUrls'] ?? array()), true);
-            foreach ($this->translatepress_mutation_warm_urls as $key => $url) {
-                if (isset($accepted[$this->normalize_url($url)])) { unset($this->translatepress_mutation_warm_urls[$key]); }
-            }
-            if (!empty($result['success']) && empty($result['queued'])) {
-                // The selected settings disabled warming or no URL was eligible.
-                $this->translatepress_mutation_warm_urls = array();
-            }
-        } catch (Throwable $error) {
-            $result = array('success' => false, 'queued' => false, 'message' => $error->getMessage());
-        }
-        if (empty($result['success'])) {
-            $this->record_translatepress_mutation_failure('warm_queue', (string) ($result['message'] ?? 'Affected-page warm work could not be queued.'));
-        }
-        return $result;
+        $this->translatepress_mutation_warm_urls = array();
+        $plan = $this->build_affected_url_plan($urls);
+        $this->queue_affected_url_plan_rebuild($plan, 'translatepress-translation');
     }
 
     /**
@@ -149,15 +134,11 @@ trait Ultra_Cache_Engine_TranslatePress_Mutation_Trait
             return;
         }
 
-        $this->process_translatepress_mutation($reason, $languages);
-    }
+        if (!$this->invalidate_translatepress_rendered_content($reason)) {
+            return;
+        }
 
-    private function process_translatepress_mutation($reason, array $languages, $explicit_url = '')
-    {
-        try { $this->invalidate_translatepress_rendered_content($reason); }
-        catch (Throwable $error) { $this->record_translatepress_mutation_failure('invalidation', $error->getMessage()); }
-        try { $this->collect_translatepress_mutation_warm_hints($languages, $explicit_url); }
-        catch (Throwable $error) { $this->record_translatepress_mutation_failure('warm_hints', $error->getMessage()); }
+        $this->collect_translatepress_mutation_warm_hints($languages);
     }
 
     /**
@@ -249,7 +230,7 @@ trait Ultra_Cache_Engine_TranslatePress_Mutation_Trait
     }
 
     /**
-     * Purge rendered HTML and attempt independent native server HTML caches.
+     * Purge rendered HTML and enabled native server HTML caches once per request.
      *
      * This deliberately does not call purge_all(): TranslatePress translation
      * dictionaries do not require Object Cache, JS-analysis, or generated asset
@@ -257,19 +238,19 @@ trait Ultra_Cache_Engine_TranslatePress_Mutation_Trait
      * ultracache_after_purge_all action so a full-site warm is not started.
      *
      * @param string $reason Cache-correctness reason.
-     * @return bool Whether local HTML clearing completed.
+     * @return bool
      */
     private function invalidate_translatepress_rendered_content($reason)
     {
-        $local_already_done = $this->translatepress_rendered_mutation_purged;
-        if (!$local_already_done) {
-            try { $this->translatepress_rendered_mutation_purged = (bool) $this->purge_html_cache_for_delivery_change(); }
-            catch (Throwable $error) { $this->record_translatepress_mutation_failure('html', $error->getMessage()); }
-            // A new actual origin-clearing attempt needs fresh external work;
-            // earlier acknowledgments may precede removal of the retained HTML.
-            $this->translatepress_external_mutation_results = array();
+        if ($this->translatepress_rendered_mutation_purged) {
+            return true;
         }
 
+        if (!$this->purge_html_cache_for_delivery_change()) {
+            return false;
+        }
+
+        $this->translatepress_rendered_mutation_purged = true;
         $payload = array(
             'scope'  => 'all',
             'reason' => sanitize_key((string) $reason),
@@ -278,33 +259,15 @@ trait Ultra_Cache_Engine_TranslatePress_Mutation_Trait
 
         if (class_exists('Ultra_Cache_WP') && is_callable(array('Ultra_Cache_WP', 'instance'))) {
             $wp = Ultra_Cache_WP::instance();
-            foreach (array('varnish', 'litespeed') as $backend) {
-                $method = 'handle_' . $backend . '_after_purge_all';
-                if (!is_object($wp) || !method_exists($wp, $method)) { continue; }
-                $previous = $this->translatepress_external_mutation_results[$backend] ?? array();
-                if ($local_already_done && !empty($previous['success']) && empty($previous['skipped'])) { continue; }
-                try {
-                    $outcome = $wp->$method($payload);
-                    $outcome = is_array($outcome) ? $outcome : array('success' => true === $outcome);
-                } catch (Throwable $error) {
-                    $outcome = array('success' => false, 'message' => $error->getMessage());
-                }
-                $this->translatepress_external_mutation_results[$backend] = $outcome;
-                if (empty($outcome['success']) && empty($outcome['skipped'])) {
-                    $this->record_translatepress_mutation_failure($backend, (string) ($outcome['message'] ?? $outcome['reason'] ?? 'External cache invalidation did not complete.'));
-                }
+            if (is_object($wp) && method_exists($wp, 'handle_varnish_after_purge_all')) {
+                $wp->handle_varnish_after_purge_all($payload);
+            }
+            if (is_object($wp) && method_exists($wp, 'handle_litespeed_after_purge_all')) {
+                $wp->handle_litespeed_after_purge_all($payload);
             }
         }
 
-        return $this->translatepress_rendered_mutation_purged;
-    }
-
-    private function record_translatepress_mutation_failure($stage, $message)
-    {
-        try {
-            Ultra_Cache_WP::record_cache_purge_error('translatepress', 'mutation_invalidation_failed', (string) $message,
-                array('stage' => (string) $stage, 'action' => 'translatepress_mutation'));
-        } catch (Throwable $ignored) { /* Reporting never cancels independent work. */ }
+        return true;
     }
 
     /**

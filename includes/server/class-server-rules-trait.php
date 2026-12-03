@@ -65,9 +65,7 @@ trait Ultra_Cache_WP_Server_Rules_Trait
             'Header set Cache-Control "public, max-age=31536000, immutable"',
             '</FilesMatch>',
             '<FilesMatch "\\.(html?|json|xml)$">',
-            // Browser revalidation is a default, not an override of the HTML
-            // delivery's shared-cache TTL or an application's existing policy.
-            'Header setifempty Cache-Control "public, max-age=0, must-revalidate"',
+            'Header set Cache-Control "public, max-age=0, must-revalidate"',
             '</FilesMatch>',
             '</IfModule>',
         ));
@@ -91,31 +89,36 @@ trait Ultra_Cache_WP_Server_Rules_Trait
             return false;
         }
 
+        $dir = dirname($path);
+        if (method_exists($filesystem, 'is_writable')) {
+            $writable_path = $original_exists ? $path : $dir;
+            if (!$filesystem->is_writable($writable_path)) {
+                return false;
+            }
+        }
+
         $mode = defined('FS_CHMOD_FILE') ? FS_CHMOD_FILE : 0644;
-        $filesystem->put_contents($path, (string) $contents, $mode);
-        $read_back = $filesystem->get_contents($path);
-        $verified = is_string($read_back)
-            && hash_equals(hash('sha256', (string) $contents), hash('sha256', $read_back));
+        $written = $filesystem->put_contents($path, (string) $contents, $mode);
+        $verified = false;
+
+        if (false !== $written) {
+            $read_back = $filesystem->get_contents($path);
+            $verified = is_string($read_back)
+                && hash_equals(hash('sha256', (string) $contents), hash('sha256', $read_back));
+        }
 
         if ($verified) {
             return true;
         }
 
         if ($original_exists) {
-            // A rejected write may already have left the exact original intact.
-            $rollback_verified = is_string($read_back)
-                && hash_equals(hash('sha256', (string) $original_contents), hash('sha256', $read_back));
-            if (!$rollback_verified) {
-                $filesystem->put_contents($path, (string) $original_contents, $mode);
-            }
-            $restored_contents = $filesystem->get_contents($path);
+            $restored = $filesystem->put_contents($path, (string) $original_contents, $mode);
+            $restored_contents = false !== $restored ? $filesystem->get_contents($path) : false;
             $rollback_verified = is_string($restored_contents)
                 && hash_equals(hash('sha256', (string) $original_contents), hash('sha256', $restored_contents));
 
             if (!$rollback_verified) {
-                ultracache_filesystem_failure('htaccess rules write and rollback failed', array('path' => $path, 'context' => $context, 'stage' => 'rollback'));
-            } else {
-                ultracache_filesystem_failure('htaccess rules write failed; original contents preserved', array('path' => $path, 'context' => $context, 'stage' => 'write'));
+                ultracache_debug_log('htaccess rules write and rollback failed', array('path' => $path, 'context' => $context));
             }
 
             return false;
@@ -126,9 +129,7 @@ trait Ultra_Cache_WP_Server_Rules_Trait
         }
 
         if ($filesystem->exists($path)) {
-            ultracache_filesystem_failure('htaccess rules write cleanup failed', array('path' => $path, 'context' => $context, 'stage' => 'cleanup'));
-        } else {
-            ultracache_filesystem_failure('htaccess rules write failed; incomplete new file removed', array('path' => $path, 'context' => $context, 'stage' => 'write'));
+            ultracache_debug_log('htaccess rules write cleanup failed', array('path' => $path, 'context' => $context));
         }
 
         return false;
@@ -139,31 +140,7 @@ trait Ultra_Cache_WP_Server_Rules_Trait
         return self::write_htaccess_rules_with_verification($path, $contents, $original_contents, $original_exists, 'sync_browser_cache_rules');
     }
 
-    /** Current selected policy, without reading or repairing its destination file. */
-    private static function get_selected_server_rule_blocks()
-    {
-        $settings = self::get_settings();
-        $browser = !empty($settings['browser_cache_rules']);
-        $apache = !empty($settings['apache_static_html_delivery']) && !empty($settings['enabled']);
-        if (Ultra_Cache_Public_Variants::requires_resolution((array) ($settings['cookie_policy_rules'] ?? array()))) { $apache = false; }
-        $litespeed = (!empty($settings['litespeed_cache_enabled']) || !empty($settings['liteSpeedCacheEnabled']))
-            && (!empty($settings['enabled']) || !empty($settings['pageCacheEnabled']));
-        if ($litespeed) { $apache = false; }
-        return array(
-            'browser' => array($browser, $browser ? self::get_browser_cache_htaccess_block() : ''),
-            'apache' => array($apache, $apache ? self::get_apache_static_html_delivery_htaccess_block() : ''),
-            'litespeed' => array($litespeed, $litespeed ? self::get_litespeed_cache_htaccess_block($settings) : ''),
-        );
-    }
-
     public static function sync_browser_cache_rules($enabled = null)
-    {
-        $result=Ultra_Cache_Storage_Lifecycle::with_current_configuration(
-            static fn()=>self::sync_browser_cache_rules_owned($enabled),false===$enabled);
-        return !is_wp_error($result) && $result;
-    }
-
-    private static function sync_browser_cache_rules_owned($enabled)
     {
         $begin = '# BEGIN UltraCache Browser Cache';
         $end   = '# END UltraCache Browser Cache';
@@ -175,9 +152,11 @@ trait Ultra_Cache_WP_Server_Rules_Trait
 
         $path = self::get_browser_cache_htaccess_path();
         $original_exists = file_exists($path);
-        $contents = $original_exists ? ultracache_safe_file_get_contents($path, 'sync_browser_cache_rules') : '';
-        if (false === $contents) {
-            return false;
+        $contents = $original_exists ? (string) ultracache_safe_file_get_contents($path, 'sync_browser_cache_rules') : '';
+        $has_block = (false !== strpos($contents, $begin) && false !== strpos($contents, $end));
+
+        if ($original_exists && !ultracache_path_is_writable($path)) {
+            return !$enabled && !$has_block;
         }
         $pattern  = '/' . preg_quote($begin, '/') . '.*?' . preg_quote($end, '/') . '\R*/s';
         $updated  = (string) preg_replace($pattern, '', $contents);
@@ -202,103 +181,10 @@ trait Ultra_Cache_WP_Server_Rules_Trait
         return self::write_browser_cache_rules_with_verification($path, $updated, $contents, $original_exists);
     }
 
-    /** File publication and public HTTP delivery are separate observations. */
-    public static function get_browser_cache_rules_diagnostics($enabled, $check_http = false)
-    {
-        $path = self::get_browser_cache_htaccess_path();
-        $contents = is_file($path) ? ultracache_safe_file_get_contents($path, 'dashboard diagnostics') : '';
-        $written = false === $contents ? null : false !== strpos($contents, '# BEGIN UltraCache Browser Cache');
-        $result = array(
-            'enabled' => (bool) $enabled,
-            'path' => $path,
-            'rulesWritten' => $written,
-            'active' => null,
-            'http' => array(
-                'status' => 'not_checked',
-                'message' => __('Public response headers have not been checked. Refresh storage and browser-header diagnostics to check the delivered headers.', 'ultracache'),
-            ),
-        );
-        if (!$check_http) {
-            return $result;
-        }
-
-        // Use a real public static asset, without admin cookies. This check is
-        // explicit diagnostics only; saving or applying rules never waits on it.
-        $url = plugins_url('assets/js/lcp-observer.js', ULTRACACHE_FILE);
-        $response = ultracache_safe_remote_request($url, array('method' => 'HEAD'), 'browser_cache_headers_probe');
-        $http = array('checkedAt' => time(), 'url' => $url);
-        $code = '';
-        if (is_wp_error($response)) {
-            $http['status'] = 'request_failed';
-            $http['message'] = sprintf(__('Public browser-cache header check failed: %s', 'ultracache'), $response->get_error_message());
-            $http['errorCode'] = $response->get_error_code();
-            $code = 'browser_cache_probe_failed';
-        } else {
-            $http['responseCode'] = wp_remote_retrieve_response_code($response);
-            $cache_control = wp_remote_retrieve_header($response, 'cache-control');
-            $expires = wp_remote_retrieve_header($response, 'expires');
-            $http['cacheControl'] = is_array($cache_control) ? implode(', ', $cache_control) : (string) $cache_control;
-            $http['expires'] = is_array($expires) ? implode(', ', $expires) : (string) $expires;
-            $date = wp_remote_retrieve_header($response, 'date');
-            $http['date'] = is_array($date) ? implode(', ', $date) : (string) $date;
-            if (200 !== $http['responseCode']) {
-                $http['status'] = 'request_failed';
-                $http['message'] = sprintf(__('Public browser-cache header check returned HTTP %d; header application could not be verified.', 'ultracache'), $http['responseCode']);
-                $code = 'browser_cache_probe_failed';
-            } else {
-                $directives = array_map('trim', explode(',', strtolower($http['cacheControl'])));
-                $names = array_map(static function ($directive) { return trim(explode('=', $directive, 2)[0]); }, $directives);
-                $max_ages = array();
-                foreach ($directives as $directive) {
-                    if (preg_match('/^max-age\s*=\s*"?(\d+)"?$/i', $directive, $match)) { $max_ages[] = (int) $match[1]; }
-                }
-                $matching = array(31536000) === array_values(array_unique($max_ages)) && in_array('public', $directives, true)
-                    && in_array('immutable', $directives, true)
-                    && !array_intersect(array('no-store', 'no-cache', 'private'), $names);
-                $unique_ages = array_values(array_unique($max_ages));
-                $fresh = 1 === count($unique_ages) && $unique_ages[0] > 0;
-                if (!in_array('max-age', $names, true)) {
-                    $expires_at = strtotime($http['expires']);
-                    $response_at = strtotime($http['date']);
-                    $fresh = false !== $expires_at && $expires_at > (false !== $response_at ? $response_at : time());
-                }
-                // Browser caching does not require public/immutable. Private
-                // responses and Expires-only servers may still cache locally.
-                $applied = $fresh && !array_intersect(array('no-store', 'no-cache'), $names);
-                $http['matchesManagedPolicy'] = (bool) $matching;
-                // A server/CDN may already provide the desired policy. Do not
-                // overrule an observed response with local file metadata.
-                $result['active'] = (bool) $applied;
-                if (!$enabled) {
-                    $http['status'] = 'observed';
-                    $http['message'] = sprintf(__('Browser Cache Headers is off. The public asset currently returns Cache-Control: %s', 'ultracache'), '' !== $http['cacheControl'] ? $http['cacheControl'] : __('absent', 'ultracache'));
-                } elseif ($applied) {
-                    $http['status'] = 'applied';
-                    $http['message'] = $matching
-                        ? __('The public static asset returns the configured one-year public, immutable Cache-Control policy.', 'ultracache')
-                        : sprintf(__('Browser caching is available for the public asset. Observed Cache-Control: %s; Expires: %s. The server/CDN policy differs from the generated one-year public, immutable rules.', 'ultracache'), '' !== $http['cacheControl'] ? $http['cacheControl'] : __('absent', 'ultracache'), '' !== $http['expires'] ? $http['expires'] : __('absent', 'ultracache'));
-                } else {
-                    $http['status'] = 'not_applied';
-                    $http['message'] = sprintf(__('The public asset does not provide a positive browser-cache freshness lifetime. Observed Cache-Control: %s; Expires: %s. Check .htaccess processing, mod_headers/mod_expires and server/CDN overrides. Rules and settings were not changed by this check.', 'ultracache'), '' !== $http['cacheControl'] ? $http['cacheControl'] : __('absent', 'ultracache'), '' !== $http['expires'] ? $http['expires'] : __('absent', 'ultracache'));
-                    $code = 'browser_cache_headers_not_applied';
-                }
-            }
-        }
-        $result['http'] = $http;
-        if ('' !== $code && class_exists('Ultra_Cache_Error_History')) {
-            $key = $code . '|' . $url . '|' . ($http['responseCode'] ?? '') . '|' . ($http['cacheControl'] ?? '') . '|' . ($http['errorCode'] ?? '');
-            Ultra_Cache_Error_History::record('server_rules', $code, $http['message'], array(
-                'url' => $url, 'stage' => 'public-header-check',
-                'detail' => wp_json_encode($http + array('rulesWritten' => $written)),
-            ), array(), $key);
-        }
-        return $result;
-    }
-
     /** Return the current UltraCache-managed LiteSpeed rules schema version. */
     private static function get_litespeed_cache_rules_schema_version()
     {
-        return 4;
+        return 3;
     }
 
     /** Return the persistent managed LiteSpeed rules state option name. */
@@ -341,29 +227,6 @@ trait Ultra_Cache_WP_Server_Rules_Trait
         return $stored;
     }
 
-    /** Read-only runtime parity gate; never writes rules or probes the origin. */
-    public static function litespeed_cache_rules_match_current_settings(array $settings)
-    {
-        $state = self::get_litespeed_rules_state_read_only();
-        $context = self::get_litespeed_rules_context($settings);
-        if ('applied' === $state['status'] && self::get_litespeed_cache_rules_schema_version() === $state['rulesSchema']
-            && '' !== $state['desiredRulesHash'] && hash_equals($state['desiredRulesHash'], $state['appliedRulesHash'])
-            && hash_equals((string) $context['hash'], $state['contextHash'])) {
-            return true;
-        }
-
-        // Lost diagnostic bookkeeping does not revoke physically current rules.
-        // This recovery check is read-only; the admin sync repairs the state.
-        $path = self::get_browser_cache_htaccess_path();
-        $contents = file_exists($path) ? ultracache_safe_file_get_contents($path, 'litespeed_cache_runtime_recovery') : false;
-        $body = self::get_litespeed_cache_htaccess_block($settings);
-        if (!is_string($contents) || '' === $body || self::get_litespeed_cache_rules_schema_from_contents($contents) !== self::get_litespeed_cache_rules_schema_version()) {
-            return false;
-        }
-        $desired = "# BEGIN UltraCache LiteSpeed Cache\n" . $body . '# END UltraCache LiteSpeed Cache';
-        return hash_equals(self::get_litespeed_rules_hash($desired), self::get_litespeed_rules_hash(self::get_litespeed_managed_block_from_contents($contents)));
-    }
-
     /** Persist the managed LiteSpeed rules state. */
     private static function persist_litespeed_rules_state($status, $context_hash, $desired_rules_hash, $applied_rules_hash, $reason)
     {
@@ -385,16 +248,7 @@ trait Ultra_Cache_WP_Server_Rules_Trait
         $next = $core;
         $next['updatedAt'] = time();
         $next['updatedAtHuman'] = gmdate('Y-m-d H:i:s') . ' UTC';
-        $saved = update_option(self::get_litespeed_rules_state_option_name(), $next, false);
-        if (!$saved) {
-            $actual = self::get_litespeed_rules_state_read_only();
-            if (array_intersect_key($actual, $core) !== $core) {
-                if (class_exists('Ultra_Cache_Error_History')) {
-                    Ultra_Cache_Error_History::record('server_rules', 'litespeed_state_write_failed', __('LiteSpeed rules bookkeeping could not be saved. Actual rules remain independently verifiable.', 'ultracache'), array('stage' => 'litespeed-rules', 'detail' => $core['reason']));
-                }
-                return $actual;
-            }
-        }
+        update_option(self::get_litespeed_rules_state_option_name(), $next, false);
         return $next;
     }
 
@@ -426,6 +280,7 @@ trait Ultra_Cache_WP_Server_Rules_Trait
             ? self::get_litespeed_esi_capability_read_only()
             : array('status' => 'not_tested', 'serverType' => 'unknown');
         $woocommerce_active = self::is_woocommerce_active_for_litespeed_rules_context();
+        $variant_policy = ultracache_get_html_variant_policy($settings);
         $query_policy = method_exists(static::class, 'get_litespeed_query_cache_policy')
             ? self::get_litespeed_query_cache_policy()
             : array();
@@ -444,8 +299,10 @@ trait Ultra_Cache_WP_Server_Rules_Trait
             'esiServerType' => (string) ($capability['serverType'] ?? 'unknown'),
             'woocommerceActive' => $woocommerce_active,
             'woocommerceEsiSharedVary' => $woo_esi_shared_vary,
+            'variantBuckets' => array_values((array) ($variant_policy['buckets'] ?? array('orig'))),
+            'variantVaryAccept' => !empty($variant_policy['vary_accept']),
             'queryPolicyFingerprint' => (string) ($query_policy['fingerprint'] ?? ''),
-            'cookiePolicyRules' => (array) ($settings['cookie_policy_rules'] ?? array()),
+            'unsafeCookiePatterns' => array_values((array) ($settings['unsafe_cache_cookie_patterns'] ?? array())),
             'excludedPaths' => array_values((array) ($settings['excluded_paths'] ?? array())),
         );
         $context['hash'] = hash('sha256', (string) wp_json_encode($context));
@@ -481,6 +338,16 @@ trait Ultra_Cache_WP_Server_Rules_Trait
         return 1;
     }
 
+    /** Return the WooCommerce session cookie patterns eligible for LiteSpeed ESI shared-parent vary. */
+    private static function get_litespeed_woocommerce_esi_cookie_patterns()
+    {
+        return array(
+            'woocommerce_items_in_cart',
+            'woocommerce_cart_hash',
+            'wp_woocommerce_session_',
+        );
+    }
+
     /** Return the exact Apache-compatible WooCommerce session cookie matcher used by the ESI vary contract. */
     private static function get_litespeed_woocommerce_esi_cookie_rewrite_pattern()
     {
@@ -495,6 +362,54 @@ trait Ultra_Cache_WP_Server_Rules_Trait
     }
 
     /**
+     * Build an Apache-compatible unsafe-cookie bypass pattern.
+     *
+     * @param array $settings Normalized runtime settings.
+     * @param array $excluded_patterns Exact normalized patterns omitted from this bypass matcher.
+     * @return string
+     */
+    private static function get_litespeed_cache_cookie_bypass_pattern(array $settings, array $excluded_patterns = array())
+    {
+        $patterns = !empty($settings['unsafe_cache_cookie_patterns']) && is_array($settings['unsafe_cache_cookie_patterns'])
+            ? $settings['unsafe_cache_cookie_patterns']
+            : array();
+        $patterns = array_merge($patterns, self::get_default_unsafe_cache_cookie_patterns());
+        $patterns = apply_filters('ultracache_cache_bypass_cookie_patterns', $patterns, $settings);
+
+        $excluded = array();
+        foreach ($excluded_patterns as $excluded_pattern) {
+            $excluded_pattern = strtolower(trim((string) $excluded_pattern));
+            $excluded_pattern = preg_replace('/[^a-z0-9_.*\-]/', '', $excluded_pattern);
+            if (is_string($excluded_pattern) && '' !== $excluded_pattern) {
+                $excluded[$excluded_pattern] = true;
+            }
+        }
+
+        $parts = array();
+        foreach (array_slice(array_values(array_unique(array_filter(array_map('strval', $patterns)))), 0, 64) as $pattern) {
+            $pattern = strtolower(trim((string) $pattern));
+            $pattern = preg_replace('/[^a-z0-9_.*\-]/', '', $pattern);
+            if ('' === $pattern || '*' === $pattern || isset($excluded[$pattern])) {
+                continue;
+            }
+
+            $quoted = preg_quote($pattern, '#');
+            if (false !== strpos($pattern, '*')) {
+                $name_pattern = str_replace('\\*', '[^;=]*', $quoted);
+            } else {
+                $name_pattern = '[^;=]*' . $quoted . '[^;=]*';
+            }
+            $parts[$name_pattern] = $name_pattern;
+        }
+
+        if (empty($parts)) {
+            return '';
+        }
+
+        return '(?:^|;[[:space:]]*)(?:' . implode('|', array_values($parts)) . ')=';
+    }
+
+    /**
      * Build an Apache-compatible dynamic-path bypass pattern.
      *
      * @param array $settings Normalized runtime settings.
@@ -502,10 +417,15 @@ trait Ultra_Cache_WP_Server_Rules_Trait
      */
     private static function get_litespeed_cache_path_bypass_pattern(array $settings)
     {
+        if (function_exists('ultracache_woocommerce_endpoint_contract_requires_fail_closed')
+            && ultracache_woocommerce_endpoint_contract_requires_fail_closed()
+        ) {
+            return '^/';
+        }
+
         $paths = !empty($settings['excluded_paths']) && is_array($settings['excluded_paths'])
             ? $settings['excluded_paths']
             : array();
-        $paths = array_values(array_unique(array_filter(array_map('strval', $paths))));
         $paths = array_merge($paths, array(
             function_exists('ultracache_wordpress_admin_public_path') ? ultracache_wordpress_admin_public_path() : '/wp-admin/',
             '/wp-login.php',
@@ -516,25 +436,18 @@ trait Ultra_Cache_WP_Server_Rules_Trait
             '/admin-ajax.php',
             '/wc-api/',
         ));
-        if (!empty($settings['woo_safe_mode']) && function_exists('ultracache_get_woocommerce_dynamic_paths')) {
+        if (function_exists('ultracache_get_woocommerce_dynamic_paths')) {
             $paths = array_merge($paths, ultracache_get_woocommerce_dynamic_paths());
         }
 
         $parts = array();
-        foreach (array_values(array_unique(array_filter(array_map('strval', $paths)))) as $path) {
+        foreach (array_slice(array_values(array_unique(array_filter(array_map('strval', $paths)))), 0, 96) as $path) {
             $path = (string) wp_parse_url(trim((string) $path), PHP_URL_PATH);
-            $wildcard = '*' === substr($path, -1);
-            if ($wildcard) {
-                $path = substr($path, 0, -1);
-            }
             $path = '/' . ltrim(str_replace('\\', '/', $path), '/');
             if ('' === $path) {
                 continue;
             }
             if ('/' === $path) {
-                if ($wildcard) {
-                    return '^/';
-                }
                 $parts['root'] = '/$';
                 continue;
             }
@@ -551,21 +464,42 @@ trait Ultra_Cache_WP_Server_Rules_Trait
     }
 
     /**
+     * Return the shared Apache/LiteSpeed Accept conditions for one image bucket.
+     *
+     * These rules mirror ultracache_get_html_variant_bucket_for_accept(), including
+     * the explicit q=0 refusal rule and AVIF-before-WebP server preference.
+     *
+     * @param string $bucket HTML image bucket.
+     * @return array<int,string>
+     */
+    private static function get_html_variant_accept_rewrite_conditions($bucket)
+    {
+        $bucket = in_array((string) $bucket, array('avif', 'webp'), true) ? (string) $bucket : '';
+        if ('' === $bucket) {
+            return array();
+        }
+
+        return array(
+            'RewriteCond %{HTTP:Accept} "(^|,)[[:space:]]*image/' . $bucket . '([[:space:]]*;[^,]*)?([[:space:]]*,|$)" [NC]',
+            'RewriteCond %{HTTP:Accept} "!(^|,)[[:space:]]*image/' . $bucket . '[[:space:]]*;[^,]*q[[:space:]]*=[[:space:]]*0(\.0+)?([[:space:]]*(;|,|$))" [NC]',
+        );
+    }
+
+    /**
      * Build the managed native LiteSpeed lookup, bypass, and vary block.
      *
      * @return string
      */
-    private static function get_litespeed_cache_htaccess_block(array $settings = array())
+    private static function get_litespeed_cache_htaccess_block()
     {
-        if (empty($settings)) {
-            $settings = self::get_settings();
-        }
+        $settings = self::get_settings();
+        $variant_policy = ultracache_get_html_variant_policy($settings);
+        $active_html_buckets = (array) ($variant_policy['buckets'] ?? array('orig'));
         $woocommerce_esi_shared_vary = self::is_litespeed_woocommerce_esi_shared_vary_enabled($settings);
-        $cookie_patterns = array_merge(
-            ultracache_cookie_policy_action_patterns((array) ($settings['cookie_policy_rules'] ?? array()), 'private'),
-            ultracache_cookie_policy_action_patterns((array) ($settings['cookie_policy_rules'] ?? array()), 'variant'));
-        // Native lookup cannot key arbitrary literal public variants. Those
-        // requests use UltraCache's existing per-cookie PHP cache instead.
+        $woocommerce_esi_cookie_patterns = $woocommerce_esi_shared_vary
+            ? self::get_litespeed_woocommerce_esi_cookie_patterns()
+            : array();
+        $cookie_pattern = self::get_litespeed_cache_cookie_bypass_pattern($settings, $woocommerce_esi_cookie_patterns);
         $woocommerce_esi_cookie_pattern = $woocommerce_esi_shared_vary
             ? self::get_litespeed_woocommerce_esi_cookie_rewrite_pattern()
             : '';
@@ -608,8 +542,8 @@ trait Ultra_Cache_WP_Server_Rules_Trait
             $lines[] = 'RewriteRule .* - [E=ULTRACACHE_LSCACHE_WOO_ESI:1]';
         }
 
-        foreach ($cookie_patterns as $cookie_pattern) {
-            $lines[] = 'RewriteCond %{HTTP:Cookie} "' . $cookie_pattern . '"';
+        if ('' !== $cookie_pattern) {
+            $lines[] = 'RewriteCond %{HTTP:Cookie} "' . $cookie_pattern . '" [NC]';
             $lines[] = 'RewriteRule .* - [E=Cache-Control:no-cache,E=ULTRACACHE_LSCACHE_BYPASS:1]';
         }
         if ('' !== $path_pattern) {
@@ -622,7 +556,61 @@ trait Ultra_Cache_WP_Server_Rules_Trait
             'RewriteRule .* - [E=Cache-Control:no-cache,E=ULTRACACHE_LSCACHE_BYPASS:1]',
         ));
 
-        if ($woocommerce_esi_shared_vary) {
+        if (!empty($variant_policy['vary_accept'])) {
+            $avif_accept_conditions = self::get_html_variant_accept_rewrite_conditions('avif');
+            $webp_accept_conditions = self::get_html_variant_accept_rewrite_conditions('webp');
+
+            $lines[] = 'RewriteCond %{ENV:ULTRACACHE_LSCACHE_BYPASS} !^1$';
+            if ($woocommerce_esi_shared_vary) {
+                $lines[] = 'RewriteCond %{ENV:ULTRACACHE_LSCACHE_WOO_ESI} !^1$';
+            }
+            $lines[] = 'RewriteRule .* - [E=Cache-Control:vary=uc_orig]';
+
+            if ($woocommerce_esi_shared_vary) {
+                $lines[] = 'RewriteCond %{ENV:ULTRACACHE_LSCACHE_BYPASS} !^1$';
+                $lines[] = 'RewriteCond %{ENV:ULTRACACHE_LSCACHE_WOO_ESI} ^1$';
+                $lines[] = 'RewriteRule .* - [E=Cache-Control:vary=uc_woo_esi_orig]';
+            }
+
+            if (in_array('webp', $active_html_buckets, true)) {
+                $lines[] = 'RewriteCond %{ENV:ULTRACACHE_LSCACHE_BYPASS} !^1$';
+                if ($woocommerce_esi_shared_vary) {
+                    $lines[] = 'RewriteCond %{ENV:ULTRACACHE_LSCACHE_WOO_ESI} !^1$';
+                }
+                foreach ($webp_accept_conditions as $condition) {
+                    $lines[] = $condition;
+                }
+                $lines[] = 'RewriteRule .* - [E=Cache-Control:vary=uc_webp]';
+
+                if ($woocommerce_esi_shared_vary) {
+                    $lines[] = 'RewriteCond %{ENV:ULTRACACHE_LSCACHE_BYPASS} !^1$';
+                    $lines[] = 'RewriteCond %{ENV:ULTRACACHE_LSCACHE_WOO_ESI} ^1$';
+                    foreach ($webp_accept_conditions as $condition) {
+                        $lines[] = $condition;
+                    }
+                    $lines[] = 'RewriteRule .* - [E=Cache-Control:vary=uc_woo_esi_webp]';
+                }
+            }
+            if (in_array('avif', $active_html_buckets, true)) {
+                $lines[] = 'RewriteCond %{ENV:ULTRACACHE_LSCACHE_BYPASS} !^1$';
+                if ($woocommerce_esi_shared_vary) {
+                    $lines[] = 'RewriteCond %{ENV:ULTRACACHE_LSCACHE_WOO_ESI} !^1$';
+                }
+                foreach ($avif_accept_conditions as $condition) {
+                    $lines[] = $condition;
+                }
+                $lines[] = 'RewriteRule .* - [E=Cache-Control:vary=uc_avif]';
+
+                if ($woocommerce_esi_shared_vary) {
+                    $lines[] = 'RewriteCond %{ENV:ULTRACACHE_LSCACHE_BYPASS} !^1$';
+                    $lines[] = 'RewriteCond %{ENV:ULTRACACHE_LSCACHE_WOO_ESI} ^1$';
+                    foreach ($avif_accept_conditions as $condition) {
+                        $lines[] = $condition;
+                    }
+                    $lines[] = 'RewriteRule .* - [E=Cache-Control:vary=uc_woo_esi_avif]';
+                }
+            }
+        } elseif ($woocommerce_esi_shared_vary) {
             $lines[] = 'RewriteCond %{ENV:ULTRACACHE_LSCACHE_BYPASS} !^1$';
             $lines[] = 'RewriteCond %{ENV:ULTRACACHE_LSCACHE_WOO_ESI} ^1$';
             $lines[] = 'RewriteRule .* - [E=Cache-Control:vary=uc_woo_esi]';
@@ -680,14 +668,28 @@ trait Ultra_Cache_WP_Server_Rules_Trait
         $current_schema = self::get_litespeed_cache_rules_schema_version();
         $existing_schema = self::get_litespeed_cache_rules_schema_from_contents($contents);
 
-        // A schema marker describes old output, not permission to ignore the
-        // current settings. Reconcile owned rules from any recorded version.
-        if ($existing_schema >= $current_schema) {
-            $synced = self::sync_litespeed_cache_rules(true);
+        if ($existing_schema > $current_schema) {
+            self::persist_litespeed_rules_state(
+                'newer_schema',
+                '',
+                '',
+                self::get_litespeed_rules_hash(self::get_litespeed_managed_block_from_contents($contents)),
+                'newer_schema_present'
+            );
             return array(
-                'success' => (bool) $synced,
-                'skipped' => false,
-                'reason' => $synced ? 'current_rules_reconciled' : 'server_rules_sync_failed',
+                'success' => true,
+                'skipped' => true,
+                'reason' => 'newer_schema_present',
+                'existingSchema' => $existing_schema,
+                'currentSchema' => $current_schema,
+            );
+        }
+
+        if ($existing_schema === $current_schema) {
+            return array(
+                'success' => true,
+                'skipped' => true,
+                'reason' => 'already_current',
                 'existingSchema' => $existing_schema,
                 'currentSchema' => $current_schema,
             );
@@ -717,13 +719,6 @@ trait Ultra_Cache_WP_Server_Rules_Trait
      */
     public static function sync_litespeed_cache_rules($enabled = null)
     {
-        $result=Ultra_Cache_Storage_Lifecycle::with_current_configuration(
-            static fn()=>self::sync_litespeed_cache_rules_owned($enabled),false===$enabled);
-        return !is_wp_error($result) && $result;
-    }
-
-    private static function sync_litespeed_cache_rules_owned($enabled)
-    {
         $begin = '# BEGIN UltraCache LiteSpeed Cache';
         $end = '# END UltraCache LiteSpeed Cache';
         $settings = self::get_settings();
@@ -746,15 +741,17 @@ trait Ultra_Cache_WP_Server_Rules_Trait
 
         $path = self::get_browser_cache_htaccess_path();
         $original_exists = file_exists($path);
-        $contents = $original_exists ? ultracache_safe_file_get_contents($path, 'sync_litespeed_cache_rules') : '';
-        if (false === $contents) {
-            return false;
-        }
+        $contents = $original_exists ? (string) ultracache_safe_file_get_contents($path, 'sync_litespeed_cache_rules') : '';
         $existing_block = self::get_litespeed_managed_block_from_contents($contents);
         $has_block = '' !== $existing_block;
         $existing_rules_hash = self::get_litespeed_rules_hash($existing_block);
         $existing_schema = self::get_litespeed_cache_rules_schema_from_contents($contents);
         $current_schema = self::get_litespeed_cache_rules_schema_version();
+
+        if ($has_block && $existing_schema > $current_schema) {
+            self::persist_litespeed_rules_state('newer_schema', $context_hash, $desired_rules_hash, $existing_rules_hash, 'newer_schema_present');
+            return true;
+        }
 
         if (($enabled && $has_block && $existing_schema === $current_schema && hash_equals($desired_rules_hash, $existing_rules_hash))
             || (!$enabled && !$has_block)
@@ -767,6 +764,11 @@ trait Ultra_Cache_WP_Server_Rules_Trait
                 $enabled ? 'already_applied' : 'already_disabled'
             );
             return true;
+        }
+
+        if ($original_exists && !ultracache_path_is_writable($path)) {
+            self::persist_litespeed_rules_state('pending', $context_hash, $desired_rules_hash, $existing_rules_hash, 'htaccess_not_writable');
+            return false;
         }
 
         $pattern = '/' . preg_quote($begin, '/') . '.*?' . preg_quote($end, '/') . '\\R*/s';
@@ -811,25 +813,16 @@ trait Ultra_Cache_WP_Server_Rules_Trait
         return true;
     }
 
-    /** Reconcile every early-serving layer after WooCommerce plugin-state changes. */
+    /** Rebuild LiteSpeed managed rules when WooCommerce activation state changes. */
     public static function maybe_sync_litespeed_rules_for_plugin_state_change($plugin, $network_wide = false)
     {
+        unset($network_wide);
         $plugin = plugin_basename((string) $plugin);
         if ('woocommerce/woocommerce.php' !== $plugin) {
             return;
         }
 
-        $site_active = in_array($plugin, (array) get_option('active_plugins', array()), true);
-        $network_plugins = is_multisite() ? (array) get_site_option('active_sitewide_plugins', array()) : array();
-        $network_active = isset($network_plugins[$plugin]);
-        // Core dispatches deactivated_plugin before committing active_plugins.
-        // Do not infer activation from classes that remain loaded in this writer.
-        if (doing_action('deactivated_plugin')) {
-            if ($network_wide) { $network_active = false; }
-            else { $site_active = false; }
-        }
-        $GLOBALS['ultracache_woocommerce_runtime_active_override'] = $site_active || $network_active;
-        self::schedule_woocommerce_endpoint_contract_sync();
+        self::sync_litespeed_cache_rules();
     }
 
     private static function get_apache_static_html_delivery_cache_public_path()
@@ -843,43 +836,12 @@ trait Ultra_Cache_WP_Server_Rules_Trait
         return trailingslashit('/' . ltrim(str_replace('\\', '/', rawurldecode($path)), '/'));
     }
 
-    /** Normalize accepted encoding qualities for native string comparison. */
-    public static function get_apache_static_encoding_quality_rules(array $encodings)
-    {
-        $lines = array('RewriteRule ^ - [E=UC_STATIC_Q_STAR:0]');
-        $valid_quality = '(?:0(?:\.[0-9]+)?|1(?:\.0+)?)';
-        // Keep the first valid q parameter, matching the PHP cache parser.
-        $quality_parameter = '^[^;]*+(?:;[[:space:]]*+(?!q[[:space:]]*=[[:space:]]*' . $valid_quality . '[[:space:]]*(?:;|$))[^;]*+)*+;[[:space:]]*q[[:space:]]*=[[:space:]]*';
-        foreach (array_merge(array('*'), $encodings) as $encoding) {
-            $name = '*' === $encoding ? 'STAR' : strtoupper($encoding);
-            $token = preg_quote($encoding, '#');
-            if ('*' !== $encoding) {
-                $lines[] = 'RewriteRule ^ - [E=UC_STATIC_Q_' . $name . ':%{ENV:UC_STATIC_Q_STAR}]';
-            }
-            // Exact encodings use their first list item; PHP's wildcard default
-            // uses the last wildcard. A missing exact token inherits wildcard.
-            $prefix = '*' === $encoding ? '^(?:[^,]*,)*'
-                : '^(?:[[:space:]]*+(?!' . $token . '[[:space:]]*(?:;|,|$))[^,]*+,)*';
-            $lines[] = 'RewriteCond %{HTTP:Accept-Encoding} "' . $prefix . '[[:space:]]*(' . $token . '[[:space:]]*(?:;[^,]*)?)(?:,|$)" [NC]';
-            $lines[] = 'RewriteRule ^ - [E=UC_STATIC_RAW_' . $name . ':%1,E=UC_STATIC_Q_' . $name . ':1]';
-            $lines[] = 'RewriteCond %{ENV:UC_STATIC_RAW_' . $name . '} "' . $quality_parameter . '0(?:\.0+)?[[:space:]]*(?:;|$)" [NC]';
-            $lines[] = 'RewriteRule ^ - [E=UC_STATIC_Q_' . $name . ':0]';
-            // Strip trailing zeroes, not precision: normalized 0.x strings sort
-            // numerically and equal values (0.5 / 0.500) compare equally.
-            $lines[] = 'RewriteCond %{ENV:UC_STATIC_RAW_' . $name . '} "' . $quality_parameter . '(0\.[0-9]*[1-9])0*[[:space:]]*(?:;|$)" [NC]';
-            $lines[] = 'RewriteRule ^ - [E=UC_STATIC_Q_' . $name . ':%1]';
-        }
-        return $lines;
-    }
-
     private static function get_apache_static_html_delivery_htaccess_block()
     {
         $cache_path = self::get_apache_static_html_delivery_cache_public_path();
         if ('' === $cache_path) {
             return '';
         }
-        // Use the configured front controller, not a request-language home_url.
-        $front_controller = trailingslashit((string) wp_parse_url(ultracache_get_configured_site_base(), PHP_URL_PATH)) . 'index.php';
 
         $settings = self::get_settings();
         if (!empty($settings['litespeed_cache_enabled']) || !empty($settings['liteSpeedCacheEnabled'])) {
@@ -908,6 +870,10 @@ trait Ultra_Cache_WP_Server_Rules_Trait
 
         $gzip_enabled = !empty($settings['gzip_enabled']);
         $brotli_enabled = !empty($settings['brotli_enabled']);
+        $variant_policy = ultracache_get_html_variant_policy($settings);
+        $active_html_buckets = (array) $variant_policy['buckets'];
+        $vary_accept = !empty($variant_policy['vary_accept']);
+        $send_variant_header = !empty($settings['debug_headers_enabled']) || !empty($settings['shared_cache_delivery_enabled']) || !empty($settings['varnish_cli_enabled']);
         $litespeed_cache_enabled = !empty($settings['litespeed_cache_enabled']) && !empty($settings['enabled']);
         $litespeed_html_ttl_seconds = $litespeed_cache_enabled
             ? max(1, min(525600, absint($settings['cache_fresh_ttl_minutes'] ?? 1440))) * MINUTE_IN_SECONDS
@@ -915,21 +881,18 @@ trait Ultra_Cache_WP_Server_Rules_Trait
         $litespeed_site_tag = $litespeed_cache_enabled && function_exists('ultracache_get_litespeed_site_tag')
             ? ultracache_get_litespeed_site_tag()
             : '';
-        $shared_delivery_enabled = !empty($settings['shared_cache_delivery_enabled']);
-        $shared_html_ttl_minutes = $shared_delivery_enabled
-            ? max(1, min(525600, absint($settings['cache_fresh_ttl_minutes'] ?? $settings['shared_cache_managed_ttl_minutes'] ?? 1440)))
+        $shared_cache_proof_expires_at = absint($settings['shared_cache_control_proof_expires_at'] ?? 0);
+        $static_managed_delivery = !empty($settings['shared_cache_control_verified'])
+            && 0 === $shared_cache_proof_expires_at;
+        $shared_html_ttl_minutes = !empty($settings['shared_cache_delivery_enabled'])
+            ? ($static_managed_delivery
+                ? max(1, min(525600, absint($settings['shared_cache_managed_ttl_minutes'] ?? 1440)))
+                : max(1, min(1440, absint($settings['shared_cache_ttl_only_minutes'] ?? 10))))
             : 0;
         $shared_html_ttl_seconds = $shared_html_ttl_minutes * MINUTE_IN_SECONDS;
-        $cookie_variant_headers = array();
-        if (ultracache_page_cache_requires_cookie_vary((array) ($settings['cookie_policy_rules'] ?? array()))) {
-            $cookie_variant_headers[] = 'Header merge Vary Cookie';
-            if (preg_match('/\A[0-9a-f]{64}\z/', (string) ($settings['cookie_policy_digest'] ?? ''))) {
-                $cookie_variant_headers[] = 'Header set X-UltraCache-Cookie-Settings "' . $settings['cookie_policy_digest'] . '"';
-            }
-        }
-        $cookie_variants = ultracache_page_cache_has_cookie_variants((array) ($settings['cookie_policy_rules'] ?? array()));
-        $varnish_stale_while_revalidate_seconds = $shared_delivery_enabled
-            ? max(0, absint($settings['varnish_stale_while_revalidate_seconds'] ?? 0)) : 0;
+        $varnish_stale_while_revalidate_seconds = $shared_html_ttl_seconds > 0 && $static_managed_delivery
+            ? max(0, min(86400, absint($settings['varnish_stale_while_revalidate_seconds'] ?? 0)))
+            : 0;
         $static_path_bypass_pattern = self::get_litespeed_cache_path_bypass_pattern($settings);
         $html_cache_control = $shared_html_ttl_seconds > 0
             ? 'public, max-age=0, s-maxage=' . (string) $shared_html_ttl_seconds
@@ -939,27 +902,19 @@ trait Ultra_Cache_WP_Server_Rules_Trait
         $common_conditions = array(
             'RewriteCond %{REQUEST_METHOD} ^(GET|HEAD)$ [NC]',
             'RewriteCond %{HTTP:X-UltraCache-Force-Refresh} !^(?:1|true)$ [NC]',
-            // Internal application/snapshot fetches must reach their PHP owner;
-            // a public static alias cannot authenticate or complete that wire.
-            'RewriteCond %{HTTP:X-UltraCache-Mutation-Context} ^$',
-            'RewriteCond %{HTTP:X-UltraCache-Delivery-Version} ^$',
             'RewriteCond %{QUERY_STRING} ^$',
-            // Saved cookie choices are case-sensitive and retain resolved scope/order.
-            // NV keeps a private guard from adding Vary: Cookie to public HTML.
-            ...array_map(static fn($pattern) => 'RewriteCond %{HTTP:Cookie} "!' . $pattern . '" [NV]',
-                ultracache_cookie_policy_action_patterns((array) ($settings['cookie_policy_rules'] ?? array()), 'private')),
+            'RewriteCond %{HTTP:Cookie} !(wordpress_logged_in_|wordpress_sec_|wp-postpass_|comment_author_|woocommerce_items_in_cart|woocommerce_cart_hash|wp_woocommerce_session_) [NC]',
             '' !== $static_path_bypass_pattern ? 'RewriteCond %{REQUEST_URI} !' . $static_path_bypass_pattern . ' [NC]' : '',
             'RewriteCond %{REQUEST_URI} !\.[A-Za-z0-9]{2,8}$ [NC]',
-            // Admission alone does not create a codec-dependent representation.
-            'RewriteCond %{HTTP:Accept} (text/html|\*/\*) [NC,NV]',
+            'RewriteCond %{HTTP:Accept} (text/html|\*/\*) [NC]',
         );
 
         $lines = array(
-            '<FilesMatch "^index\.html(?:\.(?:gz|br))?$">',
+            '<FilesMatch "^index-(orig|webp|avif)\.html(?:\.(?:gz|br))?$">',
             'FileETag MTime Size',
             '</FilesMatch>',
             '<IfModule mod_headers.c>',
-            '<FilesMatch "^index\.html$">',
+            '<FilesMatch "^index-(orig|webp|avif)\.html$">',
             'Header set Cache-Control "' . $html_cache_control . '"',
             'Header set X-Ultra-Cache-Source "apache-static"',
             'Header set X-UltraCache-Encoding "identity"',
@@ -968,15 +923,17 @@ trait Ultra_Cache_WP_Server_Rules_Trait
             $shared_html_ttl_seconds > 0 ? 'Header set X-UltraCache-Cacheable "1"' : '',
             $shared_html_ttl_seconds > 0 ? 'Header set X-UltraCache-Surrogate-TTL "' . (string) $shared_html_ttl_seconds . '"' : '',
             $shared_html_ttl_seconds > 0 ? 'Header set X-UltraCache-Stale-While-Revalidate "' . (string) $varnish_stale_while_revalidate_seconds . '"' : '',
-                $shared_html_ttl_seconds > 0 ? 'Header set X-UltraCache-Shared-Cache-Mode "managed"' : '',
-            ...$cookie_variant_headers,
+                $shared_html_ttl_seconds > 0 ? 'Header set X-UltraCache-Shared-Cache-Mode "' . ($static_managed_delivery ? 'managed' : 'ttl-only') . '"' : '',
         );
+        if ($vary_accept) {
+            $lines[] = 'Header merge Vary Accept';
+        }
         $lines[] = 'Header merge Vary Accept-Encoding';
         $lines[] = '</FilesMatch>';
 
         if ($gzip_enabled) {
             $gzip_lines = array(
-                '<FilesMatch "^index\.html\.gz$">',
+                '<FilesMatch "^index-(orig|webp|avif)\.html\.gz$">',
                 'Header set Content-Type "text/html; charset=UTF-8"',
                 'Header set Content-Encoding "gzip"',
                 'Header set Cache-Control "' . $html_cache_control . '"',
@@ -987,9 +944,11 @@ trait Ultra_Cache_WP_Server_Rules_Trait
                 $shared_html_ttl_seconds > 0 ? 'Header set X-UltraCache-Cacheable "1"' : '',
                 $shared_html_ttl_seconds > 0 ? 'Header set X-UltraCache-Surrogate-TTL "' . (string) $shared_html_ttl_seconds . '"' : '',
                 $shared_html_ttl_seconds > 0 ? 'Header set X-UltraCache-Stale-While-Revalidate "' . (string) $varnish_stale_while_revalidate_seconds . '"' : '',
-                $shared_html_ttl_seconds > 0 ? 'Header set X-UltraCache-Shared-Cache-Mode "managed"' : '',
-                ...$cookie_variant_headers,
+                $shared_html_ttl_seconds > 0 ? 'Header set X-UltraCache-Shared-Cache-Mode "' . ($static_managed_delivery ? 'managed' : 'ttl-only') . '"' : '',
             );
+            if ($vary_accept) {
+                $gzip_lines[] = 'Header merge Vary Accept';
+            }
             $gzip_lines[] = 'Header merge Vary Accept-Encoding';
             $gzip_lines[] = '</FilesMatch>';
             $lines = array_merge($lines, $gzip_lines);
@@ -997,7 +956,7 @@ trait Ultra_Cache_WP_Server_Rules_Trait
 
         if ($brotli_enabled) {
             $brotli_lines = array(
-                '<FilesMatch "^index\.html\.br$">',
+                '<FilesMatch "^index-(orig|webp|avif)\.html\.br$">',
                 'Header set Content-Type "text/html; charset=UTF-8"',
                 'Header set Content-Encoding "br"',
                 'Header set Cache-Control "' . $html_cache_control . '"',
@@ -1008,16 +967,18 @@ trait Ultra_Cache_WP_Server_Rules_Trait
                 $shared_html_ttl_seconds > 0 ? 'Header set X-UltraCache-Cacheable "1"' : '',
                 $shared_html_ttl_seconds > 0 ? 'Header set X-UltraCache-Surrogate-TTL "' . (string) $shared_html_ttl_seconds . '"' : '',
                 $shared_html_ttl_seconds > 0 ? 'Header set X-UltraCache-Stale-While-Revalidate "' . (string) $varnish_stale_while_revalidate_seconds . '"' : '',
-                $shared_html_ttl_seconds > 0 ? 'Header set X-UltraCache-Shared-Cache-Mode "managed"' : '',
-                ...$cookie_variant_headers,
+                $shared_html_ttl_seconds > 0 ? 'Header set X-UltraCache-Shared-Cache-Mode "' . ($static_managed_delivery ? 'managed' : 'ttl-only') . '"' : '',
             );
+            if ($vary_accept) {
+                $brotli_lines[] = 'Header merge Vary Accept';
+            }
             $brotli_lines[] = 'Header merge Vary Accept-Encoding';
             $brotli_lines[] = '</FilesMatch>';
             $lines = array_merge($lines, $brotli_lines);
         }
 
         $lines = array_merge($lines, array(
-            '<FilesMatch "^index\.html(?:\.(?:gz|br))?$">',
+            '<FilesMatch "^index-(orig|webp|avif)\.html(?:\.(?:gz|br))?$">',
             'Header always unset Content-Type "expr=%{REQUEST_STATUS} == 304"',
             'Header always unset Content-Encoding "expr=%{REQUEST_STATUS} == 304"',
             'Header always unset Content-Length "expr=%{REQUEST_STATUS} == 304"',
@@ -1028,77 +989,86 @@ trait Ultra_Cache_WP_Server_Rules_Trait
             return '' !== (string) $line;
         }));
 
+        if ($litespeed_html_ttl_seconds > 0 && $vary_accept) {
+            foreach ($active_html_buckets as $active_html_bucket) {
+                if (!in_array($active_html_bucket, array('orig', 'webp', 'avif'), true)) {
+                    continue;
+                }
+                $vary_value = function_exists('ultracache_get_litespeed_vary_value_for_bucket')
+                    ? ultracache_get_litespeed_vary_value_for_bucket($active_html_bucket)
+                    : 'uc_orig';
+                $lines[] = '<FilesMatch "^index-' . $active_html_bucket . '\.html(?:\.(?:gz|br))?$">';
+                $lines[] = 'Header set X-LiteSpeed-Vary "value=' . $vary_value . '"';
+                $lines[] = '</FilesMatch>';
+            }
+        }
+
+        if ($send_variant_header) {
+            foreach ($active_html_buckets as $active_html_bucket) {
+                if (!in_array($active_html_bucket, array('orig', 'webp', 'avif'), true)) {
+                    continue;
+                }
+                $lines[] = '<FilesMatch "^index-' . $active_html_bucket . '\.html(?:\.(?:gz|br))?$">';
+                $lines[] = 'Header set X-UltraCache-Variant "' . $active_html_bucket . '"';
+                $lines[] = '</FilesMatch>';
+            }
+        }
+
         $lines = array_merge($lines, array(
-            '</IfModule>',
-            '<IfModule mod_headers.c>',
-            '# Native UTC request time survives the public URL -> alias internal redirect.',
-            'RequestHeader set X-UltraCache-Static-Epoch "%t"',
             '</IfModule>',
             '<IfModule mod_rewrite.c>',
             'RewriteEngine On',
-            'RewriteRule ^ - [E=UC_STATIC_REQUEST:1]',
-            '# Static aliases expire at the canonical HTML generation time plus Fresh TTL.',
-            'RewriteCond %{REQUEST_URI} ^' . preg_quote($cache_path, '#') . ' [NC]',
-            'RewriteCond %{REQUEST_FILENAME} ^(.+/)index[.]html(?:[.](?:gz|br))?$',
-            'RewriteRule ^ - [E=UC_STATIC_EXPIRY_RULES:%1.htaccess]',
-            'RewriteCond %{ENV:UC_STATIC_EXPIRY_RULES} !^$',
-            'RewriteCond %{ENV:UC_STATIC_EXPIRY_RULES} !-f',
-            'RewriteRule ^ - [E=UC_STATIC_REBUILD:1]',
-            'RewriteCond %{ENV:UC_STATIC_REBUILD} ^1$',
-            'RewriteRule ^ ' . $front_controller . ' [L]',
             '# UltraCache direct static HTML delivery: conservative queryless anonymous page-cache aliases.',
         ));
 
-        $append_rule = static function (array $host_target, array $extra_conditions, $file, $rule_pattern, $repair_missing_encoding = false) use (&$lines, $common_conditions, $cache_path, $front_controller, $cookie_variants) {
-            $target = $cache_path . $host_target['folder'] . '/' . $file;
-            if ($repair_missing_encoding) {
-                // A lost encoded alias must return to the existing cache reader
-                // once, which republishes it from the same cached generation.
-                // Serving the identity alias here would strand compression until
-                // the next HTML rebuild because WordPress never sees the miss.
-                foreach (array_merge($common_conditions, array($host_target['condition']), $extra_conditions) as $condition) {
-                    $lines[] = $condition;
-                }
-                $lines[] = 'RewriteCond %{DOCUMENT_ROOT}' . preg_replace('/[.](?:gz|br)$/', '', $target) . ' -f';
-                $lines[] = 'RewriteCond %{DOCUMENT_ROOT}' . $target . ' !-f';
-                $lines[] = 'RewriteRule ' . $rule_pattern . ' - [E=UC_STATIC_REBUILD:1]';
-                $lines[] = 'RewriteCond %{ENV:UC_STATIC_REBUILD} ^1$';
-                $lines[] = 'RewriteRule ^ ' . $front_controller . ' [L]';
-            }
+        $append_rule = static function (array $host_target, array $extra_conditions, $file, $rule_pattern) use (&$lines, $common_conditions, $cache_path) {
             foreach (array_merge($common_conditions, array($host_target['condition']), $extra_conditions) as $condition) {
                 $lines[] = $condition;
             }
-            $lines[] = 'RewriteCond %{DOCUMENT_ROOT}' . ($cookie_variants ? dirname($target) . '/.htaccess' : $target) . ' -f';
+            $target = $cache_path . $host_target['folder'] . '/' . $file;
+            $lines[] = 'RewriteCond %{DOCUMENT_ROOT}' . $target . ' -f';
             $lines[] = 'RewriteRule ' . $rule_pattern . ' ' . $target . ' [L]';
         };
 
-        $html_rules = array(
-            array(array(), 'index/index.html', '^$'),
-            array(array(), '$1/index.html', '^(.+?)/?$'),
-        );
+        $bucket_rules = array();
+        $avif_accept_conditions = self::get_html_variant_accept_rewrite_conditions('avif');
+        $webp_accept_conditions = self::get_html_variant_accept_rewrite_conditions('webp');
+        if (in_array('avif', $active_html_buckets, true)) {
+            $bucket_rules[] = array($avif_accept_conditions, 'index/index-avif.html', '^$');
+        }
+        if (in_array('webp', $active_html_buckets, true)) {
+            $bucket_rules[] = array($webp_accept_conditions, 'index/index-webp.html', '^$');
+        }
+        $bucket_rules[] = array(array(), 'index/index-orig.html', '^$');
+        if (in_array('avif', $active_html_buckets, true)) {
+            $bucket_rules[] = array($avif_accept_conditions, '$1/index-avif.html', '^(.+?)/?$');
+        }
+        if (in_array('webp', $active_html_buckets, true)) {
+            $bucket_rules[] = array($webp_accept_conditions, '$1/index-webp.html', '^(.+?)/?$');
+        }
+        $bucket_rules[] = array(array(), '$1/index-orig.html', '^(.+?)/?$');
 
-        if (!$cookie_variants && ($brotli_enabled || $gzip_enabled)) {
+        if ($brotli_enabled || $gzip_enabled) {
             $lines[] = '<IfModule mod_headers.c>';
-            $encodings = array();
-            if ($brotli_enabled) { $encodings[] = 'br'; }
-            if ($gzip_enabled) { $encodings[] = 'gzip'; }
-            $lines = array_merge($lines, self::get_apache_static_encoding_quality_rules($encodings));
+            $explicit_encoding_quality_condition = 'RewriteCond %{HTTP:Accept-Encoding} "!(^|,)[[:space:]]*(br|gzip)[[:space:]]*;[^,]*q[[:space:]]*=" [NC]';
+            $brotli_accept_condition = 'RewriteCond %{HTTP:Accept-Encoding} "(^|,)[[:space:]]*br([[:space:]]*;[^,]*)?([[:space:]]*,|$)" [NC]';
+            $gzip_accept_condition = 'RewriteCond %{HTTP:Accept-Encoding} "(^|,)[[:space:]]*gzip([[:space:]]*;[^,]*)?([[:space:]]*,|$)" [NC]';
             foreach ($host_targets as $host_target) {
-                foreach ($html_rules as $html_rule) {
-                    list($html_conditions, $file, $rule_pattern) = $html_rule;
+                foreach ($bucket_rules as $bucket_rule) {
+                    list($bucket_conditions, $file, $rule_pattern) = $bucket_rule;
 
                     if ($brotli_enabled) {
-                        $brotli_conditions = array('RewriteCond expr "env(\'UC_STATIC_Q_BR\') > \'0\'"');
-                        if ($gzip_enabled) {
-                            $brotli_conditions[] = 'RewriteCond expr "env(\'UC_STATIC_Q_BR\') >= env(\'UC_STATIC_Q_GZIP\')" [OR]';
-                            $brotli_conditions[] = 'RewriteCond %{DOCUMENT_ROOT}' . $cache_path . $host_target['folder'] . '/' . $file . '.gz !-f';
-                        }
                         $append_rule(
                             $host_target,
-                            array_merge($html_conditions, $brotli_conditions),
+                            array_merge(
+                                $bucket_conditions,
+                                array(
+                                    $brotli_accept_condition,
+                                    $explicit_encoding_quality_condition,
+                                )
+                            ),
                             $file . '.br',
-                            $rule_pattern,
-                            true
+                            $rule_pattern
                         );
                     }
 
@@ -1106,12 +1076,14 @@ trait Ultra_Cache_WP_Server_Rules_Trait
                         $append_rule(
                             $host_target,
                             array_merge(
-                                $html_conditions,
-                                array('RewriteCond expr "env(\'UC_STATIC_Q_GZIP\') > \'0\'"')
+                                $bucket_conditions,
+                                array(
+                                    $gzip_accept_condition,
+                                    $explicit_encoding_quality_condition,
+                                )
                             ),
                             $file . '.gz',
-                            $rule_pattern,
-                            true
+                            $rule_pattern
                         );
                     }
                 }
@@ -1120,9 +1092,9 @@ trait Ultra_Cache_WP_Server_Rules_Trait
         }
 
         foreach ($host_targets as $host_target) {
-            foreach ($html_rules as $html_rule) {
-                list($html_conditions, $file, $rule_pattern) = $html_rule;
-                $append_rule($host_target, $html_conditions, $file, $rule_pattern);
+            foreach ($bucket_rules as $bucket_rule) {
+                list($bucket_conditions, $file, $rule_pattern) = $bucket_rule;
+                $append_rule($host_target, $bucket_conditions, $file, $rule_pattern);
             }
         }
 
@@ -1133,13 +1105,6 @@ trait Ultra_Cache_WP_Server_Rules_Trait
 
     public static function sync_apache_static_html_delivery_rules($enabled = null)
     {
-        $result=Ultra_Cache_Storage_Lifecycle::with_current_configuration(
-            static fn()=>self::sync_apache_static_html_delivery_rules_owned($enabled),false===$enabled);
-        return !is_wp_error($result) && $result;
-    }
-
-    private static function sync_apache_static_html_delivery_rules_owned($enabled)
-    {
         $begin = '# BEGIN UltraCache Apache Static HTML';
         $end   = '# END UltraCache Apache Static HTML';
 
@@ -1147,11 +1112,10 @@ trait Ultra_Cache_WP_Server_Rules_Trait
         if (null === $enabled) {
             $enabled = !empty($settings['apache_static_html_delivery']) && !empty($settings['enabled']);
         }
-        if (Ultra_Cache_Public_Variants::requires_resolution((array) ($settings['cookie_policy_rules'] ?? array()))) { $enabled = false; }
 
         // Native LiteSpeed HTML Cache must own the outer static response path
         // while semantic tags are active. The advanced-cache drop-in needs to
-        // read tags from the atomic HTML publication on an LSCache MISS, so an existing
+        // read the per-page .lstags sidecar on an LSCache MISS, so an existing
         // Apache Static HTML block is intentionally removed rather than treated
         // as a rule-generation failure.
         if (!empty($settings['litespeed_cache_enabled']) || !empty($settings['liteSpeedCacheEnabled'])) {
@@ -1160,9 +1124,11 @@ trait Ultra_Cache_WP_Server_Rules_Trait
 
         $path = self::get_browser_cache_htaccess_path();
         $original_exists = file_exists($path);
-        $contents = $original_exists ? ultracache_safe_file_get_contents($path, 'sync_apache_static_html_delivery_rules') : '';
-        if (false === $contents) {
-            return false;
+        $contents = $original_exists ? (string) ultracache_safe_file_get_contents($path, 'sync_apache_static_html_delivery_rules') : '';
+        $has_block = (false !== strpos($contents, $begin) && false !== strpos($contents, $end));
+
+        if ($original_exists && !ultracache_path_is_writable($path)) {
+            return !$enabled && !$has_block;
         }
         $pattern = '/' . preg_quote($begin, '/') . '.*?' . preg_quote($end, '/') . '\R*/s';
         $updated = (string) preg_replace($pattern, '', $contents);
@@ -1174,15 +1140,7 @@ trait Ultra_Cache_WP_Server_Rules_Trait
                 return false;
             }
             $block = $begin . "\n" . $block_body . "\n" . $end;
-            // WordPress's front-controller rewrite ends the current pass at
-            // index.php. Static delivery must run before that managed block;
-            // leave earlier user rules and every other directive in place.
-            if (preg_match('/^\h*# BEGIN WordPress\h*\r?$/m', $updated, $wordpress, PREG_OFFSET_CAPTURE)) {
-                $position = $wordpress[0][1];
-                $updated = substr($updated, 0, $position) . $block . "\n\n" . substr($updated, $position);
-            } else {
-                $updated = '' === $updated ? $block : ($updated . "\n\n" . $block);
-            }
+            $updated = '' === $updated ? $block : ($updated . "\n\n" . $block);
         }
 
         $updated = '' === trim($updated) ? '' : (rtrim($updated) . "\n");
@@ -1211,17 +1169,8 @@ trait Ultra_Cache_WP_Server_Rules_Trait
         return null;
     }
 
-    public static function sync_page_cache_bootstrap($enabled = null, $update_wp_config = true, &$warnings = null)
+    public static function sync_page_cache_bootstrap($enabled = null, $update_wp_config = true)
     {
-        return Ultra_Cache_Storage_Lifecycle::with_current_configuration(
-            static function () use ($enabled,$update_wp_config,&$warnings) {
-                return self::sync_page_cache_bootstrap_owned($enabled,$update_wp_config,$warnings);
-            },false===$enabled);
-    }
-
-    private static function sync_page_cache_bootstrap_owned($enabled, $update_wp_config, &$warnings)
-    {
-        $warnings = array();
         if (null === $enabled) {
             $settings = self::get_dashboard_settings();
             $enabled = !empty($settings['pageCacheEnabled']);
@@ -1229,7 +1178,7 @@ trait Ultra_Cache_WP_Server_Rules_Trait
 
         $enabled = (bool) $enabled;
 
-        if ($enabled && $update_wp_config) {
+        if ($update_wp_config) {
             $result = self::set_wp_cache_flag($enabled);
             if (is_wp_error($result)) {
                 return $result;
@@ -1238,7 +1187,6 @@ trait Ultra_Cache_WP_Server_Rules_Trait
 
         $engine_class = self::get_engine_class();
         if (!$engine_class) {
-            if (!$enabled && $update_wp_config) { return self::set_wp_cache_flag(false); }
             return true;
         }
 
@@ -1263,52 +1211,10 @@ trait Ultra_Cache_WP_Server_Rules_Trait
                     );
                 }
             }
-        } else {
-            try {
-                $removed = method_exists($engine_class, 'maybe_remove_advanced_cache')
-                    ? $engine_class::maybe_remove_advanced_cache() : false;
-            } catch (\Throwable $error) {
-                $removed = new WP_Error('ultracache_advanced_cache_remove_failed', $error->getMessage());
-            }
-            $removal_failed = false === $removed || is_wp_error($removed);
-            // Physical cleanup and stopping WordPress from loading our runtime
-            // are different outcomes. A writable native flag can stop an owned
-            // drop-in even when its directory refuses deletion.
-            $owned_retained = $removal_failed && ultracache_is_owned_dropin_contents('advanced-cache.php', ultracache_read_dropin('advanced-cache.php'));
-            $config_error = null;
-            if ($update_wp_config) {
-                try {
-                    $result = self::set_wp_cache_flag(false, $owned_retained);
-                } catch (\Throwable $error) {
-                    $result = new WP_Error('ultracache_wp_config_write_failed', $error->getMessage());
-                }
-                if (is_wp_error($result)) { $config_error = $result; }
-            }
-            if ($removal_failed) {
-                if (!$owned_retained || !$update_wp_config || $config_error) {
-                    $error = $config_error ?: new WP_Error();
-                    $error->add('ultracache_advanced_cache_remove_failed', self::maybe_translate('UltraCache could not remove or disable its advanced-cache.php drop-in. Check wp-content and wp-config.php permissions and retry.'));
-                    return $error;
-                }
-                self::record_page_cache_cleanup_warning('inactive_dropin_cleanup_incomplete',
-                    self::maybe_translate('Page cache stopped through WP_CACHE=false. UltraCache could not delete the inactive advanced-cache.php file; remove it when wp-content permissions allow.'),
-                    ultracache_dropin_path('advanced-cache.php'), 'inactive-dropin-cleanup', $warnings);
-            } elseif ($config_error) {
-                self::record_page_cache_cleanup_warning('config_cleanup_incomplete',
-                    self::maybe_translate('Page cache runtime removed. wp-config.php cleanup remains incomplete: ') . implode('; ', $config_error->get_error_messages()),
-                    ultracache_loaded_wp_config_path(), 'wp-config-cleanup', $warnings);
-            }
+        } elseif (method_exists($engine_class, 'maybe_remove_advanced_cache')) {
+            $engine_class::maybe_remove_advanced_cache();
         }
 
         return true;
-    }
-
-    private static function record_page_cache_cleanup_warning($code, $message, $file, $stage, array &$warnings)
-    {
-        $warnings[] = $message;
-        if (class_exists('Ultra_Cache_Error_History')) {
-            Ultra_Cache_Error_History::record('page_cache', $code, $message,
-                array('action' => 'disable', 'file' => (string) $file, 'stage' => $stage));
-        }
     }
 }

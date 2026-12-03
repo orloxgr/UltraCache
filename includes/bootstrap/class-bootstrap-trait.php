@@ -81,48 +81,42 @@ trait Ultra_Cache_WP_Bootstrap_Trait
 
 
         if (ultracache_request_callback_profiler_enabled()) {
-            ultracache_request_profile_start_callback_observation();
+            add_action('init', function () {
+                ultracache_request_profile_checkpoint('callback_profiler_wrap_init', array('target_priorities' => array('1', '2', '5', '10', '20')));
+                ultracache_request_profile_wrap_hook_callbacks('init', array(1, 2, 5, 10, 20));
+            }, 0);
+
+
+            add_action('wp_loaded', function () {
+                ultracache_request_profile_checkpoint('callback_profiler_wrap_pre_template');
+                ultracache_request_profile_wrap_hook_callbacks('template_redirect');
+                ultracache_request_profile_wrap_hook_callbacks('wp_enqueue_scripts');
+                ultracache_request_profile_wrap_hook_callbacks('wp_calculate_image_srcset');
+                ultracache_request_profile_wrap_hook_callbacks('shutdown');
+            }, 1000);
+
+            add_action('wp_head', function () {
+                ultracache_request_profile_checkpoint('callback_profiler_wrap_pre_head_output');
+                ultracache_request_profile_wrap_hook_callbacks('wp_enqueue_scripts');
+                ultracache_request_profile_wrap_hook_callbacks('style_loader_src');
+                ultracache_request_profile_wrap_hook_callbacks('style_loader_tag');
+                ultracache_request_profile_wrap_hook_callbacks('script_loader_src');
+                ultracache_request_profile_wrap_hook_callbacks('script_loader_tag');
+                ultracache_request_profile_wrap_hook_callbacks('wp_calculate_image_srcset');
+            }, -999);
         }
     }
 
     private function register_hooks()
     {
-        // Native CLI/cron/auth writes also revoke cached private state. These
-        // registrations do no SQL or RPC; the actual write activates its owner.
-        Ultra_Cache_WordPress_Session_Mutations::register();
-        Ultra_Cache_WordPress_Comment_Mutations::register();
-        Ultra_Cache_WordPress_Comment_State::register();
-        Ultra_Cache_YITH_Wishlist_Mutations::register();
-        Ultra_Cache_WooCommerce_Product_Mutations::register();
-        if (isset($_GET['ultracache_critical_css_frame'])) { Ultra_Cache_Critical_CSS::prepare_frame_request(); }
-        if (isset($_GET['ultracache_critical_css_source'])) { Ultra_Cache_Critical_CSS::prepare_source_request(); }
         $this->register_request_profile_hooks();
+        add_action('init', array(__CLASS__, 'maybe_run_public_warm_runtime_upgrade_reset'), -1000);
         add_action('plugins_loaded', array(__CLASS__, 'maybe_run_schema_lifecycle_upgrade'), 1);
+        add_action('plugins_loaded', array(__CLASS__, 'maybe_run_final_transient_cleanup'), 2);
+        add_action('plugins_loaded', array(__CLASS__, 'maybe_finalize_litespeed_automation_contract'), 3);
+        add_action('plugins_loaded', array(__CLASS__, 'maybe_migrate_removed_delayed_js_scroll_trigger'), 4);
         add_action('plugins_loaded', array($this, 'bootstrap_components'), 5);
-        add_action('admin_init', array('Ultra_Cache_Cookie_Policy_Control', 'maybe_upgrade_shared_defaults'));
-        add_action('wp_loaded', array(__CLASS__, 'flush_object_cache_runtime_errors'), PHP_INT_MAX);
-        add_action('shutdown', array(__CLASS__, 'flush_object_cache_runtime_errors'), PHP_INT_MAX);
-        add_action('ultracache_dashboard_messages_cleanup', array('Ultra_Cache_Error_History', 'cleanup'));
-        add_action('update_option_ultracache_settings', array('Ultra_Cache_Error_History', 'reconcile_cleanup'));
-        add_action('add_option_ultracache_settings', array('Ultra_Cache_Error_History', 'reconcile_cleanup'));
-        if (in_array(ultracache_dashboard_messages_retention(), array('1h', '12h', '24h', '7d'), true)) {
-            add_action('wp_loaded', array('Ultra_Cache_Error_History', 'reconcile_cleanup'));
-        }
-        add_action('plugins_loaded', array(__CLASS__, 'maybe_upgrade_cache_asset_reference_index'), 6);
         add_action('rest_api_init', array($this, 'bootstrap_rest_api'), 0);
-        add_filter('action_scheduler_async_request_sleep_seconds', static function ($seconds) {
-            if ($seconds <= 0) { return $seconds; }
-            // Keep pacing when another action can run after the pause,
-            // including work scheduled during it. Otherwise release PHP.
-            $pending = ActionScheduler::store()->query_actions(array(
-                'status' => ActionScheduler_Store::STATUS_PENDING,
-                'date' => new DateTime('@' . (time() + (int) $seconds)),
-                'date_compare' => '<=',
-                'per_page' => 1,
-            ));
-            return $pending ? $seconds : 0;
-        });
-        add_action('plugins_loaded', array($this, 'maybe_upgrade_loaded_object_cache_dropin'), 18);
         if (self::should_run_bootstrap_reconcile_hooks()) {
             add_action('plugins_loaded', array($this, 'reconcile_page_cache_dropin'), 19);
             add_action('plugins_loaded', array($this, 'reconcile_object_cache_dropin'), 20);
@@ -133,14 +127,11 @@ trait Ultra_Cache_WP_Bootstrap_Trait
         add_filter('posts_pre_query', array($this, 'maybe_bypass_varnish_esi_fragment_main_query'), -20000, 2);
         add_filter('posts_pre_query', array($this, 'maybe_bypass_litespeed_esi_fragment_main_query'), -19999, 2);
         add_action('template_redirect', array($this, 'maybe_serve_varnish_canary'), -30000);
-        add_action('plugins_loaded', array('Ultra_Cache_Varnish_Delivery', 'begin_fragment_operation'), PHP_INT_MAX - 3);
-        add_action('template_redirect', array('Ultra_Cache_Varnish_Delivery', 'serve_fragment_operation'), -25000);
         add_action('template_redirect', array($this, 'maybe_serve_varnish_esi_fragment'), -20000);
         add_action('template_redirect', array($this, 'maybe_serve_litespeed_esi_fragment'), -19999);
-        add_filter('template_include', array('Ultra_Cache_Varnish_Delivery', 'maybe_serve'), PHP_INT_MAX);
-        add_action('init', array('Ultra_Cache_Varnish_Delivery', 'begin_capture'), -1002);
         add_action('init', array($this, 'maybe_mark_ultracache_admin_no_cache'), 0);
         add_action('admin_init', array(__CLASS__, 'maybe_sync_litespeed_cache_rules_schema'), -110);
+        add_action('admin_init', array(__CLASS__, 'maybe_sync_litespeed_semantic_rules_contract'), -100);
         add_action('admin_init', array(__CLASS__, 'maybe_sync_woocommerce_endpoint_contract'), -90);
         add_action('admin_init', array(__CLASS__, 'register_dashboard_setting'), 0);
         add_action('updated_option', array(__CLASS__, 'maybe_schedule_woocommerce_endpoint_contract_sync_from_option'), 20, 3);
@@ -172,7 +163,6 @@ trait Ultra_Cache_WP_Bootstrap_Trait
         add_action('init', array($this, 'handle_admin_bar_actions'));
         add_filter('cron_schedules', array($this, 'register_cron_schedules'));
         add_action('ultracache_scheduled_cache_cleanup', array($this, 'handle_scheduled_cache_cleanup'));
-        add_action('ultracache_scheduled_cache_cleanup_retry', array(__CLASS__, 'run_deferred_scheduled_cache_cleanup'), 10, 1);
         add_action('ultracache_cache_asset_refs_gc', array($this, 'handle_cache_asset_refs_gc'));
         add_action('ultracache_cache_asset_refs_gc_catchup', array($this, 'handle_cache_asset_refs_gc_catchup'));
         add_action('ultracache_cron_warm_tick', array($this, 'handle_cron_warm_tick'));
@@ -180,83 +170,30 @@ trait Ultra_Cache_WP_Bootstrap_Trait
         add_action('wp_loaded', array(__CLASS__, 'maybe_reconcile_multilingual_topology_on_wp_loaded'), 40);
         add_action('wp', array(__CLASS__, 'maybe_reconcile_multilingual_topology_on_wp'), 40);
         add_action('wpml_update_active_languages', array(__CLASS__, 'mark_wpml_topology_reconciliation_pending'), PHP_INT_MAX, 1);
-        add_action('update_option_icl_sitepress_settings', array(__CLASS__, 'invalidate_wpml_settings_cache'), PHP_INT_MAX, 2);
-        add_action('update_option__wpml_inactive', array(__CLASS__, 'invalidate_wpml_activation_cache'), PHP_INT_MAX, 2);
-        add_action('update_option_active_plugins', array(__CLASS__, 'invalidate_multilingual_plugins_cache'), PHP_INT_MAX, 2);
-        add_action('update_site_option_active_sitewide_plugins', array(__CLASS__, 'invalidate_network_multilingual_plugins_cache'), PHP_INT_MAX, 3);
-        add_action('add_site_option_active_sitewide_plugins', array(__CLASS__, 'invalidate_added_network_multilingual_plugins_cache'), PHP_INT_MAX, 2);
-        add_action('delete_site_option_active_sitewide_plugins', array(__CLASS__, 'invalidate_deleted_multilingual_option_cache'), PHP_INT_MAX, 1);
-        foreach (array('icl_sitepress_settings', '_wpml_inactive', 'active_plugins') as $topology_option) {
-            add_action('add_option_' . $topology_option, array(__CLASS__, 'invalidate_added_multilingual_option_cache'), PHP_INT_MAX, 2);
-        }
-        add_action('deleted_option', array(__CLASS__, 'invalidate_deleted_multilingual_option_cache'), PHP_INT_MAX, 1);
         add_action('update_option_trp_settings', array(__CLASS__, 'mark_translatepress_topology_reconciliation_pending'), PHP_INT_MAX, 3);
-        add_action('deleted_term', array(__CLASS__, 'invalidate_deleted_polylang_language_cache'), PHP_INT_MAX, 3);
-        add_action('update_option_polylang', array(__CLASS__, 'invalidate_polylang_settings_cache'), PHP_INT_MAX, 2);
-        add_action('add_option_polylang', array(__CLASS__, 'invalidate_added_multilingual_option_cache'), PHP_INT_MAX, 2);
-        add_action('pll_save_strings_translations', array(__CLASS__, 'invalidate_polylang_languages_cache'), PHP_INT_MAX, 0);
-        foreach (array('pll_add_language', 'pll_update_language', 'pll_update_default_lang') as $language_action) {
-            add_action($language_action, array(__CLASS__, 'invalidate_polylang_languages_cache'), PHP_INT_MAX, 0);
-        }
         add_action('shutdown', array(__CLASS__, 'maybe_reconcile_multilingual_topology_on_shutdown'), PHP_INT_MAX - 100);
         add_action('wp_loaded', array($this, 'handle_cron_warm_worker_recovery'), 50);
         add_filter('upgrader_install_package_result', array($this, 'track_upgrader_install_package_result'), 20, 2);
-        add_action('_core_updated_successfully', array($this, 'handle_core_updated_successfully'), 20, 0);
         add_action('upgrader_process_complete', array($this, 'handle_upgrader_process_complete'), 20, 2);
-        add_action('ultracache_retry_update_purge', array($this, 'retry_update_cache_invalidation'));
-        add_action('init', array($this, 'handle_internal_update_cache_worker'), 1);
-        add_action('wp_loaded', array($this, 'maybe_schedule_update_cache_invalidation_retry'), 60);
         add_action('ultracache_after_purge_all', array($this, 'handle_varnish_after_purge_all'), 10, 1);
         add_action('ultracache_after_purge_all', array($this, 'handle_litespeed_after_purge_all'), 11, 1);
-        add_action('ultracache_after_purge_all', array($this, 'handle_setup_work_after_purge_all'), 30, 1);
+        add_action('ultracache_after_purge_all', array($this, 'handle_cron_warm_after_purge_all'), 20, 1);
         add_action('ultracache_after_purge_urls', array($this, 'handle_varnish_after_purge_urls'), 10, 3);
         add_action('ultracache_after_purge_urls', array($this, 'handle_litespeed_after_purge_urls'), 11, 3);
+        add_action('ultracache_esi_fragment_render_metrics', array(__CLASS__, 'record_varnish_esi_fragment_render_metrics'), 10, 6);
         add_action('ultracache_esi_fragment_error_contained', array(__CLASS__, 'record_varnish_esi_fragment_contained_error'), 10, 4);
-        self::set_elementor_cache_invalidation_hooks($this, true);
+        add_action('ultracache_after_update_purge', array($this, 'handle_litespeed_after_purge_all'), 11, 1);
+        add_action('elementor/core/files/clear_cache', array($this, 'handle_elementor_files_cache_clear'), PHP_INT_MAX);
         add_filter('RCB/Customize/Updated', array(__CLASS__, 'ultracache_handle_real_cookie_banner_customize_updated'), PHP_INT_MAX, 1);
         add_filter('RCB/Settings/Updated', array(__CLASS__, 'ultracache_handle_real_cookie_banner_settings_updated'), PHP_INT_MAX, 2);
         add_filter('RCB/Revision/Hash', array(__CLASS__, 'ultracache_handle_real_cookie_banner_revision_hash'), PHP_INT_MAX, 2);
-        add_filter('RCB/Localize', array(__CLASS__, 'ultracache_prepare_real_cookie_banner_service_scripts'), PHP_INT_MAX, 1);
         add_action('DevOwl/RealProductManager/LicenseActivation/StatusChanged/real-cookie-banner-pro', array(__CLASS__, 'ultracache_handle_real_cookie_banner_license_status_changed'), PHP_INT_MAX, 3);
         add_action('DevOwl/RealProductManager/LicenseActivation/StatusChanged/real-cookie-banner', array(__CLASS__, 'ultracache_handle_real_cookie_banner_license_status_changed'), PHP_INT_MAX, 3);
         add_action('update_option_cmplz_options', array(__CLASS__, 'ultracache_handle_complianz_options_updated'), PHP_INT_MAX, 3);
-        add_action('wp_enqueue_scripts', array(__CLASS__, 'ultracache_complete_complianz_tcf_dependencies'), PHP_INT_MAX - 25);
-        add_filter('cmplz_known_script_tags', array(__CLASS__, 'ultracache_complete_complianz_tiktok_consumers'), PHP_INT_MAX);
-        // HUSKY and widget providers can register after wp_enqueue_scripts.
-        add_action('wp_print_scripts', array(__CLASS__, 'ultracache_complete_frontend_script_dependencies'), PHP_INT_MAX);
-        add_action('wp_print_footer_scripts', array(__CLASS__, 'ultracache_complete_frontend_script_dependencies'), 0);
         add_action('add_option_cmplz_options', array(__CLASS__, 'ultracache_handle_complianz_options_updated'), PHP_INT_MAX, 2);
         add_action('cmplz_after_saved_fields', array(__CLASS__, 'ultracache_handle_complianz_saved_fields'), PHP_INT_MAX, 1);
         add_action('cmplz_after_css_generation', array(__CLASS__, 'ultracache_handle_complianz_css_generation'), PHP_INT_MAX, 5);
         add_action('wp_loaded', array($this, 'maybe_fix_revslider_footer_conflict'), 1);
-    }
-
-    /** Healthy requests do not load the history writer or add logging queries. */
-    public static function flush_object_cache_runtime_errors()
-    {
-        if (!ultracache_dashboard_messages_enabled()) { return; }
-        if (empty($GLOBALS['ultracache_object_cache_errors']) || !empty($GLOBALS['ultracache_object_cache_error_delivery'])) { return; }
-        $GLOBALS['ultracache_object_cache_error_delivery'] = true;
-        try {
-            foreach ($GLOBALS['ultracache_object_cache_errors'] as $key => $event) {
-                $delivery_error = '';
-                try {
-                    $saved = Ultra_Cache_Error_History::record('object_cache', $event['code'], $event['message'],
-                        array_merge($event['context'] ?? array(), array('file' => $event['file'], 'stage' => $event['stage'])), array(),
-                        'object-cache-runtime|' . $key, false, $event['first'], $event['occurrences'], $event['last']);
-                    if ($saved) { unset($GLOBALS['ultracache_object_cache_errors'][$key]); continue; }
-                    $delivery_error = Ultra_Cache_Error_History::get_record_error();
-                } catch (\Throwable $error) { $delivery_error = $error->getMessage(); }
-                // Retain pending events for the later retry and a native record
-                // if History remains unavailable until this request finishes.
-                try {
-                    error_log('UltraCache object cache runtime (' . $event['code'] . '): ' . $event['message']
-                        . ('' !== $delivery_error ? ' History delivery failed: ' . $delivery_error : ''));
-                } catch (\Throwable $error) { /* Diagnostics cannot cancel cache work. */ }
-            }
-        } finally {
-            $GLOBALS['ultracache_object_cache_error_delivery'] = false;
-        }
     }
 
     public function bootstrap_components()

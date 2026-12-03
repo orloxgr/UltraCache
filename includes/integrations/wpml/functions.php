@@ -141,19 +141,6 @@ function ultracache_wpml_can_query_active_languages()
 }
 
 /**
- * Read the WordPress plugin selection independently of already loaded classes.
- */
-function ultracache_wpml_get_configured_activation_state()
-{
-    $state = function_exists('ultracache_multilingual_get_configured_provider_state')
-        ? ultracache_multilingual_get_configured_provider_state() : array('ready' => false);
-    return empty($state['ready']) ? array('ready' => false) : array(
-        'ready' => true, 'configured' => !empty($state['wpml']),
-        'translatepressConfigured' => !empty($state['translatepress']), 'provider' => $state['provider'],
-    );
-}
-
-/**
  * Return the last successfully applied WPML topology snapshot.
  *
  * Provider-neutral state is authoritative when available; the legacy WPML
@@ -218,7 +205,7 @@ function ultracache_wpml_get_persisted_active_languages()
 
     foreach ((array) ($snapshot['activeLanguages'] ?? array()) as $code) {
         $code = ultracache_wpml_normalize_language_code($code);
-        $url = isset($homes[$code]) ? ultracache_wpml_normalize_home_url($homes[$code]) : '';
+        $url = isset($homes[$code]) ? ultracache_wpml_normalize_public_url($homes[$code]) : '';
         if ('' === $code || '' === $url) {
             continue;
         }
@@ -234,7 +221,7 @@ function ultracache_wpml_get_persisted_active_languages()
     }
 
     ksort($languages, SORT_STRING);
-    return ultracache_wpml_public_language_entries($languages);
+    return $languages;
 }
 
 /**
@@ -309,18 +296,11 @@ function ultracache_wpml_run_in_language($language_code, callable $callback)
     }
 }
 
-/** Apply WPML's configured public visibility to language-keyed data, independently of the reader. */
-function ultracache_wpml_public_language_entries(array $languages)
-{
-    $hidden = (array) apply_filters('wpml_setting', array(), 'hidden_languages');
-    $hidden = array_map('ultracache_wpml_normalize_language_code', $hidden);
-    return array_diff_key($languages, array_fill_keys($hidden, true));
-}
-
 /**
- * Return public active WPML languages keyed by language code. The switcher
- * hook can include hidden languages for an administrator; use the configured
- * public visibility when building shared cache topology and discovery data.
+ * Return normalized active WPML languages keyed by language code.
+ *
+ * Only public data returned by the wpml_active_languages hook is retained.
+ * Unknown/malformed entries are ignored rather than guessed.
  *
  * @return array<string,array<string,mixed>>
  */
@@ -343,7 +323,7 @@ function ultracache_wpml_get_active_languages()
     static $neutral_cache = null;
     $memoize = ultracache_wpml_should_memoize_active_languages();
     if ($memoize && is_array($neutral_cache) && !empty($neutral_cache)) {
-        return ultracache_wpml_public_language_entries($neutral_cache);
+        return $neutral_cache;
     }
 
     $languages = apply_filters(
@@ -392,7 +372,7 @@ function ultracache_wpml_get_active_languages()
         $neutral_cache = $normalized;
     }
 
-    return !empty($normalized) ? ultracache_wpml_public_language_entries($normalized) : ultracache_wpml_get_persisted_active_languages();
+    return !empty($normalized) ? $normalized : ultracache_wpml_get_persisted_active_languages();
 }
 
 /**
@@ -553,28 +533,12 @@ function ultracache_wpml_normalize_public_url($url)
 }
 
 /**
- * Keep a language homepage in WordPress home_url('/') form.
- *
- * WPML's route-only permalink conversion follows post-permalink slash rules,
- * including plain permalinks. Homepage roots retain their trailing path slash
- * independently of that policy, as WPML's frontend home_url filter does.
- * Preserve parameter-mode language queries and fragments after the path.
- */
-function ultracache_wpml_normalize_home_url($url)
-{
-    $url = ultracache_wpml_normalize_public_url($url);
-    if ('' === $url) { return ''; }
-    $path_end = strcspn($url, '?#');
-    return rtrim(substr($url, 0, $path_end), '/') . '/' . substr($url, $path_end);
-}
-
-/**
  * Return persisted, already-proven WPML language homes when available.
  *
  * Frontend requests must not reinterpret wpml_active_languages switcher URLs as
  * canonical language roots because those URLs follow the current element. The
- * last applied provider-neutral topology is the early-context fallback.
- * Live topology proofs must not substitute these homes for an unresolved route.
+ * last applied provider-neutral topology is therefore the stable frontend
+ * fallback when WPML's current-language home filter cannot resolve a root.
  *
  * @return array<string,string>
  */
@@ -612,13 +576,13 @@ function ultracache_wpml_get_persisted_language_home_urls()
         $normalized = array();
         foreach ($homes as $code => $url) {
             $code = ultracache_wpml_normalize_language_code($code);
-            $url = ultracache_wpml_normalize_home_url($url);
+            $url = ultracache_wpml_normalize_public_url($url);
             if ('' !== $code && '' !== $url) {
                 $normalized[$code] = $url;
             }
         }
         if (!empty($normalized)) {
-            return ultracache_wpml_public_language_entries($normalized);
+            return $normalized;
         }
     }
 
@@ -645,21 +609,12 @@ function ultracache_wpml_get_language_home_urls()
 
     $persisted = ultracache_wpml_get_persisted_language_home_urls();
     if (!ultracache_wpml_can_query_active_languages()) {
-        $snapshot = ultracache_wpml_get_persisted_topology_snapshot();
-        $mode = ultracache_wpml_get_negotiation_type();
-        if (($snapshot['urlMode'] ?? $snapshot['negotiationType'] ?? '') !== $mode
-            || ($snapshot['defaultLanguage'] ?? '') !== ultracache_wpml_get_default_language()) { return array(); }
-        if ('domain' === $mode) {
-            foreach ($persisted as $code => $home) {
-                if (!ultracache_wpml_home_matches_declared_domain($home, $code)) { return array(); }
-            }
-        }
         return $persisted;
     }
 
     $active = ultracache_wpml_get_active_languages();
     if (empty($active)) {
-        return array();
+        return $persisted;
     }
 
     $base = function_exists('get_option') ? trim((string) get_option('home')) : '';
@@ -671,7 +626,7 @@ function ultracache_wpml_get_language_home_urls()
     }
     $base = ultracache_wpml_normalize_public_url($base);
     if ('' === $base) {
-        return array();
+        return $persisted;
     }
     $base = rtrim($base, '/') . '/';
 
@@ -684,45 +639,26 @@ function ultracache_wpml_get_language_home_urls()
             continue;
         }
 
-        $resolved = ultracache_wpml_normalize_home_url(
-            apply_filters('wpml_permalink', $base, $code, false)
+        $resolved = ultracache_wpml_normalize_public_url(
+            ultracache_wpml_translate_generated_url($base, $code)
         );
         if (
             '' !== $resolved
             && $code !== $default
             && rtrim($resolved, '/') === rtrim($base, '/')
+            && isset($persisted[$code])
         ) {
-            // A current routing proof cannot borrow an old applied home.
-            $resolved = '';
+            $resolved = ultracache_wpml_normalize_public_url($persisted[$code]);
+        }
+        if ('' === $resolved && isset($persisted[$code])) {
+            $resolved = ultracache_wpml_normalize_public_url($persisted[$code]);
         }
         if ('' !== $resolved) {
             $urls[$code] = $resolved;
         }
     }
 
-    return $urls;
-}
-
-/**
- * Compare a persisted domain home with WPML's current home conversion.
- *
- * WPML's domain setting identifies a hostname, not a complete homepage URL.
- * Its public permalink hook also preserves the WordPress installation path and
- * port. Use that same conversion for early persisted homes; live discovery
- * already consumes the hook directly and needs no second domain validator.
- */
-function ultracache_wpml_home_matches_declared_domain($url, $language)
-{
-    if ($language === ultracache_wpml_get_default_language()) { return true; }
-    $base = ultracache_wpml_normalize_public_url((string) get_option('home'));
-    if ('' === $base) { return false; }
-    $resolved = ultracache_wpml_normalize_public_url(
-        apply_filters('wpml_permalink', rtrim($base, '/') . '/', $language, false)
-    );
-    if ('' === $resolved || rtrim($resolved, '/') === rtrim($base, '/')) { return false; }
-    $expected = ultracache_wpml_get_topology_url_descriptor($resolved, $language, 'domain');
-    $actual = ultracache_wpml_get_topology_url_descriptor($url, $language, 'domain');
-    return !empty($expected['identity']) && ($expected['identity'] === ($actual['identity'] ?? ''));
+    return !empty($urls) ? $urls : $persisted;
 }
 
 /**
@@ -732,8 +668,7 @@ function ultracache_wpml_home_matches_declared_domain($url, $language)
  * and it uses only the public WPML topology already exposed by this adapter.
  * Directory mode matches the longest language-home path first, domain mode
  * matches the language origin, and parameter mode honors only an exact active
- * `lang` scalar only within its proven language-home scheme, host, port and
- * path before falling back to the default-language public home.
+ * `lang` scalar before falling back to the default-language public home.
  *
  * @param string $url Public frontend URL.
  * @return string Active WPML language code, or an empty string when unproven.
@@ -763,7 +698,6 @@ function ultracache_wpml_get_public_url_language($url)
     }
 
     $mode = ultracache_wpml_get_negotiation_type();
-    $parameter_language = null;
     if ('parameter' === $mode && !empty($parts['query'])) {
         $query = array();
         parse_str((string) $parts['query'], $query);
@@ -774,10 +708,9 @@ function ultracache_wpml_get_public_url_language($url)
             $raw_language = (string) $query['lang'];
             $language = ultracache_wpml_normalize_language_code($raw_language);
             if ('' !== $language && $raw_language === $language && isset($active[$language])) {
-                $parameter_language = $language;
-            } else {
-                return '';
+                return $language;
             }
+            return '';
         }
     }
 
@@ -804,7 +737,7 @@ function ultracache_wpml_get_public_url_language($url)
         $home_scheme = strtolower((string) ($home_parts['scheme'] ?? ''));
         $home_host = strtolower(rtrim((string) ($home_parts['host'] ?? ''), '.'));
         $home_port = isset($home_parts['port']) ? (int) $home_parts['port'] : (('https' === $home_scheme) ? 443 : 80);
-        if ($scheme !== $home_scheme || $host !== $home_host || $port !== $home_port) {
+        if ($host !== $home_host || $port !== $home_port) {
             continue;
         }
 
@@ -820,10 +753,6 @@ function ultracache_wpml_get_public_url_language($url)
         if ('/' === $home_path || 0 === strpos($path, $home_path)) {
             $matches[$language] = strlen($home_path);
         }
-    }
-
-    if (null !== $parameter_language) {
-        return isset($matches[$parameter_language]) ? $parameter_language : '';
     }
 
     if (!empty($matches)) {
@@ -851,7 +780,7 @@ function ultracache_wpml_get_public_url_language($url)
         $default_scheme = strtolower((string) ($default_parts['scheme'] ?? ''));
         $default_host = strtolower(rtrim((string) $default_parts['host'], '.'));
         $default_port = isset($default_parts['port']) ? (int) $default_parts['port'] : (('https' === $default_scheme) ? 443 : 80);
-        if ($scheme === $default_scheme && $host === $default_host && $port === $default_port && isset($matches[$default])) {
+        if ($host === $default_host && $port === $default_port) {
             return $default;
         }
     }

@@ -185,12 +185,10 @@ trait Ultra_Cache_WP_Varnish_Soft_Purge_Trait
                 }
                 if ($proof_verified) {
                     $changes['lastSuccessAt'] = $tested_at;
-                } elseif (($soft_applicable && $soft_tested_at > 0 && !$soft_verified)
-                    || ($origin_applicable && $origin_tested_at > 0 && !$origin_verified)
-                    || ($swr_applicable && $swr_tested_at > 0 && !$swr_verified)) {
+                } elseif ($soft_tested_at > 0 || $origin_tested_at > 0 || $swr_tested_at > 0) {
                     $changes['lastFailureAt'] = $tested_at;
                     $changes['lastFailure'] = substr(
-                        'Soft purge / revalidation: ' . self::sanitize_varnish_string((string) ($endpoint_capability['message'] ?? ($capability['message'] ?? 'Soft purge was not verified.'))),
+                        self::sanitize_varnish_string((string) ($endpoint_capability['message'] ?? ($capability['message'] ?? 'Soft purge was not verified.'))),
                         0,
                         1000
                     );
@@ -215,7 +213,7 @@ trait Ultra_Cache_WP_Varnish_Soft_Purge_Trait
         }
     }
 
-    protected static function get_varnish_soft_purge_capability(array $settings = array(), array $registry = array())
+    protected static function get_varnish_soft_purge_capability(array $settings = array())
     {
         if (empty($settings)) {
             $settings = self::get_varnish_cli_settings();
@@ -230,9 +228,9 @@ trait Ultra_Cache_WP_Varnish_Soft_Purge_Trait
             );
         }
 
-        $registry = $registry ?: (method_exists(static::class, 'get_varnish_endpoint_capability_registry_status')
+        $registry = method_exists(static::class, 'get_varnish_endpoint_capability_registry_status')
             ? self::get_varnish_endpoint_capability_registry_status($settings)
-            : array());
+            : array();
         $effective = is_array($registry['effective'] ?? null) ? $registry['effective'] : array();
         $supported = !empty($effective['softPurge'])
             && !empty($effective['originRevalidation'])
@@ -287,7 +285,7 @@ trait Ultra_Cache_WP_Varnish_Soft_Purge_Trait
         );
     }
 
-    private static function get_varnish_invalidation_strategy_status(array $settings = array(), $override = '', array $registry = array())
+    private static function get_varnish_invalidation_strategy_status(array $settings = array(), $override = '')
     {
         if (empty($settings)) {
             $settings = self::get_varnish_cli_settings();
@@ -295,15 +293,12 @@ trait Ultra_Cache_WP_Varnish_Soft_Purge_Trait
 
         $configured = self::sanitize_varnish_invalidation_strategy($settings['invalidationStrategy'] ?? 'ban');
         $override = sanitize_key((string) $override);
-        if (!$registry && 'http' === self::sanitize_varnish_mode($settings['mode'] ?? 'http')
-            && method_exists(static::class, 'get_varnish_endpoint_capability_registry_status')) {
-            $registry = self::get_varnish_endpoint_capability_registry_status($settings);
-        }
-        $capability = self::get_varnish_soft_purge_capability($settings, $registry);
+        $capability = self::get_varnish_soft_purge_capability($settings);
         $configured_fallback = ('PURGE' === strtoupper((string) ($settings['method'] ?? 'BAN'))) ? 'purge' : 'ban';
         $fallback = $configured_fallback;
         if ('http' === self::sanitize_varnish_mode($settings['mode'] ?? 'http')
             && method_exists(static::class, 'get_varnish_endpoint_capability_registry_status')) {
+            $registry = self::get_varnish_endpoint_capability_registry_status($settings);
             $effective_capabilities = is_array($registry['effective'] ?? null) ? $registry['effective'] : array();
             $configured_verified = 'purge' === $configured_fallback
                 ? !empty($effective_capabilities['exactPurge'])
@@ -326,17 +321,28 @@ trait Ultra_Cache_WP_Varnish_Soft_Purge_Trait
             $effective = 'soft';
         } elseif ('admin' === (string) ($settings['mode'] ?? 'http')) {
             $effective = 'ban';
+        } elseif ('soft' === $configured) {
+            $effective = !empty($capability['supported']) ? 'soft' : $fallback;
         } elseif ('auto' === $configured) {
             $effective = !empty($capability['supported']) ? 'soft' : $fallback;
+        } elseif (in_array($configured, array('purge', 'ban'), true)) {
+            $effective = $fallback;
         } else {
             $effective = $configured;
         }
 
+        $using_hard_capability_fallback = !$explicit_hard_override
+            && in_array($configured, array('purge', 'ban'), true)
+            && $effective !== $configured;
         $using_soft_fallback = 'soft' === $configured && 'soft' !== $effective;
-        if ('soft' === $effective) {
-            $message = !empty($capability['supported'])
-                ? self::maybe_translate('Verified soft purge is active and successful targeted invalidations are followed by queued refill.')
-                : self::maybe_translate('Soft purge is selected and will be attempted. Its behavior has not been verified by the capability test.');
+        if ($using_hard_capability_fallback) {
+            $message = self::maybe_translate_sprintf(
+                'Configured %1$s invalidation is not behavior-verified on every endpoint; UltraCache is using verified %2$s invalidation.',
+                strtoupper($configured),
+                strtoupper($effective)
+            );
+        } elseif ('soft' === $effective) {
+            $message = self::maybe_translate('Verified soft purge is active and successful targeted invalidations are followed by queued refill.');
         } elseif (('soft' === $configured || 'auto' === $configured) && empty($capability['supported'])) {
             $message = self::maybe_translate_sprintf('Soft purge is not verified; UltraCache is using %s invalidation.', strtoupper($fallback));
         } else {
@@ -351,7 +357,7 @@ trait Ultra_Cache_WP_Varnish_Soft_Purge_Trait
             'softCapability' => $capability,
             'configuredHardStrategy' => $configured_fallback,
             'verifiedHardStrategy' => $fallback,
-            'usingFallback' => $using_soft_fallback,
+            'usingFallback' => $using_soft_fallback || $using_hard_capability_fallback,
             'message' => $message,
         );
     }
@@ -415,7 +421,6 @@ trait Ultra_Cache_WP_Varnish_Soft_Purge_Trait
                 $details[] = array(
                     'server' => $terminal,
                     'success' => $success,
-                    'code' => absint($response['code'] ?? 0),
                     'detail' => self::sanitize_varnish_string(
                         self::maybe_translate_sprintf(
                             'Soft URL %1$d/%2$d · %3$s',

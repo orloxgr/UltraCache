@@ -172,12 +172,6 @@ trait Ultra_Cache_WP_Varnish_Flush_Scope_Trait
                     'source' => 'flush-topology-canary',
                     'status' => sanitize_key((string) ($endpoint_capability['status'] ?? ($capability['status'] ?? 'inconclusive'))),
                 );
-                $tested_method = 'admin' === $mode ? 'BAN'
-                    : strtoupper((string) ($endpoint_capability['transportMethod'] ?? ($capability['transportMethod'] ?? '')));
-                foreach (array('htmlFlush' => $html_tested, 'hostFlush' => $host_tested) as $field => $was_tested) {
-                    $method_key = 'htmlFlush' === $field ? 'htmlTransportMethod' : 'hostTransportMethod';
-                    if ($was_tested) { $changes[$field . 'Method'] = strtoupper((string) ($endpoint_capability[$method_key] ?? $tested_method)); }
-                }
                 if ($verified_reachable) {
                     $changes['reachable'] = true;
                 }
@@ -427,7 +421,9 @@ trait Ultra_Cache_WP_Varnish_Flush_Scope_Trait
         $origin = function_exists('ultracache_get_configured_site_origin')
             ? ultracache_get_configured_site_origin()
             : home_url('/');
-        return self::get_varnish_public_url_authority($origin);
+        $parsed = wp_parse_url($origin);
+
+        return is_array($parsed) && !empty($parsed['host']) ? strtolower((string) $parsed['host']) : '';
     }
 
     /**
@@ -452,7 +448,7 @@ trait Ultra_Cache_WP_Varnish_Flush_Scope_Trait
                 $candidates[] = (string) $language_url;
             }
             foreach ($candidates as $candidate) {
-                $host = self::get_varnish_public_url_authority($candidate);
+                $host = strtolower(rtrim((string) wp_parse_url($candidate, PHP_URL_HOST), '.'));
                 if ('' !== $host) {
                     $hosts[$host] = $host;
                 }
@@ -533,22 +529,25 @@ trait Ultra_Cache_WP_Varnish_Flush_Scope_Trait
 
         if ($admin_contract) {
             $contract = 'admin-ban';
-            $message = self::maybe_translate('Admin BAN transport is configured. Site flush sends the selected host expression; capability measurements are diagnostic.');
+            $message = self::maybe_translate('Admin BAN transport is configured. Exact URL invalidation requires a successful isolated canary, while HTML-only and entire-host scopes require independent topology proof.');
         } elseif ($contract_all) {
             $contract = 'ultracache-vcl-v2';
             $message = self::maybe_translate('Every configured endpoint exposes the authenticated UltraCache VCL v2 contract for exact PURGE and object-side BAN scopes.');
         } elseif ('BAN' === $method) {
             $contract = 'http-ban';
-            $message = self::maybe_translate('HTTP BAN transport is configured. Site flush sends the selected host expression; capability measurements are diagnostic.');
+            $message = self::maybe_translate('Generic HTTP BAN is treated as an exact-URL transport only until the configured receiver proves broader HTML-only or entire-host behavior.');
         } else {
             $contract = 'http-purge';
-            $message = self::maybe_translate('Targeted PURGE is configured. Site flush uses a host-scoped BAN, or the scope-specific method recorded for a custom receiver.');
+            $message = self::maybe_translate('Generic HTTP PURGE exposes only an exact-URL contract. PURGE / is not treated as an entire-host flush unless a separate behavior test proves that scope.');
         }
 
         if (!$transport_available) {
             $message .= ' ' . self::maybe_translate('Complete the Varnish transport configuration before running invalidation.');
         } elseif (!$html_supported && !$host_supported) {
-            $message .= ' ' . self::maybe_translate('Site-flush requests remain available without a prior scope measurement. The receiver must implement the requested invalidation expression.');
+            $message .= ' ' . self::maybe_translate('Site-wide flush actions remain unavailable until the requested scope is independently behavior-verified.');
+        }
+        if (empty($exact_capability['verified']) && !empty($exact_capability['message'])) {
+            $message .= ' ' . (string) $exact_capability['message'];
         }
 
         return array(
@@ -599,24 +598,38 @@ trait Ultra_Cache_WP_Varnish_Flush_Scope_Trait
 
         $method_capability = self::get_varnish_flush_method_capabilities($settings);
         $topology_diagnostic = self::get_varnish_html_flush_capability();
-        $effective = $requested;
+        $effective = 'unsupported';
         $fallback = false;
         $fallback_reason = '';
-        if ('auto' === $requested) {
-            $choice = self::get_varnish_auto_site_flush_choice((string) ($topology_diagnostic['staticRoute'] ?? 'unverified'));
-            $effective = $choice['scope'];
-        }
-        if (empty($method_capability['transportAvailable'])) {
-            $effective = 'unsupported';
-            $fallback_reason = self::maybe_translate('Enable Varnish integration and complete its endpoint/credential configuration before flushing.');
+
+        if ('html' === $requested) {
+            if (!empty($method_capability['htmlInvalidationSupported'])) {
+                $effective = 'html';
+            } else {
+                $fallback_reason = self::maybe_translate('HTML-only Varnish invalidation is not behavior-verified for the configured HTTP receiver.');
+            }
+        } elseif ('host' === $requested) {
+            if (!empty($method_capability['hostInvalidationSupported'])) {
+                $effective = 'host';
+            } else {
+                $fallback_reason = self::maybe_translate('Entire-host Varnish invalidation is not behavior-verified for the configured HTTP receiver.');
+            }
+        } else {
+            if (!empty($method_capability['htmlInvalidationSupported'])) {
+                $effective = 'html';
+            } elseif (!empty($method_capability['hostInvalidationSupported'])) {
+                $effective = 'host';
+            } else {
+                $fallback_reason = self::maybe_translate('No site-wide Varnish invalidation scope has been verified. Exact URL invalidation remains available when its canary test succeeds.');
+            }
         }
 
         $capability = array_merge(
             $topology_diagnostic,
             array(
                 'supported' => !empty($method_capability['htmlInvalidationSupported']),
-                'manualSupported' => !empty($method_capability['transportAvailable']),
-                'contractBased' => false,
+                'manualSupported' => !empty($method_capability['htmlInvalidationSupported']),
+                'contractBased' => true,
             )
         );
 
@@ -636,23 +649,21 @@ trait Ultra_Cache_WP_Varnish_Flush_Scope_Trait
     /**
      * Expose the configured and effective scope to dashboard diagnostics.
      *
-     * @param array $runtime_plan Optional configured plan already built for this status.
      * @return array
      */
-    public static function get_varnish_flush_scope_status(array $runtime_plan = array())
+    public static function get_varnish_flush_scope_status()
     {
         $status = self::resolve_varnish_flush_scope('configured');
-        if (!$runtime_plan) {
-            $runtime_plan = self::plan_varnish_runtime_operation('site-flush', array(
-                'requestedScope' => 'configured',
-            ));
-        }
+        $runtime_plan = self::plan_varnish_runtime_operation('site-flush', array(
+            'requestedScope' => 'configured',
+        ));
         $status['runtimePlan'] = self::sanitize_varnish_runtime_plan($runtime_plan);
         $status['actionAvailable'] = !empty($runtime_plan['canExecute']);
         $status['runtimeStrategy'] = sanitize_key((string) ($runtime_plan['selectedStrategy'] ?? 'none'));
         $status['runtimePlannedOutcome'] = sanitize_key((string) ($runtime_plan['plannedOutcome'] ?? 'unsupported'));
         $status['runtimeDegraded'] = 'degraded' === (string) ($runtime_plan['plannedOutcome'] ?? '');
         $status['runtimeFallback'] = !empty($runtime_plan['usingFallback']);
+
         return $status;
     }
 
@@ -727,7 +738,7 @@ trait Ultra_Cache_WP_Varnish_Flush_Scope_Trait
         if ($probe_authorized) {
             $probe_host = '';
             foreach ($probe_urls as $probe_url) {
-                $probe_host = self::get_varnish_public_url_authority($probe_url);
+                $probe_host = strtolower(rtrim((string) wp_parse_url((string) $probe_url, PHP_URL_HOST), '.'));
                 if ('' !== $probe_host) {
                     break;
                 }
@@ -755,23 +766,12 @@ trait Ultra_Cache_WP_Varnish_Flush_Scope_Trait
         }
 
         $settings = self::get_varnish_cli_settings();
-        $endpoint_methods = array();
-        if (!$probe_authorized && 'http' === self::sanitize_varnish_mode($settings['mode'] ?? 'http')) {
-            $field = 'html' === $effective ? 'htmlFlush' : 'hostFlush';
-            $profiles = self::get_current_varnish_endpoint_capability_profiles($settings);
-            foreach ((array) $settings['servers'] as $endpoint) {
-                $key = self::get_varnish_registry_endpoint_key('http', $endpoint);
-                $recorded_method = strtoupper((string) ($profiles[$key][$field . 'Method'] ?? ''));
-                // Host expressions use BAN. A recorded custom receiver method
-                // remains usable without making its scanner receipt a gate.
-                $endpoint_methods[$endpoint] = in_array($recorded_method, array('PURGE', 'BAN'), true) ? $recorded_method : 'BAN';
-            }
-        }
-        $site_flush_method = $probe_authorized && '' !== $probe_method ? $probe_method : 'BAN';
-        if (!empty($endpoint_methods)) {
-            $methods = array_values(array_unique($endpoint_methods));
-            $site_flush_method = count($methods) > 1 ? 'MIXED' : $methods[0];
-        }
+        $strategy_status = self::get_varnish_invalidation_strategy_status($settings);
+        $site_flush_method = 'admin' === self::sanitize_varnish_mode($settings['mode'] ?? 'http')
+            ? 'BAN'
+            : ($probe_authorized && '' !== $probe_method
+                ? $probe_method
+                : ('ban' === sanitize_key((string) ($strategy_status['verifiedHardStrategy'] ?? '')) ? 'BAN' : 'PURGE'));
         $label = 'html' === $effective ? 'html-host' : 'entire-host';
 
         $host_results = array();
@@ -779,8 +779,6 @@ trait Ultra_Cache_WP_Varnish_Flush_Scope_Trait
         $successful_endpoint_requests = 0;
         $failed_endpoint_requests = 0;
         $successful_host_count = 0;
-        $transport_request_count = 0;
-        $actual_methods = array();
         $successful_endpoint_targets = array();
         $failed_endpoint_targets = array();
         foreach ($hosts as $host) {
@@ -803,13 +801,11 @@ trait Ultra_Cache_WP_Varnish_Flush_Scope_Trait
                     $probe_authorized ? $probe_endpoints : array(),
                     $probe_authorized,
                     $site_flush_method,
-                    $host,
-                    $endpoint_methods
+                    $host
                 );
             }
             $host_result['host'] = $host;
             $host_results[] = $host_result;
-            $transport_request_count += absint($host_result['requestCount'] ?? 0);
             $successful_endpoint_requests += absint($host_result['successfulEndpointRequestCount'] ?? 0);
             $failed_endpoint_requests += absint($host_result['failedEndpointRequestCount'] ?? 0);
             if (!empty($host_result['success'])) {
@@ -823,7 +819,6 @@ trait Ultra_Cache_WP_Varnish_Flush_Scope_Trait
             }
             foreach ((array) ($host_result['details'] ?? array()) as $detail) {
                 if (is_array($detail)) {
-                    if (!empty($detail['method'])) { $actual_methods[$detail['method']] = true; }
                     $detail['host'] = $host;
                     $details[] = $detail;
                 }
@@ -831,7 +826,6 @@ trait Ultra_Cache_WP_Varnish_Flush_Scope_Trait
         }
 
         $host_count = count($hosts);
-        if ($actual_methods) { $site_flush_method = count($actual_methods) > 1 ? 'MIXED' : (string) array_key_first($actual_methods); }
         $all_hosts_ok = $successful_host_count === $host_count;
         $result = array(
             'success' => $all_hosts_ok,
@@ -855,7 +849,7 @@ trait Ultra_Cache_WP_Varnish_Flush_Scope_Trait
             'httpEndpointModeUsed' => ('http' === ($settings['mode'] ?? 'http')),
             'secretConfigured' => !empty($settings['key']),
             'label' => $label,
-            'requestCount' => $transport_request_count,
+            'requestCount' => $successful_endpoint_requests + $failed_endpoint_requests,
             'details' => $details,
             'hostCount' => $host_count,
             'successfulHostCount' => $successful_host_count,
@@ -877,11 +871,12 @@ trait Ultra_Cache_WP_Varnish_Flush_Scope_Trait
         $result['topologyVerified'] = !empty($scope['topologyDiagnostic']['topologyVerified']);
         $result['flushContract'] = sanitize_key((string) ($scope['methodCapability']['contract'] ?? ''));
         $result['capabilityProbeAuthorized'] = $probe_authorized;
+        $result['verifiedHardMethod'] = $site_flush_method;
 
         if (!empty($result['success'])) {
             $result['message'] = 'html' === $effective
-                ? self::maybe_translate_sprintf('Varnish accepted HTML-page invalidation for %1$d public host(s) on %2$d endpoint(s).', $host_count, $successful_endpoint_requests)
-                : self::maybe_translate_sprintf('Varnish accepted entire-host invalidation for %1$d public host(s) on %2$d endpoint(s).', $host_count, $successful_endpoint_requests);
+                ? self::maybe_translate_sprintf('Varnish HTML-page flush succeeded for %1$d public host(s) with %2$d endpoint request(s).', $host_count, $successful_endpoint_requests)
+                : self::maybe_translate_sprintf('Varnish entire-host flush succeeded for %1$d public host(s) with %2$d endpoint request(s).', $host_count, $successful_endpoint_requests);
         } elseif (!empty($result['partial'])) {
             $result['message'] = 'html' === $effective
                 ? self::maybe_translate_sprintf('Varnish HTML-page flush succeeded for %1$d/%2$d public host(s); %3$d endpoint request(s) failed.', $successful_host_count, $host_count, $failed_endpoint_requests)

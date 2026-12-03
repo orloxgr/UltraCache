@@ -32,19 +32,6 @@ trait ULTRACACHE_CLI_Integrations_Trait
 
         WP_CLI::error('' !== $message ? $message : $failure_message);
     }
-    /** Show or explicitly reset the local managed panel snapshot. */
-    public function cookie_policy($args, $assoc_args)
-    {
-        $action = $args[0] ?? 'status';
-        if (!in_array($action, array('status', 'reset'), true)) {
-            WP_CLI::error('Use cookie-policy status or cookie-policy reset.');
-        }
-        $result = 'reset' === $action ? Ultra_Cache_Cookie_Policy_Control::reset_managed_policy()
-            : Ultra_Cache_Cookie_Policy_Control::status();
-        if (is_wp_error($result)) { WP_CLI::error($result->get_error_code() . ': ' . $result->get_error_message()); }
-        WP_CLI::line(wp_json_encode($result, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
-    }
-
     public function varnish($args, $assoc_args)
     {
         $action = !empty($args[0]) ? strtolower((string) $args[0]) : 'test';
@@ -278,7 +265,7 @@ trait ULTRACACHE_CLI_Integrations_Trait
                     'X-UltraCache-Store-Profile'  => '1',
                     'X-UltraCache-Debug'          => '1',
                     'X-UltraCache-Profile-Bypass' => '1',
-                    'X-UltraCache-Runtime-Token'          => (function_exists('ultracache_create_runtime_control_token') ? ultracache_create_runtime_control_token() : ''),
+                    'X-UltraCache-Token'          => (function_exists('ultracache_create_runtime_control_token') ? ultracache_create_runtime_control_token() : ''),
                 ),
                 'user-agent'  => 'UltraCache CSS Diagnostics/' . (defined('ULTRACACHE_VERSION') ? ULTRACACHE_VERSION : 'unknown') . '; ' . home_url('/'),
             ));
@@ -390,7 +377,7 @@ trait ULTRACACHE_CLI_Integrations_Trait
                 'largestSourceBytes' => isset($css_context['largest_source_bytes']) ? (int) $css_context['largest_source_bytes'] : 0,
                 'largestSourceUrl' => isset($css_context['largest_source_url']) ? (string) $css_context['largest_source_url'] : '',
                 'mode' => isset($css_context['mode']) ? (string) $css_context['mode'] : '',
-                'sourceTop' => isset($css_context['source_top']) && is_array($css_context['source_top']) ? $css_context['source_top'] : array(),
+                'sourceTop' => isset($css_context['source_top']) && is_array($css_context['source_top']) ? array_slice($css_context['source_top'], 0, 8) : array(),
             ),
             'asyncCssDiagnostics' => array(
                 'available' => !empty($async_css['available']),

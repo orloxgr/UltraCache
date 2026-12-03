@@ -33,7 +33,6 @@
 			cacheExceptionQueryArgs: source.cacheExceptionQueryArgs || '',
 			cacheQueryStringAllowlist: source.cacheQueryStringAllowlist || '',
 			cacheCleanupIntervalHours: source.cacheCleanupIntervalHours || 24,
-			cssBundleCleanupGraceMode: source.cssBundleCleanupGraceMode || 'automatic',
 			cssBundleCleanupGraceHours: typeof source.cssBundleCleanupGraceHours === 'undefined' ? 48 : source.cssBundleCleanupGraceHours,
 			cssBundleCleanupDeleteLimit: typeof source.cssBundleCleanupDeleteLimit === 'undefined' ? 60 : source.cssBundleCleanupDeleteLimit,
 			cronWarmPagesPerMinute: typeof source.cronWarmPagesPerMinute === 'undefined' ? 2 : source.cronWarmPagesPerMinute,
@@ -80,6 +79,7 @@
 			redisUseTls: !!source.redisUseTls,
 			redisPersistent: !!source.redisPersistent,
 			redisConnectTimeoutMs: typeof source.redisConnectTimeoutMs === 'undefined' ? 200 : source.redisConnectTimeoutMs,
+			redisReadTimeoutMs: typeof source.redisReadTimeoutMs === 'undefined' ? 200 : source.redisReadTimeoutMs,
 			redisPassword: '',
 			clearRedisPassword: false,
 			redisPasswordConfigured: !!source.redisPasswordConfigured,
@@ -121,21 +121,22 @@
 		const [mediaFileCounts, setMediaFileCounts] = useState(initialMediaFileCounts);
 		const [diagnostics, setDiagnostics] = useState(initialDiagnostics);
 		const [, setCrawlScopeVersion] = useState(0);
+		const [browserCompressionProbe, setBrowserCompressionProbe] = useState({ ready: false, probed: false, serverCompression: false, serverGzip: false, serverBrotli: false, gzipAvailable: false, brotliAvailable: false, blocked: false, brokenGzip: false, brokenBrotli: false, message: '' });
+		const [compressionProbeBusy, setCompressionProbeBusy] = useState(false);
 		const [busy, setBusy] = useState(false);
 		const [mediaSupport, setMediaSupport] = useState(initialMediaSupport);
 		const [asyncActions, setAsyncActions] = useState({});
 		const [toasts, setToasts] = useState([]);
 		const [isMobile, setIsMobile] = useState(mobileViewport());
 		const [supportModalOpen, setSupportModalOpen] = useState(false);
-		const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
-		const [activitySummaryOpen, setActivitySummaryOpen] = useState(false);
+		const [infoAccordionsOpen, setInfoAccordionsOpen] = useState(false);
 		const [advancedForm, setAdvancedForm] = useState(buildAdvancedForm(initialSettings, config.getDefaultScheduledWarmLimit));
 		const [varnishForm, setVarnishForm] = useState(buildVarnishForm(initialSettings, config.getDefaultVarnishServersForMode));
 		const [redisForm, setRedisForm] = useState(buildRedisForm(initialSettings));
 		const [inspectUrl, setInspectUrl] = useState('');
 		const [inspectBusy, setInspectBusy] = useState(false);
 		const [inspectResult, setInspectResult] = useState(null);
-		const [performanceProfile, setPerformanceProfile] = useState(config.initialPerformanceProfile || null);
+		const [performanceProfile, setPerformanceProfile] = useState(null);
 		const [cssDiagnosticsUrl, setCssDiagnosticsUrl] = useState(String(config.frontendProbeUrl || ''));
 		const [cssDiagnosticsBusy, setCssDiagnosticsBusy] = useState(false);
 		const [homepageHtmlBusy, setHomepageHtmlBusy] = useState(false);
@@ -148,12 +149,11 @@
 		const cancelRequestedRef = useRef(false);
 		const manualMediaSessionTokenRef = useRef('');
 		const importFileInputRef = useRef(null);
-		const statsRequestGenerationRef = useRef(0);
-		const statsRequestSequenceRef = useRef(0);
+		const statsRefreshInFlightRef = useRef(false);
 		const settingsRef = useRef(initialSettings);
 		const committedSettingsRef = useRef(initialSettings);
 		const lastSettingsSavePromiseRef = useRef(Promise.resolve());
-		const settingsSaveFailuresRef = useRef({});
+		const googleFontsAutoRebuildQueuedRef = useRef(false);
 		const queuedActionKeysRef = useRef({});
 		const uiActionQueueRef = useRef(Promise.resolve());
 		const uiActionQueueDepthRef = useRef(0);
@@ -166,7 +166,6 @@
 		const [mediaQueueStatus, setMediaQueueStatus] = useState(initialMediaQueue);
 		const [mediaBackgroundControlBusy, setMediaBackgroundControlBusy] = useState(false);
 		const [process, setProcess] = useState(buildInitialProcess());
-		useEffect(() => { admin.get('errorHistory').flush(); }, []);
 
 		const dismissToast = useCallback((id) => {
 			if (!id) {
@@ -186,11 +185,10 @@
 				persistent: false,
 				duration: clearNoticeDelay,
 			}, toast || {});
-			admin.get('errorHistory').recordToast(nextToast);
 
 			setToasts((current) => {
 				const filtered = current.filter((item) => item.id !== nextToast.id);
-				return filtered.concat([nextToast]);
+				return filtered.concat([nextToast]).slice(-50);
 			});
 
 			return nextToast.id;
@@ -202,14 +200,15 @@
 			mediaFileCounts, setMediaFileCounts,
 			diagnostics, setDiagnostics,
 			setCrawlScopeVersion,
+			browserCompressionProbe, setBrowserCompressionProbe,
+			compressionProbeBusy, setCompressionProbeBusy,
 			busy, setBusy,
 			mediaSupport, setMediaSupport,
 			asyncActions, setAsyncActions,
 			toasts, setToasts,
 			isMobile, setIsMobile,
 			supportModalOpen, setSupportModalOpen,
-			diagnosticsOpen, setDiagnosticsOpen,
-			activitySummaryOpen, setActivitySummaryOpen,
+			infoAccordionsOpen, setInfoAccordionsOpen,
 			advancedForm, setAdvancedForm,
 			varnishForm, setVarnishForm,
 			redisForm, setRedisForm,
@@ -229,12 +228,11 @@
 			cancelRequestedRef,
 			manualMediaSessionTokenRef,
 			importFileInputRef,
-			statsRequestGenerationRef,
-			statsRequestSequenceRef,
+			statsRefreshInFlightRef,
 			settingsRef,
 			committedSettingsRef,
 			lastSettingsSavePromiseRef,
-			settingsSaveFailuresRef,
+			googleFontsAutoRebuildQueuedRef,
 			queuedActionKeysRef,
 			uiActionQueueRef,
 			uiActionQueueDepthRef,
@@ -281,6 +279,30 @@
 		}
 	}
 
+	function getPersistentDismissalStorageKey(id) {
+		return 'ultracache-dismissed-notice:' + String(id || 'notice');
+	}
+
+	function isPersistentNoticeDismissed(id) {
+		const storage = getLocalStorageSafe();
+		if (!storage) {
+			return false;
+		}
+		return storage.getItem(getPersistentDismissalStorageKey(id)) === '1';
+	}
+
+	function dismissPersistentNotice(id) {
+		const storage = getLocalStorageSafe();
+		if (!storage) {
+			return;
+		}
+		try {
+			storage.setItem(getPersistentDismissalStorageKey(id), '1');
+		} catch (error) {
+			ignoreExpectedAdminFailure(error);
+		}
+	}
+
 	function useDashboardLifecycle(options) {
 		const config = options && typeof options === 'object' ? options : {};
 		const settings = config.settings || {};
@@ -289,6 +311,7 @@
 		const clearNoticeDelay = Number(config.clearNoticeDelay || 4200);
 		const systemNoticeDelay = Number(config.systemNoticeDelay || 7000);
 		const systemNoticeCooldown = Number(config.systemNoticeCooldown || (24 * 60 * 60 * 1000));
+		const statsRefreshInterval = Number(config.statsRefreshInterval || 60000);
 
 		useEffect(() => {
 			let pending = '';
@@ -324,18 +347,15 @@
 					config.applyDashboardPayload(nextResponse);
 
 					const activeBackend = String(nextObjectCache.activeBackend || nextResponse.backend || 'runtime').toLowerCase();
-					const selectedBackend = String(nextObjectCache.selectedBackend || (nextResponse.settings || settings).objectCacheBackend || 'redis').toLowerCase();
-					const backendLabels = { redis: 'Redis', apcu: 'APCu', sqlite: 'SQLite', disk: 'Disk', runtime: 'Runtime-only' };
-					const activeBackendLabel = backendLabels[activeBackend] || activeBackend;
-					const selectedBackendLabel = backendLabels[selectedBackend] || selectedBackend;
-					if (selectedBackend === activeBackend && nextResponse.success) {
-						config.pushToast({ type: 'success', text: 'Object-cache settings saved and activated. Active backend: ' + activeBackendLabel + '.' });
+					const activeBackendLabel = 'redis' === activeBackend ? 'Redis' : ('apcu' === activeBackend ? 'APCu' : ('sqlite' === activeBackend ? 'SQLite' : ('disk' === activeBackend ? 'Disk' : 'Runtime-only')));
+					if ('redis' === activeBackend && nextResponse.success) {
+						config.pushToast({ type: 'success', text: 'Redis settings saved and activated. Active backend: Redis.' });
 					} else {
-						config.pushToast({ type: 'warning', text: selectedBackendLabel + ' settings were saved, but the active backend is ' + activeBackendLabel + '. Review the Object Cache status below.' });
+						config.pushToast({ type: 'warning', text: 'Redis settings were saved, but the active backend is ' + activeBackendLabel + '. Review the Redis connection status below.' });
 					}
 				} catch (error) {
 					if (!cancelled) {
-						config.pushToast({ type: 'error', text: error && error.message ? error.message : 'Could not confirm the active object-cache backend after saving settings.' });
+						config.pushToast({ type: 'error', text: error && error.message ? error.message : 'Could not confirm the active object-cache backend after saving Redis settings.' });
 					}
 				}
 			})();
@@ -402,6 +422,34 @@
 			}
 		}, [diagnostics && diagnostics.reverseProxy ? diagnostics.reverseProxy.detected : false, diagnostics && diagnostics.reverseProxy ? diagnostics.reverseProxy.message : '', config.pushToast, config.dismissToast]);
 
+		useEffect(() => {
+			const conflicts = diagnostics && diagnostics.legacyCacheConflicts ? diagnostics.legacyCacheConflicts : {};
+			const activePlugins = Array.isArray(conflicts.activeCachePlugins) ? conflicts.activeCachePlugins : [];
+			if (!activePlugins.length) {
+				config.dismissToast('cache-plugin-conflict');
+				return;
+			}
+
+			const slugs = activePlugins.map((item) => item && item.slug ? String(item.slug) : '').filter(Boolean).sort();
+			const noticeKey = 'cache-plugin-conflict:' + slugs.join(',');
+			if (isPersistentNoticeDismissed(noticeKey)) {
+				return;
+			}
+
+			const pluginNames = activePlugins.map((item) => item && item.name ? item.name : (item && item.slug ? item.slug : 'Unknown')).join(', ');
+			config.pushToast({
+				id: 'cache-plugin-conflict',
+				type: 'warning',
+				title: __('Potential cache plugin conflict', 'ultracache'),
+				text: (conflicts.message || 'Another cache/performance plugin is active and may conflict with UltraCache.') + ' Detected: ' + pluginNames + '.',
+				persistent: true,
+				actions: [
+					{ label: __('Review', 'ultracache'), onClick: () => config.scrollToCacheConflictReview() },
+					{ label: __('Dismiss', 'ultracache'), onClick: () => { markSystemNoticeShown(noticeKey); config.dismissToast('cache-plugin-conflict'); } },
+					{ label: __('Don’t show again', 'ultracache'), onClick: () => { dismissPersistentNotice(noticeKey); config.dismissToast('cache-plugin-conflict'); } },
+				],
+			});
+		}, [diagnostics && diagnostics.legacyCacheConflicts ? JSON.stringify(diagnostics.legacyCacheConflicts.activeCachePlugins || []) : '', config.pushToast, config.dismissToast]);
 
 		useEffect(() => {
 			const handleResize = () => config.setIsMobile(config.isMobileViewport());
@@ -416,6 +464,63 @@
 			}
 		}, [config.isMobile]);
 
+		// Browser/frontend probes are intentionally manual-only. Dashboard load and stats refresh must stay passive.
+		useEffect(() => {
+			if (!settings.cacheStatsEnabled) {
+				config.statsRefreshInFlightRef.current = false;
+				config.setStats(function (current) { return Object.assign({}, current || {}, config.getStatsDisabledClientPayload()); });
+				return undefined;
+			}
+
+			let interval = null;
+
+			const runRefresh = async () => {
+				if (document.hidden || config.statsRefreshInFlightRef.current) {
+					return;
+				}
+				config.statsRefreshInFlightRef.current = true;
+				try {
+					await config.refreshStats({ force: true });
+				} catch (error) {
+					reportNonFatalAdminError('lifecycle.stats-refresh', error, { severity: 'debug', dedupeKey: 'lifecycle.stats-refresh', dedupeWindowMs: 30000 });
+				}
+				finally {
+					config.statsRefreshInFlightRef.current = false;
+				}
+			};
+
+			const startInterval = () => {
+				if (interval) {
+					return;
+				}
+				interval = window.setInterval(runRefresh, statsRefreshInterval);
+			};
+
+			const stopInterval = () => {
+				if (!interval) {
+					return;
+				}
+				window.clearInterval(interval);
+				interval = null;
+			};
+
+			const handleVisibilityChange = () => {
+				if (document.hidden) {
+					stopInterval();
+					return;
+				}
+				runRefresh();
+				startInterval();
+			};
+
+			runRefresh();
+			startInterval();
+			document.addEventListener('visibilitychange', handleVisibilityChange);
+			return () => {
+				stopInterval();
+				document.removeEventListener('visibilitychange', handleVisibilityChange);
+			};
+		}, [settings.cacheStatsEnabled]);
 
 		useEffect(() => {
 			config.setAdvancedForm(buildAdvancedForm(settings, config.getDefaultScheduledWarmLimit));
@@ -424,7 +529,6 @@
 			settings.cacheExceptionQueryArgs,
 			settings.cacheQueryStringAllowlist,
 			settings.cacheCleanupIntervalHours,
-			settings.cssBundleCleanupGraceMode,
 			settings.cssBundleCleanupGraceHours,
 			settings.cssBundleCleanupDeleteLimit,
 			settings.cronWarmPagesPerMinute,
@@ -463,6 +567,7 @@
 			settings.redisUseTls,
 			settings.redisPersistent,
 			settings.redisConnectTimeoutMs,
+			settings.redisReadTimeoutMs,
 			settings.redisPasswordConfigured,
 			settings.redisPasswordManaged,
 			settings.redisPasswordExternal,

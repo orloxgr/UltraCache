@@ -2,10 +2,9 @@
 /**
  * Real Cookie Banner JavaScript infrastructure identification.
  *
- * Identifies consent controller/blocker infrastructure. Complete inert RCB
- * templates additionally retain provider ownership through activation in the
- * HTML normalizer and dynamic finder; unrelated executable scripts continue
- * through the unified classifier.
+ * Only the consent controller/blocker infrastructure is protected. Service
+ * scripts materialized after consent continue through the unified runtime
+ * NATIVE / DEFER / DELAY classifier.
  *
  * @package UltraCache
  */

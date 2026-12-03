@@ -43,7 +43,6 @@ trait Ultra_Cache_WP_Warm_Plan_Trait
             'batchIndex' => 0,
             'batchHasMore' => false,
             'discoveryComplete' => true,
-            'discoveryErrors' => 0,
             'selectionLimit' => 0,
             'mixedWorkloadNextClass' => 'full_site',
             'startedAt' => 0,
@@ -88,7 +87,7 @@ trait Ultra_Cache_WP_Warm_Plan_Trait
         }
 
         $current_batch = array();
-        foreach ((array) $state['currentBatch'] as $url) {
+        foreach (array_slice((array) $state['currentBatch'], 0, 600) as $url) {
             $url = esc_url_raw((string) $url);
             if ('' !== $url) {
                 $current_batch[$url] = $url;
@@ -107,8 +106,7 @@ trait Ultra_Cache_WP_Warm_Plan_Trait
             'batchIndex' => max(0, (int) $state['batchIndex']),
             'batchHasMore' => !empty($state['batchHasMore']),
             'discoveryComplete' => !empty($state['discoveryComplete']),
-            'discoveryErrors' => max(0, (int) $state['discoveryErrors']),
-            'selectionLimit' => max(0, (int) $state['selectionLimit']),
+            'selectionLimit' => max(0, min(1000000, (int) $state['selectionLimit'])),
             'mixedWorkloadNextClass' => 'targeted' === sanitize_key((string) $state['mixedWorkloadNextClass'])
                 ? 'targeted'
                 : 'full_site',
@@ -213,7 +211,7 @@ trait Ultra_Cache_WP_Warm_Plan_Trait
     {
         $reason = sanitize_key((string) $reason);
         $invoked_by = sanitize_key((string) $invoked_by);
-        $selection_limit = max(0, (int) $selection_limit);
+        $selection_limit = max(0, min(1000000, (int) $selection_limit));
         $started = false;
         $already_active = false;
         $now = time();
@@ -297,7 +295,6 @@ trait Ultra_Cache_WP_Warm_Plan_Trait
             ? self::normalize_warm_plan_cursor($batch['nextCursor'])
             : '';
         $replacement['discoveryComplete'] = (bool) $discovery_complete;
-        $replacement['discoveryErrors'] = max((int) $replacement['discoveryErrors'], (int) ($batch['discoveryErrorCount'] ?? 0));
         $replacement['invokedBy'] = '' !== sanitize_key((string) $invoked_by)
             ? sanitize_key((string) $invoked_by)
             : (string) $replacement['invokedBy'];
@@ -308,8 +305,7 @@ trait Ultra_Cache_WP_Warm_Plan_Trait
         return ultracache_compare_and_swap_state_record(
             self::get_warm_plan_state_name(),
             $expected_revision,
-            $replacement,
-            (string) ($expected_record['incarnation'] ?? '')
+            $replacement
         );
     }
 
@@ -346,8 +342,7 @@ trait Ultra_Cache_WP_Warm_Plan_Trait
         return ultracache_compare_and_swap_state_record(
             self::get_warm_plan_state_name(),
             $revision,
-            self::normalize_warm_plan_state($plan),
-            (string) ($expected_record['incarnation'] ?? '')
+            self::normalize_warm_plan_state($plan)
         );
     }
 
@@ -453,9 +448,6 @@ trait Ultra_Cache_WP_Warm_Plan_Trait
                 $plan['lastMessage'] = '' !== (string) $message
                     ? sanitize_text_field((string) $message)
                     : self::maybe_translate('Full-site background warm-up complete.');
-                if (!empty($plan['discoveryErrors'])) {
-                    $plan['lastMessage'] .= ' ' . self::maybe_translate_sprintf('URL discovery reported %d failure(s); some sources could not be included. Review Error history to retry them.', $plan['discoveryErrors']);
-                }
                 $committed = true;
                 return self::normalize_warm_plan_state($plan);
             }
@@ -593,7 +585,6 @@ trait Ultra_Cache_WP_Warm_Plan_Trait
         $state['fullSiteSkippedCount'] = max(0, (int) $plan['skipped']);
         $state['fullSiteErrorCount'] = max(0, (int) $plan['error']);
         $state['fullSiteDiscoveryComplete'] = !empty($plan['discoveryComplete']);
-        $state['fullSiteDiscoveryErrorCount'] = (int) $plan['discoveryErrors'];
         $state['mixedWorkloadNextClass'] = (string) $plan['mixedWorkloadNextClass'];
         $state['currentBatch'] = (array) $plan['currentBatch'];
         $state['batchIndex'] = max(0, (int) $plan['batchIndex']);

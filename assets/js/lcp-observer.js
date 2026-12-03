@@ -19,6 +19,9 @@
     if (expiresAt > 0 && Math.floor(Date.now() / 1000) >= expiresAt) {
         return;
     }
+    if (window.location && String(window.location.search || "")) {
+        return;
+    }
     if (mode === "manual" && !selectors.length) {
         return;
     }
@@ -40,11 +43,17 @@
     }
 
     var currentViewport = viewportBucket();
-    function lockedEverywhere(item) {
-        return item && item.locked && item.locked.mobile && item.locked.tablet && item.locked.desktop;
+    if (mode === "automatic" && automatic.locked && automatic.locked[currentViewport]) {
+        return;
     }
-    if (mode === "automatic" && lockedEverywhere(automatic)) { return; }
-    if (mode === "manual" && selectors.every(lockedEverywhere)) { return; }
+    if (mode === "manual") {
+        var hasUnlockedSelector = selectors.some(function (item) {
+            return !(item && item.locked && item.locked[currentViewport]);
+        });
+        if (!hasUnlockedSelector) {
+            return;
+        }
+    }
 
     var latest = null;
     var sent = false;
@@ -99,13 +108,6 @@
             return normalizeRequestCredentialsMode(element.crossOrigin, element);
         }
 
-        // The LCP entry identifies the painted CSS background, not a helper
-        // Image that happened to fetch the same URL. CSS background requests
-        // use no-CORS even when a slider's image loader uses anonymous CORS.
-        if (resourceType === "background") {
-            return "none";
-        }
-
         var normalizedUrl = absoluteUrl(resourceUrl);
         if (normalizedUrl && runtimeImageRequestModes[normalizedUrl]) {
             return runtimeImageRequestModes[normalizedUrl];
@@ -146,10 +148,6 @@
         return tag + classes.join("");
     }
 
-    function manualPlainIdTarget(selector) {
-        return /^[A-Za-z0-9_-]+$/.test(String(selector || "")) ? document.getElementById(selector) : null;
-    }
-
     function findSelectorMatch(element) {
         if (!element || element.nodeType !== 1) {
             return null;
@@ -160,8 +158,7 @@
                 continue;
             }
             try {
-                var plainTarget = manualPlainIdTarget(item.selector);
-                if (item.selector && (plainTarget ? plainTarget === element : element.matches(item.selector))) {
+                if (item.selector && element.matches(item.selector)) {
                     return item;
                 }
             } catch (error) {}
@@ -172,8 +169,7 @@
                 continue;
             }
             try {
-                var plainTarget = manualPlainIdTarget(scoped.selector);
-                var nodes = plainTarget ? [plainTarget] : document.querySelectorAll(scoped.selector);
+                var nodes = document.querySelectorAll(scoped.selector);
                 for (var n = 0; n < nodes.length; n++) {
                     if (nodes[n] === element || nodes[n].contains(element)) {
                         return scoped;
@@ -239,13 +235,11 @@
         if (!element) {
             return;
         }
-        currentViewport = viewportBucket();
         var selector = mode === "automatic" ? automatic : findSelectorMatch(element);
-        if (!selector || !selector.hash || !selector.token || (selector.locked && selector.locked[currentViewport])) {
-            latest = null;
+        if (!selector || !selector.hash || !selector.token) {
             return;
         }
-        latest = {selector: selector, observed: classify(entry, element), viewport: currentViewport};
+        latest = {selector: selector, observed: classify(entry, element)};
     }
 
     function clearFallbackTimer() {
@@ -274,49 +268,25 @@
         body.set("mode", mode);
         body.set("token", latest.selector.token || "");
         body.set("selectorHash", latest.selector.hash || "");
-        body.set("viewport", latest.viewport);
+        body.set("viewport", currentViewport);
         body.set("resourceType", latest.observed.resourceType || "unknown");
         body.set("resourceUrl", latest.observed.resourceUrl || "");
         body.set("requestCredentialsMode", latest.observed.requestCredentialsMode || "unknown");
         body.set("tag", latest.observed.tag || "");
         body.set("elementSelector", latest.observed.elementSelector || "unknown");
-        var sampleId = "";
         try {
-            var bytes = new Uint8Array(16);
-            window.crypto.getRandomValues(bytes);
-            for (var n = 0; n < bytes.length; n++) { sampleId += ("0" + bytes[n].toString(16)).slice(-2); }
+            fetch(config.ajaxUrl, {
+                method: "POST",
+                credentials: "same-origin",
+                headers: {"Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"},
+                body: body.toString(),
+                keepalive: true
+            }).catch(function () {}).finally(function () {
+                inFlight = false;
+            });
         } catch (error) {
-            for (var j = 0; j < 32; j++) { sampleId += Math.floor(Math.random() * 16).toString(16); }
+            inFlight = false;
         }
-        body.set("sampleId", sampleId);
-        function markDelivery(value) {
-            try { document.documentElement.setAttribute("data-ultracache-lcp-observation", value); } catch (error) {}
-        }
-        function deliver(attempt) {
-            inFlight = true;
-            var retryable = true;
-            Promise.resolve().then(function () {
-                return fetch(config.ajaxUrl, {
-                    method: "POST", credentials: "same-origin",
-                    headers: {"Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"},
-                    body: body.toString(), keepalive: true
-                });
-            }).then(function (response) {
-                retryable = response.status >= 500 || response.status === 429 || response.status === 409;
-                if (!response.ok) { throw new Error("LCP observation HTTP " + response.status); }
-                retryable = false;
-                return response.json();
-            }).then(function (result) {
-                if (!result || !result.success) { throw new Error("LCP observation was not acknowledged"); }
-                markDelivery("acknowledged");
-            }).catch(function () {
-                if (retryable && attempt < 2) {
-                    markDelivery("retrying");
-                    window.setTimeout(function () { deliver(attempt + 1); }, 750);
-                } else { markDelivery("failed"); }
-            }).finally(function () { inFlight = false; });
-        }
-        deliver(1);
     }
 
     try {
@@ -335,7 +305,6 @@
     }
 
     function finalizeObservation() {
-        if (sent) { return; }
         if (observer && typeof observer.takeRecords === "function") {
             var pendingEntries = observer.takeRecords();
             for (var i = 0; i < pendingEntries.length; i++) {
@@ -343,11 +312,8 @@
             }
         }
         sendObservation();
-        if (!sent) {
-            sent = true;
-            clearFallbackTimer();
-            if (observer) { observer.disconnect(); }
-            if (typeof restoreRuntimeImageObserver === "function") { restoreRuntimeImageObserver(); }
+        if (!sent && typeof restoreRuntimeImageObserver === "function") {
+            restoreRuntimeImageObserver();
         }
     }
 
@@ -357,11 +323,6 @@
         }
         fallbackTimer = window.setTimeout(finalizeObservation, 5000);
     }
-
-    window.addEventListener("pagehide", finalizeObservation, {once: true});
-    document.addEventListener("visibilitychange", function () {
-        if (document.visibilityState === "hidden") { finalizeObservation(); }
-    });
 
     if (document.readyState === "complete") {
         scheduleTimedFinalization();

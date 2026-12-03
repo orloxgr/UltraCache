@@ -16,7 +16,7 @@
 		throw new Error('UltraCache admin Varnish modules are required before varnish.js.');
 	}
 
-	const { h, __, sprintf, formatNumber, formatBytes, useState, useRef, useEffect } = core;
+	const { h, __, sprintf, formatNumber, formatBytes } = core;
 	const { apiRequest } = api;
 	const { CacheHelperConflictNotice } = cacheShared;
 	const { getState: getFlushScopeState, renderControl: renderFlushScopeControl } = varnishFlushScope;
@@ -26,28 +26,11 @@
 		return String(mode || 'http') === 'admin' ? '127.0.0.1:6082' : '127.0.0.1:82';
 	}
 
-	// Compare decimal values without rounding distinct large input integers.
-	// Keep an exponent as digits; comparison never expands its zeroes.
-	function normalizeVarnishRateComparableValue(value) {
-		const text = String(value == null || value === '' ? 0 : value).trim();
-		const parts = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(text);
-		if (!parts) { return text; }
-		const fraction = parts[4] || parts[3] || '';
-		const digits = ((parts[2] || '') + fraction).replace(/^0+/, '');
-		if (!digits) { return '0'; }
-		const coefficient = digits.replace(/0+$/, '');
-		const exponent = BigInt(parts[5] || '0') - BigInt(fraction.length) + BigInt(digits.length - coefficient.length);
-		return (parts[1] === '-' ? '-' : '') + coefficient + 'e' + exponent.toString();
-	}
-
 	function normalizeVarnishComparableValue(key, value) {
 		if (['varnishConnectionConfigured'].indexOf(key) !== -1) {
 			return !!value;
 		}
-		if (key === 'varnishInvalidationsPerMinute') {
-			return normalizeVarnishRateComparableValue(value);
-		}
-		if (key === 'varnishCliTimeoutSeconds') {
+		if (['varnishCliTimeoutSeconds', 'varnishInvalidationsPerMinute'].indexOf(key) !== -1) {
 			return Number(value || 0);
 		}
 		const text = String(value == null ? '' : value).replace(/\r\n?/g, '\n').trim();
@@ -72,7 +55,6 @@
 			varnishCliServers: saved.varnishCliServers || getDefaultVarnishServersForMode(savedMode),
 			varnishCliTimeoutSeconds: saved.varnishCliTimeoutSeconds || 2,
 			varnishInvalidationsPerMinute: typeof saved.varnishInvalidationsPerMinute === 'undefined' ? 10 : saved.varnishInvalidationsPerMinute,
-			varnishFlushScope: saved.varnishFlushScope || 'auto',
 		};
 		const fields = Object.keys(expected);
 		for (let index = 0; index < fields.length; index += 1) {
@@ -117,16 +99,6 @@
 		}).filter((line) => line.length > 0);
 
 		const rejections = result && Array.isArray(result.rejections) ? result.rejections : [];
-		const recovery = result && Array.isArray(result.scopeMethodRecovery) ? result.scopeMethodRecovery : [];
-		recovery.forEach((item) => {
-			if (!item || typeof item !== 'object') { return; }
-			const attempts = Array.isArray(item.attempts) ? item.attempts : [];
-			attempts.forEach((attempt) => {
-				if (!attempt || typeof attempt !== 'object') { return; }
-				lines.push(String(item.endpoint || '') + ' · ' + String(item.scope || '') + ' · ' + String(attempt.method || '')
-					+ ': ' + (attempt.verified ? 'OK' : 'FAIL') + (attempt.message ? ' · ' + String(attempt.message) : ''));
-			});
-		});
 		rejections.forEach((item) => {
 			if (!item || typeof item !== 'object') {
 				return;
@@ -330,6 +302,127 @@
 		};
 	}
 
+	function getHtmlVariantCapabilityPresentation(basicTest, effectiveCapabilities) {
+		const test = basicTest && typeof basicTest === 'object' ? basicTest : {};
+		const effective = effectiveCapabilities && typeof effectiveCapabilities === 'object' ? effectiveCapabilities : {};
+		const capability = test.htmlVariantCapability && typeof test.htmlVariantCapability === 'object'
+			? test.htmlVariantCapability
+			: null;
+		const presentation = {
+			ok: false,
+			text: __('Not tested · No HTML-variant probe result is stored', 'ultracache'),
+			tone: 'neutral',
+			status: 'not-tested',
+			message: '',
+			activeBuckets: [],
+			verifiedBucketCount: 0,
+			totalBucketCount: 0,
+			details: [],
+			hasCapability: !!capability,
+		};
+
+		if (!capability) {
+			if (effective.htmlVariants) {
+				presentation.ok = true;
+				presentation.text = __('Supported · current endpoint proof', 'ultracache');
+				presentation.tone = 'success';
+				presentation.status = 'supported';
+			}
+			return presentation;
+		}
+
+		if (capability.tested === false) {
+			presentation.message = String(capability.message || __('The HTML-variant probe did not run.', 'ultracache'));
+			presentation.text = __('Not tested', 'ultracache') + ' · ' + presentation.message;
+			presentation.tone = 'neutral';
+			presentation.status = 'not-tested';
+			return presentation;
+		}
+
+		presentation.activeBuckets = Array.isArray(capability.activeBuckets)
+			? capability.activeBuckets.map((bucket) => String(bucket || '').trim()).filter(Boolean)
+			: [];
+		presentation.totalBucketCount = presentation.activeBuckets.length;
+		presentation.verifiedBucketCount = Math.max(0, Number(capability.verifiedBucketCount || 0));
+		presentation.details = Array.isArray(capability.details) ? capability.details : [];
+		presentation.message = String(capability.message || '');
+
+		if (capability.configurationChanged || String(capability.status || '') === 'configuration-changed') {
+			presentation.text = __('Configuration changed · run Redetect Varnish Capabilities again', 'ultracache');
+			presentation.tone = 'warning';
+			presentation.status = 'configuration-changed';
+			return presentation;
+		}
+
+		if (capability.applicable === false) {
+			presentation.text = presentation.activeBuckets.length === 1
+				? sprintf(__('Not applicable · one active HTML bucket (%s)', 'ultracache'), presentation.activeBuckets[0])
+				: __('Not applicable · fewer than two active HTML buckets', 'ultracache');
+			presentation.tone = 'neutral';
+			presentation.status = 'not-applicable';
+			return presentation;
+		}
+
+		const countText = presentation.totalBucketCount > 0
+			? sprintf(__('%1$d of %2$d', 'ultracache'), presentation.verifiedBucketCount, presentation.totalBucketCount)
+			: sprintf(__('%d verified', 'ultracache'), presentation.verifiedBucketCount);
+		const normalizedStatus = String(capability.status || '').toLowerCase();
+		if (normalizedStatus === 'observation-incomplete') {
+			presentation.text = __('Observation incomplete', 'ultracache')
+				+ ' · '
+				+ (presentation.message || __('The HTML-variant observation did not complete.', 'ultracache'));
+			presentation.tone = 'warning';
+			presentation.status = 'observation-incomplete';
+			return presentation;
+		}
+		if (capability.supported && effective.htmlVariants) {
+			presentation.ok = true;
+			presentation.text = __('Supported', 'ultracache') + ' · ' + countText
+				+ (presentation.activeBuckets.length ? ' · ' + presentation.activeBuckets.join(', ') : '');
+			presentation.tone = 'success';
+			presentation.status = 'supported';
+			return presentation;
+		}
+		if (capability.supported) {
+			presentation.text = __('Verification incomplete · endpoint proof is not current', 'ultracache');
+			presentation.tone = 'warning';
+			presentation.status = 'verification-incomplete';
+			return presentation;
+		}
+
+		presentation.text = __('Not supported', 'ultracache') + ' · ' + countText;
+		presentation.tone = 'warning';
+		presentation.status = 'not-supported';
+		return presentation;
+	}
+
+	function renderHtmlVariantCapabilityDetails(presentation) {
+		if (!presentation || !presentation.hasCapability) {
+			return null;
+		}
+		const bucketText = presentation.activeBuckets.length
+			? presentation.activeBuckets.join(', ')
+			: __('None reported', 'ultracache');
+		return h('div', { className: 'mt-4 pt-4 border-t border-white/5', key: 'html-variant-details' }, [
+			h('div', { className: 'text-xs font-semibold text-zinc-300 mb-2' }, __('HTML variant verification details', 'ultracache')),
+			presentation.message ? h('div', { className: 'text-xs text-zinc-400 mb-3 whitespace-pre-line break-words' }, presentation.message) : null,
+			h(DetailRow, { label: __('Active buckets', 'ultracache'), value: bucketText }),
+			h(DetailRow, { label: __('Verified buckets', 'ultracache'), value: sprintf(__('%1$d of %2$d', 'ultracache'), presentation.verifiedBucketCount, presentation.totalBucketCount) }),
+			presentation.details.length ? h('div', { className: 'mt-3 space-y-3' }, presentation.details.map((detail, index) => {
+				const bucket = String(detail.bucket || sprintf(__('Bucket %d', 'ultracache'), index + 1));
+				const variants = String(detail.firstVariant || '—') + ' / ' + String(detail.secondVariant || '—');
+				const httpCodes = String(Number(detail.firstHttpCode || 0)) + ' / ' + String(Number(detail.secondHttpCode || 0));
+				const parts = [
+					detail.supported ? __('Verified', 'ultracache') : __('Failed', 'ultracache'),
+					sprintf(__('HTTP %s', 'ultracache'), httpCodes),
+					sprintf(__('returned %s', 'ultracache'), variants),
+					detail.secondCacheVerified ? __('HIT/STALE verified', 'ultracache') : __('HIT/STALE not verified', 'ultracache'),
+					detail.varnishDetected ? __('Varnish detected', 'ultracache') : __('Varnish not detected', 'ultracache'),
+				];
+				return h(DetailRow, { key: 'html-variant-bucket-' + index, label: bucket, value: parts.join(' · ') });
+			})) : null,
+		]);
+	}
 
 	function renderVarnishDiagnosticRows(rows, tone) {
 		return h('div', { className: 'space-y-3' }, rows.map((row) => h('div', {
@@ -345,57 +438,6 @@
 		])));
 	}
 
-	function VarnishQueueFailures() {
-		const [open, setOpen] = useState(false), [data, setData] = useState(null);
-		const [busy, setBusy] = useState(false), [error, setError] = useState('');
-		const [history, setHistory] = useState([]), [index, setIndex] = useState(0);
-		const sequence = useRef(0), pending = useRef(null);
-		useEffect(() => () => { sequence.current++; }, []);
-		async function load(cursor, nextHistory, nextIndex) {
-			const token = ++sequence.current;
-			pending.current = {cursor, nextHistory, nextIndex};
-			setBusy(true); setError('');
-			try {
-				const response = await apiRequest('varnish_queue_failures', cursor);
-				if (token !== sequence.current) { return; }
-				setData(response.failures);
-				setHistory(nextHistory.map((entry, position) => position === nextIndex ? {...entry, snapshotId: response.failures.snapshotId} : entry));
-				setIndex(nextIndex);
-			} catch (failure) {
-				if (token === sequence.current) { setError(failure.message || String(failure)); }
-			} finally { if (token === sequence.current) { setBusy(false); } }
-		}
-		function refresh() { const cursor = {beforeId: 0, snapshotId: 0}; load(cursor, [cursor], 0); }
-		function next() {
-			const cursor = {beforeId: data.nextBeforeId, snapshotId: data.snapshotId};
-			const nextHistory = history.slice(0, index + 1).concat([cursor]);
-			load(cursor, nextHistory, index + 1);
-		}
-		return h('div', { className: 'uc-varnish-queue-failures mt-4' }, [
-			h(Button, { key: 'browse', disabled: busy, onClick: () => { setOpen(!open); if (!open && !data) { refresh(); } } }, open ? __('Hide queue failures', 'ultracache') : __('Browse all queue failures', 'ultracache')),
-			open ? h('div', { key: 'body', className: 'mt-3' }, [
-				h(Button, { key: 'refresh', disabled: busy, onClick: refresh }, __('Refresh failures', 'ultracache')),
-				busy ? h('p', { key: 'loading', role: 'status' }, __('Reading stored queue failures…', 'ultracache')) : null,
-				error ? h('div', { key: 'error', role: 'alert' }, [h('p', { key: 'message' }, error), h(Button, { key: 'retry', disabled: busy, onClick: () => { const p = pending.current; if (p) { load(p.cursor, p.nextHistory, p.nextIndex); } } }, __('Retry read', 'ultracache'))]) : null,
-				data ? h('div', { key: 'results' }, [
-					h('p', { key: 'summary' }, sprintf(__('Page %1$d · %2$d stored failures. Refresh to include newly added rows.', 'ultracache'), index + 1, data.total)),
-					h('div', { key: 'table-wrap', style: {overflowX: 'auto'} }, h('table', { className: 'widefat striped', 'aria-label': __('Stored Varnish queue failures', 'ultracache') }, [
-						h('thead', { key: 'head' }, h('tr', {}, [__('URL', 'ultracache'), __('Failure', 'ultracache'), __('Attempts', 'ultracache')].map(label => h('th', { key: label, scope: 'col' }, label)))),
-						h('tbody', { key: 'rows' }, data.items.length ? data.items.map(item => h('tr', { key: item.id, 'data-queue-failure-id': item.id }, [
-							h('td', { key: 'url', style: {overflowWrap: 'anywhere'} }, item.url),
-							h('td', { key: 'message', style: {whiteSpace: 'pre-wrap', overflowWrap: 'anywhere'} }, formatQueueTerminalErrorDetail(item, true)),
-							h('td', { key: 'attempts' }, String(item.attempts)),
-						])) : h('tr', {}, h('td', {colSpan: 3}, __('No stored failures on this page.', 'ultracache')))),
-					])),
-					h('div', { key: 'pager', className: 'mt-3 flex gap-2' }, [
-						h(Button, { key: 'previous', disabled: busy || index < 1, onClick: () => load(history[index - 1], history, index - 1) }, __('Previous failures', 'ultracache')),
-						h(Button, { key: 'next', disabled: busy || !data.hasMore, onClick: next }, __('Next failures', 'ultracache')),
-					]),
-				]) : null,
-				]) : null,
-		]);
-	}
-
 	function renderVarnishDiagnosticsAccordion(varnish, form) {
 		const source = varnish && typeof varnish === 'object' ? varnish : {};
 		const settings = form && typeof form === 'object' ? form : {};
@@ -407,6 +449,7 @@
 		const capabilityStates = endpointCapabilities.capabilityStates && typeof endpointCapabilities.capabilityStates === 'object' ? endpointCapabilities.capabilityStates : {};
 		const publicPathCapabilities = endpointCapabilities.publicPath && typeof endpointCapabilities.publicPath === 'object' ? endpointCapabilities.publicPath : {};
 		const staleGracePresentation = getStaleGracePolicyPresentation(source);
+		const htmlVariantPresentation = getHtmlVariantCapabilityPresentation(basicTest, effectiveCapabilities);
 		const endpoints = Array.isArray(endpointCapabilities.endpoints) ? endpointCapabilities.endpoints : [];
 		const runtimePlanner = source.runtimePlanner && typeof source.runtimePlanner === 'object' ? source.runtimePlanner : {};
 		const targetedPlan = runtimePlanner.targeted && typeof runtimePlanner.targeted === 'object' ? runtimePlanner.targeted : {};
@@ -417,8 +460,10 @@
 		const metrics = source.metrics && typeof source.metrics === 'object' ? source.metrics : {};
 		const runtimeOutcomes = metrics.runtimeOutcomes && typeof metrics.runtimeOutcomes === 'object' ? metrics.runtimeOutcomes : {};
 		const runtimeStrategies = metrics.runtimeStrategies && typeof metrics.runtimeStrategies === 'object' ? metrics.runtimeStrategies : {};
+		const esiMetrics = metrics.esi && typeof metrics.esi === 'object' ? metrics.esi : {};
+		const esiLast24Hours = esiMetrics.last24Hours && typeof esiMetrics.last24Hours === 'object' ? esiMetrics.last24Hours : {};
+		const wooEsiLast24Hours = esiLast24Hours.woocommerceMiniCart && typeof esiLast24Hours.woocommerceMiniCart === 'object' ? esiLast24Hours.woocommerceMiniCart : {};
 		const performance = source.performanceSnapshot && typeof source.performanceSnapshot === 'object' ? source.performanceSnapshot : {};
-		const performanceRecommendations = Array.isArray(performance.recommendations) ? performance.recommendations.filter(Boolean) : [];
 		const configuredEndpointCount = Number(endpointCapabilities.configuredEndpointCount || source.endpointCount || 0);
 		let verifiedEndpointCount = Number(endpointCapabilities.verifiedExactEndpointCount || 0);
 		const contractEndpointCount = Number(endpointCapabilities.contractEndpointCount || 0);
@@ -509,29 +554,21 @@
 				? { ok: false, text: __('Not supported', 'ultracache') + ' · ' + reason, tone: 'warning' }
 				: { ok: false, text: __('Not tested', 'ultracache') + ' · ' + reason, tone: 'neutral' };
 		};
-		const planScopeVerified = (plan) => {
-			if (!plan || !plan.canExecute || plan.plannedOutcome !== 'complete') return false;
-			const capability = {
-				'exact-purge': 'exactPurge', 'exact-ban': 'exactBan',
-				'soft-purge': 'softPurge', 'html-flush': 'htmlFlush', 'host-flush': 'hostFlush',
-			}[String(plan.selectedStrategy || '')];
-			return capability ? !!effectiveCapabilities[capability]
-				: plan.selectedStrategy === 'admin-ban' && !!plan.exactInvalidationVerified;
-		};
 		const planText = (plan) => {
-			if (!plan || typeof plan !== 'object') return __('Unavailable', 'ultracache');
+			if (!plan || typeof plan !== 'object') {
+				return __('Unavailable', 'ultracache');
+			}
 			const strategy = String(plan.selectedStrategy || 'none').replace(/-/g, ' ');
-			const state = plan.canExecute
-				? (planScopeVerified(plan) ? __('Scope verified', 'ultracache') : __('Scope not verified', 'ultracache'))
-				: __('Unavailable', 'ultracache');
-			return strategy + ' · ' + state + (plan.usingFallback ? ' · ' + __('fallback', 'ultracache') : '');
+			const outcome = String(plan.plannedOutcome || 'unsupported').replace(/-/g, ' ');
+			return strategy + ' · ' + outcome + (plan.usingFallback ? ' · ' + __('fallback', 'ultracache') : '');
 		};
 		const runtimeOutcomeText = ['complete', 'partial', 'degraded', 'unsupported', 'failed'].map((key) => {
 			return key + ' ' + formatNumber(runtimeOutcomes[key] || 0);
 		}).join(' · ');
 		const strategyEntries = Object.keys(runtimeStrategies).map((key) => [key, Number(runtimeStrategies[key] || 0)])
 			.filter((item) => item[1] > 0)
-			.sort((left, right) => right[1] - left[1]);
+			.sort((left, right) => right[1] - left[1])
+			.slice(0, 8);
 		const strategyText = strategyEntries.length
 			? strategyEntries.map((item) => item[0].replace(/-/g, ' ') + ' ' + formatNumber(item[1])).join(' · ')
 			: __('No recorded strategy', 'ultracache');
@@ -549,11 +586,49 @@
 			return Number.isFinite(number) ? number.toFixed(1).replace(/\.0$/, '') : '0';
 		};
 		const formatMetricDuration = (value) => formatMetricDecimal(value) + ' ms';
+		const esiSampleRate = Math.max(1, Number(esiMetrics.sampleRate || 1));
+		const esiSampledRequests = Math.max(0, Number(esiLast24Hours.sampledRequests || 0));
+		const esiEstimatedRequests = Math.max(0, Number(esiLast24Hours.estimatedRequests || 0));
+		const esiContainedErrors = Math.max(0, Number(esiLast24Hours.containedErrors || 0));
+		const esiRuntimeRows = esiSampledRequests < 1
+			? [
+				[__('Sampling', 'ultracache'), false, __('No sampled requests', 'ultracache'), 'neutral'],
+				[__('Contained errors', 'ultracache'), 0 === esiContainedErrors, formatNumber(esiContainedErrors), esiContainedErrors > 0 ? 'warning' : 'neutral'],
+			]
+			: [
+				[__('Sampling rate', 'ultracache'), false, sprintf(__('1 in %d fragment requests', 'ultracache'), esiSampleRate), 'neutral'],
+				[__('Sampled requests', 'ultracache'), false, formatNumber(esiSampledRequests), 'neutral'],
+				[__('Estimated requests', 'ultracache'), false, sprintf(__('%1$s total · %2$s per hour', 'ultracache'), formatNumber(esiEstimatedRequests), formatMetricDecimal(esiLast24Hours.estimatedRequestsPerHour)), 'neutral'],
+				[__('Estimated request mix', 'ultracache'), false, sprintf(__('%1$s public · %2$s private', 'ultracache'), formatNumber(esiLast24Hours.estimatedPublicRequests || 0), formatNumber(esiLast24Hours.estimatedPrivateRequests || 0)), 'neutral'],
+				[__('Average render time', 'ultracache'), false, formatMetricDuration(esiLast24Hours.averageRenderMs), 'neutral'],
+				[__('Maximum render time', 'ultracache'), false, formatMetricDuration(esiLast24Hours.maximumRenderMs), 'neutral'],
+				[__('Average output size', 'ultracache'), false, formatBytes(esiLast24Hours.averageOutputBytes || 0), 'neutral'],
+				[__('Contained errors', 'ultracache'), 0 === esiContainedErrors, formatNumber(esiContainedErrors), esiContainedErrors > 0 ? 'warning' : 'neutral'],
+			];
+		const wooEsiSampledRequests = Math.max(0, Number(wooEsiLast24Hours.sampledRequests || 0));
+		const wooEsiEstimatedRequests = Math.max(0, Number(wooEsiLast24Hours.estimatedRequests || 0));
+		const wooEsiAverageRenderMs = Math.max(0, Number(wooEsiLast24Hours.averageRenderMs || 0));
+		const wooEsiContainedErrors = Math.max(0, Number(wooEsiLast24Hours.containedErrors || 0));
+		const wooEsiHighRenderCost = wooEsiEstimatedRequests >= 20 && wooEsiAverageRenderMs >= 100;
+		const wooEsiRuntimeRows = wooEsiSampledRequests < 1
+			? [
+				[__('Sampling', 'ultracache'), false, __('No sampled requests', 'ultracache'), 'neutral'],
+				[__('Contained errors', 'ultracache'), 0 === wooEsiContainedErrors, formatNumber(wooEsiContainedErrors), wooEsiContainedErrors > 0 ? 'warning' : 'neutral'],
+			]
+			: [
+				[__('Sampled requests', 'ultracache'), false, formatNumber(wooEsiSampledRequests), 'neutral'],
+				[__('Estimated requests', 'ultracache'), false, sprintf(__('%1$s total · %2$s per hour', 'ultracache'), formatNumber(wooEsiEstimatedRequests), formatMetricDecimal(wooEsiLast24Hours.estimatedRequestsPerHour)), 'neutral'],
+				[__('Average render time', 'ultracache'), false, formatMetricDuration(wooEsiAverageRenderMs), wooEsiHighRenderCost ? 'warning' : 'neutral'],
+				[__('Maximum render time', 'ultracache'), false, formatMetricDuration(wooEsiLast24Hours.maximumRenderMs), 'neutral'],
+				[__('Average output size', 'ultracache'), false, formatBytes(wooEsiLast24Hours.averageOutputBytes || 0), 'neutral'],
+				[__('Contained errors', 'ultracache'), 0 === wooEsiContainedErrors, formatNumber(wooEsiContainedErrors), wooEsiContainedErrors > 0 ? 'warning' : 'neutral'],
+			];
+
 		const secretConfigured = !!(source.secretConfigured || settings.varnishCliKeyConfigured);
 		const secretStatus = settings.varnishCliKeyExternal
 			? __('Configured externally', 'ultracache')
 			: (settings.varnishCliKeyManaged ? __('Managed by UltraCache', 'ultracache') : (secretConfigured ? __('Configured', 'ultracache') : __('Not configured', 'ultracache')));
-		const terminalErrorDetails = Array.isArray(queue.terminalErrorDetails) ? queue.terminalErrorDetails : [];
+		const terminalErrorDetails = Array.isArray(queue.terminalErrorDetails) ? queue.terminalErrorDetails.slice(0, 12) : [];
 		const lastOperationType = String(last.operationType || last.testType || last.type || '').replace(/-/g, ' ');
 		const lastOperationStatus = String(last.runtimeOutcome || last.status || (last.success ? 'success' : '')).replace(/-/g, ' ');
 
@@ -569,20 +644,10 @@
 			publicPathCapabilities.esiStatus,
 			publicPathCapabilities.esiMessage
 		);
-		// These are observations from the existing authenticated capability check.
-		// The server owns activation and validates its current module/configuration.
-		const parallelObservations = endpoints.map(endpoint => endpoint.parallelESI).filter(value => value && value.schemaVersion === 1);
-		const parallelKnown = !isAdminMode && endpoints.length > 0 && parallelObservations.length === endpoints.length;
-		const parallelActive = parallelKnown && parallelObservations.every(value => value.effective === true);
-		const parallelText = !parallelKnown ? __('Not reported by every endpoint', 'ultracache')
-			: (parallelActive ? __('Active on every endpoint', 'ultracache')
-				: (!parallelObservations.every(value => value.available) ? __('Unavailable on one or more endpoints', 'ultracache')
-					: (parallelObservations.some(value => value.enabled && !value.verified) ? __('Requested; runtime verification pending', 'ultracache')
-						: __('Available; inactive on one or more endpoints', 'ultracache'))));
 		const flushCapability = flushScope.htmlCapability && typeof flushScope.htmlCapability === 'object'
 			? flushScope.htmlCapability
 			: {};
-		const flushSupported = !!flushCapability.htmlInvalidationVerified || !!flushCapability.entireHostVerified;
+		const flushSupported = !!flushScope.supported || !!flushScope.hostSupported;
 		const entireHostStatus = String(flushCapability.entireHostStatus || 'not-tested').toLowerCase();
 		const entireHostNotApplicable = ['not-applicable', 'not-applicable-static-bypass'].indexOf(entireHostStatus) !== -1;
 		const flushTested = Number(flushCapability.testedAt || 0) > 0;
@@ -656,14 +721,14 @@
 				: capabilityRow(__('Origin revalidation', 'ultracache'), 'originRevalidation', !!effectiveCapabilities.originRevalidation),
 			[__('Public ESI', 'ultracache'), publicEsiPresentation.ok, publicEsiPresentation.text, publicEsiPresentation.tone],
 			[__('Private ESI', 'ultracache'), privateEsiPresentation.ok, privateEsiPresentation.text, privateEsiPresentation.tone],
-			[__('Parallel ESI · last capability check', 'ultracache'), parallelActive, parallelText, 'neutral'],
+			[__('HTML variants', 'ultracache'), htmlVariantPresentation.ok, htmlVariantPresentation.text, htmlVariantPresentation.tone],
 		];
 		const runtimeRows = [
-			[__('Targeted runtime plan', 'ultracache'), planScopeVerified(targetedPlan), planText(targetedPlan), planScopeVerified(targetedPlan) ? 'success' : 'neutral'],
-			[__('Site runtime plan', 'ultracache'), planScopeVerified(sitePlan), planText(sitePlan), planScopeVerified(sitePlan) ? 'success' : 'neutral'],
+			[__('Targeted runtime plan', 'ultracache'), String(targetedPlan.plannedOutcome || '') === 'complete', planText(targetedPlan), String(targetedPlan.plannedOutcome || '') === 'complete' ? 'success' : 'warning'],
+			[__('Site runtime plan', 'ultracache'), String(sitePlan.plannedOutcome || '') === 'complete', planText(sitePlan), String(sitePlan.plannedOutcome || '') === 'complete' ? 'success' : 'warning'],
 			[__('Flush scope status', 'ultracache'), flushStatusPresentation.ok, flushStatusPresentation.text, flushStatusPresentation.tone],
 			[__('ESI capability status', 'ultracache'), esiRuntimePresentation.ok, esiRuntimePresentation.text, esiRuntimePresentation.tone],
-			[__('Queue', 'ultracache'), queue.countsAvailable !== false && Number(queue.terminalErrors || queue.failed || 0) === 0, queue.countsAvailable === false ? (queue.message || __('Queue counters unavailable.', 'ultracache')) : formatNumber(queue.planned || queue.pending || 0) + ' pending · ' + formatNumber(queue.processing || 0) + ' processing · ' + formatNumber(queue.retrying || 0) + ' retrying · ' + formatNumber(queue.terminalErrors || queue.failed || 0) + ' errors', queue.countsAvailable === false || Number(queue.terminalErrors || queue.failed || 0) > 0 ? 'warning' : 'neutral'],
+			[__('Queue', 'ultracache'), Number(queue.terminalErrors || queue.failed || 0) === 0, formatNumber(queue.planned || queue.pending || 0) + ' pending · ' + formatNumber(queue.processing || 0) + ' processing · ' + formatNumber(queue.retrying || 0) + ' retrying · ' + formatNumber(queue.terminalErrors || queue.failed || 0) + ' errors', Number(queue.terminalErrors || queue.failed || 0) > 0 ? 'warning' : 'neutral'],
 			[__('Runtime outcomes', 'ultracache'), Number(runtimeOutcomes.failed || 0) === 0, runtimeOutcomeText, Number(runtimeOutcomes.failed || 0) > 0 ? 'warning' : 'neutral'],
 			[__('Runtime strategies', 'ultracache'), strategyEntries.length > 0, strategyText],
 			[__('Performance snapshot', 'ultracache'), !!performance.tested && !performance.configurationChanged && !performance.stale, performanceText, performance.tested && !performance.configurationChanged && !performance.stale ? 'success' : (performance.tested ? 'warning' : 'neutral')],
@@ -686,12 +751,20 @@
 					h('div', { className: 'rounded bg-black/10 p-4', key: 'capabilities' }, [
 						h('div', { className: 'text-xs font-bold tracking-widest text-zinc-400 mb-2' }, __('Effective capability intersection', 'ultracache')),
 						renderVarnishDiagnosticRows(capabilityRows, 'neutral'),
+						renderHtmlVariantCapabilityDetails(htmlVariantPresentation),
 					]),
 					h('div', { className: 'rounded bg-black/10 p-4', key: 'runtime' }, [
 						h('div', { className: 'text-xs font-bold tracking-widest text-zinc-400 mb-2' }, __('Runtime planner, queue, and measurements', 'ultracache')),
 						renderVarnishDiagnosticRows(runtimeRows, 'neutral'),
 					]),
-
+					h('div', { className: 'rounded bg-black/10 p-4', key: 'esi-runtime' }, [
+						h('div', { className: 'text-xs font-bold tracking-widest text-zinc-400 mb-2' }, __('All ESI fragments — last 24 hours', 'ultracache')),
+						renderVarnishDiagnosticRows(esiRuntimeRows, 'neutral'),
+					]),
+					h('div', { className: 'rounded bg-black/10 p-4', key: 'woo-esi-runtime' }, [
+						h('div', { className: 'text-xs font-bold tracking-widest text-zinc-400 mb-2' }, __('WooCommerce mini-cart ESI — last 24 hours', 'ultracache')),
+						renderVarnishDiagnosticRows(wooEsiRuntimeRows, 'neutral'),
+					]),
 				]),
 				h('div', { className: 'grid grid-cols-1 xl:grid-cols-2 gap-6 mt-6', key: 'diagnostic-final-grid' }, [
 					h('div', { className: 'rounded bg-black/10 p-4', key: 'endpoints' }, [
@@ -703,13 +776,12 @@
 							const endpointConnectionLabel = endpointMode === 'admin' ? __('Admin connection', 'ultracache') : __('HTTP connection', 'ultracache');
 							const endpointTested = Number(endpoint.testedAt || 0) > 0;
 							const endpointCapabilityStates = endpoint.capabilityStates && typeof endpoint.capabilityStates === 'object' ? endpoint.capabilityStates : {};
-							const preferredExactState = (String(source.method || '').toUpperCase() === 'BAN' ? endpointCapabilityStates.exactBan : endpointCapabilityStates.exactPurge) || {};
 							const endpointExactState = endpointMode === 'admin'
 								? (endpointCapabilityStates.exactBan || {})
-								: ([endpointCapabilityStates.exactPurge, endpointCapabilityStates.exactBan].find(state => state && (state.current || state.behaviorVerified)) || preferredExactState);
+								: ((String(source.method || '').toUpperCase() === 'BAN' ? endpointCapabilityStates.exactBan : endpointCapabilityStates.exactPurge) || {});
 							const endpointExactReason = String(endpointExactState.message || endpointExactState.reasonCode || __('No persisted exact-invalidation outcome exists for this endpoint.', 'ultracache')).replace(/-/g, ' ');
+							const endpointExactTested = !!endpointExactState.tested;
 							const endpointExactVerified = !!endpointExactState.current || !!endpointExactState.behaviorVerified;
-							const endpointExactTested = !!endpointExactState.tested || endpointExactVerified;
 							const endpointConnectionReason = String(endpoint.lastFailure || __('No control-connection probe result is stored for this endpoint.', 'ultracache'));
 							const endpointConnectionSupported = endpointMode === 'admin' ? (!!endpoint.controlConnectionVerified || !!endpoint.exactInvalidation) : !!endpoint.runtimeReachable;
 							const endpointExactStatus = String(endpointExactState.state || 'not-tested').toLowerCase();
@@ -754,88 +826,17 @@
 							[__('Message', 'ultracache'), !!last.message, last.message || '', 'neutral'],
 							[__('URL', 'ultracache'), !!last.url, last.url || '', 'neutral'],
 						].filter((row) => row[2] !== ''), 'neutral'),
-						queue.detailsAvailable === false ? h('p', { key: 'details-error', role: 'alert', className: 'mt-3 text-xs text-amber-200' }, queue.message || __('Failure details could not be read.', 'ultracache')) : null,
 						terminalErrorDetails.length ? h('div', { className: 'mt-4 space-y-2', key: 'terminal-errors' }, terminalErrorDetails.map((detail, index) => h('div', {
 							className: 'text-xs text-amber-200 bg-amber-500/10 border border-amber-500/20 rounded-xl px-3 py-2 whitespace-pre-line break-words',
 							key: 'terminal-error-' + index,
-						}, formatQueueTerminalErrorDetail(detail, false)))) : queue.detailsAvailable === false ? null : h('div', { className: 'mt-3 text-xs text-zinc-500' }, Number(queue.terminalErrors || 0) > 0 ? __('Failure details are unavailable in this diagnostic response.', 'ultracache') : __('No terminal Varnish queue failures are recorded.', 'ultracache')),
-						(queue.countsAvailable !== false && (queue.terminalErrorDetailsTruncated || Number(queue.terminalErrors || 0) > terminalErrorDetails.length)) ? h('p', { className: 'mt-3 text-xs text-amber-200', key: 'partial-terminal-details' }, sprintf(__('Showing %1$d of %2$d terminal failure details returned by this diagnostic read. The queue detail inventory is incomplete.', 'ultracache'), terminalErrorDetails.length, Number(queue.terminalErrors || 0))) : null,
-						h(VarnishQueueFailures, { key: 'failure-browser' }),
+						}, formatQueueTerminalErrorDetail(detail, false)))) : h('div', { className: 'mt-3 text-xs text-zinc-500' }, __('No terminal Varnish queue failures are recorded.', 'ultracache')),
 					]),
-					performanceRecommendations.length ? h('div', { className: 'rounded bg-black/10 p-4', key: 'performance-recommendations' }, [
-						h('div', { className: 'text-xs font-bold tracking-widest text-zinc-400 mb-2' }, __('Stored performance recommendations', 'ultracache')),
-						performanceRecommendations.map((recommendation, index) => h('p', { className: 'text-xs whitespace-pre-wrap break-words', key: 'recommendation-' + index }, String(recommendation))),
-					]) : null,
 				]),
 			]),
 		]);
 	}
 
-	function VarnishCapabilityDialog({ open, state, onClose, children }) {
-		const dialog = useRef(null);
-		useEffect(() => {
-			if (!open) { return; }
-			if (dialog.current) { dialog.current.focus(); }
-			const escape = event => { if (event.key === 'Escape') { event.preventDefault(); onClose(); } };
-			window.addEventListener('keydown', escape);
-			return () => window.removeEventListener('keydown', escape);
-		}, [open]);
-		if (!open) { return null; }
-		const progress = state.progress || {};
-		const total = Math.max(0, Number(progress.totalSteps || 0));
-		const completed = Math.min(total, Math.max(0, Number(progress.completedSteps || 0)));
-		const finished = ['done', 'failed'].includes(state.status);
-		return core.ReactDOMApi.createPortal(h('div', { className: 'uc-runtime-scan-modal uc-varnish-capability-modal', 'data-status': state.status, role: 'presentation',
-			onClick: event => { if (event.target === event.currentTarget) { onClose(); } } },
-			h('div', { className: 'uc-runtime-scan-modal__dialog', role: 'dialog', 'aria-modal': 'true',
-				'aria-labelledby': 'uc-varnish-capability-title', 'aria-describedby': 'uc-varnish-capability-status', tabIndex: -1, ref: dialog }, [
-				h('div', { className: 'uc-support-modal__eyebrow', key: 'eyebrow' }, __('Varnish Cache', 'ultracache')),
-				h('h3', { className: 'uc-support-modal__title', id: 'uc-varnish-capability-title', key: 'title' }, __('Detect Varnish Capabilities', 'ultracache')),
-				finished ? h(StatusPill, { ok: state.status === 'done', tone: state.status === 'done' ? 'success' : 'warning',
-					text: state.status === 'done' ? __('Detection completed', 'ultracache') : __('Detection failed', 'ultracache'), key: 'outcome' }) : null,
-				h('p', { className: 'uc-support-modal__text', key: 'intro' }, __('Tests the saved Varnish connection and cache capabilities using dedicated canaries.', 'ultracache')),
-				h('div', { className: 'uc-runtime-scan-modal__progress', key: 'progress' }, [
-					h('div', { className: 'uc-runtime-scan-modal__progress-head', key: 'head' }, [
-						h('span', { className: 'uc-runtime-scan-modal__status', id: 'uc-varnish-capability-status', role: state.status === 'failed' ? 'alert' : 'status', key: 'message' }, state.message),
-						total > 0 ? h('span', { className: 'uc-runtime-scan-modal__percent', key: 'count' }, sprintf(__('%1$d / %2$d stages', 'ultracache'), completed, total)) : null,
-					]),
-					total > 0 ? h('div', { className: 'uc-runtime-scan-modal__track', role: 'progressbar',
-						'aria-label': __('Completed capability test stages', 'ultracache'), 'aria-valuemin': 0, 'aria-valuemax': total, 'aria-valuenow': completed, key: 'track' },
-						h('div', { className: 'uc-runtime-scan-modal__bar', style: { width: String(100 * completed / total) + '%' } }))
-						: (!finished ? h('p', { className: 'uc-support-modal__text', key: 'pending' }, __('Waiting for the detection job to report its stages…', 'ultracache')) : null),
-					progress.probeStep && !finished ? h('p', { className: 'uc-support-modal__text', key: 'step' }, [progress.endpoint, progress.method, progress.probeStep].filter(Boolean).join(' · ')) : null,
-					]),
-				finished && state.result ? h('div', { className: 'mt-4 text-sm text-zinc-200 whitespace-pre-line break-words', key: 'result' }, formatVarnishResultMessage(state.result, state.message)) : null,
-				finished ? h('div', { key: 'capabilities' }, children) : null,
-				h('div', { className: 'uc-runtime-scan-modal__actions', key: 'actions' }, h(Button, { onClick: onClose }, finished ? __('Close', 'ultracache') : __('Hide progress', 'ultracache'))),
-			])), document.getElementById('uc-dashboard'));
-	}
-
-	function VarnishCard({ form, savedSettings, diagnostics, busy, canManageInfrastructure, onEnabledChange, onFieldChange, onSave, onDetect, onTest, onMeasurePerformance, onFlushAll, onFlushEntireHost, onRemoveConflictingDropins, onRecheckConflicts, setupMode }) {
-		const [capabilityOpen, setCapabilityOpen] = useState(false);
-		const [capabilityState, setCapabilityState] = useState({});
-		const capabilityInFlight = useRef(false), capabilityTrigger = useRef(null);
-		const closeCapabilities = () => {
-			setCapabilityOpen(false);
-			if (capabilityTrigger.current) { capabilityTrigger.current.focus(); }
-		};
-		async function showCapabilities(event) {
-			capabilityTrigger.current = event && event.currentTarget;
-			setCapabilityOpen(true);
-			if (capabilityInFlight.current) { return; }
-			capabilityInFlight.current = true;
-			setCapabilityState({ status: 'queued', message: __('Preparing Varnish capability detection…', 'ultracache') });
-			const failed = error => setCapabilityState(current => Object.assign({}, current, { status: 'failed', message: String(error && error.message || error), result: error && error.data || null }));
-			try {
-				await onTest({
-					onProgress: job => setCapabilityState(current => Object.assign({}, current, { status: job.status, message: job.message,
-						progress: job.progress && job.progress.totalSteps > 0 ? job.progress : current.progress })),
-					onResult: result => setCapabilityState(current => Object.assign({}, current, { status: 'done', message: result.message || __('Capability detection completed.', 'ultracache'), result })),
-					onError: failed,
-				});
-			} catch (error) { failed(error); }
-			finally { capabilityInFlight.current = false; }
-		}
+	function VarnishCard({ form, savedSettings, diagnostics, busy, canManageInfrastructure, onEnabledChange, onFieldChange, onSave, onDetect, onTest, onMeasurePerformance, onFlushAll, onFlushEntireHost, onRemoveConflictingDropins, onRecheckConflicts }) {
 		const varnish = diagnostics.varnish || {};
 		const varnishEnabled = !!form.varnishCliEnabled;
 		const infrastructureLocked = !canManageInfrastructure;
@@ -863,6 +864,7 @@
 			: (effectiveFlushScope === 'html'
 				? __('Flush HTML Pages', 'ultracache')
 				: (effectiveFlushScope === 'host' ? __('Flush Varnish for This Site', 'ultracache') : __('Immediate Site Flush Unavailable', 'ultracache')));
+		const refreshAhead = varnish.refreshAhead && typeof varnish.refreshAhead === 'object' ? varnish.refreshAhead : {};
 		const sharedCacheStatus = varnish.sharedCacheDelivery && typeof varnish.sharedCacheDelivery === 'object' ? varnish.sharedCacheDelivery : {};
 		const sharedCacheEnabled = !!sharedCacheStatus.enabled;
 		const automaticExpiryTtlMinutes = Number(sharedCacheStatus.ttlOnlyMinutes || sharedCacheStatus.ttlMinutes || 10);
@@ -874,6 +876,10 @@
 		const mode = form.varnishCliMode || 'http';
 		const isAdminMode = mode === 'admin';
 		const formServers = String(form.varnishCliServers || '');
+		const currentFrontendHost = (typeof window !== 'undefined' && window.location && window.location.hostname ? String(window.location.hostname).replace(/^www\./i, '') : '');
+		const frontendHostPattern = currentFrontendHost ? new RegExp('(^|\\s)(?:https?:\\/\\/)?(?:www\\.)?' + currentFrontendHost.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?::|\\s|$)', 'i') : null;
+		const formHasUnsafeEndpoint = !isAdminMode && /:(80|443|8443)(\s|$)/.test(formServers) && !!frontendHostPattern && frontendHostPattern.test(formServers);
+		const actionsBlocked = hasUnsafeEndpoints || formHasUnsafeEndpoint;
 		const strategyStatus = varnish.invalidationStrategy && typeof varnish.invalidationStrategy === 'object' ? varnish.invalidationStrategy : {};
 		const softCapability = strategyStatus.softCapability && typeof strategyStatus.softCapability === 'object' ? strategyStatus.softCapability : {};
 		const softSupported = !!softCapability.supported;
@@ -929,6 +935,7 @@
 		const performanceTested = !!performanceSnapshot.tested;
 		const performanceCurrent = performanceTested && !performanceSnapshot.configurationChanged && !performanceSnapshot.stale && ['configuration-changed', 'stale'].indexOf(String(performanceSnapshot.status || '')) === -1;
 		const performanceSignalsVisible = performanceCurrent && !!performanceSnapshot.signalsVisible;
+		const performanceRecommendations = Array.isArray(performanceSnapshot.recommendations) ? performanceSnapshot.recommendations.filter(Boolean).slice(0, 6) : [];
 		const formatMeasuredRate = (value) => {
 			const number = Number(value || 0);
 			return (Number.isFinite(number) ? number.toFixed(1).replace(/\.0$/, '') : '0') + '%';
@@ -941,12 +948,9 @@
 		const endpointCapabilityTone = !connectionConfigured || configuredCapabilityEndpoints < 1
 			? 'neutral'
 			: (endpointCapabilitiesAllVerified ? 'success' : 'warning');
-		const secretConfigured = !!form.varnishCliKeyConfigured;
+		const secretConfigured = !!(varnish.secretConfigured || form.varnishCliKeyConfigured);
 		const secretManaged = !!form.varnishCliKeyManaged;
 		const secretExternal = !!form.varnishCliKeyExternal;
-		const secretFieldStatus = secretConfigured
-			? __('Password exists, enter new password to replace', 'ultracache')
-			: __('Password not found, Enter Password', 'ultracache');
 		const modeLabel = isAdminMode ? 'Admin secret' : 'HTTP frontend';
 
 		const queuePending = Number(typeof queueStats.planned !== 'undefined' ? queueStats.planned : (queueStats.pending || 0));
@@ -992,7 +996,7 @@
 		const latestQueueError = queueTerminalDetails.length ? formatQueueTerminalErrorDetail(queueTerminalDetails[0], false) : '';
 		const lastError = latestQueueError || (productionInvalidationResult && (lastRuntimeOutcome === 'failed' || lastRuntimeOutcome === 'unsupported' || (!lastRuntimeOutcome && !productionInvalidationResult.success && !productionInvalidationResult.skipped)) ? String(productionInvalidationResult.message || __('Invalidation failed', 'ultracache')) : '');
 		const warningItems = [];
-		if (connectionConfigured && (!varnish.available || endpointCount < 1 || (isAdminMode && !secretConfigured) || hasUnsafeEndpoints)) {
+		if (connectionConfigured && (!varnish.available || endpointCount < 1 || (isAdminMode && !secretConfigured) || actionsBlocked)) {
 			warningItems.push({ category: 'configuration', label: __('Connection', 'ultracache'), message: __('Varnish is not ready. Check the connection settings, save them, and run Redetect Varnish Capabilities.', 'ultracache') });
 		}
 		if (controlConnectionTested && !controlConnectionAccepted) {
@@ -1030,9 +1034,6 @@
 				label: __('ESI', 'ultracache'),
 				message: String(esiCapability.message || __('Run Redetect Varnish Capabilities after installing the ESI VCL rules. Until verification succeeds, registered fragments render inline fallback HTML.', 'ultracache')),
 			});
-		}
-		if (queueStats.countsAvailable === false || queueStats.detailsAvailable === false) {
-			warningItems.push({category: 'queue', label: __('Queue diagnostics', 'ultracache'), message: queueStats.message || __('Queue diagnostics are unavailable. Read the stored failures again to retry.', 'ultracache')});
 		}
 		if (queueTerminal > 0 || (queuePending > 0 && queueProcessing === 0 && ['scheduled', 'recovered'].indexOf(refillWorkerStatus) === -1)) {
 			let queueWarning = __('Pending work has no active or scheduled worker.', 'ultracache');
@@ -1078,6 +1079,10 @@
 			: (runtimeDegraded > 0
 				? sprintf(__('%1$d complete · %2$d degraded', 'ultracache'), runtimeComplete, runtimeDegraded)
 				: sprintf(__('%d complete operations', 'ultracache'), runtimeComplete));
+		const strategyEntries = Object.keys(runtimeStrategies).map((key) => [key, Number(runtimeStrategies[key] || 0)]).filter((item) => item[1] > 0).sort((left, right) => right[1] - left[1]).slice(0, 3);
+		const runtimeStrategyLabel = strategyEntries.length
+			? strategyEntries.map((item) => String(item[0]).replace(/-/g, ' ') + ' ' + String(item[1])).join(' · ')
+			: __('No recorded strategy', 'ultracache');
 		const connectionSummaryLabel = exactInvalidationOk
 			? __('Connected and working', 'ultracache')
 			: (controlConnectionAccepted
@@ -1125,37 +1130,34 @@
 		return h(IntegrationAccordionCard, {
 			title: __("Varnish Cache", 'ultracache'),
 			description: __("Varnish integration supports two purge methods: HTTP frontend endpoint mode and admin-secret mode. Use the method your host exposes; HTTP mode is optional and is not required when admin-secret mode is configured.", 'ultracache'),
-			mainLabel: setupMode ? __('Use Varnish in this setup', 'ultracache') : __("Enable Varnish Cache", 'ultracache'),
-			mainDescription: setupMode ? __('Save the connection here or continue setup to apply this selection.', 'ultracache') : __("Enable the UltraCache Varnish integration. Turning this on opens the accordion; turning it off preserves the saved connection while disabling automatic Varnish runtime actions.", 'ultracache'),
+			mainLabel: __("Enable Varnish Cache", 'ultracache'),
+			mainDescription: __("Enable the UltraCache Varnish integration. Turning this on opens the accordion; turning it off preserves the saved connection while disabling automatic Varnish runtime actions.", 'ultracache'),
 			enabled: varnishEnabled,
 			onEnabledChange,
 			toggleDisabled: busy || infrastructureLocked,
 			toggleDisabledReason: infrastructureLocked ? __("Changing Varnish infrastructure settings requires plugin activation or network plugin management permission.", 'ultracache') : '',
 			keyName: 'varnish-cache',
 		}, [
-			infrastructureLocked ? h('div', { className: 'mt-4 mb-4 text-xs text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-xl px-3 py-2' }, __("Changing or testing Redis and Varnish infrastructure settings requires plugin activation or network plugin management permission.", 'ultracache')) : null,
+			infrastructureLocked ? h('div', { className: 'mt-4 mb-4 text-xs text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-xl px-3 py-2' }, __("Redis and Varnish infrastructure settings and actions require plugin activation or network plugin management permission.", 'ultracache')) : null,
 			!isAdminMode && endpointWarningMessages.length ? h('div', { className: 'space-y-2 mt-4' }, endpointWarningMessages.map((message, index) => h('div', { className: 'text-xs text-red-300 bg-red-500/10 border border-red-500/20 rounded-xl px-3 py-2', key: 'varnish-endpoint-warning-' + index }, message))) : null,
+			formHasUnsafeEndpoint ? h('div', { className: 'mt-4 text-xs text-red-300 bg-red-500/10 border border-red-500/20 rounded-xl px-3 py-2' }, __("This endpoint appears to point at the public WordPress frontend instead of a Varnish listener. External Varnish infrastructure and custom ports are allowed when intentionally configured.", 'ultracache')) : null,
 			h(CacheHelperConflictNotice, { diagnostics, busy, onRemove: onRemoveConflictingDropins, onRecheck: onRecheckConflicts }),
 			h('div', { className: 'grid grid-cols-1 md:grid-cols-2 gap-4 mt-4' }, [
-				h('div', { className: 'space-y-3', key: 'mode-wrap' }, [
-					h(SelectField, {
-						label: __("Purge mode", 'ultracache'),
-						description: __("Choose HTTP only when your host exposes a local Varnish HTTP purge listener. Choose Admin when your host provides the Varnish admin secret/socket.", 'ultracache'),
-						value: form.varnishCliMode || 'http',
-						onChange: (value) => onFieldChange('varnishCliMode', value),
-						disabled: connectionDisabled,
-						options: [
-							{ value: 'http', label: __("HTTP frontend endpoint", 'ultracache') },
-							{ value: 'admin', label: __("Admin secret", 'ultracache') },
-						],
-						key: 'mode',
-					}),
-					h(Button, { onClick: onDetect, disabled: busy || infrastructureLocked || !varnish.available, variant: 'light', key: 'detect' }, busy ? 'Working…' : __("Detect Varnish Configuration", 'ultracache')),
-				]),
-				renderFlushScopeControl({ state: flushScopeUi, busy, infrastructureLocked, onFieldChange }),
+				h(SelectField, {
+					label: __("Purge mode", 'ultracache'),
+					description: __("Choose HTTP only when your host exposes a local Varnish HTTP purge listener. Choose Admin when your host provides the Varnish admin secret/socket.", 'ultracache'),
+					value: form.varnishCliMode || 'http',
+					onChange: (value) => onFieldChange('varnishCliMode', value),
+					disabled: connectionDisabled,
+					options: [
+						{ value: 'http', label: __("HTTP frontend endpoint", 'ultracache') },
+						{ value: 'admin', label: __("Admin secret", 'ultracache') },
+					],
+					key: 'mode',
+				}),
 				h(TextField, {
 					label: isAdminMode ? 'Admin endpoints' : 'HTTP endpoints',
-					description: isAdminMode ? 'Space-separated Varnish admin endpoints in host:port format. Example: 127.0.0.1:6082' : 'Space-separated Varnish HTTP listener endpoints. Host:port defaults to HTTP; explicit http:// and https:// schemes are preserved. Examples: 127.0.0.1:82, http://varnish.internal:82, or https://varnish.example.com:443. The public site port is valid when it is the configured Varnish listener.',
+					description: isAdminMode ? 'Space-separated Varnish admin endpoints in host:port format. Example: 127.0.0.1:6082' : 'Space-separated Varnish HTTP listener endpoints. Host:port defaults to HTTP; explicit http:// and https:// schemes are preserved. Examples: 127.0.0.1:82, http://varnish.internal:82, or https://varnish.example.com:443. Public WordPress frontend endpoints are blocked.',
 					value: form.varnishCliServers || '',
 					onChange: (value) => onFieldChange('varnishCliServers', value),
 					disabled: connectionDisabled,
@@ -1166,8 +1168,8 @@
 					h(TextField, {
 						label: isAdminMode ? 'Admin secret' : 'HTTP token / VCL contract key',
 						description: secretExternal
-							? secretFieldStatus + '. ' + __('Configured in wp-config.php. Save replaces this credential in the UltraCache managed block.', 'ultracache')
-							: secretFieldStatus,
+							? 'Configured outside the UltraCache managed block in wp-config.php. It is read-only here.'
+							: (secretConfigured ? 'Managed by UltraCache in wp-config.php. Enter a new value to replace it; the current value is never displayed.' : 'Enter a value to save ULTRACACHE_VARNISH_PASSWORD in the UltraCache managed wp-config.php block. The optional CWP VCL v2 contract must use the same 32-128 character [A-Za-z0-9_-] token.'),
 						value: form.varnishCliKey || '',
 						onChange: (value) => {
 							onFieldChange('varnishCliKey', value);
@@ -1175,24 +1177,24 @@
 								onFieldChange('clearVarnishCliKey', false);
 							}
 						},
-						disabled: connectionDisabled,
-						placeholder: secretFieldStatus,
+						disabled: connectionDisabled || secretExternal,
+						placeholder: secretExternal ? 'Externally configured' : (secretConfigured ? 'Leave blank to keep current value' : 'Enter password or token'),
 						type: 'password',
 						name: 'ultracache_varnish_secret',
 						autoComplete: 'off',
 						key: 'key-input',
 					}),
-					(secretManaged || secretExternal) ? h(Button, {
+					secretManaged ? h(Button, {
 						onClick: () => onFieldChange('clearVarnishCliKey', !form.clearVarnishCliKey),
-						disabled: connectionDisabled,
+						disabled: connectionDisabled || secretExternal,
 						variant: form.clearVarnishCliKey ? 'primary' : 'light',
 						key: 'clear-key',
-					}, form.clearVarnishCliKey ? 'Password will be removed on save' : (secretExternal ? 'Remove password' : 'Remove managed password')) : null,
+					}, form.clearVarnishCliKey ? 'Password will be removed on save' : 'Remove managed password') : null,
 				]),
 				h(NumberRow, {
 					label: __("Timeout (seconds)", 'ultracache'),
 					description: isAdminMode ? 'Connection and read timeout for each Varnish admin endpoint. Maximum: 15 seconds.' : 'Connection and read timeout for each Varnish HTTP endpoint. Maximum: 15 seconds.',
-					value: form.varnishCliTimeoutSeconds ?? 2,
+					value: form.varnishCliTimeoutSeconds || 2,
 					onChange: (value) => onFieldChange('varnishCliTimeoutSeconds', value),
 					disabled: connectionDisabled,
 					min: 1,
@@ -1202,29 +1204,29 @@
 				}),
 				h(NumberRow, {
 					label: __("Varnish invalidations per minute", 'ultracache'),
-					description: __("Limits background PURGE and BAN operations sent to configured Varnish endpoints. Zero pauses background invalidations. This is independent from page warm-up speed and explicit manual flushes.", 'ultracache'),
+					description: __("Limits background PURGE and BAN operations sent to configured Varnish endpoints. This is independent from page warm-up speed.", 'ultracache'),
 					value: typeof form.varnishInvalidationsPerMinute === 'undefined' ? 10 : form.varnishInvalidationsPerMinute,
 					onChange: (value) => onFieldChange('varnishInvalidationsPerMinute', value),
 					disabled: connectionDisabled,
-					min: 0,
+					min: 1,
+					max: 600,
 					step: 1,
 					key: 'invalidation-rate',
 				}),
 			]),
 			h('div', { className: 'mt-4 flex flex-wrap gap-3' }, [
 				h(Button, { onClick: onSave, disabled: busy || infrastructureLocked, variant: 'primary' }, busy ? 'Working…' : 'Save Varnish Settings'),
-				h(Button, { onClick: showCapabilities, disabled: !capabilityInFlight.current && (busy || infrastructureLocked || formDirty || !connectionConfigured || !varnish.available), variant: 'light', title: formDirty ? __("Save Varnish Settings before redetecting capabilities.", 'ultracache') : '' }, capabilityInFlight.current ? __('Show capability progress', 'ultracache') : (busy ? 'Working…' : __("Redetect Varnish Capabilities", 'ultracache'))),
-				!setupMode ? h(Button, { onClick: onFlushAll, disabled: busy || formDirty || !connectionConfigured || !varnish.available || !siteFlushActionAvailable, variant: 'light', title: formDirty ? __("Save Varnish Settings before flushing.", 'ultracache') : '' }, busy ? 'Working…' : __("Flush Varnish Cache", 'ultracache')) : null,
+				h(Button, { onClick: onDetect, disabled: busy || infrastructureLocked || !varnish.available, variant: 'light' }, busy ? 'Working…' : __("Detect Varnish Configuration", 'ultracache')),
+				h(Button, { onClick: onTest, disabled: busy || infrastructureLocked || formDirty || !connectionConfigured || !varnish.available || actionsBlocked, variant: 'light', title: formDirty ? __("Save Varnish Settings before redetecting capabilities.", 'ultracache') : '' }, busy ? 'Working…' : __("Redetect Varnish Capabilities", 'ultracache')),
+				h(Button, { onClick: onFlushAll, disabled: busy || infrastructureLocked || formDirty || !connectionConfigured || !varnish.available || actionsBlocked || !siteFlushActionAvailable, variant: 'light', title: formDirty ? __("Save Varnish Settings before flushing.", 'ultracache') : '' }, busy ? 'Working…' : __("Flush Varnish Cache", 'ultracache')),
 			]),
 			formDirty ? h('div', { className: 'mt-3 text-xs text-amber-200 bg-amber-500/10 border border-amber-500/20 rounded-xl px-3 py-2' }, __("Unsaved Varnish changes detected. Save the settings before redetecting capabilities or flushing.", 'ultracache')) : null,
-			h('p', { className: 'mt-3 text-xs text-slate-400' }, __('Redetect tests Varnish with dedicated canaries, including public HTML reuse and ESI delivery.', 'ultracache')),
 			h('div', { className: 'uc-diagnostic-group mt-5', key: 'varnish-simple-status' }, [
 				h('div', { className: 'uc-section-title' }, __('Varnish status', 'ultracache')),
 				h('div', { className: 'grid grid-cols-1 lg:grid-cols-2 gap-x-6' }, simpleStatusRows),
 				simpleWarnings.length ? h('div', { className: 'space-y-2 mt-4' }, renderWarningSummary(simpleWarnings)) : null,
 			]),
 			renderVarnishDiagnosticsAccordion(varnish, form),
-			h(VarnishCapabilityDialog, { open: capabilityOpen, state: capabilityState, onClose: closeCapabilities, key: 'capability-dialog' }, renderVarnishDiagnosticsAccordion(varnish, form)),
 		]);
 	}
 
@@ -1232,7 +1234,6 @@
 		const source = context && typeof context === 'object' ? context : {};
 		const {
 			varnishForm,
-			pushToast,
 			setVarnishForm,
 			settingsRef,
 			queueSettingsPatch,
@@ -1253,7 +1254,6 @@
 			setVarnishForm((current) => {
 				const currentForm = current || {};
 				const next = Object.assign({}, currentForm, { [key]: value });
-				if (key === 'clearVarnishCliKey' && value) { next.varnishCliKey = ''; }
 				if (key === 'varnishCliMode') {
 					const previousMode = currentForm.varnishCliMode || 'http';
 					if (isDefaultVarnishServersForMode(currentForm.varnishCliServers, previousMode)) {
@@ -1275,7 +1275,6 @@
 				varnishCliServers: configuredServers,
 				varnishCliTimeoutSeconds: sourceForm.varnishCliTimeoutSeconds,
 				varnishInvalidationsPerMinute: sourceForm.varnishInvalidationsPerMinute,
-				varnishFlushScope: sourceForm.varnishFlushScope || 'auto',
 			};
 			if (includeSecretChanges && sourceForm.varnishCliKey) {
 				patch.varnishCliKey = sourceForm.varnishCliKey;
@@ -1286,9 +1285,9 @@
 			return patch;
 		}
 
-		async function performVarnishCapabilityDetection(onProgress) {
+		async function performVarnishCapabilityDetection() {
 			try {
-				const response = await apiRequest('varnish_behavior_test', {}, { onProgress });
+				const response = await apiRequest('varnish_behavior_test', {});
 				applyDashboardPayload(response || {});
 				mergeVarnishTestResult(response || {});
 				if (response && response.success === false) {
@@ -1309,22 +1308,33 @@
 			}
 		}
 
-		async function saveVarnishSettings(options = {}) {
+		async function redetectVarnishCapabilitiesAndSave(form) {
+			const response = await performVarnishCapabilityDetection();
+			const finalPatch = buildVarnishSettingsPatch(form, false);
+			await saveSettingsPatch(finalPatch);
+			return response;
+		}
+
+		async function saveVarnishSettings() {
 			return enqueueUiOperation('varnish_settings_save', 'Save Varnish settings', async () => {
 				const form = Object.assign({}, varnishForm || {});
-				const patch = buildVarnishSettingsPatch(form, true);
-				const response = await saveSettingsPatch(patch);
+				const firstPatch = buildVarnishSettingsPatch(form, true);
+				const firstResponse = await saveSettingsPatch(firstPatch);
 				setVarnishForm((current) => Object.assign({}, current || {}, {
 					varnishConnectionConfigured: true,
 					varnishCliKey: '',
 					clearVarnishCliKey: false,
 				}));
-				return response;
+
+				if (!firstPatch.varnishCliEnabled || !String(firstPatch.varnishCliServers || '').trim()) {
+					return firstResponse;
+				}
+
+				return redetectVarnishCapabilitiesAndSave(form);
 			}, {
-				processingText: 'Saving Varnish settings…',
-				successText: 'Varnish settings saved.',
-				failedText: 'Failed to save Varnish settings.',
-				propagateError: !!options.propagateError,
+				processingText: 'Saving Varnish settings, redetecting capabilities, and saving the verified configuration…',
+				successText: 'Varnish settings saved and capabilities redetected.',
+				failedText: 'Failed to save or verify Varnish settings.',
 			});
 		}
 
@@ -1378,20 +1388,11 @@
 			});
 		}
 
-		async function runVarnishTest(options = {}) {
+		async function runVarnishTest() {
 			assertVarnishSettingsSaved(__("Redetect Varnish Capabilities", 'ultracache'));
-			return enqueueUiOperation('varnish_test', 'Redetect Varnish capabilities', async (toastId) => {
-				try {
-					const result = await performVarnishCapabilityDetection(job => {
-						pushToast({ id: toastId, type: 'info', title: 'Redetect Varnish capabilities', text: job.message, persistent: true });
-						if (typeof options.onProgress === 'function') { options.onProgress(job); }
-					});
-					if (typeof options.onResult === 'function') { options.onResult(result); }
-					return result;
-				} catch (error) {
-					if (typeof options.onError === 'function') { options.onError(error); }
-					throw error;
-				}
+			return enqueueUiOperation('varnish_test', 'Redetect Varnish capabilities', async () => {
+				const form = Object.assign({}, varnishForm || {});
+				return redetectVarnishCapabilitiesAndSave(form);
 			}, {
 				processingText: 'Redetecting Varnish connection, invalidation, refill, and runtime capabilities…',
 				successText: (result) => result && result.message ? String(result.message) : 'Varnish capabilities redetected.',
@@ -1448,12 +1449,12 @@
 	admin.define('varnish', {
 		getDefaultVarnishServersForMode,
 		getStaleGracePolicyPresentation,
+		getHtmlVariantCapabilityPresentation,
 		isDefaultVarnishServersValue,
 		formatVarnishResultDetailLines,
 		formatVarnishResultMessage,
 		isVarnishFormDirty,
 		VarnishCard,
-		VarnishCapabilityDialog,
 		createController,
 	});
 })(window);

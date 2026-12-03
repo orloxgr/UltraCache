@@ -177,14 +177,40 @@
 	function renderControl({ state, busy, infrastructureLocked, onFieldChange }) {
 		return h(SelectField, {
 			label: __('Site-wide flush scope', 'ultracache'),
-			description: __('Send the selected site scope to the configured Varnish endpoints. Automatic selects HTML when static objects bypass Varnish, otherwise the entire site host. Site flush uses a host-scoped BAN or a recorded custom receiver method. A prior capability scan is not required.', 'ultracache'),
+			description: state.runtimeStrategy.indexOf('known-url-') === 0
+				? __('No direct site-wide scope is verified. Site flush invalidates the bounded set of local URLs known to the full-site crawl planner and reports a degraded result.', 'ultracache')
+				: (state.runtimeStrategy === 'ttl-expiry'
+					? __('No immediate site invalidation strategy is verified. Shared-cache objects remain correct through the configured TTL-expiry-only policy.', 'ultracache')
+					: (state.runtimeStrategy === 'host-flush'
+						? __('Automatic uses the verified entire-host invalidation scope because the observed topology requires it.', 'ultracache')
+						: (state.runtimeStrategy === 'html-flush'
+							? (state.runtimeDegraded
+								? __('Automatic uses verified HTML-only invalidation, but the observed static-object route is not fully covered.', 'ultracache')
+								: __('Automatic uses the verified HTML-only invalidation scope because static objects bypass Varnish.', 'ultracache'))
+							: __('No site-wide scope is verified. Exact URL invalidation remains available after the canary test succeeds.', 'ultracache')))),
 			value: state.configured,
 			onChange: (value) => onFieldChange('varnishFlushScope', value),
 			disabled: busy || infrastructureLocked,
 			options: [
 				{ value: 'auto', label: __('Automatic', 'ultracache') },
-				{ value: 'html', label: __('HTML pages only', 'ultracache') },
-				{ value: 'host', label: __('Entire host', 'ultracache') },
+				{
+					value: 'html',
+					label: state.automaticSupported
+						? __('HTML pages only', 'ultracache')
+						: (state.htmlTested ? __('HTML pages only — not supported', 'ultracache') + ': ' + state.capabilityReason : __('HTML pages only — not tested', 'ultracache') + ': ' + state.capabilityReason),
+					disabled: !state.manualSupported,
+					title: state.methodCapability.message || '',
+				},
+				{
+					value: 'host',
+					label: state.hostSupported
+						? __('Entire host', 'ultracache')
+						: (state.entireHostNotApplicable
+							? __('Entire host — not applicable', 'ultracache')
+							: (state.hostTested ? __('Entire host — not supported', 'ultracache') + ': ' + state.capabilityReason : __('Entire host — not tested', 'ultracache') + ': ' + state.capabilityReason)),
+					disabled: !state.hostSupported,
+					title: state.methodCapability.message || '',
+				},
 			],
 			key: 'flush-scope',
 		});

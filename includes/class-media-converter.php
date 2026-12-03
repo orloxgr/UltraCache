@@ -12,11 +12,8 @@ require_once ultracache_plugin_dir('includes/media/class-media-queue-trait.php')
 require_once ultracache_plugin_dir('includes/media/class-media-conversion-trait.php');
 require_once ultracache_plugin_dir('includes/media/class-media-replacement-facade-trait.php');
 require_once ultracache_plugin_dir('includes/media/class-media-path-url-trait.php');
-require_once ultracache_plugin_dir('includes/media/class-media-picture-trait.php');
-require_once ultracache_plugin_dir('includes/media/class-media-responsive-trait.php');
 require_once ultracache_plugin_dir('includes/media/class-media-html-rewrite-trait.php');
 require_once ultracache_plugin_dir('includes/media/class-media-slider-revolution-trait.php');
-require_once ultracache_plugin_dir('includes/media/class-media-collected-output-trait.php');
 
 
 final class Ultra_Cache_Media_Converter {
@@ -28,11 +25,8 @@ final class Ultra_Cache_Media_Converter {
 	use Ultra_Cache_Media_Conversion_Trait;
 	use Ultra_Cache_Media_Replacement_Facade_Trait;
 	use Ultra_Cache_Media_Path_Url_Trait;
-	use Ultra_Cache_Media_Picture_Trait;
-	use Ultra_Cache_Media_Responsive_Trait;
 	use Ultra_Cache_Media_Html_Rewrite_Trait;
 	use Ultra_Cache_Media_Slider_Revolution_Trait;
-	use Ultra_Cache_Media_Collected_Output_Trait;
 
 	/**
 	 * Singleton instance.
@@ -54,9 +48,6 @@ final class Ultra_Cache_Media_Converter {
 	 * @var array<string,bool>
 	 */
 	private $optimized_variant_exists_memo = array();
-
-	/** Actual provider owning the request-local media metadata above and below. */
-	private $optimized_storage_owner = null;
 
 	/**
 	 * Per-request source/output freshness states for generated media variants.
@@ -98,6 +89,14 @@ final class Ultra_Cache_Media_Converter {
 	private $terminal_public_media_lookup_memo = array();
 
 	/**
+	 * Per-request memo from upload source file paths to attachment IDs for
+	 * lightweight on-demand queue synchronization.
+	 *
+	 * @var array<string,int>
+	 */
+	private $on_demand_source_attachment_memo = array();
+
+	/**
 	 * Per-request missing-media queue discovery keys.
 	 *
 	 * @var array<string,bool>
@@ -117,8 +116,8 @@ final class Ultra_Cache_Media_Converter {
 	/**
 	 * Number of on-demand discovery candidates attempted in this PHP request.
 	 *
-	 * Only a site-selected constant/filter imposes a limit. Rejected, duplicate,
-	 * locked and already-known candidates also count against an explicit limit.
+	 * This is a work budget: rejected, duplicate, locked and already-known
+	 * candidates consume budget just like candidates that create queue work.
 	 *
 	 * @var int
 	 */
@@ -130,6 +129,13 @@ final class Ultra_Cache_Media_Converter {
 	 * @var array<string,bool>
 	 */
 	private $on_demand_affected_page_seen = array();
+
+	/**
+	 * Number of unique affected-page relation write attempts in this PHP request.
+	 *
+	 * @var int
+	 */
+	private $on_demand_affected_page_write_count = 0;
 
 	/**
 	 * Current safe generation context: frontend, warm, cron, stale, or manual.
@@ -161,22 +167,46 @@ final class Ultra_Cache_Media_Converter {
 	private $media_rewrite_discovery_page_context = '';
 
 	/**
+	 * Explicit Accept header context for full-document media rewrites.
+	 *
+	 * Warm/CLI storage writes run in a parent PHP process that does not inherit
+	 * the loopback request's HTTP_ACCEPT header. Keep the selected image bucket
+	 * explicit and scoped so final AVIF/WebP reconciliation uses the same
+	 * context as the warmed cache file without mutating global $_SERVER state.
+	 *
+	 * @var string|null
+	 */
+	private $media_rewrite_accept_context = null;
+
+	/**
 	 * Whether the current full-document media rewrite is preparing public cache storage.
 	 *
 	 * Warm/admin workers may themselves be authenticated even though the HTML being
 	 * finalized is anonymous public cache output. Keep that execution context scoped
 	 * separately from the current WordPress user so frontend logged-in bypass policy
-	 * cannot accidentally disable public media reconciliation.
+	 * cannot accidentally disable cache-bucket reconciliation.
 	 *
 	 * @var bool
 	 */
 	private $media_rewrite_cache_storage_context = false;
 
 	/**
+	 * Bounded request-local exact media-type support memo by Accept context.
+	 *
+	 * @var array<string,bool>
+	 */
+	private $media_accept_support_memo = array();
+
+	/**
 	 * Background conversion cron hook.
 	 */
 	const BACKGROUND_QUEUE_HOOK = 'ultracache_process_media_conversion_queue';
 
+
+	/**
+	 * Missing-media on-demand queue dedupe lock prefix.
+	 */
+	const MEDIA_ON_DEMAND_QUEUE_LOCK_PREFIX = 'ultracache_media_odq_';
 
 	/** Persistent media encoder capability state. */
 	const MEDIA_SUPPORT_STATE = 'ultracache_state:media.encoder_capabilities';
@@ -213,7 +243,7 @@ final class Ultra_Cache_Media_Converter {
 	const AVIF_SELF_TEST_LEGACY_OPTION = 'ultracache_avif_encoder_self_test_v1';
 
 	/** AVIF encoder self-test algorithm version. */
-	const AVIF_SELF_TEST_VERSION = 5;
+	const AVIF_SELF_TEST_VERSION = 4;
 
 	/** Persistent Media Library replacement table version. */
 	const MEDIA_REPLACEMENT_DB_VERSION = '14';
@@ -224,11 +254,17 @@ final class Ultra_Cache_Media_Converter {
 	/** Short-lived lock protecting readiness inventory cursor and counters from concurrent chunks. */
 	const MEDIA_REPLACEMENT_READINESS_LOCK = 'ultracache_media_replacement_readiness_lock_v1';
 
+	/** Lifetime of a destructive Media Replacement start-confirmation token. */
+	const MEDIA_REPLACEMENT_CONFIRMATION_TTL = 600;
+
 	/** Token-owned dashboard lease for resumable Media Library replacement jobs. */
 	const MEDIA_REPLACEMENT_MANUAL_SESSION_LOCK = 'ultracache_media_replacement_manual_session_v1';
 
 	/** Dashboard replacement lease lifetime. Each successful chunk renews it. */
 	const MEDIA_REPLACEMENT_MANUAL_SESSION_TTL = 120;
+
+	/** Backward-compatible name for the shared destructive confirmation TTL. */
+	const MEDIA_REPLACEMENT_DELETE_CONFIRMATION_TTL = self::MEDIA_REPLACEMENT_CONFIRMATION_TTL;
 
 	/** Persistent Media Library replacement database version option. */
 	const MEDIA_REPLACEMENT_DB_VERSION_OPTION = 'ultracache_media_replacement_db_version';
@@ -261,7 +297,7 @@ final class Ultra_Cache_Media_Converter {
 	const MEDIA_QUEUE_REBUILD_GENERATION_OPTION = 'ultracache_media_queue_rebuild_generation_v1';
 
 	/** Persistent on-demand media affected page refs table version. */
-	const MEDIA_PAGE_REFS_DB_VERSION = '6';
+	const MEDIA_PAGE_REFS_DB_VERSION = '3';
 
 	/** Persistent on-demand media affected page refs database version option. */
 	const MEDIA_PAGE_REFS_DB_VERSION_OPTION = 'ultracache_media_page_refs_db_version';
@@ -275,9 +311,6 @@ final class Ultra_Cache_Media_Converter {
 	/** Single dispatcher lock for immediate and cron background media workers. */
 	const MEDIA_BACKGROUND_DISPATCH_LOCK = 'ultracache_media_background_dispatch_lock_v1';
 
-	/** Last manual homepage worker and its actual result; stored in the existing CAS state table. */
-	const MEDIA_HOMEPAGE_WORK_STATE = 'ultracache_state:media_homepage_work_v1';
-
 	/** Exclusive dashboard media-conversion session lock. */
 	const MEDIA_MANUAL_CONVERSION_LOCK = 'ultracache_media_manual_conversion_lock_v1';
 
@@ -290,7 +323,7 @@ final class Ultra_Cache_Media_Converter {
 	/** Schema version for an explicit administrator media-generation pause. */
 	const MEDIA_BACKGROUND_PAUSE_SCHEMA_VERSION = 2;
 
-	/** Legacy global-circuit option, retained only for cleanup of older installations. */
+	/** Rolling stale-worker incidents and temporary cooldown state. */
 	const MEDIA_STALE_WORKER_STATE_OPTION = 'ultracache_media_stale_worker_state_v1';
 
 	/** Seconds before a processing media queue item is considered stale. */
@@ -318,11 +351,11 @@ final class Ultra_Cache_Media_Converter {
 		add_filter('wp_unique_filename', array($this, 'filter_cross_extension_unique_image_filename'), 20, 6);
 		add_filter('wp_handle_upload', array($this, 'maybe_convert_uploaded_image_file'), 20, 2);
 		add_filter('wp_generate_attachment_metadata', array($this, 'maybe_generate_avif_on_upload'), 20, 2);
-		add_filter('wp_update_attachment_metadata', array($this, 'maybe_generate_avif_on_upload'), 20, 2);
 		add_action('delete_attachment', array($this, 'delete_avif_by_attachment_id'));
 		add_action(self::BACKGROUND_QUEUE_HOOK, array($this, 'process_background_generation_queue'));
 		add_action('init', array($this, 'maybe_schedule_pending_background_generation'), 20);
-		add_filter('wp_get_attachment_image', array($this, 'rewrite_attachment_image_markup'), 20, 5);
+		add_filter('wp_get_attachment_image_attributes', array($this, 'filter_attachment_image_attributes'), 20, 3);
+		add_filter('wp_calculate_image_srcset', array($this, 'filter_attachment_image_srcset'), 20, 5);
 		add_filter('the_content', array($this, 'rewrite_filtered_content_image_urls'), 999);
 		add_filter('post_thumbnail_html', array($this, 'rewrite_filtered_content_image_urls'), 999);
 		add_filter('widget_text_content', array($this, 'rewrite_filtered_content_image_urls'), 999);

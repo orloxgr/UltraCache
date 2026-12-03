@@ -50,12 +50,10 @@
 		const opcache = stats && stats.opcache ? stats.opcache : {};
 		const isAvailable = !!opcache.available;
 		const isEnabled = !!opcache.enabled;
-		const restartPending = !!opcache.restartPending || !!opcache.restartInProgress;
-		if (!isAvailable || (!isEnabled && !restartPending)) {
+		if (!isAvailable || !isEnabled) {
 			return null;
 		}
-		const statusText = opcache.restartInProgress ? __('Restart in progress', 'ultracache')
-			: (restartPending ? __('Restart pending', 'ultracache') : (isEnabled ? 'Enabled' : 'Disabled'));
+		const statusText = !isAvailable ? 'Unavailable' : (isEnabled ? 'Enabled' : 'Disabled');
 		const rows = [
 			['Status', statusText],
 			['Used memory', opcache.memoryUsedHuman || '—'],
@@ -72,10 +70,10 @@
 
 		return h(Card, {
 			title: 'OPcache',
-			description: __("PHP OPcache stores compiled scripts. A reset waits for active PHP requests; subsequent requests populate it again. Last flush shows when the requested reset completed.", 'ultracache'),
+			description: __("Production-safe visibility into PHP OPcache memory usage, hit rate, and restart state, with a manual flush control for post-deployment opcode invalidation when application code changes.", 'ultracache'),
 		}, [
 			h('div', { className: 'mt-4 flex flex-wrap gap-3' }, [
-				h(Button, { onClick: onFlush, disabled: busy || !isAvailable || !isEnabled || restartPending, variant: 'primary' }, busy ? 'Working…' : 'Flush OPcache'),
+				h(Button, { onClick: onFlush, disabled: busy || !isAvailable || !isEnabled, variant: 'primary' }, busy ? 'Working…' : 'Flush OPcache'),
 			]),
 			h('div', { className: 'uc-diagnostic-group mt-5' }, [
 				h('div', { className: 'uc-section-title' }, __("Status", 'ultracache')),
@@ -226,7 +224,7 @@
 	}
 
 
-	function LiteSpeedCard({ layer, diagnostics, settings, busy, onSettingChange, onRedetect, onFlush, setupMode }) {
+	function LiteSpeedCard({ layer, diagnostics, settings, busy, onSettingChange, onRedetect, onFlush }) {
 		layer = layer || {};
 		diagnostics = diagnostics || {};
 		settings = settings || {};
@@ -239,10 +237,10 @@
 		const originProbeRequestHeaders = originProbeRequest.headers && typeof originProbeRequest.headers === 'object' ? originProbeRequest.headers : {};
 		const originProbeResponseHeaders = originProbe.responseHeaders && typeof originProbe.responseHeaders === 'object' ? originProbe.responseHeaders : {};
 		const hasOriginProbe = !!(originProbe.time || originProbe.requestedUrl || originProbe.resolvedUrl || originProbe.httpCode || originProbe.errorCode);
-		const pageCacheEnabled = !!setupMode || !!settings.pageCacheEnabled;
+		const pageCacheEnabled = !!settings.pageCacheEnabled;
 		const nativeSettingEnabled = !!settings.liteSpeedCacheEnabled;
 		const apacheStaticActive = !!settings.apacheStaticHtmlDeliveryEnabled;
-		const liteSpeedSwitchLocked = !setupMode && apacheStaticActive && !nativeSettingEnabled;
+		const liteSpeedSwitchLocked = apacheStaticActive && !nativeSettingEnabled;
 		const changeSetting = (key, value) => {
 			if (typeof onSettingChange === 'function') {
 				return onSettingChange(key, value);
@@ -335,8 +333,8 @@
 		return h(IntegrationAccordionCard, {
 			title: __('LiteSpeed Cache', 'ultracache'),
 			description: __('Configure, purge, refill, monitor, and diagnose the native LiteSpeed integration from this card.', 'ultracache'),
-			mainLabel: setupMode ? __('Use native LiteSpeed HTML Cache in this setup', 'ultracache') : __('Enable native LiteSpeed HTML Cache', 'ultracache') + ' (.htaccess)',
-			mainDescription: setupMode ? __('The selected HTML delivery mode is applied when setup continues.', 'ultracache') : mainSwitchDescription,
+			mainLabel: __('Enable native LiteSpeed HTML Cache', 'ultracache') + ' (.htaccess)',
+			mainDescription: mainSwitchDescription,
 			enabled: nativeSettingEnabled,
 			onEnabledChange: (value) => changeSetting('liteSpeedCacheEnabled', value),
 			toggleDisabled: busy || !pageCacheEnabled || liteSpeedSwitchLocked,
@@ -355,7 +353,7 @@
 				}),
 			]),
 			h('div', { className: 'mt-4 flex flex-wrap gap-3', key: 'actions' }, [
-				!setupMode ? h(Button, { onClick: onFlush, disabled: busy || (!nativeSettingEnabled && !layer.flushable) || typeof onFlush !== 'function' }, busy ? __('Working…', 'ultracache') : __('Flush LiteSpeed Cache', 'ultracache')) : null,
+				h(Button, { onClick: onFlush, disabled: busy || !layer.flushable || typeof onFlush !== 'function' }, busy ? __('Working…', 'ultracache') : __('Flush LiteSpeed Cache', 'ultracache')),
 				h(Button, { onClick: onRedetect, disabled: busy || typeof onRedetect !== 'function', variant: 'light' }, busy ? __('Working…', 'ultracache') : __('Redetect LiteSpeed', 'ultracache')),
 			]),
 			h('div', { className: 'uc-diagnostic-group mt-5', key: 'detection' }, [
@@ -439,7 +437,8 @@
 		const showVarnishCandidate = !!((varnishLayer && varnishLayer.detected) || reverseProxyLooksLikeVarnish || varnishConfigured);
 		const candidates = [
 			{ key: 'opcache', setting: 'flushAllIncludeOpcache', label: 'OPcache', description: __("Also reset PHP OPcache when Flush All Cache runs.", 'ultracache') },
-			{ key: 'apcu', setting: 'flushAllIncludeApcu', label: 'APCu', description: __("Also clear the entire APCu user cache when Flush All Cache runs. UltraCache's Object Cache namespace is cleared separately.", 'ultracache') },
+			{ key: 'apcu', setting: 'flushAllIncludeApcu', label: 'APCu', description: __("Also clear the APCu user cache when Flush All Cache runs. This is always on if APCu cache is used.", 'ultracache') },
+			{ key: 'nginx', setting: 'flushAllIncludeNginx', label: __("Nginx Cache", 'ultracache'), description: __("Also trigger the detected Nginx Helper purge hook when Flush All Cache runs.", 'ultracache') },
 			{ key: 'varnish', setting: 'flushAllIncludeVarnish', label: __("Varnish Cache", 'ultracache'), description: __("Also flush the configured UltraCache Varnish endpoint when Flush All Cache runs.", 'ultracache') },
 			{ key: 'elementor', setting: 'flushAllIncludeElementor', label: __("Elementor Cache", 'ultracache'), description: __("Also clear Elementor's native cached element output and generated files when Flush All Cache runs. Each page's referenced Elementor CSS is verified and regenerated as needed before that page is stored or warmed by UltraCache.", 'ultracache') },
 		];
@@ -451,31 +450,36 @@
 			return !!(layer.detected && layer.flushable);
 		});
 		const renderCandidate = (item) => {
+			const layer = layers[item.key] || {};
 			const isVarnish = item.key === 'varnish';
-			const disabled = !!busy || (isVarnish && !canManageInfrastructure);
+			const isApcu = item.key === 'apcu';
+			const apcuObjectCacheSelected = !!(settings && String(settings.objectCacheBackend || '').toLowerCase() === 'apcu');
+			const flushable = !!layer.flushable;
+			const disabled = !!busy || (isVarnish && (!flushable || !canManageInfrastructure)) || (isApcu && apcuObjectCacheSelected);
 			let description = item.description;
 			if (isVarnish && !canManageInfrastructure) {
 				description = __("Changing Varnish Flush All behavior requires plugin activation or network plugin management permission.", 'ultracache');
-
+			} else if (isVarnish && !flushable) {
+				description = 'Varnish is detected or configured, but UltraCache Varnish purge is currently disabled or not flushable. Enable and test the Varnish purge integration before including it in Flush All Cache.';
 			}
 			return h(ToggleRow, {
 				label: 'Also flush ' + item.label,
 				description: description,
-				checked: !!(settings && settings[item.setting]),
-				onChange: (value) => onToggle(item.setting, value),
+				checked: !!(isApcu && apcuObjectCacheSelected) || !!(settings && settings[item.setting]),
+				onChange: (value) => onToggle(item.setting, isApcu && apcuObjectCacheSelected ? true : value),
 				disabled: disabled,
 				key: item.setting,
 			});
 		};
 		return h(Card, {
 			title: __("External Cache Flush", 'ultracache'),
-			description: __("Also empty selected external/server cache layers with each Flush All Cache. Varnish choices apply when its purge integration is enabled and configured.", 'ultracache'),
+			description: __("Also empty detected external/server cache layers with each Flush All Cache. Detected or configured Varnish is shown even when purge integration still needs to be enabled/tested.", 'ultracache'),
 		}, [
 			h('div', { className: 'flex flex-wrap items-center justify-between gap-3 mt-2' }, [
 				h('div', { className: 'text-xs text-zinc-500', key: 'detected-at' }, detection.detectedAtHuman ? ('Last detected: ' + detection.detectedAtHuman) : 'No cache detection result saved yet.'),
 				h(Button, { onClick: onRedetect, disabled: busy, variant: 'light', key: 'redetect' }, busy ? 'Working…' : 'Redetect Caches'),
 			]),
-			visible.length ? h('div', { className: 'mt-4 divide-y divide-white/5' }, visible.map(renderCandidate)) : h('div', { className: 'text-xs text-zinc-500 mt-4' }, __("No external/server cache layer with a confirmed flush mechanism is detected. Use Redetect Caches after enabling OPcache/APCu, Varnish settings, or LiteSpeed.", 'ultracache')),
+			visible.length ? h('div', { className: 'mt-4 divide-y divide-white/5' }, visible.map(renderCandidate)) : h('div', { className: 'text-xs text-zinc-500 mt-4' }, __("No external/server cache layer with a confirmed flush mechanism is detected. Use Redetect Caches after enabling OPcache/APCu, Varnish settings, or Nginx Helper.", 'ultracache')),
 		]);
 	}
 
@@ -488,45 +492,7 @@
 		];
 	}
 
-	function buildObjectCacheSettingsPatch(form) {
-		form = form || {};
-		const patch = {
-			objectCacheBackend: form.objectCacheBackend || 'redis',
-			objectCacheFallbackBackend: form.objectCacheFallbackBackend || 'apcu',
-			sqliteDatabaseSizeMb: [32, 64, 128, 256, 512, 1024, 2048].indexOf(Number(form.sqliteDatabaseSizeMb)) !== -1 ? Number(form.sqliteDatabaseSizeMb) : 256,
-			redisHost: form.redisHost || '127.0.0.1',
-			redisPort: form.redisPort,
-			redisUsername: form.redisUsername || '',
-			redisDatabase: form.redisDatabase,
-			redisPrefix: form.redisPrefix || '',
-			redisUseTls: !!form.redisUseTls,
-			redisPersistent: !!form.redisPersistent,
-			redisConnectTimeoutMs: form.redisConnectTimeoutMs,
-		};
-		if (form.redisPassword) {
-			patch.redisPassword = form.redisPassword;
-		}
-		if (form.clearRedisPassword) {
-			patch.clearRedisPassword = true;
-		}
-		if (patch.objectCacheBackend !== 'redis') {
-			Object.keys(patch).forEach(key => { if (key.startsWith('redis') || key === 'clearRedisPassword') { delete patch[key]; } });
-		}
-		return patch;
-	}
-
-	function isObjectCacheConnectionDirty(form, saved) {
-		const patch = buildObjectCacheSettingsPatch(form);
-		const numeric = ['redisPort', 'redisDatabase', 'redisConnectTimeoutMs', 'sqliteDatabaseSizeMb'];
-		return Object.keys(patch).some(key => {
-			if (patch[key] === saved[key] || typeof patch[key] === 'undefined') { return false; }
-			if (key === 'redisPassword' || key === 'clearRedisPassword') { return !!patch[key]; }
-			if (numeric.includes(key)) { return Number(patch[key]) !== Number(saved[key]); }
-			return typeof patch[key] === 'boolean' ? patch[key] !== !!saved[key] : String(patch[key] ?? '').trim() !== String(saved[key] ?? '').trim();
-		});
-	}
-
-	function RedisCard({ form, diagnostics, busy, canManageInfrastructure, objectCacheEnabled, onObjectCacheEnabledChange, onFieldChange, onSave, onTest, onFlush, onRemoveConflictingDropins, onRecheckConflicts, setupMode, stats = {}, objectEntriesSummary, measuringObjectCache, onMeasureObjectCache }) {
+	function RedisCard({ form, diagnostics, busy, canManageInfrastructure, objectCacheEnabled, onObjectCacheEnabledChange, onFieldChange, onSave, onTest, onFlush, onRemoveConflictingDropins, onRecheckConflicts }) {
 		const objectCache = diagnostics.objectCache || {};
 		const infrastructureLocked = !canManageInfrastructure;
 		const redis = objectCache.redis || {};
@@ -555,7 +521,7 @@
 		const manualPayloadProbe = objectCache.activationPayloadProbe || objectCache.manualPayloadProbe || redis.payloadProbe || {};
 		const manualPayloadProbeKnown = !!manualPayloadProbe && typeof manualPayloadProbe === 'object' && (typeof manualPayloadProbe.success !== 'undefined' || !!manualPayloadProbe.message);
 		const manualPayloadProbeText = manualPayloadProbeKnown
-			? (manualPayloadProbe.success ? ('Passed' + (manualPayloadProbe.safeProbeBytes ? (' · tested ' + formatBytes(manualPayloadProbe.safeProbeBytes)) : '')) : (manualPayloadProbe.message || 'Failed'))
+			? (manualPayloadProbe.success ? ('Passed' + (manualPayloadProbe.safeProbeBytes && manualPayloadProbe.payloadLimitBytes ? (' · tested ' + formatBytes(manualPayloadProbe.safeProbeBytes) + ' / limit ' + formatBytes(manualPayloadProbe.payloadLimitBytes)) : '')) : (manualPayloadProbe.message || 'Failed'))
 			: '';
 		const manualBackendTest = objectCache.manualBackendTest && typeof objectCache.manualBackendTest === 'object' ? objectCache.manualBackendTest : {};
 		const manualBackendTestBackend = String(manualBackendTest.backend || '').toLowerCase();
@@ -578,7 +544,7 @@
 		const fallbackStatusText = fallbackActive
 			? (backendLabel(fallbackBackend) + ' active')
 			: (configuredFallbackUnavailable ? (backendLabel(fallbackPolicy) + ' unavailable · runtime-only final fallback') : ('none' === fallbackPolicy ? 'None / runtime-only' : backendLabel(fallbackPolicy) + ' standby'));
-		const testButtonLabel = 'redis' === backend ? 'Test Redis Connection' : ('apcu' === backend ? 'Test APCu Connection' : ('sqlite' === backend ? 'Test SQLite Object Cache' : 'Test Disk Object Cache'));
+		const testButtonLabel = 'apcu' === backend ? 'Test APCu Connection' : ('sqlite' === backend ? 'Test SQLite Object Cache' : 'Test Disk Object Cache');
 		const flushButtonLabel = 'redis' === backend ? 'Flush Redis Object Cache' : ('apcu' === backend ? 'Flush APCu Object Cache' : ('sqlite' === backend ? 'Flush SQLite Object Cache' : 'Flush Disk Object Cache'));
 		const transportText = [form.redisUseTls ? 'TLS' : 'TCP', form.redisPersistent ? 'Persistent connections ON' : 'Persistent connections OFF'].join(' · ');
 		const runtimeStatusText = objectCache.active
@@ -620,22 +586,22 @@
 			description: 'Enable the WordPress object-cache.php drop-in. The selected backend and active runtime backend are shown separately.',
 		}, [
 			infrastructureLocked ? h('div', { className: 'mb-4 text-xs text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-xl px-3 py-2' }, __("Redis configuration, testing, and flushing require plugin activation or network plugin management permission. APCu, SQLite, and Disk actions remain available.", 'ultracache')) : null,
-			!setupMode ? h(ToggleField, {
+			h(ToggleField, {
 				label: __("Enable Object Cache", 'ultracache'),
 				description: 'Enable the WordPress object-cache.php drop-in. Configure the primary backend and fallback policy below.',
 				checked: !!objectCacheEnabled,
 				onChange: onObjectCacheEnabledChange,
 				disabled: busy || (infrastructureLocked && 'redis' === backend),
 				key: 'object-cache-enabled',
-			}) : null,
+			}),
 			h(CacheHelperConflictNotice, { diagnostics, busy, onRemove: onRemoveConflictingDropins, onRecheck: onRecheckConflicts }),
-			!setupMode ? h('div', { className: 'objectcache uc-object-cache-backend-grid mt-4', role: 'group', 'aria-label': __("Object Cache backend selector", 'ultracache') }, backendChoices.map(renderBackendChoice)) : null,
+			h('div', { className: 'objectcache uc-object-cache-backend-grid mt-4', role: 'group', 'aria-label': __("Object Cache backend selector", 'ultracache') }, backendChoices.map(renderBackendChoice)),
 			backend === 'apcu' ? h('div', { className: 'mt-4 text-xs text-zinc-500' }, __("APCu has no connection credentials; use the test button to verify that the PHP APCu extension is available for the frontend runtime.", 'ultracache')) : null,
 			backend === 'disk' ? h('div', { className: 'mt-4 text-xs text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-xl px-3 py-2' }, __("Disk object cache is advanced/debug only and may add filesystem I/O, but it will be used if configured or if fallback activates.", 'ultracache')) : null,
 			(backend === 'sqlite' || fallbackPolicy === 'sqlite') ? h('div', { className: 'mt-4 flex items-center justify-between gap-4 py-4' }, [
 				h('div', { className: 'min-w-0 pr-4' }, [
 					h('div', { className: 'uc-field-label' }, __("Maximum SQLite database size", 'ultracache')),
-					h('div', { className: 'text-xs text-zinc-500 mt-1' }, setupMode ? __('Saved when setup continues. Limits the main SQLite object-cache database file.', 'ultracache') : __("Automatically saved. Limits the main SQLite object-cache database file. UltraCache removes expired and then oldest cache entries before the limit; lowering the limit below the current file size rebuilds this disposable cache database.", 'ultracache')),
+					h('div', { className: 'text-xs text-zinc-500 mt-1' }, __("Automatically saved. Limits the main SQLite object-cache database file. UltraCache removes expired and then oldest cache entries before the limit; lowering the limit below the current file size rebuilds this disposable cache database.", 'ultracache')),
 				]),
 				h('div', { className: 'uc-select-wrap shrink-0 w-40 max-w-full' }, [
 					h('select', {
@@ -659,7 +625,6 @@
 					)),
 					h('div', { className: 'text-xs text-zinc-500 mt-1' }, __("Used only when the selected backend cannot connect or is unavailable. Runtime-only cache is always the final emergency fallback.", 'ultracache')),
 					h('div', { className: 'text-xs text-zinc-400 mt-1' }, 'Fallback policy: ' + ('none' === fallbackPolicy ? 'None / runtime-only' : backendLabel(fallbackPolicy)) + '. Fallback status: ' + fallbackStatusText + '.'),
-					'apcu' === fallbackPolicy && 'apcu' !== selectedBackend ? h('div', { className: 'text-xs text-zinc-500 mt-1' }, __("APCu fallback uses local recovery storage to prevent outdated data returning after an outage. If recovery cannot be recorded, request-local cache stays available; see Error History for the cause.", 'ultracache')) : null,
 					'disk' === fallbackPolicy ? h('div', { className: 'text-xs text-amber-300 mt-1' }, __("Disk fallback is advanced/debug only and may add filesystem I/O.", 'ultracache')) : null,
 				]),
 				h('div', { className: 'uc-select-wrap shrink-0 w-56 max-w-full' }, [
@@ -682,7 +647,7 @@
 				h(TextRow, {
 					label: __("Redis host", 'ultracache'),
 					description: __("Common default: 127.0.0.1. External Redis hosts are supported when intentionally configured.", 'ultracache'),
-					value: form.redisHost ?? '127.0.0.1',
+					value: form.redisHost || '127.0.0.1',
 					onChange: (value) => onFieldChange('redisHost', value),
 					disabled: busy || infrastructureLocked,
 					placeholder: '127.0.0.1',
@@ -691,7 +656,7 @@
 				h(NumberRow, {
 					label: __("Redis port", 'ultracache'),
 					description: __("Common default: 6379. Custom Redis ports are supported.", 'ultracache'),
-					value: form.redisPort ?? 6379,
+					value: form.redisPort || 6379,
 					onChange: (value) => onFieldChange('redisPort', value),
 					disabled: busy || infrastructureLocked,
 					min: 1,
@@ -700,7 +665,7 @@
 				}),
 				h(TextRow, {
 					label: __("Redis username", 'ultracache'),
-					description: __("Used by UltraCache for Redis ACL authentication. Leave empty for password-only Redis. The saved value takes precedence over usernames in wp-config.php.", 'ultracache'),
+					description: __("Optional. Required only for Redis ACL users. Leave empty for password-only Redis.", 'ultracache'),
 					value: form.redisUsername || '',
 					onChange: (value) => onFieldChange('redisUsername', value),
 					disabled: busy || infrastructureLocked,
@@ -712,7 +677,7 @@
 					h(TextRow, {
 						label: __("Redis password", 'ultracache'),
 						description: secretExternal
-							? 'Configured in wp-config.php. Enter a new password to replace it; Save moves this credential into the UltraCache managed block.'
+							? 'Configured outside the UltraCache managed block in wp-config.php. It is read-only here.'
 							: (form.redisPasswordConfigured ? 'Managed by UltraCache in wp-config.php. Enter a new value to replace it; the current value is never displayed.' : 'Enter a value to save WP_REDIS_PASSWORD in the UltraCache managed wp-config.php block.'),
 						value: form.redisPassword || '',
 						onChange: (value) => {
@@ -721,25 +686,25 @@
 								onFieldChange('clearRedisPassword', false);
 							}
 						},
-						disabled: busy || infrastructureLocked,
-						placeholder: form.redisPasswordConfigured ? 'Password exists. Enter a new password to replace.' : 'Password not found. Enter password.',
+						disabled: busy || infrastructureLocked || secretExternal,
+						placeholder: secretExternal ? 'Externally configured' : (form.redisPasswordConfigured ? 'Leave blank to keep current value' : 'Enter Redis password'),
 						type: 'password',
 						name: 'ultracache_redis_secret',
 						autoComplete: 'off',
 						key: 'redis-password-input',
 					}),
-					(secretManaged || secretExternal) ? h('div', { className: 'pb-4 flex justify-end', key: 'redis-password-clear-wrap' }, [
+					secretManaged ? h('div', { className: 'pb-4 flex justify-end', key: 'redis-password-clear-wrap' }, [
 						h(Button, {
 							onClick: () => onFieldChange('clearRedisPassword', !form.clearRedisPassword),
-							disabled: busy || infrastructureLocked,
+							disabled: busy || infrastructureLocked || secretExternal,
 							variant: form.clearRedisPassword ? 'primary' : 'light',
 							key: 'redis-password-clear',
-						}, form.clearRedisPassword ? 'Password will be removed on save' : (secretExternal ? 'Remove password' : 'Remove managed password')),
+						}, form.clearRedisPassword ? 'Password will be removed on save' : 'Remove managed password'),
 					]) : null,
 				]),
 				h(NumberRow, {
 					label: __("Redis database", 'ultracache'),
-					description: __("Non-negative database index. The available range is configured on your Redis server; commonly 0-15.", 'ultracache'),
+					description: __("Usually 0. Typical range: 0-15.", 'ultracache'),
 					value: typeof form.redisDatabase === 'undefined' ? 0 : form.redisDatabase,
 					onChange: (value) => onFieldChange('redisDatabase', value),
 					disabled: busy || infrastructureLocked,
@@ -749,7 +714,7 @@
 				}),
 				h(TextRow, {
 					label: __("Redis prefix / namespace", 'ultracache'),
-					description: __("Optional. Leave blank for an automatic site-specific prefix. Your namespace is preserved; a trailing colon is appended if missing.", 'ultracache'),
+					description: __("Optional. Leave blank for automatic site-specific prefix.", 'ultracache'),
 					value: form.redisPrefix || '',
 					onChange: (value) => onFieldChange('redisPrefix', value),
 					disabled: busy || infrastructureLocked,
@@ -758,17 +723,29 @@
 				}),
 				h(NumberRow, {
 					label: __("Connect timeout (ms)", 'ultracache'),
-					description: __("Advanced. Timeout in milliseconds. Default: 200ms. Zero and negative values use the Redis extension's native behavior.", 'ultracache'),
+					description: __("Advanced. Default: 200ms. Maximum: 15000ms.", 'ultracache'),
 					value: typeof form.redisConnectTimeoutMs === 'undefined' ? 200 : form.redisConnectTimeoutMs,
 					onChange: (value) => onFieldChange('redisConnectTimeoutMs', value),
 					disabled: busy || infrastructureLocked,
-					min: null,
-					step: 1,
+					min: 50,
+					max: 15000,
+					step: 50,
 					key: 'redis-connect-timeout',
+				}),
+				h(NumberRow, {
+					label: __("Read timeout (ms)", 'ultracache'),
+					description: __("Advanced. Default: 200ms. Maximum: 15000ms.", 'ultracache'),
+					value: typeof form.redisReadTimeoutMs === 'undefined' ? 200 : form.redisReadTimeoutMs,
+					onChange: (value) => onFieldChange('redisReadTimeoutMs', value),
+					disabled: busy || infrastructureLocked,
+					min: 50,
+					max: 15000,
+					step: 50,
+					key: 'redis-read-timeout',
 				}),
 				h(ToggleField, {
 					label: __("Persistent connection", 'ultracache'),
-					description: __("Advanced. Saved with the Redis settings button. Use Test to check the connection. Reuse the Redis connection across PHP worker requests when supported.", 'ultracache'),
+					description: __("Advanced. Saved and validated with the Redis settings button. Reuse the Redis connection across PHP worker requests when supported.", 'ultracache'),
 					checked: !!form.redisPersistent,
 					onChange: (value) => onFieldChange('redisPersistent', value),
 					disabled: busy || infrastructureLocked,
@@ -776,7 +753,7 @@
 				}),
 				h(ToggleField, {
 					label: __("Use TLS", 'ultracache'),
-					description: __("Saved with the Redis settings button. Use Test to check the connection. Enable for managed Redis providers that require TLS/SSL transport.", 'ultracache'),
+					description: __("Saved and validated with the Redis settings button. Enable for managed Redis providers that require TLS/SSL transport.", 'ultracache'),
 					checked: !!form.redisUseTls,
 					onChange: (value) => onFieldChange('redisUseTls', value),
 					disabled: busy || infrastructureLocked,
@@ -784,9 +761,9 @@
 				}),
 			]) : null,
 			h('div', { className: 'mt-4 flex flex-wrap gap-3' }, [
-				backend === 'redis' || setupMode ? h(Button, { onClick: onSave, disabled: busy || (infrastructureLocked && backend === 'redis'), variant: 'primary' }, busy ? 'Working…' : (backend === 'redis' ? 'Save Redis Settings' : 'Save Object Cache Settings')) : null,
-				h(Button, { onClick: onTest, disabled: busy || (infrastructureLocked && 'redis' === backend), variant: 'primary' }, busy ? 'Working…' : testButtonLabel),
-				!setupMode ? h(Button, { onClick: onFlush, disabled: busy || (infrastructureLocked && 'redis' === backend), variant: 'primary' }, busy ? 'Working…' : flushButtonLabel) : null,
+				backend === 'redis' ? h(Button, { onClick: onSave, disabled: busy || infrastructureLocked, variant: 'primary' }, busy ? 'Working…' : 'Save Redis Settings') : null,
+				backend !== 'redis' ? h(Button, { onClick: onTest, disabled: busy, variant: 'primary' }, busy ? 'Working…' : testButtonLabel) : null,
+				h(Button, { onClick: onFlush, disabled: busy || (infrastructureLocked && 'redis' === backend), variant: 'primary' }, busy ? 'Working…' : flushButtonLabel),
 			]),
 			h('div', { className: 'uc-diagnostic-group mt-5' }, [
 				h('div', { className: 'uc-section-title' }, __("Status", 'ultracache')),
@@ -832,21 +809,6 @@
 					backend === 'redis' ? h('div', { className: 'flex items-center justify-between gap-4 py-2' }, [
 						h('div', { className: 'text-sm text-white' }, __("Redis prefix", 'ultracache')),
 						h('code', { className: 'text-xs text-zinc-300 break-all' }, redis.prefix || 'auto'),
-					]) : null,
-					!setupMode ? h('div', { className: 'flex items-start justify-between gap-4 py-2', key: 'object-entries', 'data-object-cache-measurement': 'entries' }, [
-						h('div', { className: 'text-sm text-white' }, __('Object Entries', 'ultracache')),
-						stats.objectCacheStatsMeasured
-							? h('div', { className: 'text-sm text-right break-words max-w-3xl' }, objectEntriesSummary)
-							: h('button', { type: 'button', className: 'button-link text-sm',
-								onClick: onMeasureObjectCache, disabled: busy || measuringObjectCache },
-								measuringObjectCache ? __('Measuring…', 'ultracache') : __('Measure', 'ultracache')),
-					]) : null,
-					!setupMode ? h('div', { className: 'flex items-start justify-between gap-4 py-2', key: 'object-cache-size', 'data-object-cache-measurement': 'size' }, [
-						h('div', null, [
-							h('div', { className: 'text-sm text-white' }, __('Object Cache Size', 'ultracache')),
-							h('div', { className: 'text-xs text-zinc-500 mt-1' }, __('Measured object-cache footprint', 'ultracache')),
-						]),
-						h('div', { className: 'text-sm text-right' }, stats.objectCacheStatsMeasured ? stats.objectCacheSizeHuman : __('Not measured', 'ultracache')),
 					]) : null,
 					!dropinInstallable ? h('div', { className: 'flex items-center justify-between gap-4 py-2' }, [
 						h('div', { className: 'text-sm text-white' }, __("Drop-in installable", 'ultracache')),
@@ -905,7 +867,6 @@
 		} = source;
 
 		const varnishController = createVarnishController({
-			pushToast,
 			varnishForm,
 			setVarnishForm,
 			settingsRef,
@@ -949,7 +910,7 @@
 					objectCacheEnabled: currentEnabled,
 					objectCacheBackend: nextBackend,
 					objectCacheFallbackBackend: currentFallback,
-				}));
+				}, nextBackend === 'apcu' ? { flushAllIncludeApcu: true } : {}));
 				return;
 			}
 
@@ -972,31 +933,46 @@
 				return;
 			}
 
-			setRedisForm((current) => {
-				const next = Object.assign({}, current, { [key]: value });
-				if (key === 'clearRedisPassword' && value) { next.redisPassword = ''; }
-				return next;
-			});
+			setRedisForm((current) => Object.assign({}, current, { [key]: value }));
 		}
 
 
-		async function saveRedisSettings(options = {}) {
+		async function saveRedisSettings() {
 			return enqueueUiOperation('object_cache_settings_save', 'Save object-cache settings', async () => {
-				const patch = buildObjectCacheSettingsPatch(redisForm);
+				const form = Object.assign({}, redisForm || {});
+				const patch = {
+					objectCacheBackend: form.objectCacheBackend || 'redis',
+					objectCacheFallbackBackend: form.objectCacheFallbackBackend || 'apcu',
+					sqliteDatabaseSizeMb: [32, 64, 128, 256, 512, 1024, 2048].indexOf(Number(form.sqliteDatabaseSizeMb)) !== -1 ? Number(form.sqliteDatabaseSizeMb) : 256,
+					redisHost: form.redisHost || '127.0.0.1',
+					redisPort: form.redisPort,
+					redisUsername: form.redisUsername || '',
+					redisDatabase: form.redisDatabase,
+					redisPrefix: form.redisPrefix || '',
+					redisUseTls: !!form.redisUseTls,
+					redisPersistent: !!form.redisPersistent,
+					redisConnectTimeoutMs: form.redisConnectTimeoutMs,
+					redisReadTimeoutMs: form.redisReadTimeoutMs,
+				};
+				if (form.redisPassword) {
+					patch.redisPassword = form.redisPassword;
+				}
+				if (form.clearRedisPassword) {
+					patch.clearRedisPassword = true;
+				}
+				if (String(patch.objectCacheBackend || '').toLowerCase() === 'apcu') {
+					patch.flushAllIncludeApcu = true;
+				}
+				patch.validateRedisSettings = String(patch.objectCacheBackend || '').toLowerCase() === 'redis';
 				const response = await saveSettingsPatch(patch);
-				setRedisForm(current => Object.assign({}, current, { redisPassword: '', clearRedisPassword: false }));
 				try {
-					if (response && response.settings && response.settings.objectCacheEnabled) {
-						window.sessionStorage.setItem('ultracacheObjectCacheActivationProbe', JSON.stringify({ backend: patch.objectCacheBackend }));
-					} else {
-						window.sessionStorage.removeItem('ultracacheObjectCacheActivationProbe');
-					}
+					window.sessionStorage.setItem('ultracacheObjectCacheActivationProbe', JSON.stringify({ backend: 'redis' }));
 				} catch (error) {
 					reportNonFatalAdminError('cache.object-cache-activation-probe.persist', error, { severity: 'warning', dedupeKey: 'cache.object-cache-activation-probe.persist' });
 				}
-				if (options.reload !== false) { window.setTimeout(() => window.location.reload(), 350); }
+				window.setTimeout(() => window.location.reload(), 350);
 				return response;
-			}, { processingText: 'Saving object-cache settings…', successText: options.reload === false ? 'Object-cache settings saved.' : 'Object-cache settings saved. Reloading…', failedText: 'Object-cache settings were not saved.', propagateError: !!options.propagateError });
+			}, { processingText: 'Validating and saving Redis settings…', successText: 'Redis settings verified and saved. Reloading…', failedText: 'Redis settings were not saved.' });
 		}
 
 		async function testObjectCacheBackend() {
@@ -1005,7 +981,6 @@
 				const payload = Object.assign({}, redisForm || {}, {
 					backend: selectedBackend,
 				});
-				if (payload.redisPassword === '') { delete payload.redisPassword; }
 				try {
 					const response = await apiRequest('object_cache_test', payload);
 					applyDashboardPayload(response || {});
@@ -1030,11 +1005,20 @@
 			}, 'object_cache_flush');
 		}
 
+		function scrollToCacheConflictReview() {
+			try {
+				const element = document.getElementById('ultracache-cache-conflict-review');
+				if (element && typeof element.scrollIntoView === 'function') {
+					element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+				}
+			} catch (error) {
+				ignoreExpectedAdminFailure(error);
+			}
+		}
+
 		async function recheckCacheConflicts() {
 			try {
-				const response = await apiRequest('cache_conflicts_status', {});
-				if (!response || !response.diagnostics) { throw new Error('Cache conflict re-check did not return a current report.'); }
-				setDiagnostics(current => mergeManualObjectCacheTestIntoDiagnostics(Object.assign({}, current || {}, response.diagnostics)));
+				await refreshStats();
 				pushToast({ type: 'info', text: __("Cache conflict diagnostics refreshed.", 'ultracache') });
 			} catch (error) {
 				pushToast({ type: 'error', text: error && error.message ? error.message : 'Cache conflict re-check failed.' });
@@ -1061,6 +1045,7 @@
 				if (response && response.diagnostics) {
 					setDiagnostics(mergeManualObjectCacheTestIntoDiagnostics(response.diagnostics));
 				}
+				await refreshStats();
 				pushToast({ type: 'success', text: response && response.message ? response.message : 'Conflicting cache helpers removed.' });
 			} catch (error) {
 				pushToast({ type: 'error', text: error && error.message ? error.message : 'Failed to remove conflicting cache helpers.' });
@@ -1081,17 +1066,20 @@
 
 
 		async function flushOpcache() {
-			return queueDashboardAction('opcache_flush', {}, {
-				queued: 'Processing OPcache flush…',
-				success: 'OPcache flush finished.',
-				failed: 'OPcache flush failed.',
-			}, 'opcache_flush', (result) => {
-				if (result && result.opcache) {
-					stageDashboardPayloadForQueue({ stats: Object.assign({}, stats || {}, { opcache: result.opcache }) });
+			return enqueueUiOperation('opcache_flush', 'Flush OPcache', async () => {
+				const response = await apiRequest('opcache_flush', {});
+				applyDashboardPayload(response || {});
+				if (response && response.opcache) {
+					stageDashboardPayloadForQueue({ stats: Object.assign({}, stats || {}, { opcache: response.opcache }) });
 				}
-			});
+				try {
+					await refreshStats();
+				} catch (error) {
+					reportNonFatalAdminError('cache.stats-refresh', error, { severity: 'debug', dedupeKey: 'cache.stats-refresh', dedupeWindowMs: 30000 });
+				}
+				return response;
+			}, { processingText: 'Processing OPcache flush…', successText: 'OPcache flush finished.', failedText: 'OPcache flush failed.' });
 		}
-
 
 		async function flushApcu() {
 			await queueDashboardAction('apcu_flush', {}, {
@@ -1107,26 +1095,34 @@
 			return enqueueUiOperation('litespeed_flush', 'Flush LiteSpeed Cache', async () => {
 				const response = await apiRequest('litespeed_flush', {});
 				applyDashboardPayload(response || {});
+				try { await refreshStats(); } catch (error) {
+					reportNonFatalAdminError('cache.stats-refresh', error, { severity: 'debug', dedupeKey: 'cache.stats-refresh', dedupeWindowMs: 30000 });
+				}
 				return response;
 			}, { processingText: 'Processing LiteSpeed Cache flush…', successText: 'LiteSpeed Cache flush finished.', failedText: 'LiteSpeed Cache flush failed.' });
 		}
 
+		async function flushNginx() {
+			return enqueueUiOperation('nginx_flush', 'Flush Nginx Cache', async () => {
+				const response = await apiRequest('nginx_flush', {});
+				applyDashboardPayload(response || {});
+				try { await refreshStats(); } catch (error) {
+					reportNonFatalAdminError('cache.stats-refresh', error, { severity: 'debug', dedupeKey: 'cache.stats-refresh', dedupeWindowMs: 30000 });
+				}
+				return response;
+			}, { processingText: 'Processing Nginx Cache flush…', successText: 'Nginx Cache flush finished.', failedText: 'Nginx Cache flush failed.' });
+		}
+
 		async function redetectExternalCaches() {
 			return enqueueUiOperation('external_caches_redetect', 'Redetect caches', async () => {
-				let response;
-				try { response = await apiRequest('external_caches_redetect', {}); }
-				catch (error) {
-					const detection = error && error.data;
-					if (detection && detection.layers) {
-						applyDashboardPayload({ externalCaches: detection });
-						const origin = detection.layers.litespeed && detection.layers.litespeed.originProbe;
-						if (origin && origin.success === false && Number(origin.httpCode) >= 400) {
-							error.message += ' Origin probe: HTTP ' + Number(origin.httpCode) + (origin.errorCode ? ' (' + String(origin.errorCode) + ')' : '') + '.';
-						}
-					}
-					throw error;
+				const response = await apiRequest('external_caches_redetect', {});
+				applyDashboardPayload(response || {});
+				if (response && response.layers) {
+					stageDashboardPayloadForQueue({ stats: Object.assign({}, stats || {}, { externalCaches: response }) });
 				}
-				if (response && response.layers) { applyDashboardPayload({ externalCaches: response }); }
+				try { await refreshStats(); } catch (error) {
+					reportNonFatalAdminError('cache.stats-refresh', error, { severity: 'debug', dedupeKey: 'cache.stats-refresh', dedupeWindowMs: 30000 });
+				}
 				return response;
 			}, { processingText: 'Detecting external caches…', successText: 'Cache detection refreshed.', failedText: 'Cache detection failed.' });
 		}
@@ -1146,6 +1142,7 @@
 			saveRedisSettings,
 			testObjectCacheBackend,
 			flushObjectCache,
+			scrollToCacheConflictReview,
 			recheckCacheConflicts,
 			removeConflictingCacheDropins,
 			runFullObjectCount,
@@ -1158,6 +1155,7 @@
 			flushOpcache,
 			flushApcu,
 			flushLiteSpeed,
+			flushNginx,
 			redetectExternalCaches,
 			purgeCache,
 		};
@@ -1177,8 +1175,6 @@
 		LiteSpeedCard,
 		ExternalCacheFlushSettingsCard,
 		RedisCard,
-		isObjectCacheConnectionDirty,
-		isVarnishFormDirty: varnishModule.isVarnishFormDirty,
 		getObjectCacheBackendChoices,
 		createController,
 	});

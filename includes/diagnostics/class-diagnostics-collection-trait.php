@@ -89,6 +89,7 @@ private static function get_font_pipeline_diagnostics($settings = array())
             $optimized_css_dir = ultracache_generated_asset_dir('optimized-css');
             $css_bundle_dir = ultracache_generated_asset_dir('css-bundles');
             $google_fonts_dir = ultracache_generated_asset_dir('google-fonts');
+            $manifest_file = ultracache_generated_asset_dir('css-bundles', 'manifest.json');
 
             $count_files = static function ($pattern) {
                 $files = glob($pattern);
@@ -223,7 +224,61 @@ private static function get_font_pipeline_diagnostics($settings = array())
                 $google_font_files = $count_files($google_fonts_dir . '*');
             }
 
-            $manifest_summary = self::get_css_bundle_manifest_diagnostic_summary();
+            $manifest_entries = 0;
+            $manifest_entries_with_delayed = 0;
+            $manifest_delayed_blocks = 0;
+            $manifest_delayed_families = array();
+            $manifest_missing_bundle_files = 0;
+            $manifest_missing_delayed_files = 0;
+            $manifest_exists = file_exists($manifest_file);
+            $manifest_readable = $manifest_exists && is_readable($manifest_file);
+
+            if ($manifest_readable) {
+                $raw = ultracache_safe_file_get_contents($manifest_file, 'font pipeline manifest diagnostics');
+                $manifest = is_string($raw) && '' !== $raw ? json_decode($raw, true) : array();
+                if (is_array($manifest)) {
+                    $entries = array();
+                    if (!empty($manifest['entry']) && is_array($manifest['entry'])) {
+                        $entries[] = $manifest['entry'];
+                    }
+                    if (!empty($manifest['entries']) && is_array($manifest['entries'])) {
+                        foreach ($manifest['entries'] as $entry) {
+                            if (is_array($entry)) {
+                                $entries[] = $entry;
+                            }
+                        }
+                    }
+                    $seen = array();
+                    foreach ($entries as $entry) {
+                        $key = (string) ($entry['key'] ?? ($entry['url'] ?? ($entry['bundleFile'] ?? md5(wp_json_encode($entry)))));
+                        if (isset($seen[$key])) {
+                            continue;
+                        }
+                        $seen[$key] = true;
+                        $manifest_entries++;
+                        $bundle_file = isset($entry['bundleFile']) ? (string) $entry['bundleFile'] : '';
+                        if ('' !== $bundle_file && !is_file($bundle_file)) {
+                            $manifest_missing_bundle_files++;
+                        }
+                        $delayed_blocks = max(0, (int) ($entry['delayedFontFaceBlocks'] ?? 0));
+                        $delayed_file = isset($entry['delayedFontFile']) ? (string) $entry['delayedFontFile'] : '';
+                        $delayed_url = isset($entry['delayedFontUrl']) ? (string) $entry['delayedFontUrl'] : '';
+                        if ($delayed_blocks > 0 || '' !== $delayed_file || '' !== $delayed_url) {
+                            $manifest_entries_with_delayed++;
+                            $manifest_delayed_blocks += $delayed_blocks;
+                            if ('' !== $delayed_file && !is_file($delayed_file)) {
+                                $manifest_missing_delayed_files++;
+                            }
+                            foreach ((array) ($entry['delayedFontFamilies'] ?? array()) as $family) {
+                                $family = trim((string) $family);
+                                if ('' !== $family) {
+                                    $manifest_delayed_families[strtolower($family)] = $family;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             return array(
                 'enabled' => !empty($settings['selfHostedFontCssOptimizationEnabled']) || !empty($settings['googleFontsLocalOptimizationEnabled']) || !empty($settings['delayIconFontsEnabled']),
@@ -280,14 +335,14 @@ private static function get_font_pipeline_diagnostics($settings = array())
                     'bytes' => (int) $bundle_css['bytes'],
                     'delayedFontFiles' => (int) $bundle_delayed['count'],
                     'delayedFontBytes' => (int) $bundle_delayed['bytes'],
-                    'manifestExists' => (bool) $manifest_summary['exists'],
-                    'manifestReadable' => (bool) $manifest_summary['readable'],
-                    'manifestEntries' => (int) $manifest_summary['entries'],
-                    'entriesWithDelayedFonts' => (int) $manifest_summary['entriesWithDelayedFonts'],
-                    'delayedFontFaceBlocks' => (int) $manifest_summary['delayedFontFaceBlocks'],
-                    'delayedFontFamilies' => array_values(array_slice($manifest_summary['delayedFontFamilies'], 0, 12, true)),
-                    'missingBundleFiles' => (int) $manifest_summary['missingBundleFiles'],
-                    'missingDelayedFontFiles' => (int) $manifest_summary['missingDelayedFontFiles'],
+                    'manifestExists' => (bool) $manifest_exists,
+                    'manifestReadable' => (bool) $manifest_readable,
+                    'manifestEntries' => (int) $manifest_entries,
+                    'entriesWithDelayedFonts' => (int) $manifest_entries_with_delayed,
+                    'delayedFontFaceBlocks' => (int) $manifest_delayed_blocks,
+                    'delayedFontFamilies' => array_values(array_slice($manifest_delayed_families, 0, 12, true)),
+                    'missingBundleFiles' => (int) $manifest_missing_bundle_files,
+                    'missingDelayedFontFiles' => (int) $manifest_missing_delayed_files,
                 ),
                 'googleFontsLocal' => array(
                     'dirExists' => is_dir($google_fonts_dir),
@@ -318,8 +373,7 @@ private static function get_settings_transparency_diagnostics($settings = array(
                 array('key' => 'deferJsExcludeList', 'label' => __('Do Not Defer or Delay', 'ultracache'), 'area' => __('JavaScript', 'ultracache'), 'kind' => __('Compatibility exclusion textarea', 'ultracache'), 'shared' => true),
                 array('key' => 'delaySafeThirdPartyJsPatterns', 'label' => __('Delay third-party JS patterns', 'ultracache'), 'area' => __('JavaScript', 'ultracache'), 'kind' => __('Pattern list', 'ultracache'), 'shared' => false),
                 array('key' => 'delayFunctionalThirdPartyJsPatterns', 'label' => __('Known functional third-party delay patterns', 'ultracache'), 'area' => __('JavaScript', 'ultracache'), 'kind' => __('Pattern list', 'ultracache'), 'shared' => false),
-                array('key' => 'delayJsIncludeList', 'label' => __('Delay Specific Scripts', 'ultracache'), 'area' => __('JavaScript', 'ultracache'), 'kind' => __('Textarea', 'ultracache'), 'shared' => false),
-                array('key' => 'asyncCssIncludeList', 'label' => __('Async Specific Stylesheets', 'ultracache'), 'area' => __('CSS', 'ultracache'), 'kind' => __('Textarea', 'ultracache'), 'shared' => false),
+                array('key' => 'criticalRequestChainDelayList', 'label' => __('Delay Non-Critical Request Chains', 'ultracache'), 'area' => __('JavaScript/CSS', 'ultracache'), 'kind' => __('Textarea', 'ultracache'), 'shared' => false),
                 array('key' => 'criticalResourcePreloadList', 'label' => __('Priority Preloads', 'ultracache'), 'area' => __('Critical chain', 'ultracache'), 'kind' => __('Textarea', 'ultracache'), 'shared' => true),
                 array('key' => 'homepageCssBundleExcludeList', 'label' => __('CSS Bundle Exclusions', 'ultracache'), 'area' => __('CSS bundles', 'ultracache'), 'kind' => __('Textarea', 'ultracache'), 'shared' => false),
                 array('key' => 'asyncCssExcludeList', 'label' => __('Async CSS Exclude List', 'ultracache'), 'area' => __('CSS async', 'ultracache'), 'kind' => __('Shared final override', 'ultracache'), 'shared' => true),
@@ -365,8 +419,8 @@ private static function get_settings_transparency_diagnostics($settings = array(
                 array('label' => __('Absolute JS dependency floor', 'ultracache'), 'area' => __('JavaScript', 'ultracache'), 'editable' => false, 'reason' => __('Core WordPress/jQuery globals stay protected to avoid site-wide runtime failures.', 'ultracache'), 'examples' => array('jquery', 'jquery-migrate', 'wp-i18n', 'wp-hooks', 'wp-util', 'api-fetch', 'underscore')),
                 array('label' => __('Admin/internal paths never cached', 'ultracache'), 'area' => __('Cache bypass', 'ultracache'), 'editable' => false, 'reason' => __('WordPress admin/login/API flows must remain uncached even if the visible path list is edited.', 'ultracache'), 'examples' => array_values(array_filter(array(function_exists('ultracache_wordpress_admin_public_path') ? ultracache_wordpress_admin_public_path() : '', '/wp-login.php', '/wp-json/')))),
                 array('label' => __('Logged-in and personalized requests bypass', 'ultracache'), 'area' => __('Cache poisoning protection', 'ultracache'), 'editable' => false, 'reason' => __('User cookies, cart/checkout/account flows, and unsafe methods must not be page-cached.', 'ultracache'), 'examples' => array('logged-in cookies', 'POST', 'cart', 'checkout', 'account')),
-                array('label' => __('CSS bundle retention', 'ultracache'), 'area' => __('CSS bundles', 'ultracache'), 'editable' => true, 'reason' => __('Retired bundles remain available for the HTML cache lifetime, or an explicit custom duration. Flush All immediately invalidates the active SQL selections.', 'ultracache'), 'examples' => array('HTML TTL and enabled stale window', 'retirement timestamp', 'delayed-font pair lifecycle')),
-                array('label' => __('Varnish endpoint syntax validation', 'ultracache'), 'area' => __('Reverse proxy', 'ultracache'), 'editable' => false, 'reason' => __('Configured HTTP/HTTPS listener addresses are parsed and validated without inferring capability from their port number.', 'ultracache'), 'examples' => array('HTTP/HTTPS endpoint syntax', 'configured public or internal listener')),
+                array('label' => __('CSS bundle stale-ref protection', 'ultracache'), 'area' => __('CSS bundles', 'ultracache'), 'editable' => false, 'reason' => __('Main bundle files and delayed-font companion files are retained/validated to protect stale proxy HTML.', 'ultracache'), 'examples' => array('48h bundle grace period', 'delayed-font pair lifecycle', 'missing bundle invalidation')),
+                array('label' => __('Varnish endpoint safety validation', 'ultracache'), 'area' => __('Reverse proxy', 'ultracache'), 'editable' => false, 'reason' => __('Obvious public frontend endpoints are blocked while explicitly configured Varnish infrastructure endpoints remain supported.', 'ultracache'), 'examples' => array('external Varnish infrastructure allowed', 'public frontend :80/:443 blocked')),
             );
 
             $legacy_lists = array(
@@ -398,15 +452,17 @@ private static function get_storage_cleanup_dashboard_setting($key, $default)
 
 private static function get_storage_cleanup_grace_seconds()
         {
-            $settings = self::get_settings();
-            return (int) $settings['css_bundle_cleanup_grace_seconds'];
+            $hours = (int) self::get_storage_cleanup_dashboard_setting('cssBundleCleanupGraceHours', 48);
+            $seconds = max(1, min(168, $hours)) * HOUR_IN_SECONDS;
+            $seconds = (int) apply_filters('ultracache_css_bundle_cleanup_grace_seconds', $seconds);
+            return max(HOUR_IN_SECONDS, min(WEEK_IN_SECONDS, $seconds));
         }
 
 private static function get_storage_cleanup_max_deletes_per_run()
         {
             $max = (int) self::get_storage_cleanup_dashboard_setting('cssBundleCleanupDeleteLimit', 60);
             $max = (int) apply_filters('ultracache_css_bundle_cleanup_max_deletes_per_run', $max);
-            return max(0, $max);
+            return max(5, min(500, $max));
         }
 
 private static function format_storage_duration_seconds_for_diagnostics($seconds)
@@ -635,7 +691,7 @@ private static function scan_cached_html_css_bundle_refs_for_diagnostics($cache_
 
                     $summary['filesScanned']++;
                     $size = (int) $file_info->getSize();
-                    if ($size <= 0) {
+                    if ($size <= 0 || $size > 2097152) {
                         if ($summary['filesScanned'] >= $max_files) {
                             $summary['truncated'] = true;
                             break;
@@ -674,15 +730,20 @@ private static function scan_cached_html_css_bundle_refs_for_diagnostics($cache_
             return $summary;
         }
 
-private static function analyze_css_bundle_storage_for_diagnostics($css_bundle_dir, $cache_dir = '')
+private static function analyze_css_bundle_storage_for_diagnostics($css_bundle_dir, array $manifest_active_files = array(), $cache_dir = '')
         {
             $css_bundle_dir = trailingslashit(wp_normalize_path((string) $css_bundle_dir));
             $grace_seconds = self::get_storage_cleanup_grace_seconds();
             $delete_limit = self::get_storage_cleanup_max_deletes_per_run();
             $now = time();
-            $references = Ultra_Cache_CSS_Build_Store::references();
-            $registry_error = is_wp_error($references) ? $references->get_error_message() : '';
-            $active = is_wp_error($references) ? array() : array_fill_keys(array_column($references,'basename'),true);
+            $active = array();
+            foreach ($manifest_active_files as $file) {
+                $file = wp_normalize_path((string) $file);
+                if ('' !== $file) {
+                    $active[basename($file)] = true;
+                }
+            }
+
             $cache_dir = '' !== (string) $cache_dir ? (string) $cache_dir : dirname($css_bundle_dir);
             $cached_html_refs = self::scan_cached_html_css_bundle_refs_for_diagnostics($cache_dir);
             $cached_html_ref_files = isset($cached_html_refs['refs']) && is_array($cached_html_refs['refs']) ? $cached_html_refs['refs'] : array();
@@ -693,16 +754,21 @@ private static function analyze_css_bundle_storage_for_diagnostics($css_bundle_d
                 'graceSecondsLabel' => self::format_storage_duration_seconds_for_diagnostics($grace_seconds),
                 'cleanupDeleteLimit' => $delete_limit,
                 'cleanupDeleteLimitLabel' => sprintf('%d files per cleanup run', $delete_limit),
-                'cleanupPolicySource' => 'custom' === self::get_storage_cleanup_dashboard_setting('cssBundleCleanupGraceMode', 'automatic') ? 'custom duration/filter' : 'HTML TTL + enabled stale windows/filter',
+                'cleanupPolicySource' => 'dashboard/filter',
                 'cleanupGraceFilter' => 'ultracache_css_bundle_cleanup_grace_seconds',
                 'cleanupDeleteLimitFilter' => 'ultracache_css_bundle_cleanup_max_deletes_per_run',
-                'cleanupGraceDefaultSeconds' => $grace_seconds,
-                'cleanupGraceDefaultHours' => $grace_seconds / HOUR_IN_SECONDS,
-                'cleanupGraceDefaultLabel' => 'Automatic: HTML cache lifetime',
-                'cleanupRetentionClock' => 'retirement timestamp; each file keeps its recorded expiry',
+                'cleanupGraceDefaultSeconds' => 172800,
+                'cleanupGraceDefaultHours' => 48,
+                'cleanupGraceDefaultLabel' => self::format_storage_duration_seconds_for_diagnostics(172800),
+                'cleanupGraceMinSeconds' => 3600,
+                'cleanupGraceMinHours' => 1,
+                'cleanupGraceMinLabel' => self::format_storage_duration_seconds_for_diagnostics(3600),
+                'cleanupGraceMaxSeconds' => 604800,
+                'cleanupGraceMaxHours' => 168,
+                'cleanupGraceMaxLabel' => self::format_storage_duration_seconds_for_diagnostics(604800),
                 'cleanupDeleteLimitDefault' => 60,
-                'cleanupDeleteLimitMin' => 0,
-                'cleanupDeleteLimitMax' => null,
+                'cleanupDeleteLimitMin' => 5,
+                'cleanupDeleteLimitMax' => 500,
                 'dashboardEditable' => true,
                 'cleanupPolicyMessage' => '',
                 'recentProtectedMessage' => '',
@@ -755,12 +821,7 @@ private static function analyze_css_bundle_storage_for_diagnostics($css_bundle_d
             }
 
             $largest = array();
-            $bundle_files = (array) glob($css_bundle_dir . 'bundle-*.css');
-            $retirements = Ultra_Cache_CSS_Build_Store::retirements($bundle_files);
-            if (is_wp_error($retirements)) { $registry_error = $retirements->get_error_message(); $retirements = array(); }
-            $summary['registryError'] = $registry_error;
-            if ('' !== $registry_error) { $summary['warningLevel'] = 'warning'; $summary['message'] = $registry_error; }
-            foreach ($bundle_files as $file) {
+            foreach ((array) glob($css_bundle_dir . 'bundle-*.css') as $file) {
                 $file = (string) $file;
                 if ('' === $file || !is_file($file)) {
                     continue;
@@ -793,8 +854,7 @@ private static function analyze_css_bundle_storage_for_diagnostics($css_bundle_d
                 }
 
                 $mtime = (int) ultracache_safe_filemtime($file, 'css_bundle_storage_diagnostic');
-                $retirement = $retirements[hash('sha256',wp_normalize_path($file))] ?? array();
-                $recent = !$retirement || $now < (int) $retirement['deleteAfter'];
+                $recent = ($mtime <= 0) || (($now - $mtime) < $grace_seconds);
                 if ($recent) {
                     $summary['recentFiles']++;
                 } else {
@@ -827,8 +887,6 @@ private static function analyze_css_bundle_storage_for_diagnostics($css_bundle_d
                     'name' => $basename,
                     'bytes' => $size,
                     'modified' => $mtime,
-                    'retiredAt' => (int) ($retirement['retiredAt'] ?? 0),
-                    'deleteAfter' => (int) ($retirement['deleteAfter'] ?? 0),
                 );
             }
 
@@ -838,20 +896,20 @@ private static function analyze_css_bundle_storage_for_diagnostics($css_bundle_d
             $summary['largestFiles'] = array_slice($largest, 0, 5);
 
             $summary['cleanupPolicyMessage'] = sprintf(
-                'New retirements keep CSS for %s from retirement, based on the selected HTML-lifetime or custom policy. Each file retains its recorded expiry when settings change. Cleanup also keeps files still used by cached HTML and removes at most %d eligible file(s) per run.',
+                'Cleanup keeps orphan-like CSS bundle files for %s before deletion, protects files still referenced by cached HTML, and removes at most %d file(s) per run. These values come from Automation & Scheduling settings and can still be overridden by filters.',
                 $summary['graceSecondsLabel'],
                 (int) $delete_limit
             );
             if ($summary['recentOrphanLikeFiles'] > 0) {
                 $summary['recentProtectedMessage'] = sprintf(
-                    '%s orphan-like CSS bundle file(s) have not reached their recorded retirement expiry, or await their first retirement clock. Current retention for new retirements: %s.',
+                    '%s orphan-like CSS bundle file(s) are protected by the %s cleanup grace window and are not eligible yet.',
                     number_format_i18n((int) $summary['recentOrphanLikeFiles']),
                     $summary['graceSecondsLabel']
                 );
             }
             if ($summary['oldOrphanLikeFiles'] > 0) {
                 $summary['oldEligibleMessage'] = sprintf(
-                    '%s orphan-like CSS bundle file(s) have reached their retirement expiry and are eligible for scheduled cleanup, limited to %d file(s) per run.',
+                    '%s orphan-like CSS bundle file(s) are older than the grace window and eligible for scheduled cleanup, limited to %d file(s) per run.',
                     number_format_i18n((int) $summary['oldOrphanLikeFiles']),
                     (int) $delete_limit
                 );
@@ -864,6 +922,7 @@ private static function analyze_css_bundle_storage_for_diagnostics($css_bundle_d
             } else {
                 $summary['cachedHtmlProtectedMessage'] = '';
             }
+
             if ($summary['totalFiles'] >= 500 || $summary['oldOrphanLikeFiles'] >= 120) {
                 $summary['warningLevel'] = 'warning';
                 $summary['message'] = self::maybe_translate('CSS bundle storage is high. Cleanup removes only orphan-like files older than the grace window and is limited per run for safety.');
@@ -874,8 +933,6 @@ private static function analyze_css_bundle_storage_for_diagnostics($css_bundle_d
                 $summary['warningLevel'] = 'ok';
                 $summary['message'] = self::maybe_translate('CSS bundle storage is within the expected range.');
             }
-
-            if ('' !== $registry_error) { $summary['warningLevel'] = 'warning'; $summary['message'] = $registry_error; }
 
             return $summary;
         }
@@ -968,7 +1025,16 @@ private static function get_cache_storage_diagnostics($settings = array(), $css_
             }
 
             $css_summary = is_array($css_summary) ? $css_summary : self::get_css_bundle_summary_diagnostics(is_array($settings) ? $settings : array());
-            $css_storage = self::analyze_css_bundle_storage_for_diagnostics($css_bundle_dir, $cache_dir);
+            $manifest = isset($css_summary['manifest']) && is_array($css_summary['manifest']) ? $css_summary['manifest'] : array();
+            $active_files = array();
+            foreach ((array) ($manifest['bundleFiles'] ?? array()) as $file) {
+                $active_files[] = (string) $file;
+            }
+            foreach ((array) ($manifest['delayedFontFiles'] ?? array()) as $file) {
+                $active_files[] = (string) $file;
+            }
+
+            $css_storage = self::analyze_css_bundle_storage_for_diagnostics($css_bundle_dir, $active_files, $cache_dir);
             $page_cache = self::scan_storage_path_for_diagnostics($cache_dir, array(
                 'recursive' => true,
                 'maxFiles' => 8000,
@@ -1089,28 +1155,11 @@ private static function get_cache_storage_diagnostics($settings = array(), $css_
             return $diagnostics;
         }
 
-/** Request-local SQL counters and display samples, without loading page/source trees. */
-private static function get_css_bundle_manifest_diagnostic_summary()
-        {
-            static $summary;
-            if (null !== $summary) { return $summary; }
-            $summary = Ultra_Cache_CSS_Build_Store::diagnostics();
-            if (is_wp_error($summary)) {
-                $failure = $summary;
-                Ultra_Cache_Error_History::record('css_bundle', $failure->get_error_code(), $failure->get_error_message(), (array)$failure->get_error_data());
-                $summary = array('exists'=>false,'readable'=>false,'entries'=>0,'entriesWithDelayedFonts'=>0,
-                    'sourceUrls'=>0,'sourceSamples'=>array(),'bundleUrls'=>array(),'delayedFontUrls'=>array(),
-                    'bundleFiles'=>array(),'delayedFontFiles'=>array(),'bundleBytes'=>0,'delayedFontBytes'=>0,
-                    'delayedFontFaceBlocks'=>0,'missingBundleFiles'=>0,'missingDelayedFontFiles'=>0,
-                    'delayedFontFamilies'=>array(),'storage'=>'sql','error'=>$failure->get_error_message());
-            }
-            return $summary;
-        }
-
 private static function get_css_bundle_summary_diagnostics($settings = array())
         {
             $settings = is_array($settings) ? $settings : array();
             $css_bundle_dir = ultracache_generated_asset_dir('css-bundles');
+            $manifest_file = ultracache_generated_asset_dir('css-bundles', 'manifest.json');
             $last = get_option('ultracache_last_css_bundle_summary', array());
             if (!is_array($last)) {
                 $last = array();
@@ -1143,8 +1192,97 @@ private static function get_css_bundle_summary_diagnostics($settings = array())
 
             $bundle_files = $count_files($css_bundle_dir . 'bundle-*.css');
             $delayed_files = $count_files($css_bundle_dir . 'bundle-*-delayed-fonts.css');
+            $manifest_exists = file_exists($manifest_file);
+            $manifest_readable = $manifest_exists && is_readable($manifest_file);
 
-            $manifest_summary = self::get_css_bundle_manifest_diagnostic_summary();
+            $manifest_entries = 0;
+            $entries_with_delayed = 0;
+            $missing_bundle_files = 0;
+            $missing_delayed_files = 0;
+            $manifest_bundle_urls = array();
+            $manifest_delayed_urls = array();
+            $manifest_bundle_files = array();
+            $manifest_delayed_files = array();
+            $manifest_source_count = 0;
+            $manifest_source_samples = array();
+            $manifest_bundle_bytes = 0;
+            $manifest_delayed_bytes = 0;
+            $manifest_delayed_blocks = 0;
+
+            if ($manifest_readable) {
+                $raw = ultracache_safe_file_get_contents($manifest_file, 'css bundle summary manifest diagnostics');
+                $manifest = is_string($raw) && '' !== $raw ? json_decode($raw, true) : array();
+                if (is_array($manifest)) {
+                    $entries = array();
+                    if (!empty($manifest['entry']) && is_array($manifest['entry'])) {
+                        $entries[] = $manifest['entry'];
+                    }
+                    if (!empty($manifest['entries']) && is_array($manifest['entries'])) {
+                        foreach ($manifest['entries'] as $entry) {
+                            if (is_array($entry)) {
+                                $entries[] = $entry;
+                            }
+                        }
+                    }
+                    $seen = array();
+                    foreach ($entries as $entry) {
+                        $key = (string) ($entry['key'] ?? ($entry['url'] ?? ($entry['bundleFile'] ?? md5(wp_json_encode($entry)))));
+                        if (isset($seen[$key])) {
+                            continue;
+                        }
+                        $seen[$key] = true;
+                        $manifest_entries++;
+
+                        $bundle_file = isset($entry['bundleFile']) ? (string) $entry['bundleFile'] : '';
+                        $bundle_url = isset($entry['bundleUrl']) ? (string) $entry['bundleUrl'] : '';
+                        if ('' !== $bundle_url) {
+                            $manifest_bundle_urls[] = $bundle_url;
+                        }
+                        if ('' !== $bundle_file) {
+                            $manifest_bundle_files[] = $bundle_file;
+                            if (!is_file($bundle_file)) {
+                                $missing_bundle_files++;
+                            } else {
+                                $size = ultracache_safe_filesize($bundle_file, 'css_bundle_summary_manifest_bundle');
+                                if (false !== $size) {
+                                    $manifest_bundle_bytes += max(0, (int) $size);
+                                }
+                            }
+                        }
+
+                        $delayed_file = isset($entry['delayedFontFile']) ? (string) $entry['delayedFontFile'] : '';
+                        $delayed_url = isset($entry['delayedFontUrl']) ? (string) $entry['delayedFontUrl'] : '';
+                        $delayed_blocks = max(0, (int) ($entry['delayedFontFaceBlocks'] ?? 0));
+                        if ('' !== $delayed_url) {
+                            $manifest_delayed_urls[] = $delayed_url;
+                        }
+                        if ($delayed_blocks > 0 || '' !== $delayed_file || '' !== $delayed_url) {
+                            $entries_with_delayed++;
+                            $manifest_delayed_blocks += $delayed_blocks;
+                            if ('' !== $delayed_file) {
+                                $manifest_delayed_files[] = $delayed_file;
+                                if (!is_file($delayed_file)) {
+                                    $missing_delayed_files++;
+                                } else {
+                                    $size = ultracache_safe_filesize($delayed_file, 'css_bundle_summary_manifest_delayed');
+                                    if (false !== $size) {
+                                        $manifest_delayed_bytes += max(0, (int) $size);
+                                    }
+                                }
+                            }
+                        }
+
+                        $source_urls = isset($entry['sourceUrls']) && is_array($entry['sourceUrls']) ? $entry['sourceUrls'] : array();
+                        $manifest_source_count += count($source_urls);
+                        foreach ($source_urls as $source_url) {
+                            $source_url = trim((string) $source_url);
+                            if ('' !== $source_url && count($manifest_source_samples) < 12) {
+                                $manifest_source_samples[] = $source_url;
+                            }
+                        }
+                    }
+                }
+            }
 
             $last_verification = isset($last['warmVerification']) && is_array($last['warmVerification']) ? $last['warmVerification'] : array();
             $last_warm = array(
@@ -1169,7 +1307,8 @@ private static function get_css_bundle_summary_diagnostics($settings = array())
                 'enabled' => !empty($settings['homepageCssBundleEnabled']),
                 'scope' => (string) ($settings['cssBundleScope'] ?? ($settings['css_bundle_scope'] ?? 'homepage')),
                 'mode' => (string) ($settings['homepageCssBundleMode'] ?? 'safe'),
-                'summarySource' => 'independent-option-and-sql',
+                'cacheStatsEnabled' => !empty($settings['cacheStatsEnabled']),
+                'summarySource' => 'independent-option-and-manifest',
                 'lastWarm' => $last_warm,
                 'bundlesBuilt' => (int) ($last_warm['bundleCount'] ?: 0),
                 'stylesBundled' => (int) $last_warm['stylesBundled'],
@@ -1184,10 +1323,33 @@ private static function get_css_bundle_summary_diagnostics($settings = array())
                     'delayedFontBytes' => (int) $delayed_files['bytes'],
                     'latestModified' => (int) max($bundle_files['latestModified'], $delayed_files['latestModified']),
                 ),
-                'manifest' => array_diff_key($manifest_summary, array('delayedFontFamilies' => true)),
-                'integrityOk' => (!empty($manifest_summary['readable']) && 0 === $manifest_summary['missingBundleFiles'] && 0 === $manifest_summary['missingDelayedFontFiles']),
-                'message' => __('CSS Bundle Summary reads the last bundle warm snapshot and current SQL registry/file integrity.', 'ultracache'),
+                'manifest' => array(
+                    'exists' => (bool) $manifest_exists,
+                    'readable' => (bool) $manifest_readable,
+                    'entries' => (int) $manifest_entries,
+                    'entriesWithDelayedFonts' => (int) $entries_with_delayed,
+                    'sourceUrls' => (int) $manifest_source_count,
+                    'sourceSamples' => array_values(array_unique($manifest_source_samples)),
+                    'bundleUrls' => array_values(array_slice(array_unique($manifest_bundle_urls), 0, 8)),
+                    'delayedFontUrls' => array_values(array_slice(array_unique($manifest_delayed_urls), 0, 8)),
+                    'bundleFiles' => array_values(array_slice(array_unique($manifest_bundle_files), 0, 20)),
+                    'delayedFontFiles' => array_values(array_slice(array_unique($manifest_delayed_files), 0, 20)),
+                    'bundleBytes' => (int) $manifest_bundle_bytes,
+                    'delayedFontBytes' => (int) $manifest_delayed_bytes,
+                    'delayedFontFaceBlocks' => (int) $manifest_delayed_blocks,
+                    'missingBundleFiles' => (int) $missing_bundle_files,
+                    'missingDelayedFontFiles' => (int) $missing_delayed_files,
+                ),
+                'integrityOk' => (0 === (int) $missing_bundle_files && 0 === (int) $missing_delayed_files),
+                'message' => __('CSS Bundle Summary is independent from Cache Stats. It reads the last bundle warm snapshot and current manifest/file integrity.', 'ultracache'),
             );
+        }
+
+private static function get_security_hard_query_args()
+        {
+            return function_exists('ultracache_get_query_cache_hard_blocked_defaults')
+                ? ultracache_get_query_cache_hard_blocked_defaults()
+                : array();
         }
 
 private static function get_security_cache_correctness_diagnostics(array $settings)
@@ -1210,6 +1372,7 @@ private static function get_security_cache_correctness_diagnostics(array $settin
             $settings_option_raw = get_option(ULTRACACHE_SETTINGS_KEY, array());
             $redis_secret_in_settings = is_array($settings_option_raw) && isset($settings_option_raw['redisPassword']) && '' !== trim((string) $settings_option_raw['redisPassword']);
             $varnish_secret_in_settings = is_array($settings_option_raw) && isset($settings_option_raw['varnishCliKey']) && '' !== trim((string) $settings_option_raw['varnishCliKey']);
+            $dangerous_query_args = self::get_security_hard_query_args();
             $configured_query_args = self::parse_textarea_setting(self::sanitize_setting_key_list((array) ($settings['cacheExceptionQueryArgs'] ?? array())));
             $query_policy = function_exists('ultracache_build_query_cache_policy')
                 ? ultracache_build_query_cache_policy(
@@ -1218,6 +1381,15 @@ private static function get_security_cache_correctness_diagnostics(array $settin
                     $configured_query_args
                 )
                 : array();
+            $configured_lookup = array_fill_keys(array_map('sanitize_key', $configured_query_args), true);
+            $missing_visible = array();
+            foreach ($dangerous_query_args as $arg) {
+                $key = sanitize_key($arg);
+                if ('' !== $key && empty($configured_lookup[$key])) {
+                    $missing_visible[] = $key;
+                }
+            }
+
             $secret_files = array();
 
             $runtime_config_protection = array(
@@ -1236,6 +1408,8 @@ private static function get_security_cache_correctness_diagnostics(array $settin
                     'queryAllowlistCount' => count((array) ($query_policy['allowlist'] ?? array())),
                     'queryPolicyFingerprint' => (string) ($query_policy['fingerprint'] ?? ''),
                     'configuredExcludedQueryArgs' => count($configured_query_args),
+                    'hardSensitiveQueryArgs' => count($dangerous_query_args),
+                    'hardSensitiveQueryArgsMissingFromVisibleList' => count($missing_visible),
                     'secretsRedactedFromClientSettings' => true,
                     'debugContextRedactionEnabled' => function_exists('ultracache_redact_sensitive_debug_context'),
                     'redisSecretConfigured' => $redis_secret_configured,
@@ -1246,18 +1420,19 @@ private static function get_security_cache_correctness_diagnostics(array $settin
                     'varnishSecretInSettingsOption' => $varnish_secret_in_settings,
                 ),
                 'queryPolicy' => $query_policy,
-                'configuredExcludedQueryArgs' => $configured_query_args,
+                'hardSensitiveQueryArgs' => $dangerous_query_args,
+                'hardSensitiveQueryArgsMissingFromVisibleList' => array_values($missing_visible),
                 'cookieBypassPrefixes' => array('wordpress_logged_in_', 'wordpress_sec_', 'comment_author_', 'wp-postpass_', 'woocommerce_items_in_cart', 'woocommerce_cart_hash', 'wp_woocommerce_session_'),
                 'engineOnlySafeguards' => array(
                     array('label' => __('Logged-in users bypass page cache', 'ultracache'), 'status' => 'enforced'),
-                    array('label' => __('Configured query-arg exclusions', 'ultracache'), 'status' => 'configured'),
+                    array('label' => __('Sensitive query args always bypass cache', 'ultracache'), 'status' => 'enforced'),
                     array('label' => __('WooCommerce cart/checkout/account bypass rules', 'ultracache'), 'status' => !empty($settings['woocommerceSafeModeEnabled']) ? 'enabled' : 'available'),
                     array('label' => __('Redis and Varnish secrets are read from wp-config.php constants and redacted from REST/dashboard settings', 'ultracache'), 'status' => 'enforced'),
                     array('label' => __('Debug context secret redaction', 'ultracache'), 'status' => function_exists('ultracache_redact_sensitive_debug_context') ? 'enabled' : 'missing'),
                 ),
                 'runtimeConfigProtection' => $runtime_config_protection,
                 'secretFiles' => $secret_files,
-                'redisSecretConfiguration' => array(
+                'redisSecret' => array(
                     'configured' => $redis_secret_configured,
                     'location' => $redis_secret_location,
                     'constantName' => 'WP_REDIS_PASSWORD',
@@ -1266,7 +1441,7 @@ private static function get_security_cache_correctness_diagnostics(array $settin
                     'acl' => !empty($redis_credentials['acl']),
                     'inSettingsOption' => $redis_secret_in_settings,
                 ),
-                'varnishSecretConfiguration' => array(
+                'varnishSecret' => array(
                     'configured' => $varnish_secret_configured,
                     'location' => $varnish_secret_location,
                     'constantName' => 'ULTRACACHE_VARNISH_PASSWORD',
@@ -1279,7 +1454,7 @@ private static function get_security_cache_correctness_diagnostics(array $settin
                     'routesUsePermissionCallback' => true,
                     'dangerousActionsRequireAdmin' => true,
                 ),
-                'message' => __('Security diagnostics are read-only. Query exclusions follow the saved editable list; clearing it does not restore hidden defaults.', 'ultracache'),
+                'message' => __('Security diagnostics are read-only. Sensitive query args are enforced as an engine safety floor even if not present in the visible exclusion list.', 'ultracache'),
             );
         }
 

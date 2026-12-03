@@ -1,6 +1,6 @@
 <?php
 /**
- * CSS bundle paths, SQL selections, runtime statistics, and build metadata.
+ * CSS bundle paths, manifests, runtime statistics, and persisted bundle metadata.
  *
  * @package UltraCache
  */
@@ -20,17 +20,25 @@ private function get_frontpage_css_dir()
         return ultracache_generated_asset_dir('css-bundles');
     }
 
-private function get_css_bundle_registry_identity()
+private function get_frontpage_css_manifest_file()
     {
-        return $this->get_frontpage_css_dir() . 'registry';
+        return $this->get_frontpage_css_dir() . 'manifest.json';
     }
 
 private function get_css_bundle_manifest_max_entries()
     {
-        // Warmed pages retain their usable bundle lookup. Only an explicit
-        // site extension may choose to limit the per-page manifest entries.
-        $max = apply_filters('ultracache_css_bundle_manifest_max_entries', null);
-        return null === $max ? null : max(0, (int) $max);
+        /**
+         * Caps per-page CSS bundle manifest growth. The manifest is a runtime lookup file,
+         * not a diagnostics archive; old entries are safe to rebuild on demand.
+         */
+        $max = (int) apply_filters('ultracache_css_bundle_manifest_max_entries', 500);
+        return max(50, min(5000, $max));
+    }
+
+private function get_css_bundle_manifest_tmp_cleanup_age_seconds()
+    {
+        $seconds = (int) apply_filters('ultracache_css_bundle_manifest_tmp_cleanup_age_seconds', 10 * MINUTE_IN_SECONDS);
+        return max(60, min(DAY_IN_SECONDS, $seconds));
     }
 
 private function normalize_frontpage_css_source_urls_for_manifest(array $source_urls)
@@ -46,7 +54,7 @@ private function normalize_frontpage_css_source_urls_for_manifest(array $source_
         return array_keys($normalized);
     }
 
-private function ultracache_build_frontpage_css_source_fingerprint($source_url, $contents = null)
+private function ultracache_build_frontpage_css_source_fingerprint($source_url)
     {
         $url = trim((string) $source_url);
         if ('' === $url) {
@@ -75,17 +83,12 @@ private function ultracache_build_frontpage_css_source_fingerprint($source_url, 
         if ($bytes < 0 || $mtime <= 0) {
             return array();
         }
-        // Equal size and mtime do not establish equal stylesheet content.
-        $digest = is_string($contents) ? hash('sha256', $contents) : hash_file('sha256', (string) $path);
-        if (is_string($contents)) { $bytes = strlen($contents); }
-        if (!is_string($digest)) { return array(); }
 
         return array(
             'url' => $url,
             'pathHash' => hash('sha256', $canonical_path),
             'mtime' => $mtime,
             'bytes' => $bytes,
-            'sha256' => $digest,
         );
     }
 
@@ -101,20 +104,16 @@ private function ultracache_normalize_frontpage_css_source_fingerprints_for_mani
             $path_hash = strtolower(trim((string) ($fingerprint['pathHash'] ?? '')));
             $mtime = isset($fingerprint['mtime']) ? (int) $fingerprint['mtime'] : 0;
             $bytes = isset($fingerprint['bytes']) ? (int) $fingerprint['bytes'] : -1;
-            $digest = (string) ($fingerprint['sha256'] ?? '');
-            if ('' === $url || 1 !== preg_match('/^[a-f0-9]{64}$/', $path_hash) || $mtime <= 0 || $bytes < 0 || 1 !== preg_match('/^[a-f0-9]{64}$/', $digest)) {
+            if ('' === $url || 1 !== preg_match('/^[a-f0-9]{64}$/', $path_hash) || $mtime <= 0 || $bytes < 0) {
                 continue;
             }
 
-            $record = array(
+            $normalized[$url] = array(
                 'url' => $url,
                 'pathHash' => $path_hash,
                 'mtime' => $mtime,
                 'bytes' => $bytes,
-                'sha256' => $digest,
             );
-            if (isset($normalized[$url]) && $normalized[$url] !== $record) { return array(); }
-            $normalized[$url] = $record;
         }
 
         ksort($normalized, SORT_STRING);
@@ -136,106 +135,41 @@ private function ultracache_build_frontpage_css_source_fingerprints(array $sourc
         return $this->ultracache_normalize_frontpage_css_source_fingerprints_for_manifest($fingerprints);
     }
 
-private function ultracache_is_frontpage_css_manifest_source_fresh(array $entry, &$current_inputs = null)
+private function ultracache_is_frontpage_css_manifest_source_fresh(array $entry)
     {
         $source_urls = $this->normalize_frontpage_css_source_urls_for_manifest((array) ($entry['sourceUrls'] ?? array()));
         $expected = $this->ultracache_normalize_frontpage_css_source_fingerprints_for_manifest((array) ($entry['sourceFingerprints'] ?? array()));
-        $image_urls = $this->normalize_frontpage_css_source_urls_for_manifest((array) ($entry['imageSourceUrls'] ?? array()));
-        $image_expected = $this->ultracache_normalize_frontpage_css_source_fingerprints_for_manifest((array) ($entry['imageSourceFingerprints'] ?? array()));
-        if (empty($source_urls) || count($source_urls) !== count($expected) || count($image_urls) !== count($image_expected)) { return false; }
-        $cache_payload = wp_json_encode(array($expected, $image_expected));
+        if (empty($source_urls) || count($source_urls) !== count($expected)) {
+            return false;
+        }
+
+        $cache_payload = wp_json_encode($expected);
         $cache_key = is_string($cache_payload) ? hash('sha256', $cache_payload) : '';
         if ('' !== $cache_key && array_key_exists($cache_key, $this->frontpage_css_manifest_freshness_cache_current_request)) {
-            if (!$this->frontpage_css_manifest_freshness_cache_current_request[$cache_key]) { return false; }
-        } else {
-            if (!is_array($current_inputs)) { $current_inputs = array(); }
-            $actual = array();
-            foreach (array($source_urls, $image_urls) as $urls) {
-                $facts = array();
-                foreach ($urls as $source_url) {
-                    if (!array_key_exists($source_url, $current_inputs)) { $current_inputs[$source_url] = $this->ultracache_build_frontpage_css_source_fingerprint($source_url); }
-                    $facts[] = $current_inputs[$source_url];
-                }
-                $actual[] = $this->ultracache_normalize_frontpage_css_source_fingerprints_for_manifest($facts);
-            }
-            $fresh = $expected === $actual[0] && $image_expected === $actual[1];
-            if ('' !== $cache_key) { $this->frontpage_css_manifest_freshness_cache_current_request[$cache_key] = $fresh; }
-            if (!$fresh) { return false; }
+            return (bool) $this->frontpage_css_manifest_freshness_cache_current_request[$cache_key];
         }
-        foreach ((array) ($entry['leftover']['missingSourceUrls'] ?? array()) as $missing_url) {
-            $path = $this->resolve_local_path_from_public_url($missing_url);
-            if ('' !== $path && is_readable($path)) { return false; }
-        }
-        foreach ((array) ($entry['fontChoices']['ttf'] ?? array()) as $font_url => $preferred) {
-            if ($this->find_same_path_preferred_font_url_for_ttf_url($font_url) !== $preferred) { return false; }
-        }
-        foreach ((array) ($entry['fontChoices']['imports'] ?? array()) as $choice) {
-            if ($this->prepare_css_import_rule_for_bundle(...$choice['args']) !== $choice['result']) { return false; }
-        }
-        // A source mismatch must not start work for obsolete image references.
-        // Ready lookups always run in the caller's current asset/result context.
-        $image_variants = (array) ($entry['imageVariantUrls'] ?? array());
-        if ($image_variants) {
-            $converter = Ultra_Cache_Media_Converter::get_instance();
-            foreach ($image_variants as $image_url => $variants) {
-                if ($converter->get_css_image_variant_urls($image_url) !== $variants) { return false; }
-            }
-        }
-        return true;
-    }
 
-/** Only settings which select or transform the bundle's captured sources. */
-private function get_css_bundle_build_settings_identity($mode = null)
-    {
-        $settings = $this->get_settings();
-        $relevant = array_intersect_key($settings, array_flip(array(
-            'css_minification', 'css_minification_exclude_list', 'homepage_css_bundle_exclude_list', 'google_fonts_swap', 'google_fonts_local_optimization',
-            'self_hosted_font_css_optimization', 'delay_icon_fonts', 'delay_icon_fonts_list',
-            'delay_icon_fonts_exclude_list', 'delay_icon_fonts_auto_detect',
-            'async_external_css', 'async_external_css_exclude_list', 'critical_request_chain_relief', 'delay_js_include_list', 'async_css_include_list',
-            'async_css', 'aggressive_async_css', 'font_mix_css_bundle_async', 'async_css_exclude_list',
-            'asset_cleanup_woo_product_assets', 'asset_cleanup_product_filter_assets',
-            'asset_cleanup_woo_blocks_css', 'asset_cleanup_exclude_list', 'slider_safe_mode', 'protect_wpbakery_animations', 'media_optimization_enabled')));
-        if (!empty($settings['media_optimization_enabled'])) {
-            $relevant += array_intersect_key($settings, array_flip(array('media_output_mode', 'media_fallback_format',
-                'media_quality', 'media_generate_on_demand', 'media_ignore_color_profile_preservation')));
+        $current = $this->ultracache_build_frontpage_css_source_fingerprints($source_urls);
+        $fresh = !empty($current) && $expected === $current;
+        if ('' !== $cache_key) {
+            $this->frontpage_css_manifest_freshness_cache_current_request[$cache_key] = $fresh;
         }
-        $relevant['mode'] = null === $mode ? ($settings['homepage_css_bundle_mode'] ?? 'safe') : $mode;
-        $relevant['ordered_source_revision'] = 7; // Preserve source SRI before consolidation.
-        ksort($relevant);
-        return hash('sha256', serialize($relevant));
+        return $fresh;
     }
 
 private function build_frontpage_css_manifest_entry($url, array $prepared)
     {
         $source_urls = $this->normalize_frontpage_css_source_urls_for_manifest((array) ($prepared['sourceUrls'] ?? array()));
-        $source_fingerprints = array_key_exists('sourceFingerprints', $prepared)
-            ? $this->ultracache_normalize_frontpage_css_source_fingerprints_for_manifest($prepared['sourceFingerprints'])
-            : $this->ultracache_build_frontpage_css_source_fingerprints($source_urls);
-        $image_sources = array();
-        foreach ((array) ($prepared['imageSourceFingerprints'] ?? array()) as $snapshot) {
-            $image_url = $snapshot['url'];
-            $image_sources[$image_url] = isset($image_sources[$image_url]) && $image_sources[$image_url] !== $snapshot
-                ? array('url' => $image_url) : $snapshot;
-        }
+        $source_fingerprints = $this->ultracache_build_frontpage_css_source_fingerprints($source_urls);
         return array(
             'normalizedUrl' => $this->normalize_url((string) $url),
             'bundleFile' => (string) ($prepared['bundleFile'] ?? ''),
             'bundleUrl' => (string) ($prepared['bundleUrl'] ?? ''),
-            'orderedFormat' => (int) ($prepared['orderedFormat'] ?? 0),
-            'bundles' => (array) ($prepared['bundles'] ?? array()),
             'sourceUrls' => $source_urls,
             'sourceFingerprints' => $source_fingerprints,
-            'imageSourceUrls' => $this->normalize_frontpage_css_source_urls_for_manifest(array_column($image_sources, 'url')),
-            'imageSourceFingerprints' => $this->ultracache_normalize_frontpage_css_source_fingerprints_for_manifest($image_sources),
-            'imageVariantUrls' => (array) ($prepared['imageVariantUrls'] ?? array()),
-            'fontChoices' => (array) ($prepared['fontChoices'] ?? array()),
-            'sourceInputIdentity' => (string) ($prepared['sourceInputIdentity'] ?? ''),
-            'leftover' => (array) ($prepared['leftover'] ?? array()),
             'sourceCount' => count($source_urls),
-            'bundleCount' => (int) ($prepared['bundleCount'] ?? 1),
+            'bundleCount' => 1,
             'mode' => (string) ($prepared['mode'] ?? 'safe'),
-            'buildSettingsIdentity' => $this->get_css_bundle_build_settings_identity($prepared['mode'] ?? 'safe'),
             'bundleSignature' => (string) ($prepared['bundleSignature'] ?? ''),
             'bundleContentHash' => (string) ($prepared['bundleContentHash'] ?? ''),
             'delayedFontFile' => (string) ($prepared['delayedFontFile'] ?? ''),
@@ -270,23 +204,13 @@ private function compact_frontpage_css_manifest_entry(array $entry)
             'normalizedUrl' => isset($entry['normalizedUrl']) ? (string) $entry['normalizedUrl'] : '',
             'bundleFile' => isset($entry['bundleFile']) ? (string) $entry['bundleFile'] : '',
             'bundleUrl' => isset($entry['bundleUrl']) ? (string) $entry['bundleUrl'] : '',
-            'orderedFormat' => (int) ($entry['orderedFormat'] ?? 0),
-            'sourceSequence' => (array) ($entry['sourceSequence'] ?? array()),
             'sourceUrls' => $source_urls,
             'sourceFingerprints' => $source_fingerprints,
-            'imageSourceUrls' => $this->normalize_frontpage_css_source_urls_for_manifest((array) ($entry['imageSourceUrls'] ?? array())),
-            'imageSourceFingerprints' => $this->ultracache_normalize_frontpage_css_source_fingerprints_for_manifest((array) ($entry['imageSourceFingerprints'] ?? array())),
-            'imageVariantUrls' => (array) ($entry['imageVariantUrls'] ?? array()),
-            'fontChoices' => (array) ($entry['fontChoices'] ?? array()),
-            'sourceInputIdentity' => (string) ($entry['sourceInputIdentity'] ?? ''),
-            'leftover' => (array) ($entry['leftover'] ?? array()),
             'sourceCount' => isset($entry['sourceCount']) ? max(0, (int) $entry['sourceCount']) : count($source_urls),
             'bundleCount' => isset($entry['bundleCount']) ? max(0, (int) $entry['bundleCount']) : 1,
             'mode' => isset($entry['mode']) ? (string) $entry['mode'] : 'safe',
-            'buildSettingsIdentity' => (string) ($entry['buildSettingsIdentity'] ?? ''),
             'bundleSignature' => isset($entry['bundleSignature']) ? (string) $entry['bundleSignature'] : '',
             'bundleContentHash' => isset($entry['bundleContentHash']) ? (string) $entry['bundleContentHash'] : '',
-            'htmlLifetimeSeconds' => max(0, (int) ($entry['htmlLifetimeSeconds'] ?? 0)),
             'delayedFontFile' => isset($entry['delayedFontFile']) ? (string) $entry['delayedFontFile'] : '',
             'delayedFontUrl' => isset($entry['delayedFontUrl']) ? (string) $entry['delayedFontUrl'] : '',
             'delayedFontBytes' => isset($entry['delayedFontBytes']) ? max(0, (int) $entry['delayedFontBytes']) : 0,
@@ -296,10 +220,6 @@ private function compact_frontpage_css_manifest_entry(array $entry)
             'time_mysql' => isset($entry['time_mysql']) ? (string) $entry['time_mysql'] : '',
         );
 
-        if (!empty($entry['bundles'])) {
-            $compact['bundles'] = array_map(array($this, 'compact_frontpage_css_manifest_entry'), $entry['bundles']);
-        }
-
         if ('' === $compact['normalizedUrl'] && !empty($entry['url'])) {
             $compact['normalizedUrl'] = $this->normalize_url((string) $entry['url']);
         }
@@ -308,6 +228,49 @@ private function compact_frontpage_css_manifest_entry(array $entry)
         }
 
         return $compact;
+    }
+
+private function compact_frontpage_css_manifest(array $manifest)
+    {
+        $manifest['version'] = 4;
+        if (empty($manifest['entry']) || !is_array($manifest['entry'])) {
+            $manifest['entry'] = array();
+        } else {
+            $manifest['entry'] = $this->compact_frontpage_css_manifest_entry($manifest['entry']);
+        }
+        if (empty($manifest['entries']) || !is_array($manifest['entries'])) {
+            $manifest['entries'] = array();
+        }
+
+        $entries = array();
+        foreach ((array) $manifest['entries'] as $key => $entry) {
+            if (!is_array($entry)) {
+                continue;
+            }
+            $compact = $this->compact_frontpage_css_manifest_entry($entry);
+            if (empty($compact['bundleFile']) || empty($compact['bundleUrl']) || empty($compact['sourceUrls'])) {
+                continue;
+            }
+            $entries[(string) $key] = $compact;
+        }
+
+        if (count($entries) > $this->get_css_bundle_manifest_max_entries()) {
+            uasort($entries, function ($a, $b) {
+                $at = isset($a['time']) ? (int) $a['time'] : 0;
+                $bt = isset($b['time']) ? (int) $b['time'] : 0;
+                if ($at === $bt) {
+                    return 0;
+                }
+                return ($at < $bt) ? 1 : -1;
+            });
+            $entries = array_slice($entries, 0, $this->get_css_bundle_manifest_max_entries(), true);
+        }
+
+        $manifest['entries'] = $entries;
+        $manifest['updatedAt'] = isset($manifest['updatedAt']) ? (int) $manifest['updatedAt'] : current_time('timestamp');
+        $manifest['updatedAtMysql'] = isset($manifest['updatedAtMysql']) ? (string) $manifest['updatedAtMysql'] : current_time('mysql');
+
+        return $manifest;
     }
 
 private function get_default_frontpage_css_stats()
@@ -329,65 +292,93 @@ private function get_default_frontpage_css_stats()
         );
     }
 
-/** Preserve the native SQL cause in the existing write diagnostics and history. */
-private function report_css_store_failure($failure)
+private function read_frontpage_css_manifest()
     {
-        if (!is_wp_error($failure)) { return false; }
-        $context = (array) $failure->get_error_data();
-        $this->set_atomic_write_error($failure->get_error_code(), $failure->get_error_message(), $context);
-        $this->set_cache_write_error($failure->get_error_code(), $failure->get_error_message(), $context);
-        Ultra_Cache_Error_History::record('css_bundle', $failure->get_error_code(), $failure->get_error_message(), $context);
-        return false;
+        $file = $this->get_frontpage_css_manifest_file();
+        if (!file_exists($file) || !is_readable($file)) {
+            return array(
+                'version' => 1,
+                'entry' => array(),
+            );
+        }
+
+        $raw = ultracache_safe_file_get_contents($file);
+        $decoded = is_string($raw) && '' !== $raw ? json_decode($raw, true) : array();
+        if (!is_array($decoded)) {
+            $decoded = array();
+        }
+
+        if (empty($decoded['version'])) {
+            $decoded['version'] = 1;
+        }
+        if (empty($decoded['entry']) || !is_array($decoded['entry'])) {
+            $decoded['entry'] = array();
+        }
+        if (empty($decoded['entries']) || !is_array($decoded['entries'])) {
+            $decoded['entries'] = array();
+        }
+
+        return $this->compact_frontpage_css_manifest($decoded);
     }
 
-/** Commit one URL delta under the common publication/family mutation owner. */
-private function commit_frontpage_css_manifest_entry($url, $entry, $mode = null, $source = null, &$node_key = null)
+private function write_frontpage_css_manifest(array $manifest)
     {
-        $key = $this->get_css_bundle_manifest_key($url, $mode, $entry['leftover']['inputIdentity'] ?? '');
-        if ('' === $key) { return false; }
-        $identity = $this->get_css_bundle_registry_identity();
-        $owner = $this->acquire_page_cache_variant_family_lock($identity);
-        if (empty($owner['acquired'])) { return false; }
-        try {
-            if (null !== $source && !$this->page_cache_source_is_current($source, $identity)) { return false; }
-            $maximum = $this->get_css_bundle_manifest_max_entries();
-            $previous = Ultra_Cache_CSS_Build_Store::references(null === $maximum ? $key : null);
-            if (is_wp_error($previous)) { return $this->report_css_store_failure($previous); }
-            if (null === $entry) {
-                $saved = Ultra_Cache_CSS_Build_Store::forget($key);
-            } else {
-                $entry['htmlLifetimeSeconds'] = $this->get_css_bundle_cleanup_grace_seconds();
-                $saved = Ultra_Cache_CSS_Build_Store::publish($key, $this->compact_frontpage_css_manifest_entry($entry), $node_key);
-            }
-            if (is_wp_error($saved)) { return $this->report_css_store_failure($saved); }
-            $trimmed = Ultra_Cache_CSS_Build_Store::trim($maximum);
-            if (is_wp_error($trimmed)) { return $this->report_css_store_failure($trimmed); }
-            $active = Ultra_Cache_CSS_Build_Store::active_assets(array_column($previous, 'asset_key'));
-            if (is_wp_error($active)) { return $this->report_css_store_failure($active); }
-            $success = true;
-            foreach ($previous as $reference) {
-                if (!isset($active[$reference['asset_key']]) && !$this->retire_css_bundle_file($reference['file_path'], true, $reference['html_lifetime'])) { $success = false; }
-            }
-            $this->frontpage_css_manifest_freshness_cache_current_request = array();
-            return $success;
-        } finally {
-            $this->release_page_cache_variant_family_lock($owner);
+        $dir = $this->get_frontpage_css_dir();
+        if (!is_dir($dir)) {
+            wp_mkdir_p($dir);
         }
+
+        $this->cleanup_css_manifest_tmp_files(null, 5);
+        $manifest = $this->compact_frontpage_css_manifest($manifest);
+        $json = wp_json_encode($manifest);
+        if (!is_string($json)) {
+            return false;
+        }
+
+        $written = $this->write_cache_variant_atomically($this->get_frontpage_css_manifest_file(), $json);
+        $this->cleanup_css_manifest_tmp_files(null, 5);
+        return $written;
+    }
+
+private function get_frontpage_css_manifest_bundle_files(array $manifest)
+    {
+        $files = array();
+        foreach ((array) ($manifest['entries'] ?? array()) as $entry) {
+            if (is_array($entry) && !empty($entry['bundleFile'])) {
+                $files[] = (string) $entry['bundleFile'];
+            }
+            if (is_array($entry) && !empty($entry['delayedFontFile'])) {
+                $files[] = (string) $entry['delayedFontFile'];
+            }
+        }
+
+        if (!empty($manifest['entry']) && is_array($manifest['entry']) && !empty($manifest['entry']['bundleFile'])) {
+            $files[] = (string) $manifest['entry']['bundleFile'];
+        }
+        if (!empty($manifest['entry']) && is_array($manifest['entry']) && !empty($manifest['entry']['delayedFontFile'])) {
+            $files[] = (string) $manifest['entry']['delayedFontFile'];
+        }
+
+        $dir = wp_normalize_path($this->get_frontpage_css_dir());
+        $active = array();
+        foreach ($files as $file) {
+            $file = wp_normalize_path((string) $file);
+            if ('' === $file || 0 !== strpos($file, $dir)) {
+                continue;
+            }
+            $active[basename($file)] = true;
+        }
+
+        return $active;
     }
 
 private function normalize_css_bundle_entry_for_manifest(array $entry)
     {
-        if (!empty($entry['orderedFormat'])) {
-            $entry['bundles'] = array_filter((array) ($entry['bundles'] ?? array()), array($this, 'normalize_css_bundle_entry_for_manifest'));
-            return $entry['bundles'] ? $entry : array();
-        }
         if (empty($entry['bundleFile']) || !is_readable((string) $entry['bundleFile']) || filesize((string) $entry['bundleFile']) <= 0) {
             return array();
         }
 
-        // A face count can describe in-place delayed groups in the main bundle.
-        // Only an actual companion reference requires a companion file.
-        if (!empty($entry['delayedFontUrl']) || !empty($entry['delayedFontFile'])) {
+        if (!empty($entry['delayedFontUrl']) || !empty($entry['delayedFontFile']) || !empty($entry['delayedFontFaceBlocks'])) {
             $delayed_file = isset($entry['delayedFontFile']) ? (string) $entry['delayedFontFile'] : '';
             if ('' === $delayed_file || !is_readable($delayed_file) || filesize($delayed_file) <= 0) {
                 return array();
@@ -397,66 +388,36 @@ private function normalize_css_bundle_entry_for_manifest(array $entry)
         return $entry;
     }
 
-private function get_css_bundle_manifest_key($url, $mode = null, $input_identity = '')
+private function get_css_bundle_manifest_key($url)
     {
         $normalized = $this->normalize_url((string) $url);
-        // Resource results remain reusable when this document has no HTML cache key.
-        if ('' === $normalized && 'leftover' === $mode && '' !== $input_identity) { return 'leftover:' . $input_identity; }
-        if ('' === $normalized && $this->is_cacheable_local_url($url)) {
-            // A CSS result does not grant HTML cache eligibility. Preserve the
-            // exact query context instead of aliasing it to the queryless page.
-            $normalized = explode('#', (string) $url, 2)[0];
-            return 'css-url:' . md5($normalized) . (null === $mode ? '' : ':' . $mode);
-        }
-        return '' === $normalized ? '' : md5($normalized) . (null === $mode ? '' : ':' . $mode);
+        return '' === $normalized ? '' : md5($normalized);
     }
 
-private function get_frontpage_css_manifest_entry($url = '', $mode = null, $input_identity = '')
+private function get_frontpage_css_manifest_entry($url = '')
     {
         $url = '' !== (string) $url ? (string) $url : $this->get_current_request_url();
-        $key = $this->get_css_bundle_manifest_key($url, $mode, $input_identity);
-        if ('' === $key) { return array(); }
-        // Preserve the short consistent SQL snapshot, but a read that overlaps
-        // Purge All simply uses native styles. It is not a rejected producer.
-        $owner = $this->acquire_page_cache_variant_family_lock($this->get_css_bundle_registry_identity(), true);
-        if (empty($owner['acquired'])) { return array(); }
-        try {
-            $entry = Ultra_Cache_CSS_Build_Store::get($key);
-        } finally {
-            $this->release_page_cache_variant_family_lock($owner);
+        $key = $this->get_css_bundle_manifest_key($url);
+        $manifest = $this->read_frontpage_css_manifest();
+        $entry = array();
+
+        if ('' !== $key && isset($manifest['entries'][$key]) && is_array($manifest['entries'][$key])) {
+            $entry = $manifest['entries'][$key];
+        } elseif ($this->is_frontpage_request_url($url) && isset($manifest['entry']) && is_array($manifest['entry'])) {
+            $entry = $manifest['entry'];
         }
-        if (is_wp_error($entry)) { $this->report_css_store_failure($entry); return array(); }
-        // The SQL node snapshot is immutable. Font/import and image validation
-        // can acquire their own publication owners; never run that work while
-        // retaining the registry mutation mutex. Asset retirement keeps its
-        // existing HTML lifetime and all physical/source checks still run.
-        $settings_identity = $this->get_css_bundle_build_settings_identity($mode);
-        $current_inputs = array();
-        $validate = function ($candidate) use ($input_identity, $settings_identity, &$current_inputs) {
-            if ('' !== $input_identity && (($candidate['sourceInputIdentity'] ?? '') ?: ($candidate['leftover']['inputIdentity'] ?? '')) !== $input_identity) { return array(); }
-            $candidate = $this->normalize_css_bundle_entry_for_manifest($candidate);
-            if (empty($candidate) || ($candidate['buildSettingsIdentity'] ?? '') !== $settings_identity
-                || empty($candidate['bundleUrl']) || empty($candidate['sourceUrls']) || !is_array($candidate['sourceUrls'])) { return array(); }
-            return $this->ultracache_is_frontpage_css_manifest_source_fresh($candidate, $current_inputs) ? $candidate : array();
-        };
-        $selected = $validate($entry);
-        if ($selected || 'leftover' !== $mode || '' === $input_identity) { return $selected; }
-        $cursor = '';
-        do {
-            $owner = $this->acquire_page_cache_variant_family_lock($this->get_css_bundle_registry_identity(), true);
-            if (empty($owner['acquired'])) { return array(); }
-            try {
-                $page = Ultra_Cache_CSS_Build_Store::candidate_page($input_identity, $settings_identity, $cursor, $key);
-            } finally {
-                $this->release_page_cache_variant_family_lock($owner);
-            }
-            if (is_wp_error($page)) { $this->report_css_store_failure($page); return array(); }
-            foreach ($page['entries'] as $candidate) {
-                $selected = $validate($candidate);
-                if ($selected) { return $selected; }
-            }
-            $cursor = $page['cursor'];
-        } while (!$page['done']);
-        return array();
+
+        $entry = $this->normalize_css_bundle_entry_for_manifest($entry);
+        if (empty($entry)) {
+            return array();
+        }
+        if (empty($entry['bundleUrl']) || empty($entry['sourceUrls']) || !is_array($entry['sourceUrls'])) {
+            return array();
+        }
+        if (!$this->ultracache_is_frontpage_css_manifest_source_fresh($entry)) {
+            return array();
+        }
+
+        return $entry;
     }
 }

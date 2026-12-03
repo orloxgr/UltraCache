@@ -39,6 +39,9 @@
 		const runtimeConfigDiag = pathDiagnostics.runtimeConfig || {};
 		const environmentDiag = diagnostics.environment || {};
 		const mediaRuntimeDiag = diagnostics.mediaRuntime || {};
+		const analyticsBackend = diagnostics.analytics || {};
+		const analyticsDiag = pathDiagnostics.analytics || {};
+		const analyticsProbeText = analyticsBackend && analyticsBackend.enabled ? ((analyticsBackend.readWrite === false) ? ' · probe failed' : (analyticsBackend.readWrite ? ' · probe passed' : '')) : '';
 		const advancedCacheDiag = pathDiagnostics.advancedCache || {};
 		const objectCacheDiag = pathDiagnostics.objectCache || {};
 		const cacheDirDiag = pathDiagnostics.cacheDir || {};
@@ -54,7 +57,6 @@
 		const avifDirDiag = pathDiagnostics.avifDir || {};
 		const webpDirDiag = pathDiagnostics.webpDir || {};
 		const browserCacheRulesDiag = pathDiagnostics.browserCacheRules || {};
-		const browserCacheHttp = (diagnostics.browserCache || {}).http || {};
 		const proxyProviderText = reverseProxy && reverseProxy.provider ? reverseProxy.provider : (reverseProxy && reverseProxy.detected ? 'Detected' : 'Not detected');
 		const reverseProxyText = reverseProxy.detected
 			? (proxyProviderText + (reverseProxy.x_cache ? ' · ' + reverseProxy.x_cache : '') + (reverseProxy.x_cache_status ? ' · ' + reverseProxy.x_cache_status : ''))
@@ -66,6 +68,9 @@
 		const queryStringCachingText = loadedRuntime.cache_query_strings
 			? ('Enabled' + (allowlist.length ? ' - Whitelist: ' + allowlist.join(', ') : ' - Whitelist empty: query-string variants bypass cache'))
 			: 'Disabled';
+		const safeTrackingCookieCacheText = loadedRuntime.cache_safe_tracking_cookies === false
+			? 'Strict mode: any response Set-Cookie skips storage'
+			: 'Policy v2: response cookies may store public HTML unless private/auth/cart state is detected';
 		const objectCacheStatus = diagnostics.objectCache || {};
 		const pageCacheStatus = diagnostics.pageCache || {};
 		const selectedObjectBackend = objectCacheStatus.selectedBackend || 'redis';
@@ -97,6 +102,7 @@
 			['Selected object cache backend', !!objectCacheStatus.enabled, objectCacheStatus.enabled ? selectedObjectBackendText : 'Disabled'],
 			['Active object cache backend', !!objectCacheStatus.active, objectCacheStatus.active ? (activeObjectBackendText + (objectFallbackActive ? ' fallback' : '')) : (objectCacheStatus.enabled ? 'Drop-in inactive' : 'Disabled'), objectCacheActiveTone],
 			['Object cache fallback', !objectFallbackActive, objectFallbackActive ? (fallbackObjectBackendText + ' active') : (fallbackObjectBackendText + ' standby'), objectCacheFallbackTone],
+			['Analytics hit backend', !!analyticsBackend.enabled && analyticsBackend.readWrite !== false, analyticsBackend.enabled ? ('Active · ' + (analyticsBackend.activeBackend || 'apcu') + analyticsProbeText) : ('Disabled' + (analyticsBackend.message ? ' · ' + analyticsBackend.message : ''))],
 			['Background warm worker', diagnostics.cronWarm && diagnostics.cronWarm.active, diagnostics.cronWarm && diagnostics.cronWarm.blockedByManualWarm ? __('Blocked by manual warm-up', 'ultracache') : (diagnostics.cronWarm && diagnostics.cronWarm.active ? ('Running · ' + formatNumber(diagnostics.cronWarm.processed || 0) + '/' + formatNumber(diagnostics.cronWarm.total || 0)) : diagnostics.cronWarm && diagnostics.cronWarm.enabled ? ((diagnostics.cronWarm.completed ? 'Completed' : 'Ready') + ' · ' + formatNumber(diagnostics.cronWarm.pagesPerMinute || 0) + '/min') : 'Disabled')],
 			['Varnish', diagnostics.varnish && diagnostics.varnish.enabled, diagnostics.varnish && diagnostics.varnish.enabled ? ('Varnish mode: ' + ((diagnostics.varnish.configuredMode || diagnostics.varnish.mode || 'http') === 'admin' ? 'admin-secret' : 'HTTP endpoint') + ' · ' + (diagnostics.varnish.effectiveMethod || (((diagnostics.varnish.mode || 'http') === 'admin') ? 'admin BAN' : (diagnostics.varnish.method || 'BAN'))) + ' · ' + ((diagnostics.varnish.endpointCount || 0) ? (diagnostics.varnish.endpointCount + ' endpoint(s)') : ((diagnostics.varnish.servers || '').trim() || 'No endpoints'))) : 'Disabled'],
 			['Reverse Proxy', !!reverseProxy.detected, reverseProxyText],
@@ -105,7 +111,7 @@
 			['AVIF Capability', diagnostics.formats && diagnostics.formats.avif, diagnostics.formats && diagnostics.formats.avif ? 'Available' : 'Unavailable'],
 			['WebP Capability', diagnostics.formats && diagnostics.formats.webp, diagnostics.formats && diagnostics.formats.webp ? 'Available' : 'Unavailable'],
 			['Query-string args caching', !!loadedRuntime.cache_query_strings, queryStringCachingText],
-			['Cookie policy', true, String((loadedRuntime.cookie_policy_rules || []).length) + ' active rules'],
+			['Safe tracking cookie cache', loadedRuntime.cache_safe_tracking_cookies !== false, safeTrackingCookieCacheText],
 		];
 		const runtimeRows = [
 			['Cache directory', !!cacheDirDiag.exists, cacheDirDiag.exists ? (cacheDirDiag.writable ? 'Present · Writable' : 'Present · Not writable') : 'Missing'],
@@ -114,9 +120,10 @@
 			['Object cache drop-in', !!objectCacheDiag.exists, describeDropIn(objectCacheDiag)],
 			['Object-cache generated version', !!objectCacheDiag.dropInBuild, objectCacheDiag.dropInBuild ? ('Build ' + objectCacheDiag.dropInBuild) : 'Unavailable'],
 			['Object-cache storage format', !!objectCacheDiag.storageFormat, objectCacheDiag.storageFormat || 'Unavailable'],
+			['Analytics hit backend', !!analyticsBackend.enabled && analyticsBackend.readWrite !== false, analyticsBackend.enabled ? ('Active · ' + (analyticsBackend.activeBackend || 'apcu') + analyticsProbeText) : ('Disabled' + (analyticsBackend.message ? ' · ' + analyticsBackend.message : ''))],
 			['Embedded runtime config', !!runtimeConfigDiag.exists && !!runtimeConfigDiag.valid && !!runtimeConfigDiag.inSync, runtimeConfigDiag.exists ? (runtimeConfigDiag.inSync ? 'Embedded · In sync' : 'Embedded · Out of sync') : 'Advanced cache missing'],
+			['Analytics storage', !!analyticsDiag.exists && !!analyticsDiag.valid, analyticsDiag.exists ? ('DB table · ' + formatNumber(analyticsDiag.rows || 0) + ' rows') : 'Missing DB table'],
 			['Browser cache rules', !!browserCacheRulesDiag.exists && !!browserCacheRulesDiag.managed, browserCacheRulesDiag.exists ? (browserCacheRulesDiag.managed ? 'Present · Managed block found' : 'Present · No UltraCache block') : 'Missing'],
-			['Browser cache HTTP headers', browserCacheHttp.status === 'applied', browserCacheHttp.message || 'Public response headers not checked', ['not_applied', 'request_failed'].includes(browserCacheHttp.status) ? 'warning' : (browserCacheHttp.status === 'applied' ? 'success' : 'neutral')],
 			['Object cache directory', !!objectCacheDirDiag.exists, objectCacheDirDiag.exists ? (objectCacheDirDiag.writable ? 'Present · Writable' : 'Present · Not writable') : 'Missing'],
 			['AVIF optimized media directory', !!avifDirDiag.exists, avifDirDiag.exists ? (avifDirDiag.writable ? 'Present · Writable' : 'Present · Not writable') : 'Missing'],
 			['WebP optimized media directory', !!webpDirDiag.exists, webpDirDiag.exists ? (webpDirDiag.writable ? 'Present · Writable' : 'Present · Not writable') : 'Missing'],
@@ -125,7 +132,7 @@
 			['Total UltraCache storage', storageWarningLevel === 'ok', formatBytes(storageTotal.bytes || 0) + ' · ' + formatFileCount(storageTotal.files || 0, !!storageTotal.truncated) + (storageTotal.truncated ? ' · capped scan' : '')],
 			['HTML/page cache', false, formatBytes(storagePageCache.bytes || 0) + ' · ' + formatFileCount(storagePageCache.files || 0, !!storagePageCache.truncated) + (storagePageCache.truncated ? ' · capped scan' : '')],
 			['CSS bundle storage', storageCssBundles.warningLevel === 'ok', formatBytes(storageCssBundles.bytes || 0) + ' · ' + formatFileCount(storageCssBundles.recognizedBundleFiles || storageCssBundles.totalFiles || storageCssBundles.files || 0, false)],
-			['CSS within retention / expired files', false, formatNumber(storageCssBundles.recentFiles || 0) + ' / ' + formatNumber(storageCssBundles.oldFiles || 0)],
+			['CSS recent / old files', false, formatNumber(storageCssBundles.recentFiles || 0) + ' / ' + formatNumber(storageCssBundles.oldFiles || 0)],
 			['CSS orphan-like files', storageCssBundles.oldOrphanLikeFiles === 0, formatNumber(storageCssBundles.orphanLikeFiles || 0) + ' total · ' + formatNumber(storageCssBundles.oldOrphanLikeFiles || 0) + ' eligible · ' + formatNumber(storageCssBundles.recentOrphanLikeFiles || 0) + ' protected by grace · ' + formatNumber(storageCssBundles.protectedByCachedHtmlRefs || 0) + ' protected by cached HTML'],
 			['Cleanup grace / delete limit', false, getCssCleanupGraceLabel(storageCssBundles) + ' · ' + getCssCleanupDeleteLimitLabel(storageCssBundles)],
 			['Generated AVIF/WebP storage', false, formatBytes(storageMediaCache.bytes || 0) + ' · ' + formatFileCount(storageMediaCache.files || 0, !!storageMediaCache.truncated) + ' · AVIF ' + formatCount(storageMediaCache.avifFiles || 0, !!storageMediaCache.avifTruncated) + ' / WebP ' + formatCount(storageMediaCache.webpFiles || 0, !!storageMediaCache.webpTruncated)],
@@ -177,7 +184,7 @@
 					className: 'uc-btn mt-3 text-white py-2 px-3 font-bold',
 					onClick: onRefreshStorageDiagnostics,
 					disabled: busy || !onRefreshStorageDiagnostics,
-				}, busy ? 'Engine Busy' : 'Refresh storage and browser-header diagnostics'),
+				}, busy ? 'Engine Busy' : 'Refresh storage diagnostics'),
 				cacheStorageDiag.message ? h('div', { className: 'mt-2 text-xs text-zinc-500' }, cacheStorageDiag.message) : null,
 				storageWarnings.length ? h('div', { className: 'mt-3 text-xs text-cyan-300 space-y-1' }, storageWarnings.map(function(message, index) {
 					return h('div', { key: 'diagnostics-storage-warning-' + index }, message);
@@ -211,10 +218,19 @@
 		const lastCacheWrite = diagnostics.lastCacheWrite || {};
 		const lastStatus = last.status || last.type || '—';
 		const lastSeen = formatEventTime(last);
+		const statsDisabled = !!(stats && stats.disabled);
+		const statsCountText = (value) => statsDisabled ? 'Stats disabled' : formatNumber(value || 0);
+		const bucketHits = stats && stats.pageCacheBucketHits && typeof stats.pageCacheBucketHits === 'object' ? stats.pageCacheBucketHits : {};
+		const encodingHits = stats && stats.pageCacheEncodingHits && typeof stats.pageCacheEncodingHits === 'object' ? stats.pageCacheEncodingHits : {};
+		const reasons = stats && stats.topBypassReasons && typeof stats.topBypassReasons === 'object' ? stats.topBypassReasons : {};
+		const reasonEntries = Object.entries(reasons).slice(0, 8);
 		const reverseProxy = diagnostics.reverseProxy || {};
 		const runtimeConfigDiag = pathDiagnostics.runtimeConfig || {};
 		const environmentDiag = diagnostics.environment || {};
 		const mediaRuntimeDiag = diagnostics.mediaRuntime || {};
+		const analyticsBackend = diagnostics.analytics || {};
+		const analyticsDiag = pathDiagnostics.analytics || {};
+		const analyticsProbeText = analyticsBackend && analyticsBackend.enabled ? ((analyticsBackend.readWrite === false) ? ' · probe failed' : (analyticsBackend.readWrite ? ' · probe passed' : '')) : '';
 		const advancedCacheDiag = pathDiagnostics.advancedCache || {};
 		const objectCacheDiag = pathDiagnostics.objectCache || {};
 		const cacheDirDiag = pathDiagnostics.cacheDir || {};
@@ -229,9 +245,24 @@
 		const storageWarningLevel = cacheStorageDiag.warningLevel || 'ok';
 
 		const cacheDetailRows = [
+			['Original HTML', false, statsCountText(bucketHits.orig)],
+			['WebP HTML', false, statsCountText(bucketHits.webp)],
+			['AVIF HTML', false, statsCountText(bucketHits.avif)],
+			['Identity encoding', false, statsCountText(encodingHits.identity)],
+			['Gzip encoding', false, statsCountText(encodingHits.gzip)],
+			['Brotli encoding', false, statsCountText(encodingHits.brotli)],
+			['Cache writes', false, statsCountText(stats && stats.pageCacheStores)],
+			['Write skips', false, statsCountText(stats && stats.pageCacheStoreSkips)],
+			['Stale hits', false, statsCountText(stats && stats.pageCacheStaleHits)],
+			['Background refreshes', false, statsCountText(stats && stats.pageCacheBackgroundRevalidations)],
 			['Selected object cache backend', false, selectedObjectBackendText],
 			['Active object cache backend', !!objectCacheStatus.active, objectCacheStatus.active ? (activeObjectBackendText + (objectFallbackActive ? ' fallback' : '')) : (objectCacheStatus.enabled ? 'Drop-in inactive' : 'Disabled'), objectCacheActiveTone],
 			['Object cache fallback', !objectFallbackActive, objectFallbackActive ? (fallbackObjectBackendText + ' active') : (fallbackObjectBackendText + ' standby'), objectCacheFallbackTone],
+			['Analytics hit backend', !!analyticsBackend.enabled && analyticsBackend.readWrite !== false, analyticsBackend.enabled ? ('Active · ' + (analyticsBackend.activeBackend || 'apcu') + analyticsProbeText) : 'Disabled'],
+			['CLS images scanned', false, statsCountText(stats && stats.clsImagesScanned)],
+			['CLS dimensions injected', false, statsCountText(stats && stats.clsDimensionsInjected)],
+			['CLS skipped', false, statsCountText(stats && stats.clsImagesSkipped)],
+			['CLS unresolved', false, statsCountText(stats && stats.clsImagesUnresolved)],
 		];
 
 		const environmentRows = [
@@ -262,13 +293,13 @@
 			['Recognized / directory CSS files', false, formatNumber(storageCssBundles.recognizedBundleFiles || storageCssBundles.totalFiles || 0) + ' / ' + formatNumber(storageCssBundles.allDirectoryFiles || storageCssBundles.totalFiles || 0)],
 			['Main / delayed CSS files', false, formatNumber(storageCssBundles.mainBundleFiles || 0) + ' / ' + formatNumber(storageCssBundles.delayedFontFiles || 0)],
 			['Safe / leftover / aggressive / full', false, formatNumber(storageCssBundles.safeFiles || 0) + ' / ' + formatNumber(storageCssBundles.leftoverFiles || 0) + ' / ' + formatNumber(storageCssBundles.aggressiveFiles || 0) + ' / ' + formatNumber(storageCssBundles.fullFiles || 0)],
-			['Within retention / expired CSS files', false, formatNumber(storageCssBundles.recentFiles || 0) + ' / ' + formatNumber(storageCssBundles.oldFiles || 0)],
+			['Recent / old CSS files', false, formatNumber(storageCssBundles.recentFiles || 0) + ' / ' + formatNumber(storageCssBundles.oldFiles || 0)],
 			['Manifest-active CSS files', false, formatNumber(storageCssBundles.activeManifestFiles || 0)],
 			['Orphan-like CSS files', storageCssBundles.oldOrphanLikeFiles === 0, formatNumber(storageCssBundles.orphanLikeFiles || 0) + ' total · ' + formatNumber(storageCssBundles.oldOrphanLikeFiles || 0) + ' eligible · ' + formatNumber(storageCssBundles.recentOrphanLikeFiles || 0) + ' protected by grace · ' + formatNumber(storageCssBundles.protectedByCachedHtmlRefs || 0) + ' protected by cached HTML'],
 			['Cached HTML CSS refs', false, formatNumber(storageCssBundles.cachedHtmlRefFiles || 0) + ' refs · ' + formatNumber(storageCssBundles.cachedHtmlRefFilesWithRefs || 0) + '/' + formatNumber(storageCssBundles.cachedHtmlRefFilesScanned || 0) + ' HTML files' + (storageCssBundles.cachedHtmlRefScanTimedOut ? ' · time-capped scan' : (storageCssBundles.cachedHtmlRefScanTruncated ? ' · capped scan' : ''))],
 			['Cleanup grace / delete limit', false, getCssCleanupGraceLabel(storageCssBundles) + ' · ' + getCssCleanupDeleteLimitLabel(storageCssBundles)],
 			['Cleanup policy source', false, (storageCssBundles.cleanupPolicySource || 'dashboard/filter') + ' · ' + (storageCssBundles.cleanupGraceFilter || 'ultracache_css_bundle_cleanup_grace_seconds') + ' · ' + (storageCssBundles.cleanupDeleteLimitFilter || 'ultracache_css_bundle_cleanup_max_deletes_per_run')],
-			['Retention clock / selected cleanup limit', false, (storageCssBundles.cleanupRetentionClock || 'retirement timestamp') + ' · ' + getCssCleanupDeleteLimitLabel(storageCssBundles)],
+			['Cleanup bounds', false, 'Grace ' + (storageCssBundles.cleanupGraceMinLabel || formatDurationSeconds(storageCssBundles.cleanupGraceMinSeconds || 3600)) + '–' + (storageCssBundles.cleanupGraceMaxLabel || formatDurationSeconds(storageCssBundles.cleanupGraceMaxSeconds || 604800)) + ' · delete limit ' + formatNumber(storageCssBundles.cleanupDeleteLimitMin || 5) + '–' + formatNumber(storageCssBundles.cleanupDeleteLimitMax || 500)],
 		];
 
 		const mediaQueueDiag = mediaRuntimeDiag.queue || {};
@@ -346,12 +377,13 @@
 							lastCacheWrite.error ? h(DetailRow, { label: __("Scan error", 'ultracache'), value: lastCacheWrite.error }) : null,
 						]) : h('div', { className: 'text-xs text-zinc-500 pt-2' }, __("No page cache files have been detected yet.", 'ultracache')),
 					]),
-					(advancedCacheDiag.path || objectCacheDiag.path || cacheDirDiag.path || objectCacheDirDiag.path)
+					(analyticsDiag.path || advancedCacheDiag.path || objectCacheDiag.path || cacheDirDiag.path || objectCacheDirDiag.path)
 						? h('div', { className: 'uc-diagnostic-group', key: 'path-grid' }, [
 							h('div', { className: 'uc-section-title' }, __("Path details", 'ultracache')),
 							h('div', { className: 'grid grid-cols-1 md:grid-cols-2 gap-4' }, [
 								renderPathDetails('advanced-cache.php', advancedCacheDiag),
 								renderPathDetails('object-cache.php', objectCacheDiag),
+								analyticsDiag.table ? renderPathDetails('Analytics DB table', Object.assign({}, analyticsDiag, { path: analyticsDiag.table, readable: analyticsDiag.exists, writable: analyticsDiag.exists }), analyticsDiag.keys && analyticsDiag.keys.length ? h(DetailRow, { label: __("Top keys", 'ultracache'), value: analyticsDiag.keys.join(', ') }) : null) : null,
 								renderPathDetails('Cache directory', cacheDirDiag),
 								renderPathDetails('Object cache directory', objectCacheDirDiag),
 							]),
@@ -364,7 +396,7 @@
 							className: 'uc-btn mt-3 text-white py-2 px-3 font-bold',
 							onClick: onRefreshStorageDiagnostics,
 							disabled: busy || !onRefreshStorageDiagnostics,
-						}, busy ? 'Engine Busy' : 'Refresh storage and browser-header diagnostics'),
+						}, busy ? 'Engine Busy' : 'Refresh storage diagnostics'),
 						cacheStorageDiag.message ? h('div', { className: 'mt-2 text-xs text-zinc-500' }, cacheStorageDiag.message) : null,
 						storageWarnings.length ? h('div', { className: 'mt-3 text-xs text-cyan-300 space-y-1' }, storageWarnings.map(function(message, index) {
 							return h('div', { key: 'storage-warning-' + index }, message);
@@ -414,6 +446,12 @@
 						h('div', { className: 'uc-section-title' }, __("Cache diagnostics", 'ultracache')),
 						renderRows(cacheDetailRows, 'neutral'),
 					]),
+					h('div', { className: 'uc-diagnostic-group', key: 'reasons-group' }, [
+						h('div', { className: 'uc-section-title' }, __("Top bypass reasons", 'ultracache')),
+						reasonEntries.length
+							? renderRows(reasonEntries.map(([reason, count]) => [reason, false, statsDisabled ? 'Stats disabled' : formatNumber(count)]), 'neutral')
+							: h('div', { className: 'text-xs text-zinc-500 pt-2' }, statsDisabled ? 'Cache Statistics are OFF, so bypass counters are not collected.' : 'No bypasses recorded yet.'),
+					]),
 					h('div', { className: 'mt-4 text-xs text-zinc-500 space-y-1', key: 'last' }, [
 						h('div', { key: 'status' }, 'Last cache event: ' + lastStatus + (last.reason ? ' · ' + last.reason : '')),
 						h('div', { key: 'bucket' }, 'Last bucket: ' + (last.bucket || '—')),
@@ -422,6 +460,7 @@
 						compressionStatus.serverDefault && compressionStatus.serverDefault.message ? h('div', { key: 'compression-server-default-note' }, 'Frontend compression: ' + compressionStatus.serverDefault.message) : null,
 						diagnostics && diagnostics.loopbackSsl && diagnostics.loopbackSsl.fallbackUsed && diagnostics.loopbackSsl.message ? h('div', { key: 'loopback-ssl-note' }, 'Loopback SSL: ' + diagnostics.loopbackSsl.message) : null,
 						wpCacheStatus.message ? h('div', { key: 'wp-cache-note' }, 'WP_CACHE: ' + wpCacheStatus.message) : null,
+						analyticsBackend.message ? h('div', { key: 'analytics-backend-note' }, 'Analytics hits: ' + analyticsBackend.message) : null,
 						!objectCacheStatus.available && objectCacheStatus.message ? h('div', { key: 'object-cache-note' }, 'File object cache: ' + objectCacheStatus.message) : null,
 						reverseProxy.message ? h('div', { key: 'reverse-proxy-note' }, 'Reverse proxy: ' + reverseProxy.message) : null,
 					]),
@@ -600,8 +639,8 @@
 			}, overrides || {});
 			setLoadError('');
 			const response = await onQuery(next);
-			if (!response || !response.lcpObservations || response.lcpObservations.available === false) {
-				setLoadError(response && response.lcpObservations && response.lcpObservations.message ? response.lcpObservations.message : __('The LCP URL list could not be loaded.', 'ultracache'));
+			if (!response || !response.lcpObservations) {
+				setLoadError(__('The LCP URL list could not be loaded.', 'ultracache'));
 				return null;
 			}
 			setListData((current) => {
@@ -626,8 +665,8 @@
 			setDetailLoadingByHash((current) => Object.assign({}, current, { [normalizedHash]: true }));
 			setDetailErrorByHash((current) => Object.assign({}, current, { [normalizedHash]: '' }));
 			const response = await onDetail(normalizedHash);
-			if (!response || !response.lcpDetail || response.lcpDetail.available === false) {
-				setDetailErrorByHash((current) => Object.assign({}, current, { [normalizedHash]: response && response.lcpDetail && response.lcpDetail.message ? response.lcpDetail.message : __('The selected LCP URL details could not be loaded.', 'ultracache') }));
+			if (!response || !response.lcpDetail) {
+				setDetailErrorByHash((current) => Object.assign({}, current, { [normalizedHash]: __('The selected LCP URL details could not be loaded.', 'ultracache') }));
 				setDetailLoadingByHash((current) => Object.assign({}, current, { [normalizedHash]: false }));
 				return null;
 			}
@@ -770,10 +809,8 @@
 				setDetailDataByHash((current) => Object.assign({}, current, {
 					[pageHash]: Object.assign({}, current[pageHash] || {}, { manualSelector: savedValue }),
 				}));
-				const updatedList = await loadList({ search: appliedSearch, cursor: currentCursor, includeSummary: true });
-				if (updatedList && updatedList.urls.some(item => String(item.pageHash || '') === pageHash)) {
-					await loadDetail(pageHash, true);
-				}
+				await loadList({ search: appliedSearch, cursor: currentCursor, includeSummary: true });
+				await loadDetail(pageHash, true);
 			}
 			setManualSelectorSavingByHash((current) => Object.assign({}, current, { [pageHash]: false }));
 		}
@@ -874,7 +911,7 @@
 				]),
 				h(ToggleRow, {
 					label: __('Only enable LCP frontend discovery for administrators', 'ultracache'),
-					description: __('Limits discovery to logged-in administrators. Public discovery uses visitor-reported results; enable this option when only trusted contributors should teach mappings. Visit pages while logged in to learn them.', 'ultracache'),
+					description: __('Limits discovery to logged-in administrators. You will need to visit pages while logged in for UltraCache to learn them.', 'ultracache'),
 					checked: discoveryAdminsOnly,
 					onChange: (value) => onSettingChange('lcpFrontendDiscoveryAdminsOnly', value),
 					disabled: busy || !discoveryEnabled,
@@ -965,7 +1002,7 @@
 					h('div', { className: 'uc-support-modal__eyebrow' }, __('LCP observations', 'ultracache')),
 					h('h3', { className: 'uc-support-modal__title', id: 'uc-lcp-confirmation-title' }, confirmation.action === 'forget' ? __('Forget this LCP mapping?', 'ultracache') : __('Relearn this LCP mapping?', 'ultracache')),
 					h('p', { className: 'uc-support-modal__text' }, confirmation.action === 'forget'
-						? __('Delete the stored mapping and request a page-cache refresh when this URL is currently cacheable.', 'ultracache')
+						? __('The stored mapping will be deleted and the affected page cache will be refreshed without it.', 'ultracache')
 						: __('The current mapping remains active as a fallback, but its confirmation evidence is cleared. New eligible visits will relearn and lock this viewport again.', 'ultracache')),
 					h('div', { className: 'uc-lcp-diagnostics__confirm-url' }, confirmation.pageUrl || ''),
 					h('div', { className: 'uc-lcp-diagnostics__confirm-actions' }, [
@@ -1070,15 +1107,10 @@
 
 
 	function SecurityCorrectnessPanel({ diagnostics }) {
-		const diag = diagnostics && diagnostics.securityCorrectness;
-		if (!diag || typeof diag !== 'object' || !diag.summary || typeof diag.summary !== 'object') {
-			return h('div', { className: 'uc-field-wrap', style: { gridColumn: '1 / -1' } }, [
-				h('div', { className: 'uc-section-title' }, __("Security / Cache Correctness", 'ultracache')),
-				h('div', { className: 'text-xs text-amber-300' }, __("Security diagnostics unavailable. Refresh diagnostics to collect the current report.", 'ultracache')),
-			]);
-		}
-		const summary = diag.summary;
+		const diag = diagnostics && diagnostics.securityCorrectness ? diagnostics.securityCorrectness : {};
+		const summary = diag.summary || {};
 		const engineOnly = Array.isArray(diag.engineOnlySafeguards) ? diag.engineOnlySafeguards : [];
+		const missing = Array.isArray(diag.hardSensitiveQueryArgsMissingFromVisibleList) ? diag.hardSensitiveQueryArgsMissingFromVisibleList : [];
 		const runtime = diag.runtimeConfigProtection || {};
 		const ok = !!summary.debugContextRedactionEnabled && !!summary.secretsRedactedFromClientSettings;
 
@@ -1102,10 +1134,12 @@
 				h('div', { className: 'uc-accordion__body' }, [
 					h('div', { className: 'text-xs text-zinc-500 mb-3', key: 'message' }, diag.message || 'Security diagnostics are read-only.'),
 					h('div', { className: 'grid grid-cols-1 md:grid-cols-4 gap-3', key: 'stats' }, [
-						stat('Configured query exclusions', summary.configuredExcludedQueryArgs || 0),
-					stat('Woo safe mode', summary.woocommerceSafeModeEnabled ? 'ON' : 'OFF'),
+						stat('Hard query args', summary.hardSensitiveQueryArgs || 0),
+						stat('Visible list missing', summary.hardSensitiveQueryArgsMissingFromVisibleList || 0, missing.length ? 'warning' : ''),
+						stat('Woo safe mode', summary.woocommerceSafeModeEnabled ? 'ON' : 'OFF', summary.woocommerceSafeModeEnabled ? '' : 'warning'),
 						stat('Secret redaction', summary.debugContextRedactionEnabled ? 'ON' : 'OFF', summary.debugContextRedactionEnabled ? '' : 'warning'),
 					]),
+					missing.length ? h('div', { className: 'mt-3 rounded-lg bg-amber-500/10 text-amber-200 text-xs px-3 py-2', key: 'missing' }, 'These sensitive query args are enforced by the engine but are not in the visible exclusion textarea: ' + missing.join(', ')) : null,
 					h('div', { className: 'mt-4', key: 'engine' }, [
 						h('div', { className: 'uc-section-title' }, __("Engine safety floors", 'ultracache')),
 						engineOnly.length ? h('div', { className: 'space-y-2 mt-2' }, engineOnly.map((item, index) => h('div', { className: 'flex items-center justify-between gap-3 rounded-lg bg-black/20 px-3 py-2', key: 'guard-' + index }, [

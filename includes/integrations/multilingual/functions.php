@@ -17,35 +17,24 @@ if (!defined('ABSPATH')) {
 /**
  * Return the positively detected multilingual provider for this request.
  *
- * @return string none|wpml|translatepress|polylang|ambiguous
+ * @return string none|wpml|translatepress|ambiguous
  */
 function ultracache_multilingual_get_provider()
 {
-    $providers = array();
-    foreach (array('wpml', 'translatepress', 'polylang') as $provider) {
-        $callback = 'ultracache_' . $provider . '_is_active';
-        if (function_exists($callback) && call_user_func($callback)) { $providers[] = $provider; }
-    }
-    return count($providers) > 1 ? 'ambiguous' : ($providers[0] ?? 'none');
-}
+    $wpml = function_exists('ultracache_wpml_is_active') && ultracache_wpml_is_active();
+    $translatepress = function_exists('ultracache_translatepress_is_active') && ultracache_translatepress_is_active();
 
-/** Saved WordPress plugin selection, independent of classes loaded earlier in a request. */
-function ultracache_multilingual_get_configured_provider_state()
-{
-    $active = (array) get_option('active_plugins', array());
-    if (function_exists('is_multisite') && is_multisite()) {
-        $active = array_merge($active, array_keys((array) get_site_option('active_sitewide_plugins', array())));
+    if ($wpml && $translatepress) {
+        return 'ambiguous';
     }
-    $state = array('ready' => true, 'wpml' => false, 'translatepress' => false, 'polylang' => false);
-    foreach (array(
-        'wpml' => array(defined('WPML_PLUGIN_BASENAME') ? WPML_PLUGIN_BASENAME : 'sitepress-multilingual-cms/sitepress.php'),
-        'translatepress' => array(defined('TRP_PLUGIN_BASE') ? TRP_PLUGIN_BASE : 'translatepress-multilingual/index.php'),
-        'polylang' => array('polylang/polylang.php', 'polylang-pro/polylang.php'),
-    ) as $provider => $plugins) { $state[$provider] = (bool) array_intersect($active, $plugins); }
-    $state['wpml'] = $state['wpml'] && !get_option('_wpml_inactive', false);
-    $providers = array_keys(array_filter(array_intersect_key($state, array_flip(array('wpml', 'translatepress', 'polylang')))));
-    $state['provider'] = count($providers) > 1 ? 'ambiguous' : ($providers[0] ?? 'none');
-    return $state;
+    if ($wpml) {
+        return 'wpml';
+    }
+    if ($translatepress) {
+        return 'translatepress';
+    }
+
+    return 'none';
 }
 
 /**
@@ -55,31 +44,7 @@ function ultracache_multilingual_get_configured_provider_state()
  */
 function ultracache_multilingual_is_active()
 {
-    return in_array(ultracache_multilingual_get_provider(), array('wpml', 'translatepress', 'polylang'), true);
-}
-
-/** Native translated-object identity, shared by discovery and content invalidation. */
-function ultracache_multilingual_get_translated_object_id($id, $type, $code)
-{
-    $provider = ultracache_multilingual_get_provider();
-    if ('polylang' === $provider) { return ultracache_polylang_get_translated_object_id($id, $type, $code); }
-    return 'wpml' === $provider ? ultracache_wpml_get_translated_object_id($id, $type, $code) : (int) $id;
-}
-
-function ultracache_multilingual_get_element_language_code($id, $type)
-{
-    $provider = ultracache_multilingual_get_provider();
-    if ('polylang' === $provider) { return ultracache_polylang_get_element_language_code($id, $type); }
-    return 'wpml' === $provider ? ultracache_wpml_get_element_language_code($id, $type) : '';
-}
-
-/** Reuse the existing lang-query wire contract, including its legacy serialized name. */
-function ultracache_multilingual_get_parameter_cache_contract()
-{
-    if ('polylang' !== ultracache_multilingual_get_provider()) { return ultracache_wpml_get_parameter_cache_contract(); }
-    $codes = 'parameter' === ultracache_polylang_get_url_mode() ? ultracache_polylang_get_active_language_codes() : array();
-    return ultracache_wpml_normalize_parameter_cache_contract(array('enabled' => !empty($codes),
-        'languages' => $codes, 'default_language' => ultracache_polylang_get_default_language()));
+    return in_array(ultracache_multilingual_get_provider(), array('wpml', 'translatepress'), true);
 }
 
 
@@ -93,7 +58,6 @@ function ultracache_multilingual_get_parameter_cache_contract()
 function ultracache_multilingual_normalize_language_code($language_code)
 {
     $provider = ultracache_multilingual_get_provider();
-    if ('polylang' === $provider) { return ultracache_polylang_normalize_language_code($language_code); }
     if ('wpml' === $provider && function_exists('ultracache_wpml_normalize_language_code')) {
         return ultracache_wpml_normalize_language_code($language_code);
     }
@@ -119,7 +83,6 @@ function ultracache_multilingual_normalize_language_code($language_code)
 function ultracache_multilingual_run_in_language($language_code, callable $callback)
 {
     $provider = ultracache_multilingual_get_provider();
-    if ('polylang' === $provider) { return ultracache_polylang_run_in_language($language_code, $callback); }
     if ('wpml' === $provider && function_exists('ultracache_wpml_run_in_language')) {
         return ultracache_wpml_run_in_language($language_code, $callback);
     }
@@ -135,7 +98,6 @@ function ultracache_multilingual_run_in_language($language_code, callable $callb
 function ultracache_multilingual_get_url_mode()
 {
     $provider = ultracache_multilingual_get_provider();
-    if ('polylang' === $provider) { return ultracache_polylang_get_url_mode(); }
     if ('wpml' === $provider && function_exists('ultracache_wpml_get_negotiation_type')) {
         return ultracache_wpml_get_negotiation_type();
     }
@@ -172,7 +134,6 @@ function ultracache_multilingual_get_url_mode()
 function ultracache_multilingual_get_active_languages()
 {
     $provider = ultracache_multilingual_get_provider();
-    if ('polylang' === $provider) { return ultracache_polylang_get_active_languages(); }
     if ('wpml' === $provider) {
         return ultracache_wpml_get_active_languages();
     }
@@ -191,7 +152,6 @@ function ultracache_multilingual_get_active_languages()
 function ultracache_multilingual_get_active_language_codes()
 {
     $provider = ultracache_multilingual_get_provider();
-    if ('polylang' === $provider) { return ultracache_polylang_get_active_language_codes(); }
     if ('wpml' === $provider) {
         return ultracache_wpml_get_active_language_codes();
     }
@@ -210,7 +170,6 @@ function ultracache_multilingual_get_active_language_codes()
 function ultracache_multilingual_get_default_language()
 {
     $provider = ultracache_multilingual_get_provider();
-    if ('polylang' === $provider) { return ultracache_polylang_get_default_language(); }
     if ('wpml' === $provider) {
         return ultracache_wpml_get_default_language();
     }
@@ -229,7 +188,6 @@ function ultracache_multilingual_get_default_language()
 function ultracache_multilingual_get_current_language()
 {
     $provider = ultracache_multilingual_get_provider();
-    if ('polylang' === $provider) { return ultracache_polylang_get_current_language(); }
     if ('wpml' === $provider) {
         return ultracache_wpml_get_current_language();
     }
@@ -245,16 +203,9 @@ function ultracache_multilingual_get_current_language()
  *
  * @return array<string,string>
  */
-function ultracache_multilingual_get_language_root_urls()
-{
-    return 'polylang' === ultracache_multilingual_get_provider()
-        ? ultracache_polylang_get_language_root_urls() : ultracache_multilingual_get_language_home_urls();
-}
-
 function ultracache_multilingual_get_language_home_urls()
 {
     $provider = ultracache_multilingual_get_provider();
-    if ('polylang' === $provider) { return ultracache_polylang_get_language_home_urls(); }
     if ('wpml' === $provider) {
         return ultracache_wpml_get_language_home_urls();
     }
@@ -277,7 +228,6 @@ function ultracache_multilingual_get_language_home_urls()
 function ultracache_multilingual_translate_url($url, $language_code)
 {
     $provider = ultracache_multilingual_get_provider();
-    if ('polylang' === $provider) { return ultracache_polylang_translate_url($url, $language_code); }
     if ('wpml' === $provider) {
         return ultracache_wpml_translate_url($url, $language_code);
     }
@@ -297,7 +247,6 @@ function ultracache_multilingual_translate_url($url, $language_code)
 function ultracache_multilingual_get_public_url_language($url)
 {
     $provider = ultracache_multilingual_get_provider();
-    if ('polylang' === $provider) { return ultracache_polylang_get_public_url_language($url); }
     if ('wpml' === $provider) {
         return ultracache_wpml_get_public_url_language($url);
     }
@@ -325,16 +274,6 @@ function ultracache_multilingual_get_capabilities()
         'canResolveElementLanguage' => false,
         'canClassifyPublicUrl'      => false,
     );
-
-    if ('polylang' === $provider) {
-        $capabilities['contentModel'] = 'translated-objects';
-        $capabilities['urlModes'] = array(ultracache_polylang_get_url_mode());
-        $capabilities['canTranslateUrl'] = true;
-        $capabilities['canSwitchRuntimeLanguage'] = false !== has_action('wpml_switch_language');
-        $capabilities['canResolveElementLanguage'] = true;
-        $capabilities['canClassifyPublicUrl'] = true;
-        return $capabilities;
-    }
 
     if ('wpml' === $provider) {
         $mode = ultracache_wpml_get_negotiation_type();
@@ -381,7 +320,7 @@ function ultracache_multilingual_topology_option_key()
  * Return a stable page-cache bootstrap contract fingerprint for the current
  * multilingual provider state.
  *
- * WPML and Polylang parameter-mode language routing change the early page-cache
+ * Only WPML parameter-mode language routing changes the early page-cache
  * query contract. Directory/domain WPML, TranslatePress, and plain WordPress
  * all share the same disabled structural-language-query contract.
  *
@@ -389,8 +328,8 @@ function ultracache_multilingual_topology_option_key()
  */
 function ultracache_multilingual_get_page_cache_contract_fingerprint()
 {
-    if (function_exists('ultracache_multilingual_get_parameter_cache_contract')) {
-        $contract = ultracache_multilingual_get_parameter_cache_contract();
+    if (function_exists('ultracache_wpml_get_parameter_cache_contract')) {
+        $contract = ultracache_wpml_get_parameter_cache_contract();
         if (is_array($contract) && !empty($contract['fingerprint'])) {
             return (string) $contract['fingerprint'];
         }
@@ -454,7 +393,7 @@ function ultracache_multilingual_get_topology_url_descriptor($url, $language_cod
     }
 
     $parameter = '';
-    if (in_array($provider, array('wpml', 'polylang'), true) && 'parameter' === $url_mode) {
+    if ('wpml' === $provider && 'parameter' === $url_mode) {
         $query = array();
         if (!empty($parts['query'])) {
             parse_str((string) $parts['query'], $query);
@@ -545,9 +484,8 @@ function ultracache_multilingual_get_topology_snapshot()
     $languages = ultracache_multilingual_get_active_language_codes();
     $default_language = ultracache_multilingual_get_default_language();
     $homes = ultracache_multilingual_get_language_home_urls();
-    $roots = ultracache_multilingual_get_language_root_urls();
 
-    $allowed_modes = in_array($provider, array('wpml', 'polylang'), true)
+    $allowed_modes = 'wpml' === $provider
         ? array('directory', 'domain', 'parameter')
         : array('directory', 'domain');
     $ready = in_array($url_mode, $allowed_modes, true)
@@ -566,7 +504,7 @@ function ultracache_multilingual_get_topology_snapshot()
         }
 
         $descriptor = ultracache_multilingual_get_topology_url_descriptor(
-            $roots[$language_code] ?? $home,
+            $home,
             $language_code,
             $url_mode,
             $provider
@@ -813,7 +751,7 @@ function ultracache_multilingual_sanitize_warm_policy_store($store)
     $providers = isset($store['providerPolicies']) && is_array($store['providerPolicies'])
         ? $store['providerPolicies']
         : array();
-    $allowed_providers = array('wpml', 'translatepress', 'polylang');
+    $allowed_providers = array('wpml', 'translatepress');
     $switch_keys = array(
         'warmHomepage',
         'warmMenu',
@@ -965,7 +903,7 @@ function ultracache_multilingual_get_stored_language_warm_policy($provider, $lan
 {
     $provider = sanitize_key((string) $provider);
     $language_code = trim((string) $language_code);
-    if (!in_array($provider, array('wpml', 'translatepress', 'polylang'), true)
+    if (!in_array($provider, array('wpml', 'translatepress'), true)
         || '' === $language_code
         || !preg_match('/^[A-Za-z0-9_-]+$/', $language_code)
     ) {
@@ -1093,7 +1031,7 @@ function ultracache_multilingual_warm_policy_matches_profile(array $policy, $pro
 function ultracache_multilingual_reconcile_warm_policy_repository()
 {
     $provider = ultracache_multilingual_get_provider();
-    if (!in_array($provider, array('wpml', 'translatepress', 'polylang'), true) || !function_exists('get_option')) {
+    if (!in_array($provider, array('wpml', 'translatepress'), true) || !function_exists('get_option')) {
         return false;
     }
 
@@ -1169,11 +1107,6 @@ function ultracache_multilingual_reconcile_warm_policy_repository()
 
         if ($global_migration_pending && isset($previous_active_lookup[$language_code])) {
             // Existing active language at upgrade: preserve 3.04.42 semantics.
-            $store['providerPolicies'][$provider][$language_code] = ultracache_multilingual_get_legacy_fallback_language_warm_policy($language_code);
-        } elseif (!$provider_initialized && 'polylang' === $provider) {
-            // Existing Polylang installs gain recognition on upgrade. Preserve
-            // their master translation-warm preference instead of removing
-            // translated URLs from a previously requested crawl.
             $store['providerPolicies'][$provider][$language_code] = ultracache_multilingual_get_legacy_fallback_language_warm_policy($language_code);
         } elseif (!$provider_initialized && $language_code === $default_language) {
             // First encounter of a genuinely new provider: preserve ordinary
@@ -1266,7 +1199,7 @@ function ultracache_multilingual_get_language_warm_policy($language_code)
 {
     $provider = ultracache_multilingual_get_provider();
     $language_code = ultracache_multilingual_normalize_language_code($language_code);
-    if (!in_array($provider, array('wpml', 'translatepress', 'polylang'), true) || '' === $language_code) {
+    if (!in_array($provider, array('wpml', 'translatepress'), true) || '' === $language_code) {
         return array();
     }
 
@@ -1419,7 +1352,7 @@ function ultracache_multilingual_get_language_warm_diagnostic_summary($language_
 function ultracache_multilingual_get_warm_operation_diagnostics()
 {
     $provider = ultracache_multilingual_get_provider();
-    $active = in_array($provider, array('wpml', 'translatepress', 'polylang'), true);
+    $active = in_array($provider, array('wpml', 'translatepress'), true);
     $master_enabled = !function_exists('ultracache_should_warm_translation_pages')
         || ultracache_should_warm_translation_pages();
     $codes = $active ? ultracache_multilingual_get_active_language_codes() : array();
@@ -1487,10 +1420,7 @@ function ultracache_multilingual_public_url_allows_warm_operation($url, $operati
     $language_code = ultracache_multilingual_get_public_url_language($url);
     $language_code = ultracache_multilingual_normalize_language_code($language_code);
     if ('' === $language_code) {
-        // This helper selects language preferences, not URL eligibility. The
-        // engine still validates the actual URL/response. Missing attribution
-        // must not become permission to cancel an otherwise requested warm.
-        return true;
+        return false;
     }
 
     return in_array($language_code, ultracache_multilingual_get_warm_languages($operation), true);
@@ -1513,7 +1443,7 @@ function ultracache_multilingual_get_dashboard_status()
     $names = array();
     if ('translatepress' === $provider && function_exists('ultracache_translatepress_get_language_names')) {
         $names = ultracache_translatepress_get_language_names($codes);
-    } elseif (in_array($provider, array('wpml', 'polylang'), true)) {
+    } elseif ('wpml' === $provider) {
         foreach ($active as $language_code => $language) {
             $name = is_array($language)
                 ? trim((string) ($language['native_name'] ?? ($language['translated_name'] ?? '')))
@@ -1556,7 +1486,7 @@ function ultracache_multilingual_get_dashboard_status()
 
     return array(
         'provider'          => $provider,
-        'active'            => in_array($provider, array('wpml', 'translatepress', 'polylang'), true),
+        'active'            => in_array($provider, array('wpml', 'translatepress'), true),
         'ambiguous'         => 'ambiguous' === $provider,
         'ready'             => !empty($snapshot['ready']),
         'reason'            => $reason,

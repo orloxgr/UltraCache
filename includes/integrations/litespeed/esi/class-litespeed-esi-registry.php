@@ -9,10 +9,6 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-require_once dirname(__DIR__, 3) . '/core/esi-cookie-functions.php';
-require_once dirname(__DIR__, 3) . '/core/esi-context-functions.php';
-require_once dirname(__DIR__, 3) . '/core/esi-render-functions.php';
-
 final class Ultra_Cache_LiteSpeed_ESI_Registry
 {
     /** @var Ultra_Cache_LiteSpeed_ESI_Registry|null */
@@ -20,6 +16,9 @@ final class Ultra_Cache_LiteSpeed_ESI_Registry
 
     /** @var array<string,array<string,mixed>> */
     private $fragments = array();
+
+    /** @var int */
+    private $render_depth = 0;
 
     /** @var bool */
     private $template_buffer_decision_observed = false;
@@ -83,7 +82,17 @@ final class Ultra_Cache_LiteSpeed_ESI_Registry
             $cookie_prefixes = array();
         }
 
-        $context_keys = ultracache_esi_normalize_context_keys((array) ($args['context_keys'] ?? array()));
+        $context_keys = array();
+        foreach ((array) ($args['context_keys'] ?? array()) as $context_key) {
+            $context_key = sanitize_key((string) $context_key);
+            if ('' === $context_key) {
+                continue;
+            }
+            $context_keys[$context_key] = $context_key;
+            if (count($context_keys) >= 12) {
+                break;
+            }
+        }
 
         $fallback = $args['fallback'] ?? ('private' === $scope ? '' : $renderer);
         if ('private' === $scope && !is_string($fallback)) {
@@ -99,20 +108,16 @@ final class Ultra_Cache_LiteSpeed_ESI_Registry
         $definition = array(
             'id'                      => $fragment_id,
             'scope'                   => $scope,
-            'ttl'                     => 'public' === $scope ? max(0, (int) ($args['ttl'] ?? ultracache_esi_default_public_ttl())) : 0,
-            'ttl_source'              => array_key_exists('ttl', $args) ? 'provider-declaration' : 'registry-default',
+            'ttl'                     => 'public' === $scope ? max(1, min(WEEK_IN_SECONDS, absint($args['ttl'] ?? 300))) : 0,
             'renderer'                => $renderer,
             'fallback'                => $fallback,
             'context_keys'            => array_values($context_keys),
             'cookie_names'            => $cookie_names,
             'cookie_prefixes'         => $cookie_prefixes,
-            'max_output_bytes'        => max(0, (int) ($args['max_output_bytes'] ?? 0)),
-            'max_render_ms'           => max(0, (int) ($args['max_render_ms'] ?? 0)),
-            'max_context_bytes'       => max(0, (int) ($args['max_context_bytes'] ?? 0)),
-            'max_context_value_bytes' => max(0, (int) ($args['max_context_value_bytes'] ?? 0)),
-            'max_cookie_header_bytes' => max(0, (int) ($args['max_cookie_header_bytes'] ?? 0)),
-            'max_cookie_value_bytes' => max(0, (int) ($args['max_cookie_value_bytes'] ?? 0)),
-            'max_cookie_count' => max(0, (int) ($args['max_cookie_count'] ?? 0)),
+            'max_output_bytes'        => max(1024, min(1048576, absint($args['max_output_bytes'] ?? 262144))),
+            'max_context_bytes'       => max(64, min(2048, absint($args['max_context_bytes'] ?? 1024))),
+            'max_context_value_bytes' => max(16, min(512, absint($args['max_context_value_bytes'] ?? 200))),
+            'max_cookie_header_bytes' => max(256, min(16384, absint($args['max_cookie_header_bytes'] ?? 8192))),
             'needs_main_query'         => !array_key_exists('needs_main_query', $args) || (bool) $args['needs_main_query'],
         );
 
@@ -123,12 +128,14 @@ final class Ultra_Cache_LiteSpeed_ESI_Registry
 
         $filtered['id'] = $fragment_id;
         $filtered['scope'] = $scope;
-        $filtered['ttl_source'] = (int) ($filtered['ttl'] ?? $definition['ttl']) !== $definition['ttl']
-            ? 'definition-filter' : $definition['ttl_source'];
         $filtered['ttl'] = 'public' === $scope
-            ? max(0, (int) ($filtered['ttl'] ?? $definition['ttl']))
+            ? max(1, min(WEEK_IN_SECONDS, absint($filtered['ttl'] ?? $definition['ttl'])))
             : 0;
-        $filtered['context_keys'] = ultracache_esi_normalize_context_keys((array) ($filtered['context_keys'] ?? array()));
+        $filtered['context_keys'] = array_slice(
+            array_values(array_unique(array_filter(array_map('sanitize_key', (array) ($filtered['context_keys'] ?? array()))))),
+            0,
+            12
+        );
         $filtered['fallback'] = $filtered['fallback'] ?? $definition['fallback'];
         if ('private' === $scope && !is_string($filtered['fallback'])) {
             return new WP_Error(
@@ -139,13 +146,10 @@ final class Ultra_Cache_LiteSpeed_ESI_Registry
         if (!is_callable($filtered['fallback']) && !is_string($filtered['fallback'])) {
             return new WP_Error('ultracache_litespeed_esi_invalid_filtered_fallback', __('The filtered ESI fragment fallback is invalid.', 'ultracache'));
         }
-        $filtered['max_output_bytes'] = max(0, (int) ($filtered['max_output_bytes'] ?? $definition['max_output_bytes']));
-        $filtered['max_render_ms'] = max(0, (int) ($filtered['max_render_ms'] ?? $definition['max_render_ms']));
-        $filtered['max_context_bytes'] = max(0, (int) ($filtered['max_context_bytes'] ?? $definition['max_context_bytes']));
-        $filtered['max_context_value_bytes'] = max(0, (int) ($filtered['max_context_value_bytes'] ?? $definition['max_context_value_bytes']));
-        foreach (array('max_cookie_header_bytes', 'max_cookie_value_bytes', 'max_cookie_count') as $limit) {
-            $filtered[$limit] = max(0, (int) ($filtered[$limit] ?? $definition[$limit]));
-        }
+        $filtered['max_output_bytes'] = max(1024, min(1048576, absint($filtered['max_output_bytes'] ?? $definition['max_output_bytes'])));
+        $filtered['max_context_bytes'] = max(64, min(2048, absint($filtered['max_context_bytes'] ?? $definition['max_context_bytes'])));
+        $filtered['max_context_value_bytes'] = max(16, min(512, absint($filtered['max_context_value_bytes'] ?? $definition['max_context_value_bytes'])));
+        $filtered['max_cookie_header_bytes'] = max(256, min(16384, absint($filtered['max_cookie_header_bytes'] ?? $definition['max_cookie_header_bytes'])));
         $filtered['needs_main_query'] = !array_key_exists('needs_main_query', $filtered)
             ? (bool) $definition['needs_main_query']
             : (bool) $filtered['needs_main_query'];
@@ -296,15 +300,11 @@ final class Ultra_Cache_LiteSpeed_ESI_Registry
     public function get($fragment_id)
     {
         $fragment_id = $this->normalize_fragment_id($fragment_id);
-        $definition = $this->fragments[$fragment_id] ?? null;
-        if ($definition && 'public' === $definition['scope'] && 'registry-default' === $definition['ttl_source']) {
-            $definition['ttl'] = ultracache_esi_default_public_ttl();
-        }
-        return $definition;
+        return isset($this->fragments[$fragment_id]) ? $this->fragments[$fragment_id] : null;
     }
 
     /**
-     * Normalize declared context data and enforce only explicitly configured limits.
+     * Normalize and strictly bound a fragment context.
      *
      * @param array $definition Fragment definition.
      * @param array $context    Requested context.
@@ -312,7 +312,62 @@ final class Ultra_Cache_LiteSpeed_ESI_Registry
      */
     public function normalize_context(array $definition, array $context)
     {
-        return ultracache_esi_normalize_context('litespeed', $definition, $context);
+        $allowed_keys = array_fill_keys((array) ($definition['context_keys'] ?? array()), true);
+        if (empty($allowed_keys)) {
+            return empty($context)
+                ? array()
+                : new WP_Error('ultracache_litespeed_esi_context_not_allowed', __('This ESI fragment does not accept context values.', 'ultracache'));
+        }
+
+        if (count($context) > min(12, count($allowed_keys))) {
+            return new WP_Error('ultracache_litespeed_esi_context_too_many_values', __('The ESI fragment context contains too many values.', 'ultracache'));
+        }
+
+        $max_value_bytes = max(16, min(512, absint($definition['max_context_value_bytes'] ?? 200)));
+        $normalized = array();
+        foreach ($context as $key => $value) {
+            $raw_key = (string) $key;
+            $key = sanitize_key($raw_key);
+            if ('' === $key || $key !== $raw_key || !isset($allowed_keys[$key])) {
+                return new WP_Error('ultracache_litespeed_esi_context_key_not_allowed', __('The ESI fragment context contains an unsupported key.', 'ultracache'));
+            }
+
+            if (is_bool($value)) {
+                $normalized[$key] = $value;
+                continue;
+            }
+            if (is_int($value)) {
+                $normalized[$key] = $value;
+                continue;
+            }
+            if (is_float($value)) {
+                if (!is_finite($value)) {
+                    return new WP_Error('ultracache_litespeed_esi_context_value_invalid', __('ESI fragment context values must be scalar.', 'ultracache'));
+                }
+                $normalized[$key] = (string) $value;
+                continue;
+            }
+            if (is_string($value)) {
+                $value = sanitize_text_field($value);
+                if (strlen($value) > $max_value_bytes) {
+                    return new WP_Error('ultracache_litespeed_esi_context_value_too_long', __('An ESI fragment context value is too long.', 'ultracache'));
+                }
+                $normalized[$key] = $value;
+                continue;
+            }
+
+            return new WP_Error('ultracache_litespeed_esi_context_value_invalid', __('ESI fragment context values must be scalar.', 'ultracache'));
+        }
+
+        ksort($normalized);
+
+        $encoded_context = wp_json_encode($normalized, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        $max_context_bytes = max(64, min(2048, absint($definition['max_context_bytes'] ?? 1024)));
+        if (!is_string($encoded_context) || strlen($encoded_context) > $max_context_bytes) {
+            return new WP_Error('ultracache_litespeed_esi_context_too_large', __('The ESI fragment context exceeds its configured size limit.', 'ultracache'));
+        }
+
+        return $normalized;
     }
 
     /**
@@ -353,7 +408,9 @@ final class Ultra_Cache_LiteSpeed_ESI_Registry
         $encoded = $this->base64url_encode($json);
         $signature = ultracache_internal_sign('litespeed-esi-context', $encoded);
         $token = $encoded . '.' . $signature;
-
+        if (strlen($token) > 4096) {
+            return new WP_Error('ultracache_litespeed_esi_context_token_too_large', __('The ESI fragment context token exceeds the supported URL size.', 'ultracache'));
+        }
 
         return $token;
     }
@@ -367,7 +424,7 @@ final class Ultra_Cache_LiteSpeed_ESI_Registry
     public function decode_context_token($token)
     {
         $token = trim((string) $token);
-        if ('' === $token || 1 !== preg_match('/^([A-Za-z0-9_-]+)\.([a-f0-9]{64})$/', $token, $matches)) {
+        if ('' === $token || strlen($token) > 4096 || 1 !== preg_match('/^([A-Za-z0-9_-]+)\.([a-f0-9]{64})$/', $token, $matches)) {
             return new WP_Error('ultracache_litespeed_esi_context_token_invalid', __('The ESI fragment token is invalid.', 'ultracache'));
         }
 
@@ -470,13 +527,10 @@ final class Ultra_Cache_LiteSpeed_ESI_Registry
             'contextKeys' => array_values((array) ($definition['context_keys'] ?? array())),
             'cookieNames' => array_values((array) ($definition['cookie_names'] ?? array())),
             'cookiePrefixes' => array_values((array) ($definition['cookie_prefixes'] ?? array())),
-            'maxContextBytes' => absint($definition['max_context_bytes'] ?? 0),
-            'maxContextValueBytes' => absint($definition['max_context_value_bytes'] ?? 0),
-            'maxOutputBytes' => absint($definition['max_output_bytes'] ?? 0),
-            'maxRenderMs' => absint($definition['max_render_ms'] ?? 0),
-            'maxCookieHeaderBytes' => absint($definition['max_cookie_header_bytes'] ?? 0),
-            'maxCookieValueBytes' => absint($definition['max_cookie_value_bytes'] ?? 0),
-            'maxCookieCount' => absint($definition['max_cookie_count'] ?? 0),
+            'maxContextBytes' => absint($definition['max_context_bytes'] ?? 1024),
+            'maxContextValueBytes' => absint($definition['max_context_value_bytes'] ?? 200),
+            'maxOutputBytes' => absint($definition['max_output_bytes'] ?? 262144),
+            'maxCookieHeaderBytes' => absint($definition['max_cookie_header_bytes'] ?? 8192),
             'needsMainQuery' => !empty($definition['needs_main_query']),
             'privateTransportDeclared' => 'private' === (string) ($definition['scope'] ?? '')
                 && function_exists('ultracache_litespeed_esi_private_definition_transport_is_declared')
@@ -485,7 +539,7 @@ final class Ultra_Cache_LiteSpeed_ESI_Registry
     }
 
     /**
-     * Render a fragment callback or fallback with explicitly configured output/time policy.
+     * Render a fragment callback or fallback with bounded output.
      *
      * @param array  $definition Fragment definition.
      * @param array  $context    Normalized context.
@@ -494,23 +548,144 @@ final class Ultra_Cache_LiteSpeed_ESI_Registry
      */
     public function render(array $definition, array $context, $mode = 'renderer')
     {
-        return ultracache_esi_render_fragment('litespeed', $definition, $context, $mode);
+        if ($this->render_depth >= 1) {
+            return new WP_Error('ultracache_litespeed_esi_nested_fragment_not_supported', __('Nested ESI fragment rendering is not supported in this version.', 'ultracache'));
+        }
+
+        $callback = 'fallback' === $mode ? ($definition['fallback'] ?? '') : ($definition['renderer'] ?? null);
+        if (is_string($callback) && !is_callable($callback)) {
+            return $this->bound_output($callback, $definition);
+        }
+        if (!is_callable($callback)) {
+            return new WP_Error('ultracache_litespeed_esi_renderer_not_callable', __('The ESI fragment renderer is not callable.', 'ultracache'));
+        }
+
+        $this->render_depth++;
+        $base_buffer_level = ob_get_level();
+        ob_start();
+        try {
+            $returned = call_user_func($callback, $context, $definition);
+            if (ob_get_level() <= $base_buffer_level) {
+                throw new RuntimeException('The ESI fragment renderer closed the UltraCache output buffer.');
+            }
+
+            $echoed = '';
+            while (ob_get_level() > $base_buffer_level) {
+                $echoed = (string) ob_get_clean() . $echoed;
+            }
+            if (is_wp_error($returned)) {
+                $this->render_depth--;
+                return $returned;
+            }
+
+        } catch (Throwable $e) {
+            while (ob_get_level() > $base_buffer_level) {
+                ob_end_clean();
+            }
+            $this->render_depth--;
+            do_action('ultracache_litespeed_esi_fragment_render_error', $definition['id'] ?? '', $e);
+            return new WP_Error('ultracache_litespeed_esi_fragment_render_failed', __('The ESI fragment renderer failed.', 'ultracache'));
+        }
+        $this->render_depth--;
+
+        $output = $echoed;
+        if (is_string($returned) || is_numeric($returned)) {
+            $output .= (string) $returned;
+        }
+
+        return $this->bound_output($output, $definition);
     }
 
     /**
      * Return only cookies explicitly allowed by a private fragment definition.
      *
      * The filtered HTTP Cookie header remains in raw wire format, while the
-     * cookie map mirrors PHP's single rawurldecode() value handling and token-name
-     * normalization. Duplicate/normalized names keep the first PHP value.
+     * cookie map mirrors PHP's single rawurldecode() value handling. Duplicate
+     * cookie names keep the first value, matching PHP request parsing.
      *
      * @param array  $definition   Fragment definition.
      * @param string $cookie_header Raw Cookie request header.
-     * @return array{header:string,cookies:array<string,string>,count:int,wireCount:int}|WP_Error
+     * @return array{header:string,cookies:array<string,string>,count:int}|WP_Error
      */
     public function filter_cookie_header(array $definition, $cookie_header)
     {
-        return ultracache_esi_filter_private_cookie_header('litespeed', $definition, $cookie_header);
+        if ('private' !== (string) ($definition['scope'] ?? '')) {
+            return array('header' => '', 'cookies' => array(), 'count' => 0);
+        }
+
+        $cookie_header = trim((string) $cookie_header);
+        $max_header_bytes = max(256, min(16384, absint($definition['max_cookie_header_bytes'] ?? 8192)));
+        $max_value_bytes = max(16, min(4096, absint($definition['max_cookie_value_bytes'] ?? 4096)));
+        $max_cookie_count = max(1, min(24, absint($definition['max_cookie_count'] ?? 24)));
+        if (strlen($cookie_header) > $max_header_bytes) {
+            return new WP_Error('ultracache_litespeed_esi_private_cookie_header_too_large', __('The private ESI cookie header exceeds its configured limit.', 'ultracache'));
+        }
+
+        $allowed_names = array_fill_keys((array) ($definition['cookie_names'] ?? array()), true);
+        $allowed_prefixes = (array) ($definition['cookie_prefixes'] ?? array());
+        $raw_cookies = array();
+        $decoded_cookies = array();
+        foreach (array_slice(explode(';', $cookie_header), 0, 64) as $pair) {
+            $pair = trim((string) $pair);
+            if ('' === $pair || false === strpos($pair, '=')) {
+                continue;
+            }
+
+            list($name, $raw_value) = array_map('trim', explode('=', $pair, 2));
+            if (
+                '' === $name
+                || isset($raw_cookies[$name])
+                || 1 !== preg_match("/^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}$/", $name)
+            ) {
+                continue;
+            }
+
+            $allowed = isset($allowed_names[$name]);
+            if (!$allowed) {
+                foreach ($allowed_prefixes as $prefix) {
+                    if ('' !== $prefix && 0 === strpos($name, $prefix)) {
+                        $allowed = true;
+                        break;
+                    }
+                }
+            }
+            if (
+                !$allowed
+                || strlen($raw_value) > $max_value_bytes
+                || 1 === preg_match('/[\x00-\x20\x7f]/', $raw_value)
+            ) {
+                continue;
+            }
+
+            $decoded_value = rawurldecode($raw_value);
+            if (
+                strlen($decoded_value) > $max_value_bytes
+                || 1 === preg_match('/[\x00-\x1f\x7f]/', $decoded_value)
+            ) {
+                continue;
+            }
+
+            $raw_cookies[$name] = $raw_value;
+            $decoded_cookies[$name] = $decoded_value;
+            if (count($decoded_cookies) >= $max_cookie_count) {
+                break;
+            }
+        }
+
+        $pairs = array();
+        foreach ($raw_cookies as $name => $raw_value) {
+            $pairs[] = $name . '=' . $raw_value;
+        }
+        $filtered_header = implode('; ', $pairs);
+        if (strlen($filtered_header) > $max_header_bytes) {
+            return new WP_Error('ultracache_litespeed_esi_private_cookie_header_too_large', __('The filtered private ESI cookie header exceeds its configured limit.', 'ultracache'));
+        }
+
+        return array(
+            'header' => $filtered_header,
+            'cookies' => $decoded_cookies,
+            'count' => count($decoded_cookies),
+        );
     }
 
     /**
@@ -522,8 +697,19 @@ final class Ultra_Cache_LiteSpeed_ESI_Registry
      */
     private function normalize_cookie_identifiers(array $values, $prefix)
     {
-        unset($prefix);
-        return ultracache_esi_normalize_cookie_identifiers($values);
+        $normalized = array();
+        foreach ($values as $value) {
+            $value = trim((string) $value);
+            if ('' === $value || strlen($value) > 128 || 1 !== preg_match("/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/", $value)) {
+                continue;
+            }
+            $normalized[$value] = $value;
+            if (count($normalized) >= 16) {
+                break;
+            }
+        }
+
+        return array_values($normalized);
     }
 
     /**
@@ -535,11 +721,29 @@ final class Ultra_Cache_LiteSpeed_ESI_Registry
     private function normalize_fragment_id($fragment_id)
     {
         $fragment_id = sanitize_key((string) $fragment_id);
-        if ('' === $fragment_id || 1 !== preg_match('/^[a-z0-9][a-z0-9_-]*$/', $fragment_id)) {
+        if ('' === $fragment_id || strlen($fragment_id) > 64 || 1 !== preg_match('/^[a-z0-9][a-z0-9_-]*$/', $fragment_id)) {
             return '';
         }
 
         return $fragment_id;
+    }
+
+    /**
+     * Bound renderer output.
+     *
+     * @param string $output     Renderer output.
+     * @param array  $definition Fragment definition.
+     * @return string|WP_Error
+     */
+    private function bound_output($output, array $definition)
+    {
+        $output = (string) $output;
+        $max_bytes = max(1024, absint($definition['max_output_bytes'] ?? 262144));
+        if (strlen($output) > $max_bytes) {
+            return new WP_Error('ultracache_litespeed_esi_fragment_output_too_large', __('The ESI fragment output exceeds its configured limit.', 'ultracache'));
+        }
+
+        return $output;
     }
 
     /**

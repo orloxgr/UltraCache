@@ -12,25 +12,6 @@ if (!defined('ABSPATH')) {
 trait Ultra_Cache_WP_LCP_Diagnostics_Trait
 {
 
-    /** Preserve collection failures without making diagnostic recording a prerequisite. */
-    private static function lcp_diagnostic_collection_failure(array $fallback, $action, Throwable $error)
-    {
-        $message = sprintf(
-            /* translators: %s: original diagnostic collection failure. */
-            __('LCP diagnostics could not be loaded: %s', 'ultracache'), $error->getMessage()
-        );
-        try {
-            Ultra_Cache_Error_History::record('lcp_diagnostics', 'collection_failed', $message,
-                array('action' => (string) $action, 'stage' => 'collection', 'file' => $error->getFile(),
-                    'detail' => wp_json_encode(array('type' => get_class($error), 'line' => $error->getLine(), 'code' => $error->getCode()))));
-        } catch (Throwable $recording_error) {
-            // The original failure still reaches the caller if history is unavailable.
-        }
-        $fallback['message'] = $message;
-        $fallback['error'] = array('code' => 'ultracache_lcp_diagnostics_failed', 'action' => (string) $action);
-        return $fallback;
-    }
-
     /**
      * Return a compact, URL-grouped LCP diagnostics page.
      *
@@ -70,7 +51,9 @@ trait Ultra_Cache_WP_LCP_Diagnostics_Trait
             $snapshot = $engine->get_lcp_observation_diagnostics_list_snapshot(is_array($query) ? $query : array());
             return is_array($snapshot) ? array_merge($fallback, $snapshot) : $fallback;
         } catch (Throwable $e) {
-            return self::lcp_diagnostic_collection_failure($fallback, 'list', $e);
+            return $fallback;
+        } catch (Exception $e) {
+            return $fallback;
         }
     }
 
@@ -104,7 +87,9 @@ trait Ultra_Cache_WP_LCP_Diagnostics_Trait
             $snapshot = $engine->get_lcp_observation_diagnostics_detail_snapshot($page_hash);
             return is_array($snapshot) ? array_merge($fallback, $snapshot) : $fallback;
         } catch (Throwable $e) {
-            return self::lcp_diagnostic_collection_failure($fallback, 'detail', $e);
+            return $fallback;
+        } catch (Exception $e) {
+            return $fallback;
         }
     }
 
@@ -152,7 +137,9 @@ trait Ultra_Cache_WP_LCP_Diagnostics_Trait
 
             return array_merge($fallback, $snapshot);
         } catch (Throwable $e) {
-            return self::lcp_diagnostic_collection_failure($fallback, 'legacy', $e);
+            return $fallback;
+        } catch (Exception $e) {
+            return $fallback;
         }
     }
 }

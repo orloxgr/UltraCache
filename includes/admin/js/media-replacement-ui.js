@@ -13,7 +13,6 @@
 	}
 
 	const { h, __, formatNumber, formatBytes } = core;
-	const formatItemStatistic = (value) => value === null ? __('Unknown', 'ultracache') : formatNumber(value);
 
 	function createMediaReplacementUi(config) {
 		const source = config && typeof config === 'object' ? config : {};
@@ -287,7 +286,7 @@ function renderMediaLibraryReplacementPreviewModal() {
 							item && item.destinationOverwritten ? h('small', { className: 'uc-media-replacement-preview-note', key: 'overwritten' }, __('Existing destination was atomically overwritten after a verified backup was persisted.', 'ultracache')) : null,
 						]),
 						h('span', { key: 'size' }, sizeText),
-						h('span', { key: 'status' }, [h('strong', { key: 'status-text' }, status === 'not_needed' ? __('No longer needed', 'ultracache') : status), item && item.errorMessage ? h('small', { key: 'error' }, String(item.errorMessage)) : null]),
+						h('span', { key: 'status' }, [h('strong', { key: 'status-text' }, status), item && item.errorMessage ? h('small', { key: 'error' }, String(item.errorMessage)) : null]),
 					]);
 				}),
 			]) : (preview.hasPreview ? h('div', { className: 'rounded-xl bg-white/5 text-zinc-400 text-sm px-4 py-4', key: 'empty' }, __('No mapping preview rows were returned for this page.', 'ultracache')) : null),
@@ -326,29 +325,28 @@ function renderMediaLibraryReplacementDbPreviewModal() {
 	const summary = preview.summary && typeof preview.summary === 'object' ? preview.summary : {};
 	const items = Array.isArray(preview.items) ? preview.items : [];
 	const tables = Array.isArray(summary.tables) ? summary.tables : [];
-	const totalRefs = summary.totalRefs === null ? null : Number(summary.totalRefs || 0);
-	const pendingRefs = summary.pendingRefs === null ? null : Number(summary.pendingRefs || 0);
-	const serializedRefs = summary.serializedRefs === null ? null : Number(summary.serializedRefs || 0);
-	const jsonRefs = summary.jsonRefs === null ? null : Number(summary.jsonRefs || 0);
-	const plainRefs = summary.plainRefs === null ? null : Number(summary.plainRefs || 0);
-	const failedRefs = summary.failedRefs === null ? null : Number(summary.failedRefs || 0);
+	const totalRefs = Number(summary.totalRefs || 0);
+	const pendingRefs = Number(summary.pendingRefs || 0);
+	const serializedRefs = Number(summary.serializedRefs || 0);
+	const jsonRefs = Number(summary.jsonRefs || 0);
+	const plainRefs = Number(summary.plainRefs || 0);
+	const failedRefs = Number(summary.failedRefs || 0);
 	const duplicateRefsSkipped = Number(summary.duplicateRefsSkipped || preview.duplicateRefsSkipped || 0);
-	const verifiedRefs = summary.verifiedRefs === null ? null : Number(summary.verifiedRefs || 0);
-	const notNeededRefs = summary.notNeededRefs === null ? null : Number(summary.notNeededRefs || 0);
-	const verifyFailedRefs = summary.verifyFailedRefs === null ? null : Number(summary.verifyFailedRefs || 0);
-	const restoredRefs = summary.restoredRefs === null ? null : Number(summary.restoredRefs || 0);
-	const rollbackFailedRefs = summary.rollbackFailedRefs === null ? null : Number(summary.rollbackFailedRefs || 0);
+	const verifiedRefs = Number(summary.verifiedRefs || 0);
+	const verifyFailedRefs = Number(summary.verifyFailedRefs || 0);
+	const restoredRefs = Number(summary.restoredRefs || 0);
+	const rollbackFailedRefs = Number(summary.rollbackFailedRefs || 0);
 	const returned = typeof preview.returned !== 'undefined' ? Number(preview.returned || 0) : items.length;
 	const offset = typeof preview.offset !== 'undefined' ? Math.max(0, Number(preview.offset || 0)) : 0;
 	const limit = typeof preview.limit !== 'undefined' ? Math.max(1, Number(preview.limit || 200)) : 200;
 	const hasMorePreviewRows = !!preview.hasMore;
 	const previousOffset = typeof preview.previousOffset !== 'undefined' ? Math.max(0, Number(preview.previousOffset || 0)) : Math.max(0, offset - limit);
 	const nextOffset = typeof preview.nextOffset !== 'undefined' ? Math.max(0, Number(preview.nextOffset || 0)) : offset + returned;
-	const visibleFrom = returned > 0 ? offset + 1 : 0;
-	const visibleTo = returned > 0 ? offset + returned : 0;
+	const visibleFrom = totalRefs > 0 && returned > 0 ? offset + 1 : 0;
+	const visibleTo = totalRefs > 0 && returned > 0 ? offset + returned : 0;
 	const tableSummary = tables.length
 		? tables.slice(0, 4).map((table) => String(table.table || '') + ' (' + formatNumber(table.count || 0) + ')').join(', ') + (tables.length > 4 ? ', +' + String(tables.length - 4) : '')
-		: (summary.tableStatisticsAvailable === false ? __('Unknown', 'ultracache') : __('None', 'ultracache'));
+		: __('None', 'ultracache');
 
 	return h('div', {
 		className: 'uc-media-test-modal uc-media-replacement-preview-modal',
@@ -374,17 +372,16 @@ function renderMediaLibraryReplacementDbPreviewModal() {
 			h('div', { className: 'uc-support-modal__eyebrow', key: 'eyebrow' }, __('Media Library replacement', 'ultracache')),
 			h('h3', { className: 'uc-support-modal__title', id: 'uc-media-replacement-db-preview-title', key: 'title' }, __('Database replacement preview', 'ultracache')),
 			h('p', { className: 'uc-support-modal__text', key: 'summary' }, preview.hasReplacementPreview
-				? (summary.statisticsAvailable === false ? preview.message : (formatItemStatistic(totalRefs) + ' planned database reference' + (totalRefs === 1 ? '' : 's') + '. ' + (notNeededRefs === totalRefs && totalRefs > 0 ? __('No image references need changes; current content was retained.', 'ultracache') : (restoredRefs === totalRefs && totalRefs > 0 ? __('Site content references have been rolled back for the completed rows.', 'ultracache') : ((verifiedRefs > 0 || (pendingRefs === 0 && totalRefs > 0)) ? __('Site content references have been updated for the completed rows.', 'ultracache') : __('Site content has not been changed by this preview step.', 'ultracache'))))))
+				? (formatNumber(totalRefs) + ' database replacement' + (totalRefs === 1 ? '' : 's') + '. ' + (restoredRefs === totalRefs && totalRefs > 0 ? __('Site content references have been rolled back for the completed rows.', 'ultracache') : ((verifiedRefs > 0 || (pendingRefs === 0 && totalRefs > 0)) ? __('Site content references have been updated for the completed rows.', 'ultracache') : __('Site content has not been changed by this preview step.', 'ultracache'))))
 				: (preview.message || __('No database replacement preview is available yet.', 'ultracache'))
 			),
 			preview.hasReplacementPreview ? h('div', { className: 'uc-media-replacement-preview-summary', key: 'db-preview-summary' }, [
-				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'total' }, [h('span', { key: 'label' }, __('Planned changes', 'ultracache')), h('strong', { key: 'value' }, formatItemStatistic(totalRefs))]),
-				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'pending' }, [h('span', { key: 'label' }, __('Pending', 'ultracache')), h('strong', { key: 'value' }, formatItemStatistic(pendingRefs))]),
-				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'verified' }, [h('span', { key: 'label' }, __('Verified', 'ultracache')), h('strong', { key: 'value' }, formatItemStatistic(verifiedRefs) + ' / ' + formatItemStatistic(verifyFailedRefs))]),
-				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'not-needed' }, [h('span', { key: 'label' }, __('No longer needed', 'ultracache')), h('strong', { key: 'value' }, formatItemStatistic(notNeededRefs))]),
-				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'restored' }, [h('span', { key: 'label' }, __('Restored / Rollback failed', 'ultracache')), h('strong', { key: 'value' }, formatItemStatistic(restoredRefs) + ' / ' + formatItemStatistic(rollbackFailedRefs))]),
-				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'serialized' }, [h('span', { key: 'label' }, __('Serialized / JSON', 'ultracache')), h('strong', { key: 'value' }, formatItemStatistic(serializedRefs) + ' / ' + formatItemStatistic(jsonRefs))]),
-				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'plain' }, [h('span', { key: 'label' }, __('Plain / Failed', 'ultracache')), h('strong', { key: 'value' }, formatItemStatistic(plainRefs) + ' / ' + formatItemStatistic(failedRefs))]),
+				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'total' }, [h('span', { key: 'label' }, __('Planned changes', 'ultracache')), h('strong', { key: 'value' }, formatNumber(totalRefs))]),
+				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'pending' }, [h('span', { key: 'label' }, __('Pending', 'ultracache')), h('strong', { key: 'value' }, formatNumber(pendingRefs))]),
+				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'verified' }, [h('span', { key: 'label' }, __('Verified', 'ultracache')), h('strong', { key: 'value' }, formatNumber(verifiedRefs) + ' / ' + formatNumber(verifyFailedRefs))]),
+				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'restored' }, [h('span', { key: 'label' }, __('Restored / Rollback failed', 'ultracache')), h('strong', { key: 'value' }, formatNumber(restoredRefs) + ' / ' + formatNumber(rollbackFailedRefs))]),
+				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'serialized' }, [h('span', { key: 'label' }, __('Serialized / JSON', 'ultracache')), h('strong', { key: 'value' }, formatNumber(serializedRefs) + ' / ' + formatNumber(jsonRefs))]),
+				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'plain' }, [h('span', { key: 'label' }, __('Plain / Failed', 'ultracache')), h('strong', { key: 'value' }, formatNumber(plainRefs) + ' / ' + formatNumber(failedRefs))]),
 				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'duplicates' }, [h('span', { key: 'label' }, __('Duplicate refs skipped', 'ultracache')), h('strong', { key: 'value' }, formatNumber(duplicateRefsSkipped))]),
 				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'tables' }, [h('span', { key: 'label' }, __('Tables', 'ultracache')), h('strong', { key: 'value' }, tableSummary)]),
 			]) : null,
@@ -414,16 +411,16 @@ function renderMediaLibraryReplacementDbPreviewModal() {
 						h('span', { key: 'column' }, h('code', {}, item && item.columnName ? String(item.columnName) : '—')),
 						h('span', { key: 'old' }, h('code', {}, oldFragment)),
 						h('span', { key: 'new' }, h('code', {}, newFragment)),
-						h('span', { key: 'status' }, [h('strong', { key: 'status-text' }, status === 'not_needed' ? __('No longer needed', 'ultracache') : status), h('small', { key: 'flags' }, flags), item && item.errorMessage ? h('small', { key: 'error' }, String(item.errorMessage)) : null]),
+						h('span', { key: 'status' }, [h('strong', { key: 'status-text' }, status), h('small', { key: 'flags' }, flags), item && item.errorMessage ? h('small', { key: 'error' }, String(item.errorMessage)) : null]),
 					]);
 				}),
 			]) : h('div', { className: 'rounded-xl bg-white/5 text-zinc-400 text-sm px-4 py-4', key: 'empty' }, totalRefs > 0 ? __('No database preview rows were returned for this page.', 'ultracache') : __('The reference scan found 0 old image references, so there is nothing to apply to site content.', 'ultracache')),
 			preview.hasReplacementPreview ? h('div', { className: 'uc-media-replacement-preview-pagination', key: 'db-preview-pagination' }, [
-				h('span', { className: 'uc-support-modal__text', key: 'range' }, (returned > 0 || offset > 0 || hasMorePreviewRows)
-					? __('Showing', 'ultracache') + ' ' + formatNumber(visibleFrom) + '–' + formatNumber(visibleTo) + ' ' + __('of', 'ultracache') + ' ' + formatItemStatistic(totalRefs) + ' ' + __('database references.', 'ultracache')
+				h('span', { className: 'uc-support-modal__text', key: 'range' }, totalRefs > 0
+					? __('Showing', 'ultracache') + ' ' + formatNumber(visibleFrom) + '–' + formatNumber(visibleTo) + ' ' + __('of', 'ultracache') + ' ' + formatNumber(totalRefs) + ' ' + __('database references.', 'ultracache')
 					: __('No database references are pending for this workflow.', 'ultracache')
 				),
-				(returned > 0 || offset > 0 || hasMorePreviewRows) ? h('div', { className: 'uc-media-replacement-preview-pagination__buttons', key: 'buttons' }, [
+				totalRefs > 0 ? h('div', { className: 'uc-media-replacement-preview-pagination__buttons', key: 'buttons' }, [
 					h('button', {
 						type: 'button',
 						className: 'uc-btn',
@@ -460,25 +457,24 @@ function renderMediaLibraryReplacementBlockersModal() {
 	const activeGroup = groups.find((group) => String(group && group.code || '') === activeCode) || groups[0] || {};
 	const decisions = mediaLibraryReplacementBlockerDecisions && typeof mediaLibraryReplacementBlockerDecisions === 'object' ? mediaLibraryReplacementBlockerDecisions : {};
 	const unresolved = groups.filter((group) => !String(decisions[String(group && group.code || '')] || (group && group.decision) || '')).length;
-	const total = preview.total === null || typeof preview.total === 'undefined' ? null : Math.max(0, Number(preview.total));
-	const countLabel = (value) => value === null || typeof value === 'undefined' ? '—' : formatNumber(value);
+	const total = Math.max(0, Number(preview.total || 0));
 	const returned = typeof preview.returned !== 'undefined' ? Math.max(0, Number(preview.returned || 0)) : items.length;
 	const offset = Math.max(0, Number(preview.offset || 0));
 	const limit = Math.max(1, Number(preview.limit || 100));
 	const previousOffset = typeof preview.previousOffset !== 'undefined' ? Math.max(0, Number(preview.previousOffset || 0)) : Math.max(0, offset - limit);
 	const nextOffset = typeof preview.nextOffset !== 'undefined' ? Math.max(0, Number(preview.nextOffset || 0)) : offset + returned;
 	const hasMore = !!preview.hasMore;
-	const visibleFrom = returned > 0 ? offset + 1 : 0;
-	const visibleTo = returned > 0 ? offset + returned : 0;
+	const visibleFrom = total > 0 && returned > 0 ? offset + 1 : 0;
+	const visibleTo = total > 0 && returned > 0 ? offset + returned : 0;
 	const actionLabel = (action) => action === 'overwrite_with_backup'
 		? __('Overwrite with verified backup', 'ultracache')
-		: __('Keep affected files as originals', 'ultracache');
+		: __('Keep affected attachments as originals', 'ultracache');
 	const actionDescription = (action) => action === 'overwrite_with_backup'
 		? __('Back up each different destination, then atomically replace it with the prepared file.', 'ultracache')
-		: __('Keep each affected file and its references original, unless overridden below. Other files of the same attachment follow their own decisions.', 'ultracache');
+		: __('Exclude every affected attachment from this replacement plan. Its files, metadata, references, and originals remain unchanged.', 'ultracache');
 	const fileActionLabel = (action) => action === 'overwrite_with_backup'
 		? __('Overwrite this destination with verified backup', 'ultracache')
-		: __('Keep this file as original', 'ultracache');
+		: __('Keep this attachment as original', 'ultracache');
 
 	return h('div', {
 		className: 'uc-media-test-modal uc-media-replacement-preview-modal',
@@ -500,8 +496,8 @@ function renderMediaLibraryReplacementBlockersModal() {
 			h('p', { className: 'uc-support-modal__text', key: 'summary' }, __('Prepare found conditions that require decisions before Apply can be enabled. Choose a group policy, then override individual files where needed.', 'ultracache')),
 			h('div', { className: 'uc-media-replacement-preview-summary', key: 'blocker-summary' }, [
 				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'groups' }, [h('span', { key: 'label' }, __('Blocker groups', 'ultracache')), h('strong', { key: 'value' }, formatNumber(preview.groupCount || groups.length))]),
-				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'attachments' }, [h('span', { key: 'label' }, __('Affected attachments', 'ultracache')), h('strong', { key: 'value' }, countLabel(preview.affectedAttachments))]),
-				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'variants' }, [h('span', { key: 'label' }, __('Affected units', 'ultracache')), h('strong', { key: 'value' }, countLabel(preview.affectedVariants))]),
+				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'attachments' }, [h('span', { key: 'label' }, __('Affected attachments', 'ultracache')), h('strong', { key: 'value' }, formatNumber(preview.affectedAttachments || 0))]),
+				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'variants' }, [h('span', { key: 'label' }, __('Affected units', 'ultracache')), h('strong', { key: 'value' }, formatNumber(preview.affectedVariants || 0))]),
 				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'unresolved' }, [h('span', { key: 'label' }, __('Awaiting decision', 'ultracache')), h('strong', { key: 'value' }, formatNumber(unresolved))]),
 			]),
 			groups.length ? h('div', { className: 'space-y-3 mt-4', key: 'groups-list' }, groups.map((group, groupIndex) => {
@@ -513,40 +509,20 @@ function renderMediaLibraryReplacementBlockersModal() {
 					h('button', { type: 'button', className: 'w-full text-left bg-transparent border-0 p-0 cursor-pointer', onClick: () => changeMediaLibraryReplacementBlockersPage(0, code), key: 'group-heading' }, [
 						h('div', { className: 'flex flex-col gap-1 md:flex-row md:items-center md:justify-between', key: 'heading-row' }, [
 							h('strong', { className: 'text-white', key: 'title' }, String(group.title || code)),
-							h('span', { className: 'text-xs text-zinc-400', key: 'counts' }, countLabel(group.attachmentCount) + ' ' + __('attachments', 'ultracache') + ' · ' + countLabel(group.variantCount) + ' ' + __('units', 'ultracache')),
+							h('span', { className: 'text-xs text-zinc-400', key: 'counts' }, formatNumber(group.attachmentCount || 0) + ' ' + __('attachments', 'ultracache') + ' · ' + formatNumber(group.variantCount || 0) + ' ' + __('units', 'ultracache')),
 						]),
 						group.detail ? h('div', { className: 'text-xs text-zinc-400 mt-1', key: 'detail' }, String(group.detail)) : null,
-						(group.hasLegacyChoices || Number(group.legacyChoices || 0) > 0) ? h('div', { className: 'text-xs text-zinc-300 mt-2', key: 'legacy-choices' }, (group.legacyChoices === null ? '' : formatNumber(group.legacyChoices) + ' ') + __('Saved choices from an older plan have unknown group/file scope. Leave them unchanged or choose how to resolve them below.', 'ultracache')) : null,
 					]),
 					h('div', { className: 'mt-3 space-y-2', key: 'actions' }, actions.map((action) => h('label', { className: 'flex items-start gap-3 rounded-lg border border-white/10 px-3 py-2 cursor-pointer', key: 'action-' + action }, [
 						h('input', { type: 'radio', name: 'uc-blocker-decision-' + code, value: action, checked: selected === action, onChange: () => setMediaLibraryReplacementBlockerDecisions((current) => Object.assign({}, current || {}, { [code]: action })), key: 'input' }),
 						h('span', { key: 'copy' }, [h('strong', { className: 'block text-sm text-white', key: 'label' }, actionLabel(action)), h('small', { className: 'block text-xs text-zinc-400 mt-1', key: 'description' }, actionDescription(action))]),
 					]))),
-					(group.hasLegacyChoices || Number(group.legacyChoices || 0) > 0) ? h('label', { className: 'block mt-3', key: 'legacy-resolution' }, [
-						h('span', { className: 'block text-sm text-white mb-1', key: 'title' }, __('Older file choices', 'ultracache')),
-						h('select', {
-							className: 'uc-select w-full uc-media-legacy-resolution',
-							'aria-label': __('Older file choices', 'ultracache') + ': ' + String(group.title || code),
-							value: String(decisions['legacy:' + code] || ''),
-							disabled: mediaLibraryReplacementBusy,
-							onChange: (event) => {
-								const value = event.target.value;
-								setMediaLibraryReplacementBlockerDecisions((current) => Object.assign({}, current || {}, { ['legacy:' + code]: value }));
-							},
-							key: 'select',
-						}, [
-							h('option', { value: '', key: 'unchanged' }, __('Leave older choices unchanged', 'ultracache')),
-							h('option', { value: 'keep_file_choices', key: 'keep' }, __('Keep older choices as individual file choices', 'ultracache')),
-							h('option', { value: 'use_group', key: 'group' }, __('Use this group decision for older choices', 'ultracache')),
-						]),
-						h('small', { className: 'block text-xs text-zinc-400 mt-1', key: 'scope' }, __('Applies to all older choices in this group, including other pages. Individual changes below take precedence. Saved when you click Save Decisions & Finish Prepare.', 'ultracache')),
-					]) : null,
 				]);
 			})) : h('div', { className: 'rounded-xl bg-white/5 text-zinc-400 text-sm px-4 py-4 mt-4', key: 'no-groups' }, __('Prepare found no blocker groups.', 'ultracache')),
 			activeCode ? h('div', { className: 'mt-5', key: 'active-group-units' }, [
 				h('div', { className: 'flex items-center justify-between gap-3 mb-3', key: 'units-heading' }, [
 					h('strong', { className: 'text-white', key: 'title' }, __('Affected units', 'ultracache') + ': ' + String(activeGroup.title || activeCode)),
-					h('span', { className: 'text-xs text-zinc-400', key: 'range' }, formatNumber(visibleFrom) + '–' + formatNumber(visibleTo) + ' / ' + countLabel(total)),
+					h('span', { className: 'text-xs text-zinc-400', key: 'range' }, formatNumber(visibleFrom) + '–' + formatNumber(visibleTo) + ' / ' + formatNumber(total)),
 				]),
 				items.length ? h('div', { className: 'uc-media-replacement-preview-table', key: 'items-table' }, [
 					h('div', { className: 'uc-media-replacement-preview-row uc-media-replacement-preview-row--blockers uc-media-replacement-preview-row--head', key: 'head' }, [
@@ -561,9 +537,7 @@ function renderMediaLibraryReplacementBlockersModal() {
 					items.map((item, index) => {
 						const itemKey = 'item:' + String(item.id || index);
 						const groupDecision = String(decisions[activeCode] || activeGroup.decision || '');
-						const hasItemChoice = Object.prototype.hasOwnProperty.call(decisions, itemKey);
-						const legacyResolution = item.decisionOrigin === 'legacy' ? String(decisions['legacy:' + activeCode] || '') : '';
-						const itemOverride = hasItemChoice ? String(decisions[itemKey] || '') : (legacyResolution === 'use_group' ? '' : String(item.decision || ''));
+						const itemOverride = Object.prototype.hasOwnProperty.call(decisions, itemKey) ? String(decisions[itemKey] || '') : '';
 						const itemActions = Array.isArray(item.actions) && item.actions.length ? item.actions : (Array.isArray(activeGroup.actions) ? activeGroup.actions : []);
 						return h('div', { className: 'uc-media-replacement-preview-row uc-media-replacement-preview-row--blockers is-' + String(item.status || 'blocked'), key: 'blocker-item-' + String(item.id || index) }, [
 							h('span', { key: 'attachment' }, [h('strong', { key: 'id' }, '#' + String(item.attachmentId || '—')), h('small', { key: 'status' }, String(item.status || 'blocked'))]),
@@ -579,8 +553,7 @@ function renderMediaLibraryReplacementBlockersModal() {
 								onChange: (event) => setMediaLibraryReplacementBlockerDecisions((current) => {
 									const next = Object.assign({}, current || {});
 									const value = String(event && event.target ? event.target.value : '');
-									// Keep explicit inheritance when paging merges the saved decisions.
-									next[itemKey] = value;
+									if (value) next[itemKey] = value; else delete next[itemKey];
 									return next;
 								}),
 								disabled: mediaLibraryReplacementBusy || !groupDecision,
@@ -589,13 +562,13 @@ function renderMediaLibraryReplacementBlockersModal() {
 								h('option', { value: '', key: 'group' }, groupDecision ? __('Use group decision', 'ultracache') + ': ' + actionLabel(groupDecision) : __('Choose group decision first', 'ultracache')),
 								...itemActions.map((action) => h('option', { value: action, key: action }, fileActionLabel(action))),
 							]),
-							itemOverride ? h('small', { key: 'override' }, item.decisionOrigin === 'legacy' && !hasItemChoice && !legacyResolution ? __('Saved choice from an older plan; choose Use group decision to inherit.', 'ultracache') : __('Individual override', 'ultracache')) : h('small', { key: 'group-label' }, __('Uses group decision', 'ultracache')),
+							itemOverride ? h('small', { key: 'override' }, __('Individual override', 'ultracache')) : h('small', { key: 'group-label' }, __('Uses group decision', 'ultracache')),
 						]),
 						]);
 					}),
 				]) : h('div', { className: 'rounded-xl bg-white/5 text-zinc-400 text-sm px-4 py-4', key: 'empty-items' }, __('No affected units were returned for this page.', 'ultracache')),
 				(total > limit || offset > 0 || hasMore) ? h('div', { className: 'uc-media-replacement-preview-pagination', key: 'pagination' }, [
-					h('span', { key: 'page-summary' }, formatNumber(visibleFrom) + '–' + formatNumber(visibleTo) + ' / ' + countLabel(total)),
+					h('span', { key: 'page-summary' }, formatNumber(visibleFrom) + '–' + formatNumber(visibleTo) + ' / ' + formatNumber(total)),
 					h('div', { className: 'uc-media-replacement-preview-pagination__actions', key: 'actions' }, [
 						h('button', { type: 'button', className: 'uc-btn', onClick: () => changeMediaLibraryReplacementBlockersPage(previousOffset, activeCode), disabled: mediaLibraryReplacementBusy || offset <= 0, key: 'previous' }, __('Previous', 'ultracache')),
 						h('button', { type: 'button', className: 'uc-btn uc-btn--primary', onClick: () => changeMediaLibraryReplacementBlockersPage(nextOffset, activeCode), disabled: mediaLibraryReplacementBusy || !hasMore, key: 'next' }, __('Next', 'ultracache')),
@@ -618,17 +591,16 @@ function renderMediaLibraryReplacementCleanupPreviewModal() {
 	const preview = mediaLibraryReplacementCleanupPreview && typeof mediaLibraryReplacementCleanupPreview === 'object' ? mediaLibraryReplacementCleanupPreview : {};
 	const summary = preview.summary && typeof preview.summary === 'object' ? preview.summary : {};
 	const items = Array.isArray(preview.items) ? preview.items : [];
-	const totalItems = summary.totalItems === null ? null : Number(summary.totalItems || 0);
-	const candidateItems = summary.candidateItems === null ? null : Number(summary.candidateItems || preview.cleanupCandidates || 0);
-	const blockedItems = summary.blockedItems === null ? null : Number(summary.blockedItems || preview.cleanupBlockedItems || 0);
-	const cleanupDeletedItems = summary.cleanupDeletedItems === null ? null : Number(summary.cleanupDeletedItems || 0);
-	const cleanupFailedItems = summary.cleanupFailedItems === null ? null : Number(summary.cleanupFailedItems || 0);
-	const uniqueOriginalFiles = summary.uniqueOriginalFiles === null ? null : Number(summary.uniqueOriginalFiles || 0);
-	const databaseRefs = summary.databaseRefs === null ? null : Number(summary.databaseRefs || 0);
-	const databaseVerifiedRefs = summary.databaseVerifiedRefs === null ? null : Number(summary.databaseVerifiedRefs || 0);
-	const databaseNotNeededRefs = summary.databaseNotNeededRefs === null ? null : Number(summary.databaseNotNeededRefs || 0);
-	const potentialFreeBytes = summary.potentialFreeBytes === null ? null : Number(summary.potentialFreeBytes || preview.cleanupPotentialFreeBytes || 0);
-	const replacementBytes = summary.replacementBytes === null ? null : Number(summary.replacementBytes || 0);
+	const totalItems = Number(summary.totalItems || 0);
+	const candidateItems = Number(summary.candidateItems || preview.cleanupCandidates || 0);
+	const blockedItems = Number(summary.blockedItems || preview.cleanupBlockedItems || 0);
+	const cleanupDeletedItems = Number(summary.cleanupDeletedItems || 0);
+	const cleanupFailedItems = Number(summary.cleanupFailedItems || 0);
+	const uniqueOriginalFiles = Number(summary.uniqueOriginalFiles || 0);
+	const databaseRefs = Number(summary.databaseRefs || 0);
+	const databaseVerifiedRefs = Number(summary.databaseVerifiedRefs || 0);
+	const potentialFreeBytes = Number(summary.potentialFreeBytes || preview.cleanupPotentialFreeBytes || 0);
+	const replacementBytes = Number(summary.replacementBytes || 0);
 	const orphanDuplicateFiles = Number(summary.orphanDuplicateFiles || 0);
 	const orphanDuplicateBytes = Number(summary.orphanDuplicateBytes || 0);
 	const cleanupReady = !!preview.cleanupReady;
@@ -638,8 +610,8 @@ function renderMediaLibraryReplacementCleanupPreviewModal() {
 	const hasMorePreviewRows = !!preview.hasMore;
 	const previousOffset = typeof preview.previousOffset !== 'undefined' ? Math.max(0, Number(preview.previousOffset || 0)) : Math.max(0, offset - limit);
 	const nextOffset = typeof preview.nextOffset !== 'undefined' ? Math.max(0, Number(preview.nextOffset || 0)) : offset + returned;
-	const visibleFrom = returned > 0 ? offset + 1 : 0;
-	const visibleTo = returned > 0 ? offset + returned : 0;
+	const visibleFrom = totalItems > 0 && returned > 0 ? offset + 1 : 0;
+	const visibleTo = totalItems > 0 && returned > 0 ? offset + returned : 0;
 
 	return h('div', {
 		className: 'uc-media-test-modal uc-media-replacement-preview-modal',
@@ -665,18 +637,17 @@ function renderMediaLibraryReplacementCleanupPreviewModal() {
 			h('div', { className: 'uc-support-modal__eyebrow', key: 'eyebrow' }, __('Media Library replacement', 'ultracache')),
 			h('h3', { className: 'uc-support-modal__title', id: 'uc-media-replacement-cleanup-preview-title', key: 'title' }, __('Cleanup preview', 'ultracache')),
 			h('p', { className: 'uc-support-modal__text', key: 'summary' }, preview.hasCleanupPreview
-				? (summary.statisticsAvailable === false || summary.readError ? preview.message : formatItemStatistic(candidateItems) + ' original main/intermediate rows · ' + formatItemStatistic(uniqueOriginalFiles) + ' unique files. ' + __('No files were deleted by this preview.', 'ultracache'))
+				? (formatNumber(candidateItems) + ' original main/intermediate rows · ' + formatNumber(uniqueOriginalFiles || candidateItems) + ' unique files. ' + __('No files were deleted by this preview.', 'ultracache'))
 				: (preview.message || __('No cleanup preview is available yet.', 'ultracache'))
 			),
 			preview.hasCleanupPreview ? h('div', { className: 'uc-media-replacement-preview-summary', key: 'cleanup-preview-summary' }, [
-				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'candidate-items' }, [h('span', { key: 'label' }, __('Cleanup candidates', 'ultracache')), h('strong', { key: 'value' }, formatItemStatistic(candidateItems))]),
-				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'blocked-items' }, [h('span', { key: 'label' }, __('Blocked rows', 'ultracache')), h('strong', { key: 'value' }, formatItemStatistic(blockedItems))]),
-				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'deleted-items' }, [h('span', { key: 'label' }, __('Deleted rows', 'ultracache')), h('strong', { key: 'value' }, formatItemStatistic(cleanupDeletedItems))]),
-				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'failed-items' }, [h('span', { key: 'label' }, __('Cleanup failed', 'ultracache')), h('strong', { key: 'value' }, formatItemStatistic(cleanupFailedItems))]),
-				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'db-ready' }, [h('span', { key: 'label' }, __('DB verified', 'ultracache')), h('strong', { key: 'value' }, formatItemStatistic(databaseVerifiedRefs) + ' / ' + formatItemStatistic(databaseRefs))]),
-				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'db-not-needed' }, [h('span', { key: 'label' }, __('DB no longer needed', 'ultracache')), h('strong', { key: 'value' }, formatItemStatistic(databaseNotNeededRefs))]),
-				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'potential-free' }, [h('span', { key: 'label' }, __('Potential free space', 'ultracache')), h('strong', { key: 'value' }, potentialFreeBytes === null ? __('Unknown', 'ultracache') : formatBytes(potentialFreeBytes))]),
-				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'replacement-size' }, [h('span', { key: 'label' }, __('Replacement size', 'ultracache')), h('strong', { key: 'value' }, replacementBytes === null ? __('Unknown', 'ultracache') : formatBytes(replacementBytes))]),
+				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'candidate-items' }, [h('span', { key: 'label' }, __('Cleanup candidates', 'ultracache')), h('strong', { key: 'value' }, formatNumber(candidateItems))]),
+				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'blocked-items' }, [h('span', { key: 'label' }, __('Blocked rows', 'ultracache')), h('strong', { key: 'value' }, formatNumber(blockedItems))]),
+			h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'deleted-items' }, [h('span', { key: 'label' }, __('Deleted rows', 'ultracache')), h('strong', { key: 'value' }, formatNumber(cleanupDeletedItems))]),
+			h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'failed-items' }, [h('span', { key: 'label' }, __('Cleanup failed', 'ultracache')), h('strong', { key: 'value' }, formatNumber(cleanupFailedItems))]),
+				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'db-ready' }, [h('span', { key: 'label' }, __('DB verified', 'ultracache')), h('strong', { key: 'value' }, formatNumber(databaseVerifiedRefs) + ' / ' + formatNumber(databaseRefs))]),
+				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'potential-free' }, [h('span', { key: 'label' }, __('Potential free space', 'ultracache')), h('strong', { key: 'value' }, formatBytes(potentialFreeBytes))]),
+				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'replacement-size' }, [h('span', { key: 'label' }, __('Replacement size', 'ultracache')), h('strong', { key: 'value' }, formatBytes(replacementBytes))]),
 				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'orphan-duplicates' }, [h('span', { key: 'label' }, __('Orphan duplicate AVIF/WebP', 'ultracache')), h('strong', { key: 'value' }, formatNumber(orphanDuplicateFiles) + ' · ' + formatBytes(orphanDuplicateBytes))]),
 				h('div', { className: 'uc-media-replacement-preview-summary__item', key: 'ready' }, [h('span', { key: 'label' }, __('Cleanup ready', 'ultracache')), h('strong', { key: 'value' }, cleanupReady ? __('Yes', 'ultracache') : __('No', 'ultracache'))]),
 			]) : null,
@@ -706,18 +677,16 @@ function renderMediaLibraryReplacementCleanupPreviewModal() {
 						h('span', { key: 'new' }, h('code', {}, newPath)),
 						h('span', { key: 'metadata' }, h('small', {}, checks)),
 						h('span', { key: 'size' }, [h('strong', { key: 'old-size' }, formatBytes(item && item.oldSize ? item.oldSize : 0)), h('small', { key: 'new-size' }, (item && item.targetFormat ? String(item.targetFormat).toUpperCase() : __('Target', 'ultracache')) + ': ' + formatBytes(item && item.newSize ? item.newSize : 0))]),
-						h('span', { key: 'status' }, [h('strong', { key: 'status-text' }, candidate ? __('candidate', 'ultracache') : (item.status === 'excluded' ? __('kept', 'ultracache') : __('blocked', 'ultracache'))), item && item.reason ? h('small', { key: 'reason' }, String(item.reason)) : null]),
+						h('span', { key: 'status' }, [h('strong', { key: 'status-text' }, candidate ? __('candidate', 'ultracache') : __('blocked', 'ultracache')), item && item.reason ? h('small', { key: 'reason' }, String(item.reason)) : null]),
 					]);
 				}),
 			]) : h('div', { className: 'rounded-xl bg-white/5 text-zinc-400 text-sm px-4 py-4', key: 'empty' }, __('No cleanup preview rows were returned for this page.', 'ultracache')),
 			preview.hasCleanupPreview ? h('div', { className: 'uc-media-replacement-preview-pagination', key: 'cleanup-preview-pagination' }, [
-				h('span', { className: 'uc-support-modal__text', key: 'range' }, totalItems === null
-					? __('Showing', 'ultracache') + ' ' + formatNumber(visibleFrom) + '–' + formatNumber(visibleTo) + ' · ' + __('total unknown', 'ultracache')
-					: totalItems > 0
+				h('span', { className: 'uc-support-modal__text', key: 'range' }, totalItems > 0
 					? __('Showing', 'ultracache') + ' ' + formatNumber(visibleFrom) + '–' + formatNumber(visibleTo) + ' ' + __('of', 'ultracache') + ' ' + formatNumber(totalItems) + ' ' + __('registry rows.', 'ultracache')
 					: __('No registry rows are available for cleanup preview.', 'ultracache')
 				),
-				totalItems === null || totalItems > 0 ? h('div', { className: 'uc-media-replacement-preview-pagination__buttons', key: 'buttons' }, [
+				totalItems > 0 ? h('div', { className: 'uc-media-replacement-preview-pagination__buttons', key: 'buttons' }, [
 					h('button', { type: 'button', className: 'uc-btn', onClick: () => changeMediaLibraryReplacementCleanupPreviewPage(previousOffset), disabled: mediaLibraryReplacementBusy || offset <= 0, key: 'previous' }, __('Previous', 'ultracache')),
 					h('button', { type: 'button', className: 'uc-btn uc-btn--primary', onClick: () => changeMediaLibraryReplacementCleanupPreviewPage(nextOffset), disabled: mediaLibraryReplacementBusy || !hasMorePreviewRows, key: 'next' }, __('Next', 'ultracache')),
 				]) : null,
@@ -782,9 +751,7 @@ function renderMediaLibraryReplacementCleanupPreviewModal() {
 						const prepareStatus = mediaLibraryReplacementStatus && mediaLibraryReplacementStatus.prepare && typeof mediaLibraryReplacementStatus.prepare === 'object'
 							? mediaLibraryReplacementStatus.prepare
 							: {};
-						const prepareFailureGuidance = prepareStatus.canRetryPrepare
-							? __('Independent planning has run. Correct the reported failure and click “Retry Prepare” to resume unfinished work without resetting the plan.', 'ultracache')
-							: __('Preparation failed. Open Advanced / Recovery and click “Restart Replacement Plan”, then run “Prepare Replacement” again.', 'ultracache');
+						const prepareFailureGuidance = __('Preparation failed. Open Advanced / Recovery and click “Restart Replacement Plan”, then run “Prepare Replacement” again.', 'ultracache');
 						const doState = getMediaLibraryReplacementWorkflowButtonState('do', deleteOriginalsDisabledReason);
 						const doStatus = mediaLibraryReplacementStatus && mediaLibraryReplacementStatus.do && typeof mediaLibraryReplacementStatus.do === 'object'
 							? mediaLibraryReplacementStatus.do
@@ -924,7 +891,7 @@ function renderMediaLibraryReplacementCleanupPreviewModal() {
 										type: 'button',
 										className: getMediaLibraryReplacementActionClass('restart', 'uc-btn w-full text-white py-3 font-bold'),
 										style: { width: '100%', minWidth: 0, whiteSpace: 'nowrap' },
-										onClick: () => restartMediaLibraryReplacementWorkflow(),
+										onClick: restartMediaLibraryReplacementWorkflow,
 										disabled: workflowBusy || !replacementRecovery.canRestart,
 										title: replacementRecovery.restartBlockedReason || '',
 										key: 'restart-media-library-replacement',
@@ -964,6 +931,13 @@ function renderMediaLibraryReplacementCleanupPreviewModal() {
 							const code = blockerCode ? String(blockerCode) + ': ' : '';
 							return String(scope) + ' · #' + String(blocker.attachmentId || 0) + ' · ' + String(blocker.source || '') + ' · ' + code + String(detail);
 						})()) : null,
+						mediaLibraryReplacementStatus.startGuard ? h('div', { key: 'media-library-replacement-start-guard' }, [
+							__('Start guard', 'ultracache') + ': ',
+							mediaLibraryReplacementStatus.startGuard.allowed ? __('Ready', 'ultracache') : __('Blocked', 'ultracache'),
+							mediaLibraryReplacementStatus.startGuard.blockers && mediaLibraryReplacementStatus.startGuard.blockers.length
+								? ' · ' + String(mediaLibraryReplacementStatus.startGuard.blockers.length) + ' ' + __('blocker(s)', 'ultracache')
+								: '',
+						]) : null,
 						mediaLibraryReplacementStatus.preDoGuard && Math.max(0, Number(mediaLibraryReplacementStatus.registryRows || 0)) > 0 && (!mediaLibraryReplacementStatus.do || ['', 'prepare_complete'].includes(String(mediaLibraryReplacementStatus.do.activeStep || ''))) ? h('div', { key: 'media-library-replacement-pre-do-guard' }, [
 							__('Pre-Do guard', 'ultracache') + ': ',
 							mediaLibraryReplacementStatus.preDoGuard.allowed ? __('Ready', 'ultracache') : __('Blocked', 'ultracache'),
@@ -976,9 +950,7 @@ function renderMediaLibraryReplacementCleanupPreviewModal() {
 							mediaLibraryReplacementStatus.prepare.prepareComplete
 								? __('Complete', 'ultracache')
 								: (mediaLibraryReplacementStatus.prepare.prepareFailed ? __('Failed', 'ultracache') : String(mediaLibraryReplacementStatus.prepare.activeStep || __('Pending', 'ultracache'))),
-							mediaLibraryReplacementStatus.prepare.statisticsAvailable === false
-								? ' · ' + __('Statistics unavailable', 'ultracache')
-								: ' · ' + String(mediaLibraryReplacementStatus.prepare.processed || 0) + '/' + String(mediaLibraryReplacementStatus.prepare.total || 0),
+							' · ' + String(mediaLibraryReplacementStatus.prepare.processed || 0) + '/' + String(mediaLibraryReplacementStatus.prepare.total || 0),
 						]) : null,
 						mediaLibraryReplacementStatus.prepare && String(mediaLibraryReplacementStatus.prepare.activeStep || '') === 'database_scan' ? h('div', { key: 'media-library-replacement-database-scan-live' }, [
 							__('Database scan', 'ultracache') + ': ',
@@ -994,10 +966,10 @@ function renderMediaLibraryReplacementCleanupPreviewModal() {
 							mediaLibraryReplacementStatus.do.doComplete
 								? __('Complete', 'ultracache')
 								: (mediaLibraryReplacementStatus.do.doFailed ? __('Failed', 'ultracache') : String(mediaLibraryReplacementStatus.do.activeStep || __('Pending', 'ultracache'))),
-							' · ' + formatItemStatistic(mediaLibraryReplacementStatus.do.processed) + '/' + formatItemStatistic(mediaLibraryReplacementStatus.do.total),
+							' · ' + String(mediaLibraryReplacementStatus.do.processed || 0) + '/' + String(mediaLibraryReplacementStatus.do.total || 0),
 						]) : null,
 						(typeof mediaLibraryReplacementStatus.progressPercent !== 'undefined') ? h('div', { key: 'media-library-replacement-progress' }, [
-							__('Progress', 'ultracache') + ': ' + (mediaLibraryReplacementStatus.progressPercent === null ? __('Unknown', 'ultracache') : String(mediaLibraryReplacementStatus.progressPercent || 0) + '%'),
+							__('Progress', 'ultracache') + ': ' + String(mediaLibraryReplacementStatus.progressPercent || 0) + '%',
 							getMediaLibraryReplacementProgressSuffix(mediaLibraryReplacementStatus.status, mediaLibraryReplacementStatus.hasMore),
 						]) : null,
 						(typeof mediaLibraryReplacementStatus.scanned !== 'undefined') ? h('div', { key: 'media-library-replacement-counts' }, [
@@ -1031,14 +1003,14 @@ function renderMediaLibraryReplacementCleanupPreviewModal() {
 						(typeof mediaLibraryReplacementStatus.metadataPrepared !== 'undefined') ? h('div', { key: 'media-library-replacement-metadata' }, [
 							__('Metadata plans', 'ultracache') + ': ' + String(mediaLibraryReplacementStatus.metadataPrepared || 0),
 							' · ',
-							__('Metadata switched', 'ultracache') + ': ' + formatItemStatistic(mediaLibraryReplacementStatus.metadataUpdated),
+							__('Metadata switched', 'ultracache') + ': ' + String(mediaLibraryReplacementStatus.metadataUpdated || 0),
 							' · ',
 							__('Remaining', 'ultracache') + ': ' + String(mediaLibraryReplacementStatus.remainingMetadata || 0),
 							' · ',
 							__('Failed', 'ultracache') + ': ' + String(mediaLibraryReplacementStatus.metadataFailed || 0),
 						]) : null,
 						(typeof mediaLibraryReplacementStatus.referencesFound !== 'undefined') ? h('div', { key: 'media-library-replacement-references' }, [
-							__('Reference scan', 'ultracache') + ': ' + formatItemStatistic(mediaLibraryReplacementStatus.refsScanned),
+							__('Reference scan', 'ultracache') + ': ' + String(mediaLibraryReplacementStatus.refsScanned || 0),
 							' · ',
 							__('Remaining', 'ultracache') + ': ' + String(mediaLibraryReplacementStatus.remainingRefsScan || 0),
 							' · ',
@@ -1058,13 +1030,12 @@ function renderMediaLibraryReplacementCleanupPreviewModal() {
 							__('Failed', 'ultracache') + ': ' + formatNumber(mediaLibraryReplacementStatus.failedRefs || 0),
 						]) : null,
 						(typeof mediaLibraryReplacementStatus.verifiedRefs !== 'undefined') ? h('div', { key: 'media-library-replacement-db-verify' }, [
-							__('DB verified', 'ultracache') + ': ' + formatItemStatistic(mediaLibraryReplacementStatus.verifiedRefs),
+							__('DB verified', 'ultracache') + ': ' + formatNumber(mediaLibraryReplacementStatus.verifiedRefs || 0),
 							' · ',
-							__('Pending verification', 'ultracache') + ': ' + formatItemStatistic(mediaLibraryReplacementStatus.pendingVerifyRefs),
+							__('Pending verification', 'ultracache') + ': ' + formatNumber(mediaLibraryReplacementStatus.pendingVerifyRefs || 0),
 							' · ',
-							__('Verify failed', 'ultracache') + ': ' + formatItemStatistic(mediaLibraryReplacementStatus.verifyFailedRefs),
+							__('Verify failed', 'ultracache') + ': ' + formatNumber(mediaLibraryReplacementStatus.verifyFailedRefs || 0),
 						]) : null,
-						(typeof mediaLibraryReplacementStatus.notNeededRefs !== 'undefined') ? h('div', { key: 'media-library-replacement-db-not-needed' }, __('DB no longer needed', 'ultracache') + ': ' + formatItemStatistic(mediaLibraryReplacementStatus.notNeededRefs)) : null,
 						(typeof mediaLibraryReplacementStatus.restoredRefs !== 'undefined') ? h('div', { key: 'media-library-replacement-db-rollback' }, [
 							__('DB restored', 'ultracache') + ': ' + formatNumber(mediaLibraryReplacementStatus.restoredRefs || 0),
 							' · ',
@@ -1080,22 +1051,22 @@ function renderMediaLibraryReplacementCleanupPreviewModal() {
 							__('Metadata rollback failed', 'ultracache') + ': ' + formatNumber(mediaLibraryReplacementStatus.metadataRollbackFailed || 0),
 						]) : null,
 						(typeof mediaLibraryReplacementStatus.themeCssRefs !== 'undefined') ? h('div', { key: 'media-library-replacement-theme-css' }, [
-							__('Theme CSS refs', 'ultracache') + ': ' + formatItemStatistic(mediaLibraryReplacementStatus.themeCssRefs),
+							__('Theme CSS refs', 'ultracache') + ': ' + formatNumber(mediaLibraryReplacementStatus.themeCssRefs || 0),
 							' · ',
-							__('Files', 'ultracache') + ': ' + formatItemStatistic(mediaLibraryReplacementStatus.themeCssFilesWithRefs),
+							__('Files', 'ultracache') + ': ' + formatNumber(mediaLibraryReplacementStatus.themeCssFilesWithRefs || 0),
 							' · ',
-							__('Pending', 'ultracache') + ': ' + formatItemStatistic(mediaLibraryReplacementStatus.themeCssPendingRefs),
+							__('Pending', 'ultracache') + ': ' + formatNumber(mediaLibraryReplacementStatus.themeCssPendingRefs || 0),
 							' · ',
-							__('Applied', 'ultracache') + ': ' + formatItemStatistic(mediaLibraryReplacementStatus.themeCssAppliedRefs),
+							__('Applied', 'ultracache') + ': ' + formatNumber(mediaLibraryReplacementStatus.themeCssAppliedRefs || 0),
 							' · ',
-							__('Verified', 'ultracache') + ': ' + formatItemStatistic(mediaLibraryReplacementStatus.themeCssVerifiedRefs),
+							__('Verified', 'ultracache') + ': ' + formatNumber(mediaLibraryReplacementStatus.themeCssVerifiedRefs || 0),
 							' · ',
 							__('Failed', 'ultracache') + ': ' + formatNumber((mediaLibraryReplacementStatus.themeCssFailedRefs || 0) + (mediaLibraryReplacementStatus.themeCssVerifyFailedRefs || 0)),
 						]) : null,
 						(typeof mediaLibraryReplacementStatus.cleanupCandidates !== 'undefined') ? h('div', { key: 'media-library-replacement-cleanup-preview' }, [
-							__('Cleanup candidates', 'ultracache') + ': ' + formatItemStatistic(mediaLibraryReplacementStatus.cleanupCandidates),
+							__('Cleanup candidates', 'ultracache') + ': ' + formatNumber(mediaLibraryReplacementStatus.cleanupCandidates || 0),
 							' · ',
-							__('Blocked', 'ultracache') + ': ' + formatItemStatistic(mediaLibraryReplacementStatus.cleanupBlockedItems),
+							__('Blocked', 'ultracache') + ': ' + formatNumber(mediaLibraryReplacementStatus.cleanupBlockedItems || 0),
 							' · ',
 							__('Potential free', 'ultracache') + ': ' + formatBytes(mediaLibraryReplacementStatus.cleanupPotentialFreeBytes || 0),
 						]) : null,

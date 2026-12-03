@@ -34,28 +34,161 @@
 		}
 	}
 
-	// Transfer the canonical dashboard fields, without a second list of supported choices.
-	// Credentials belong to the destination; status flags/timestamps are rebuilt there.
-	const NON_TRANSFERABLE_SETTING_KEYS = new Set([
-		'redisPassword', 'varnishCliKey',
-		'unusedPhpSessionPolicyGeneration',
-		'redisPasswordConfigured', 'redisPasswordManaged', 'redisPasswordExternal',
-		'varnishCliKeyConfigured', 'varnishCliKeyManaged', 'varnishCliKeyExternal',
+	const IMPORT_EXPORT_SETTING_KEYS = [
+		'pageCacheEnabled',
+		'purgeAfterCoreUpdatesEnabled',
+		'purgeAfterPluginUpdatesEnabled',
+		'purgeAfterThemeUpdatesEnabled',
+		'objectCacheEnabled',
+		'objectCacheBackend',
+		'objectCacheFallbackBackend',
+		'redisHost',
+		'redisPort',
+		'redisUsername',
+		'redisDatabase',
+		'redisPrefix',
+		'redisUseTls',
+		'redisPersistent',
+		'redisConnectTimeoutMs',
+		'redisReadTimeoutMs',
+		'brotliEnabled',
+		'gzipEnabled',
+		'mediaOptimizationEnabled',
+		'mediaGenerateOnUploadEnabled',
+		'mediaGenerateOnDemandEnabled',
+		'mediaUploadConversionEnabled',
+		'mediaStaleWorkerThreshold',
+		'imageUploadMaxSide',
+		'mediaIgnoreColorProfilePreservation',
+		'mediaUploadFormat',
+		'mediaOutputMode',
+		'mediaFallbackFormat',
+		'mediaReplacementFormat',
+		'mediaQuality',
+		'javascriptStrategy',
+		'deferJsEnabled',
+		'delayAllJsEnabled',
+		'firstPartyJsParallelExecutionEnabled',
+		'thirdPartyJsParallelExecutionEnabled',
+		'delayedLocalJsAutoStart',
+		'delayedLocalJsAutoStartSeconds',
+		'delayedJsMinimumReleaseSeconds',
+		'delayedJsAutostartAfterLoadEnabled',
+		'delayedJsAutostartMousemoveEnabled',
+		'delayedJsAutostartScrollEnabled',
+		'delayedJsAutostartClickEnabled',
+		'delayedJsAutostartTouchPointerEnabled',
+		'delayedJsAutostartKeyboardEnabled',
+		'deferJsForceList',
+		'deferJsExcludeList',
+		'delaySafeThirdPartyJsEnabled',
+		'delayAllThirdPartyJsEnabled',
+		'lazyMailerliteNonceEnabled',
+		'delaySafeThirdPartyJsPatterns',
+		'delayFunctionalThirdPartyJsEnabled',
+		'delayFunctionalThirdPartyJsPatterns',
+		'asyncExternalScriptsEnabled',
+		'homepageCssBundleEnabled',
+		'homepageCssBundleInlineEnabled',
+		'leftoverCssBundleEnabled',
+		'fontMixCssBundleEnabled',
+		'fontMixCssBundleAsyncEnabled',
+		'homepageCssBundleExcludeList',
+		'homepageCssBundleMode',
+		'cssBundleScope',
+		'pageCssBundleOnEntryEnabled',
+		'pageAsyncBundleOnEntryEnabled',
+		'sliderSafeModeEnabled',
+		'clsDimensionsEnabled',
+		'asyncCssEnabled',
+		'asyncExternalCssEnabled',
+		'asyncConsentCssEnabled',
+		'asyncConsentCssAutoEnabled',
+		'asyncCssExcludeList',
+		'asyncExternalCssExcludeList',
+		'aggressiveAsyncCssEnabled',
+		'delayNonCriticalJsEnabled',
+		'protectWpBakeryAnimationsEnabled',
+		'protectElementorCompatibilityEnabled',
+		'realCookieBannerCompatibilityEnabled',
+		'complianzCompatibilityEnabled',
+		'woocommerceVariableProductCompatibilityEnabled',
+		'delayNonCriticalJsExcludeList',
+		'lcpImagePriorityEnabled',
+		'lcpFrontendDiscoveryEnabled',
+		'lcpFrontendDiscoveryAdminsOnly',
+		'lcpFrontendDiscoveryDuration',
+		'lazyLoadImagesEnabled',
+		'lazyLoadThirdPartyIframesEnabled',
+		'lcpBoundaryDeferEnabled',
+		'manualLcpHeroSelector',
+		'mainThreadReliefEnabled',
+		'criticalRequestChainReliefEnabled',
+		'criticalResourcePreloadList',
+		'criticalRequestChainDelayList',
+		'assetChainCleanupEnabled',
+		'assetCleanupWooProductAssetsEnabled',
+		'assetCleanupProductFilterAssetsEnabled',
+		'assetCleanupWooBlocksCssEnabled',
+		'woocommerceCartFragmentsSuppressEmptyEnabled',
+		'woocommerceCartFragmentsDelayEnabled',
+		'woocommerceCartFragmentsDelayTiming',
+		'assetCleanupExcludeList',
+		'googleFontsSwapEnabled',
+		'googleFontsLocalOptimizationEnabled',
+		'googleFontsAdditionalScanUrls',
+		'selfHostedFontCssOptimizationEnabled',
+		'selfHostedFontRuntimeRewriteEnabled',
+		'speculationRulesEnabled',
+		'browserCacheRulesEnabled',
+		'apacheStaticHtmlDeliveryEnabled',
+		'liteSpeedCacheEnabled',
+		'varnishCliEnabled',
 		'varnishConnectionConfigured',
-		'lcpFrontendDiscoveryStartedAt', 'lcpFrontendDiscoveryExpiresAt',
-		'delayIconFontsAutoDetectEnabled',
-		'frontendOptimizationsActive',
-	]);
+		'varnishCliMode',
+		'varnishCliServers',
+		'varnishCliTimeoutSeconds',
+		'varnishInvalidationsPerMinute',
+		'varnishCliMethod',
+		'varnishInvalidationStrategy',
+		'varnishFlushScope',
+		'preRenderOnSave',
+		'alsoWarmTranslationPagesEnabled',
+		'multilingualWarmPolicyV1',
+		'openBrowserScannerInNewWindowEnabled',
+		'woocommerceSafeModeEnabled',
+		'cacheCleanupEnabled',
+		'apcuFlushOnScheduledCleanup',
+		'flushAllIncludeOpcache',
+		'flushAllIncludeApcu',
+		'flushAllIncludeLiteSpeed',
+		'flushAllIncludeNginx',
+		'flushAllIncludeVarnish',
+		'flushAllIncludeElementor',
+		'warmUncachedUrlsOnFirstVisit',
+		'warmCssBundlesEnabled',
+		'cronWarmPagesPerMinute',
+		'scheduledWarmLimit',
+		'warmMenuLocation',
+		'warmMenuDepth',
+		'warmFullSiteSources',
+		'staleWhileRevalidateEnabled',
+		'cacheCleanupIntervalHours',
+		'cacheFreshTtlMinutes',
+		'cacheMaxStaleMinutes',
+		'cacheExceptionPaths',
+		'cacheExceptionQueryArgs',
+		'cacheQueryStringsEnabled',
+		'cacheQueryStringAllowlist',
+		'cacheQueryCombinationLevel',
+		'cacheSafeTrackingCookiesEnabled',
+		'safeTrackingCookieList',
+		'unsafeCacheCookieList',
+	];
 
 
 	const CRITICAL_SETTING_KEYS = [
-		'lazyLoadThirdPartyIframesEnabled',
-		'lazyLoadThirdPartyIframeExcludeList',
-		'lazyLoadThirdPartyIframePageExcludeList',
 		'pageCacheEnabled',
-		'buildCacheOnVisit',
-		'purgeAfterSaveEnabled',
-		'warmAfterSave',
 		'purgeAfterCoreUpdatesEnabled',
 		'purgeAfterPluginUpdatesEnabled',
 		'purgeAfterThemeUpdatesEnabled',
@@ -96,6 +229,7 @@
 		'woocommerceSafeModeEnabled',
 		'cacheQueryStringsEnabled',
 		'cacheQueryCombinationLevel',
+		'cacheSafeTrackingCookiesEnabled',
 		'googleFontsLocalOptimizationEnabled',
 		'selfHostedFontCssOptimizationEnabled',
 		'selfHostedFontRuntimeRewriteEnabled',
@@ -112,17 +246,9 @@
 		'brotliEnabled'
 	];
 	const OPTIMAL_SETTINGS_PRESERVED_SETTING_KEYS = [
-		'dashboardMessagesRetention',
-		'fragmentDeliveryModes',
-        'fragmentDeliveryDefault', 'fragmentLifetime', 'fragmentLifetimes', 'fragmentScopes',
-        'fragmentAjaxTiming',
-		'fragmentCacheEnabled',
-		'independentCookieDeliveryEnabled',
-        'cookieDeliveryDecisions',
-		'lazyLoadThirdPartyIframeExcludeList',
-		'lazyLoadThirdPartyIframePageExcludeList',
 		// Optimal Settings must not change stats counters, scheduling/automation, Varnish infrastructure,
 		// Redis connection infrastructure, or user-maintained visible lists/textareas.
+		'cacheStatsEnabled',
 		'liteSpeedCacheEnabled',
 		'varnishCliEnabled',
 		'varnishConnectionConfigured',
@@ -139,16 +265,17 @@
 		'flushAllIncludeOpcache',
 		'flushAllIncludeApcu',
 		'flushAllIncludeLiteSpeed',
+		'flushAllIncludeNginx',
 		'flushAllIncludeVarnish',
 		'flushAllIncludeElementor',
 		'cronWarmStartAfterCleanup',
 		'cronWarmStartAfterManualPurge',
+		'warmUncachedUrlsOnFirstVisit',
 		'cronWarmPagesPerMinute',
 		'scheduledWarmLimit',
 		'cacheCleanupIntervalHours',
 		'cacheFreshTtlMinutes',
 		'cacheMaxStaleMinutes',
-		'cssBundleCleanupGraceMode',
 		'cssBundleCleanupGraceHours',
 		'cssBundleCleanupDeleteLimit',
 		'redisHost',
@@ -159,6 +286,7 @@
 		'redisUseTls',
 		'redisPersistent',
 		'redisConnectTimeoutMs',
+		'redisReadTimeoutMs',
 		'deferJsForceList',
 		'deferJsExcludeList',
 		'delaySafeThirdPartyJsPatterns',
@@ -168,7 +296,7 @@
 		'asyncCssExcludeList',
 		'asyncExternalCssExcludeList',
 		'criticalResourcePreloadList',
-		'delayJsIncludeList', 'asyncCssIncludeList',
+		'criticalRequestChainDelayList',
 		'assetCleanupExcludeList',
 		'googleFontsAdditionalScanUrls',
 		'cacheExceptionPaths',
@@ -182,7 +310,6 @@
 		description: __("Apply UltraCache's recommended performance configuration. If you have manually added credentials, schedules, exclusions, safeguards, and other user-maintained lists the wizard will preserve them.", 'ultracache'),
 		patch: {
 		  "pageCacheEnabled": true,
-		  "buildCacheOnVisit": true,
 		  "purgeAfterCoreUpdatesEnabled": true,
 		  "purgeAfterPluginUpdatesEnabled": true,
 		  "purgeAfterThemeUpdatesEnabled": true,
@@ -206,6 +333,7 @@
 		  "delayedJsMinimumReleaseSeconds": 0,
 		  "delayedJsAutostartAfterLoadEnabled": false,
 		  "delayedJsAutostartMousemoveEnabled": true,
+		  "delayedJsAutostartScrollEnabled": false,
 		  "delayedJsAutostartClickEnabled": true,
 		  "delayedJsAutostartTouchPointerEnabled": true,
 		  "delayedJsAutostartKeyboardEnabled": true,
@@ -220,8 +348,8 @@
 		  "leftoverCssBundleEnabled": true,
 		  "fontMixCssBundleEnabled": true,
 		  "fontMixCssBundleAsyncEnabled": false,
-		  "pageCssBundleOnEntryEnabled": false,
-		  "pageAsyncBundleOnEntryEnabled": true,
+		  "pageCssBundleOnEntryEnabled": true,
+		  "pageAsyncBundleOnEntryEnabled": false,
 		  "frontendSafeModeEnabled": false,
 		  "sliderSafeModeEnabled": true,
 		  "clsDimensionsEnabled": true,
@@ -238,6 +366,7 @@
 		  "lcpBoundaryDeferEnabled": false,
 		  "mainThreadReliefEnabled": false,
 		  "criticalRequestChainReliefEnabled": false,
+		  "assetChainCleanupEnabled": true,
 		  "assetCleanupWooProductAssetsEnabled": true,
 		  "assetCleanupProductFilterAssetsEnabled": true,
 		  "assetCleanupWooBlocksCssEnabled": true,
@@ -250,13 +379,13 @@
 		  "selfHostedFontRuntimeRewriteEnabled": false,
 		  "speculationRulesEnabled": true,
 		  "browserCacheRulesEnabled": true,
-		  "warmAfterSave": "related",
-		  "purgeAfterSaveEnabled": false,
+		  "preRenderOnSave": true,
 		  "alsoWarmTranslationPagesEnabled": true,
 		  "woocommerceSafeModeEnabled": true,
 		  "woocommerceVariableProductCompatibilityEnabled": false,
 		  "staleWhileRevalidateEnabled": true,
 		  "cacheQueryStringsEnabled": true,
+		  "cacheSafeTrackingCookiesEnabled": true,
 		  "homepageCssBundleMode": "aggressive",
 		  "delayIconFontsEnabled": true,
 		  "delayIconFontsAutoDetectEnabled": false,
@@ -324,25 +453,6 @@
 		};
 	}
 
-	function getFragmentDeliveryDescription(mode) {
-		if (mode === 'ajax') {
-			return [
-				__('The browser receives the main HTML first, then requests the parts through Ajax. These requests use UltraCache\'s fragment cache, also used by ESI delivery. This works with or without Varnish; ESI does not assemble the main page in this mode.', 'ultracache'),
-				__('The main page does not wait for these parts, but they need additional browser requests to appear. Without Varnish, even a fragment cache hit passes through WordPress/PHP to return the saved output, avoiding a new part render.', 'ultracache'),
-			];
-		}
-		if (mode === 'esi') {
-			return [
-				__('A connected, verified Varnish inserts the parts into the main HTML response using ESI. The browser receives them in that response, without separate Ajax requests. Without a verified Varnish connection, the parts render natively.', 'ultracache'),
-				__('Cached parts can make the complete page arrive quickly. A part that needs rendering can delay completion of the main response. Use this for dynamic parts that should arrive with the initial page.', 'ultracache'),
-			];
-		}
-		return [
-			__('Parts render normally inside the page and are included in its HTML. There are no separate Ajax or ESI requests for them. This works with or without Varnish.', 'ultracache'),
-			__('For common, stable parts in an already cached public page, this is usually the fastest option: the browser receives everything together. When the page needs rendering, WordPress also renders its native parts. Personal content still follows the page\'s cache rules.', 'ultracache'),
-		];
-	}
-
 	function getJavascriptStrategyDescription(strategy) {
 		strategy = normalizeJavascriptStrategy(strategy);
 		if (strategy === 'defer') {
@@ -352,6 +462,11 @@
 			return __('Delay: safer for dependency order because UltraCache runs eligible scripts through the ordered delayed loader. Exclusions still win.', 'ultracache');
 		}
 		return __('Off: disables only the base Defer JS and Delay all JS modes. The independent third-party, local, and LCP delay switches below can still be used.', 'ultracache');
+	}
+
+	function normalizeWooCommerceFrontendStrategy(value) {
+		const normalized = String(value || '').toLowerCase();
+		return ['off', 'safe', 'balanced', 'aggressive', 'custom'].indexOf(normalized) !== -1 ? normalized : 'custom';
 	}
 
 	function getWooCommerceCartFragmentsBehaviorValue(sourceSettings) {
@@ -385,6 +500,80 @@
 		};
 	}
 
+	function getWooCommerceFrontendStrategyValue(sourceSettings) {
+		const current = sourceSettings && typeof sourceSettings === 'object' ? sourceSettings : {};
+		const suppressEmptyCartFragments = !!current.woocommerceCartFragmentsSuppressEmptyEnabled;
+		const delayCartFragments = !!current.woocommerceCartFragmentsDelayEnabled;
+		const cleanupEnabled = !!current.assetChainCleanupEnabled;
+		const cleanupProductAssets = !!current.assetCleanupWooProductAssetsEnabled;
+		const cleanupFilterAssets = !!current.assetCleanupProductFilterAssetsEnabled;
+		const cleanupBlocksCss = !!current.assetCleanupWooBlocksCssEnabled;
+
+		if (!suppressEmptyCartFragments && !delayCartFragments && !cleanupEnabled && !cleanupProductAssets && !cleanupFilterAssets && !cleanupBlocksCss) {
+			return 'off';
+		}
+
+		if (!suppressEmptyCartFragments && delayCartFragments && !cleanupEnabled && !cleanupProductAssets && !cleanupFilterAssets && !cleanupBlocksCss) {
+			return 'safe';
+		}
+
+		if (!suppressEmptyCartFragments && delayCartFragments && cleanupEnabled && !cleanupProductAssets && !cleanupFilterAssets && cleanupBlocksCss) {
+			return 'balanced';
+		}
+
+		if (!suppressEmptyCartFragments && delayCartFragments && cleanupEnabled && cleanupProductAssets && cleanupFilterAssets && cleanupBlocksCss) {
+			return 'aggressive';
+		}
+
+		return 'custom';
+	}
+
+	function getWooCommerceFrontendStrategyPatch(value) {
+		const strategy = normalizeWooCommerceFrontendStrategy(value);
+		if (strategy === 'safe') {
+			return {
+				woocommerceCartFragmentsSuppressEmptyEnabled: false,
+				woocommerceCartFragmentsDelayEnabled: true,
+				assetChainCleanupEnabled: false,
+				assetCleanupWooProductAssetsEnabled: false,
+				assetCleanupProductFilterAssetsEnabled: false,
+				assetCleanupWooBlocksCssEnabled: false,
+			};
+		}
+		if (strategy === 'balanced') {
+			return {
+				woocommerceCartFragmentsSuppressEmptyEnabled: false,
+				woocommerceCartFragmentsDelayEnabled: true,
+				assetChainCleanupEnabled: true,
+				assetCleanupWooProductAssetsEnabled: false,
+				assetCleanupProductFilterAssetsEnabled: false,
+				assetCleanupWooBlocksCssEnabled: true,
+			};
+		}
+		if (strategy === 'aggressive') {
+			return {
+				woocommerceCartFragmentsSuppressEmptyEnabled: false,
+				woocommerceCartFragmentsDelayEnabled: true,
+				assetChainCleanupEnabled: true,
+				assetCleanupWooProductAssetsEnabled: true,
+				assetCleanupProductFilterAssetsEnabled: true,
+				assetCleanupWooBlocksCssEnabled: true,
+			};
+		}
+		if (strategy === 'off') {
+			return {
+				woocommerceCartFragmentsSuppressEmptyEnabled: false,
+				woocommerceCartFragmentsDelayEnabled: false,
+				assetChainCleanupEnabled: false,
+				assetCleanupWooProductAssetsEnabled: false,
+				assetCleanupProductFilterAssetsEnabled: false,
+				assetCleanupWooBlocksCssEnabled: false,
+			};
+		}
+		return {};
+	}
+
+
 	function normalizeHtmlCompressionDelivery(value) {
 		const normalized = String(value || '').toLowerCase();
 		return ['off', 'gzip', 'brotli'].indexOf(normalized) !== -1 ? normalized : 'off';
@@ -409,12 +598,11 @@
 		};
 	}
 
-	function getHtmlCompressionDeliveryDescription(support) {
-		const frontend = support && support.serverDefault;
-		if (frontend && (frontend.gzip || frontend.brotli)) {
-			return (frontend.message ? frontend.message + ' ' : '') + __('HTML compression is managed by the server, so UltraCache Gzip and Brotli options are disabled.', 'ultracache');
+	function getHtmlCompressionDeliveryDescription(browserProbe) {
+		if (browserProbe && browserProbe.message) {
+			return browserProbe.message;
 		}
-		return __('Choose UltraCache Gzip or Brotli only when the server does not already compress HTML and the corresponding PHP encoder is available. The server is checked on opening Cache and before enabling compression.', 'ultracache');
+		return __('Choose whether UltraCache should serve compressed HTML cache files. If your server already serves gzip or Brotli, UltraCache keeps this off.', 'ultracache');
 	}
 
 	function normalizeLineListItems(value) {
@@ -448,12 +636,12 @@
 		return currentItems.join('\n');
 	}
 
-	function pickTransferableSettings(source, defaults) {
+	function pickTransferableSettings(source) {
 		const picked = {};
 		const input = source && typeof source === 'object' ? source : {};
 
-		Object.keys(defaults).forEach((key) => {
-			if (!NON_TRANSFERABLE_SETTING_KEYS.has(key) && Object.prototype.hasOwnProperty.call(input, key)) {
+		IMPORT_EXPORT_SETTING_KEYS.forEach((key) => {
+			if (Object.prototype.hasOwnProperty.call(input, key)) {
 				picked[key] = input[key];
 			}
 		});
@@ -461,18 +649,18 @@
 		return picked;
 	}
 
-	function buildSettingsExportPayload(source, defaults) {
+	function buildSettingsExportPayload(source) {
 		return {
 			format: 'ultracache-settings-v1',
 			plugin: 'UltraCache',
 			version: runtime.version || '',
 			exportedAt: new Date().toISOString(),
 			site: runtime.siteOrigin || '',
-			settings: pickTransferableSettings(source, defaults),
+			settings: pickTransferableSettings(source),
 		};
 	}
 
-	function getTransferableSettingsFromImport(rawValue, defaults) {
+	function getTransferableSettingsFromImport(rawValue) {
 		if (!rawValue || typeof rawValue !== 'object' || Array.isArray(rawValue)) {
 			throw new Error('Invalid import file. Expected a JSON object.');
 		}
@@ -480,7 +668,7 @@
 		const candidate = rawValue.settings && typeof rawValue.settings === 'object' && !Array.isArray(rawValue.settings)
 			? rawValue.settings
 			: rawValue;
-		const picked = pickTransferableSettings(candidate, defaults);
+		const picked = pickTransferableSettings(candidate);
 		if (Object.prototype.hasOwnProperty.call(candidate, 'mediaOutputMode')) {
 			const legacyMediaFormat = String(candidate.mediaOutputMode || '').toLowerCase() === 'avif' ? 'avif' : 'webp';
 			if (!Object.prototype.hasOwnProperty.call(candidate, 'mediaUploadFormat')) {
@@ -517,11 +705,49 @@
 			.filter((line) => line.length > 0);
 	}
 
+	function isGenericRootJsExclusionLine(line) {
+		const value = String(line || '').trim().toLowerCase();
+		return [
+			'woocommerce',
+			'wordpress',
+			'frontend',
+			'main',
+			'plugin',
+			'plugins',
+			'script',
+			'scripts',
+			'data',
+			'params',
+			'cart',
+			'checkout',
+			'account'
+		].indexOf(value) !== -1;
+	}
+
+	function genericRootJsExclusionCoversTarget(line, target) {
+		const value = String(line || '').trim().toLowerCase();
+		const candidate = String(target || '').trim().toLowerCase();
+		if (!value || !candidate) {
+			return false;
+		}
+		if (candidate === value) {
+			return true;
+		}
+		if (value === 'woocommerce') {
+			return (runtime.woocommercePublicPath && candidate.indexOf(runtime.woocommercePublicPath) !== -1)
+				|| candidate.indexOf('/woocommerce/assets/') !== -1;
+		}
+		return false;
+	}
+
 	function jsExclusionLineCoversTarget(existingLine, targetLine) {
 		const existing = String(existingLine || '').trim().toLowerCase();
 		const target = String(targetLine || '').trim().toLowerCase();
 		if (!existing || !target) {
 			return false;
+		}
+		if (isGenericRootJsExclusionLine(existing)) {
+			return genericRootJsExclusionCoversTarget(existing, target);
 		}
 		return existing === target || target.indexOf(existing) !== -1;
 	}
@@ -582,11 +808,6 @@
 	}
 
 
-	function getFragmentDefaultLifetime(settings) {
-		return Number.isInteger(settings.fragmentLifetime) && settings.fragmentLifetime >= 0
-			? settings.fragmentLifetime : Math.max(1, Number(settings.cacheFreshTtlMinutes) || 1440) * 60;
-	}
-
 	admin.define('settings', {
 		configure,
 		CRITICAL_SETTING_KEYS,
@@ -599,10 +820,11 @@
 		getJavascriptStrategyValue,
 		getJavascriptStrategyPatch,
 		getJavascriptStrategyDescription,
-		getFragmentDeliveryDescription,
-		getFragmentDefaultLifetime,
+		normalizeWooCommerceFrontendStrategy,
 		getWooCommerceCartFragmentsBehaviorValue,
 		getWooCommerceCartFragmentsBehaviorPatch,
+		getWooCommerceFrontendStrategyValue,
+		getWooCommerceFrontendStrategyPatch,
 		normalizeHtmlCompressionDelivery,
 		getHtmlCompressionDeliveryValue,
 		getHtmlCompressionDeliveryPatch,

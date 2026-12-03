@@ -11,18 +11,6 @@ if (!defined('ABSPATH')) {
 
 trait Ultra_Cache_WP_LiteSpeed_Control_Trait
 {
-    private static $litespeed_after_purge_all_result = null;
-
-    public static function get_litespeed_after_purge_all_result()
-    {
-        return self::$litespeed_after_purge_all_result;
-    }
-
-    public static function reset_litespeed_after_purge_all_result()
-    {
-        self::$litespeed_after_purge_all_result = null;
-    }
-
     /**
      * Return whether LiteSpeed exact invalidation should preserve stale HTML while
      * the shared Automation pipeline regenerates the page.
@@ -41,7 +29,7 @@ trait Ultra_Cache_WP_LiteSpeed_Control_Trait
 
         $fresh_minutes = max(1, min(525600, absint($settings['cacheFreshTtlMinutes'] ?? 1440)));
         $max_stale_minutes = max(
-            1,
+            $fresh_minutes,
             min(525600, absint($settings['cacheMaxStaleMinutes'] ?? $fresh_minutes))
         );
 
@@ -72,18 +60,6 @@ trait Ultra_Cache_WP_LiteSpeed_Control_Trait
 
         return !empty($settings['pageCacheEnabled'])
             && !empty($settings['liteSpeedCacheEnabled']);
-    }
-
-    /** Selected native HTML delivery on an observed LiteSpeed origin; no probe. */
-    public static function is_native_litespeed_html_cache_effective(array $settings)
-    {
-        if (empty($settings['pageCacheEnabled']) || empty($settings['liteSpeedCacheEnabled'])) {
-            return false;
-        }
-        $evidence = self::get_litespeed_detection_evidence_read_only();
-        $server = (string) ($_SERVER['SERVER_SOFTWARE'] ?? '');
-        return !empty($evidence['detected'])
-            || false !== stripos($server, 'LiteSpeed');
     }
 
     /**
@@ -400,8 +376,7 @@ trait Ultra_Cache_WP_LiteSpeed_Control_Trait
             return '';
         }
 
-        // Preserve encoded separators so repeated normalization keeps the signed URI identity.
-        $path = isset($parts['path']) ? (string) $parts['path'] : '/';
+        $path = isset($parts['path']) ? rawurldecode((string) $parts['path']) : '/';
         $path = '/' . ltrim(str_replace('\\', '/', $path), '/');
         if ('' === $path) {
             $path = '/';
@@ -420,14 +395,13 @@ trait Ultra_Cache_WP_LiteSpeed_Control_Trait
      * Partition LiteSpeed URL candidates under the query-bypass contract.
      *
      * @param array $urls  URL candidates.
-     * @param int   $limit Maximum for one transport payload; zero admits all work.
+     * @param int   $limit Optional maximum eligible URLs.
      * @return array<string,mixed>
      */
     private static function partition_litespeed_purge_urls(array $urls, $limit = 0)
     {
-        $limit = max(0, (int) $limit);
+        $limit = $limit > 0 ? max(1, min(500, (int) $limit)) : 500;
         $prepared = array();
-        $seen = array();
         $input_count = 0;
         $skipped_query_count = 0;
         $skipped_invalid_count = 0;
@@ -455,11 +429,10 @@ trait Ultra_Cache_WP_LiteSpeed_Control_Trait
                 ++$skipped_invalid_count;
                 continue;
             }
-            if (isset($seen[$normalized])) {
+            if (isset($prepared[$normalized])) {
                 continue;
             }
-            $seen[$normalized] = true;
-            if ($limit > 0 && count($prepared) >= $limit) {
+            if (count($prepared) >= $limit) {
                 ++$skipped_limit_count;
                 continue;
             }
@@ -494,23 +467,10 @@ trait Ultra_Cache_WP_LiteSpeed_Control_Trait
     /** Normalize and deduplicate native LiteSpeed semantic purge tags. */
     private static function prepare_litespeed_purge_tags(array $tags, $limit = 0)
     {
-        $limit = max(0, (int) $limit);
-        $prepared = function_exists('ultracache_normalize_litespeed_cache_tags')
+        $limit = $limit > 0 ? max(1, min(100, (int) $limit)) : 100;
+        return function_exists('ultracache_normalize_litespeed_cache_tags')
             ? ultracache_normalize_litespeed_cache_tags($tags, $limit)
-            : array_values(array_unique(array_filter(array_map('strval', $tags))));
-        return $limit > 0 ? array_slice($prepared, 0, $limit) : $prepared;
-    }
-
-    /** Admit every eligible unique tag; the transport batches this work later. */
-    private static function partition_litespeed_purge_tags(array $tags)
-    {
-        $prepared = self::prepare_litespeed_purge_tags($tags);
-        return array(
-            'tags' => $prepared,
-            'inputTagCount' => count($tags),
-            'eligibleTagCount' => count($prepared),
-            'skippedLimitTagCount' => 0,
-        );
+            : array_slice(array_values(array_unique(array_filter(array_map('strval', $tags)))), 0, $limit);
     }
 
     /**
@@ -572,9 +532,10 @@ trait Ultra_Cache_WP_LiteSpeed_Control_Trait
      */
     public static function verify_litespeed_control_request($operation, array $urls, $request_id, $expires, $signature)
     {
-        // Signed purges must also retire objects after native delivery is
-        // disabled. Authentication, expiry, target scope and replay protection
-        // remain independent of the current cache enable switch.
+        if (!self::is_native_litespeed_html_cache_enabled()) {
+            return false;
+        }
+
         $operation = sanitize_key((string) $operation);
         $request_id = strtolower(trim((string) $request_id));
         $expires = (int) $expires;
@@ -912,7 +873,7 @@ trait Ultra_Cache_WP_LiteSpeed_Control_Trait
             'partial' => $processed > 0 && !$success,
             'message' => $success
                 ? __('LiteSpeed public site-cache purge was dispatched through every trusted public cache origin.', 'ultracache')
-                : self::format_litespeed_purge_failures($results),
+                : __('One or more LiteSpeed public cache origins failed site-cache purge.', 'ultracache'),
             'transport' => 'signed_internal_control',
             'operation' => 'site',
             'targetCount' => count($origins),
@@ -1021,12 +982,12 @@ trait Ultra_Cache_WP_LiteSpeed_Control_Trait
 
         $result = array_merge($operation_metadata, array(
             'success' => $success,
-            'partial' => $processed > 0 && ($processed < count($urls) || !empty($operation_metadata['skippedLimitUrlCount'])),
+            'partial' => $processed > 0 && $processed < count($urls),
             'message' => $success
                 ? ($stale
                     ? __('LiteSpeed stale exact URL invalidation headers were dispatched through signed internal control responses.', 'ultracache')
                     : __('LiteSpeed exact URL invalidation headers were dispatched through signed internal control responses.', 'ultracache'))
-                : self::format_litespeed_purge_failures($results),
+                : __('One or more LiteSpeed exact URL invalidation requests failed.', 'ultracache'),
             'transport' => 'signed_internal_control',
             'operation' => $operation,
             'stale' => $stale,
@@ -1036,10 +997,6 @@ trait Ultra_Cache_WP_LiteSpeed_Control_Trait
             'controlOrigins' => array_values(array_keys($grouped_urls)),
             'batches' => $results,
         ));
-        if (!empty($operation_metadata['skippedLimitUrlCount'])) {
-            $result['success'] = false;
-            $result['message'] = __('LiteSpeed invalidation reached its URL limit. Some targets were not dispatched; split the remaining work into another batch.', 'ultracache');
-        }
         if (method_exists(static::class, 'record_litespeed_purge_result')) {
             self::record_litespeed_purge_result('urls', $result, count($urls), $context);
         }
@@ -1056,20 +1013,18 @@ trait Ultra_Cache_WP_LiteSpeed_Control_Trait
      */
     public static function purge_litespeed_tags(array $tags, $stale = false, $context = 'semantic-invalidation')
     {
-        $partition = self::partition_litespeed_purge_tags($tags);
-        $tags = $partition['tags'];
-        unset($partition['tags']);
+        $tags = self::prepare_litespeed_purge_tags($tags);
         $stale = (bool) $stale;
         $context = sanitize_key((string) $context);
         if (empty($tags)) {
-            return array_merge($partition, array('success' => true, 'skipped' => true, 'targetCount' => 0, 'processedCount' => 0, 'message' => __('No LiteSpeed semantic tags required invalidation.', 'ultracache')));
+            return array('success' => true, 'skipped' => true, 'targetCount' => 0, 'processedCount' => 0, 'message' => __('No LiteSpeed semantic tags required invalidation.', 'ultracache'));
         }
 
         $status = method_exists(static::class, 'get_confirmed_litespeed_transport_status')
             ? self::get_confirmed_litespeed_transport_status(true)
             : array();
         if (empty($status['serverDetected']) && empty($status['nativeHeaderAvailable'])) {
-            $result = array_merge($partition, array(
+            $result = array(
                 'success' => false,
                 'message' => __('A LiteSpeed origin or active LiteSpeed cache response has not been confirmed for semantic tag invalidation.', 'ultracache'),
                 'transport' => 'signed_internal_control',
@@ -1077,7 +1032,7 @@ trait Ultra_Cache_WP_LiteSpeed_Control_Trait
                 'stale' => $stale,
                 'targetCount' => count($tags),
                 'processedCount' => 0,
-            ));
+            );
             if (method_exists(static::class, 'record_litespeed_purge_result')) {
                 self::record_litespeed_purge_result('tags', $result, count($tags), $context);
             }
@@ -1102,12 +1057,12 @@ trait Ultra_Cache_WP_LiteSpeed_Control_Trait
         $success = !empty($origins) && $successful_scopes === count($origins);
         $processed = $success ? count($tags) : 0;
 
-        $result = array_merge($partition, array(
+        $result = array(
             'success' => $success,
             'partial' => $successful_scopes > 0 && !$success,
             'message' => $success
                 ? ($stale ? __('LiteSpeed stale semantic tag invalidation completed.', 'ultracache') : __('LiteSpeed semantic tag invalidation completed.', 'ultracache'))
-                : self::format_litespeed_purge_failures($results),
+                : __('One or more LiteSpeed semantic tag invalidation requests failed.', 'ultracache'),
             'transport' => 'signed_internal_control',
             'operation' => $operation,
             'stale' => $stale,
@@ -1118,29 +1073,11 @@ trait Ultra_Cache_WP_LiteSpeed_Control_Trait
             'controlOrigins' => array_values($origins),
             'batches' => $results,
             'context' => $context,
-        ));
+        );
         if (method_exists(static::class, 'record_litespeed_purge_result')) {
             self::record_litespeed_purge_result('tags', $result, count($tags), $context);
         }
         return $result;
-    }
-
-    /** Preserve each failed transport's existing cause without another request. */
-    private static function format_litespeed_purge_failures(array $results)
-    {
-        $failures = array();
-        foreach ($results as $result) {
-            if (empty($result['success'])) {
-                $failures[] = sprintf(
-                    /* translators: 1: cache origin, 2: HTTP status, 3: transport error. */
-                    __('LiteSpeed purge failed for %1$s (HTTP %2$d): %3$s', 'ultracache'),
-                    (string) ($result['controlOrigin'] ?? ''),
-                    (int) ($result['httpStatus'] ?? 0),
-                    (string) ($result['message'] ?? '')
-                );
-            }
-        }
-        return $failures ? implode(' ', $failures) : __('No LiteSpeed signed control request was dispatched for the requested cache targets.', 'ultracache');
     }
 
     /**
@@ -1151,45 +1088,7 @@ trait Ultra_Cache_WP_LiteSpeed_Control_Trait
      */
     public function handle_litespeed_after_purge_all($payload = array())
     {
-        return self::run_litespeed_after_purge_all($payload);
-    }
-
-    public static function run_litespeed_after_purge_all($payload = array())
-    {
-        try {
-            $result = self::perform_litespeed_after_purge_all($payload);
-        } catch (Throwable $error) {
-            $result = array('success' => false, 'message' => $error->getMessage(), 'operation' => 'site');
-        }
-        // WordPress actions discard callback return values. Keep this operation's
-        // actual response before independent diagnostic writes can fail.
-        self::$litespeed_after_purge_all_result = $result;
-        foreach (array(
-            static function () use ($result) {
-                if (empty($result['skipped']) && method_exists(static::class, 'record_litespeed_purge_result')) {
-                    self::record_litespeed_purge_result('site', $result, max(1, (int) ($result['controlScopeCount'] ?? 1)), 'ultracache-purge-all');
-                }
-            },
-            static function () use ($result) {
-                if (method_exists(static::class, 'record_multilingual_topology_backend_result')) {
-                    self::record_multilingual_topology_backend_result('litespeed', $result);
-                }
-            },
-        ) as $diagnostic) {
-            try { $diagnostic(); }
-            catch (Throwable $error) { self::record_cache_purge_error('litespeed', 'purge_result_diagnostic_failed', $error->getMessage(), array('stage' => 'result_projection')); }
-        }
-        return $result;
-    }
-
-    private static function perform_litespeed_after_purge_all($payload = array())
-    {
         unset($payload);
-
-        $settings = self::get_dashboard_settings();
-        if (empty($settings['flushAllIncludeLiteSpeed'])) {
-            return array('success' => true, 'skipped' => true, 'reason' => 'litespeed-not-included', 'message' => __('Skipped by Flush All Include LiteSpeed setting.', 'ultracache'));
-        }
 
         if (!self::is_native_litespeed_html_cache_enabled()) {
             return array('success' => true, 'skipped' => true, 'message' => __('Native LiteSpeed HTML Cache is disabled.', 'ultracache'));
@@ -1201,7 +1100,11 @@ trait Ultra_Cache_WP_LiteSpeed_Control_Trait
         $reverse_proxy = method_exists(__CLASS__, 'get_reverse_proxy_status') ? self::get_reverse_proxy_status() : array();
         $status = self::get_litespeed_transport_status($server_software, $reverse_proxy);
 
-        return self::dispatch_litespeed_site_purge($status);
+        $result = self::dispatch_litespeed_site_purge($status);
+        if (method_exists(static::class, 'record_litespeed_purge_result')) {
+            self::record_litespeed_purge_result('site', $result, max(1, (int) ($result['controlScopeCount'] ?? 1)), 'ultracache-purge-all');
+        }
+        return $result;
     }
 
     /**
@@ -1265,13 +1168,8 @@ trait Ultra_Cache_WP_LiteSpeed_Control_Trait
             if (!empty($fallback['success'])) {
                 $result['fallbackProcessedUrlCount'] = $fallback_processed;
                 $result['failedUrlCount'] = max(0, (int) ($result['failedUrlCount'] ?? 0) - $fallback_processed);
-                $result['success'] = 0 === (int) $result['failedUrlCount'] && empty($result['skippedLimitUrlCount']);
-                if (0 === (int) $result['failedUrlCount']) {
-                    $result['failedUrls'] = array();
-                }
+                $result['success'] = 0 === (int) $result['failedUrlCount'];
             }
-            $result['partial'] = empty($result['success'])
-                && ((int) ($result['queuedUrlCount'] ?? 0) > 0 || $fallback_processed > 0);
         }
 
         $result['refillRequested'] = $refill;

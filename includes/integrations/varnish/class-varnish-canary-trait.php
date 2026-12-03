@@ -176,8 +176,7 @@ trait Ultra_Cache_WP_Varnish_Canary_Trait
 
         return "<!doctype html>\n"
             . '<html><head><meta charset="utf-8"><title>UltraCache Varnish Canary</title></head>' . "\n"
-            . '<body><p>ULTRACACHE-VARNISH-CANARY:' . $identifier . ':GENERATION-' . $generation . '</p>'
-            . '</body></html>' . "\n";
+            . '<body><p>ULTRACACHE-VARNISH-CANARY:' . $identifier . ':GENERATION-' . $generation . '</p></body></html>' . "\n";
     }
 
     /**
@@ -438,26 +437,15 @@ trait Ultra_Cache_WP_Varnish_Canary_Trait
             header_remove('Expires');
         }
 
-        // Use the shared engine acknowledgement for an authenticated probe. Its
-        // existing token checks emit the origin marker; ordinary canaries never
-        // enter page buffering or become local page-cache objects.
-        $authenticated_warm = ultracache_is_authenticated_internal_request('warm');
-        if ($authenticated_warm) {
-            $engine = self::get_engine_instance();
-            if ($engine) { $engine->send_authenticated_origin_headers(); }
-        }
-
         $etag = '"uc-varnish-' . hash('sha256', $body) . '"';
         status_header(200);
         header('Content-Type: text/html; charset=UTF-8');
-        $cache_control = $authenticated_warm
-            ? 'private, no-store, no-cache, must-revalidate, max-age=0'
-            : 'public, max-age=120, s-maxage=120, must-revalidate';
-        if (!$authenticated_warm && method_exists(static::class, 'is_varnish_origin_revalidation_applicable')
+        $cache_control = 'public, max-age=120, s-maxage=120, must-revalidate';
+        if (method_exists(static::class, 'is_varnish_origin_revalidation_applicable')
             && self::is_varnish_origin_revalidation_applicable()
             && method_exists(static::class, 'get_varnish_automation_policy')) {
             $automation = self::get_varnish_automation_policy(self::get_dashboard_settings());
-            $stale_seconds = max(0, absint($automation['staleWhileRevalidateSeconds'] ?? 0));
+            $stale_seconds = max(0, min(86400, absint($automation['staleWhileRevalidateSeconds'] ?? 0)));
             if ($stale_seconds > 0) {
                 $cache_control .= ', stale-while-revalidate=' . $stale_seconds;
                 header('X-UltraCache-Stale-While-Revalidate: ' . $stale_seconds);

@@ -13,7 +13,7 @@ trait Ultra_Cache_WP_Diagnostics_REST_Trait
 {
 private static function get_dashboard_stats_state_name()
     {
-        return 'ultracache_state:dashboard.object_measurement';
+        return 'ultracache_state:dashboard.stats_snapshot';
     }
 
 private static function get_last_cache_event_state_name()
@@ -33,23 +33,25 @@ private static function get_persistent_last_cache_event()
             : array();
     }
 
-
-/** Save only the explicit object measurement without renewing unrelated counters. */
-public static function persist_dashboard_object_stats_snapshot(array $object_stats)
+public static function persist_dashboard_stats_snapshot(array $stats, $timestamp)
     {
+        $payload = array(
+            'time' => max(0, (int) $timestamp),
+            'stats' => $stats,
+            'contractVersion' => 1,
+        );
+
         if (!function_exists('ultracache_mutate_state_record')) {
             return array('success' => false, 'reason' => 'state_storage_unavailable');
         }
 
         return ultracache_mutate_state_record(
             self::get_dashboard_stats_state_name(),
-            static function (array $snapshot) use ($object_stats) {
-                $previous = isset($snapshot['stats']) && is_array($snapshot['stats']) ? $snapshot['stats'] : array();
-                $snapshot['stats'] = array_replace($previous, $object_stats);
-                if (!isset($snapshot['time'])) { $snapshot['time'] = 0; }
-                if (!isset($snapshot['contractVersion'])) { $snapshot['contractVersion'] = 1; }
-                return $snapshot;
-            }
+            static function () use ($payload) {
+                return $payload;
+            },
+            3,
+            $payload
         );
     }
 
@@ -57,6 +59,12 @@ private static function build_dashboard_stats_from_persistent_sources(array $pre
     {
         $stats = $previous_stats;
 
+        if (class_exists('Ultra_Cache_Engine') && method_exists('Ultra_Cache_Engine', 'get_analytics_stats')) {
+            $analytics = Ultra_Cache_Engine::get_analytics_stats();
+            if (is_array($analytics)) {
+                $stats = array_merge($stats, $analytics);
+            }
+        }
 
         $activity_record = function_exists('ultracache_get_state_record_read_only')
             ? ultracache_get_state_record_read_only(self::get_page_cache_activity_state_name())
@@ -149,65 +157,12 @@ private static function build_dashboard_stats_from_persistent_sources(array $pre
         $stats['cronWarm'] = self::get_cron_warm_status();
         $stats['opcache'] = self::get_opcache_status_summary();
         $stats['apcu'] = self::get_apcu_status_summary();
-        $stats['externalCaches'] = self::get_external_cache_detection(false, false);
+        $stats['externalCaches'] = self::get_external_cache_detection(false);
         $stats['dashboardStatsLightweight'] = true;
-        $stats['dashboardStatsSource'] = 'manual-measurements-and-runtime-status';
+        $stats['dashboardStatsSource'] = 'persistent-state-and-authoritative-counters';
         $stats['dashboardDiagnosticsIncluded'] = false;
 
         return $stats;
-    }
-
-    /** Read the same Varnish status for the dashboard and completed capability tests. */
-    public static function get_varnish_dashboard_diagnostics(array $settings = array())
-    {
-        if (!$settings) { $settings = self::get_dashboard_settings(); }
-        $varnish_mode = self::sanitize_varnish_mode($settings['varnishCliMode']);
-        $varnish_servers = self::sanitize_varnish_servers_string($settings['varnishCliServers'], $varnish_mode);
-        $varnish_inputs = self::get_varnish_runtime_plan_inputs();
-        $varnish_cli_settings = $varnish_inputs['settings'];
-        $varnish_strategy_status = $varnish_inputs['strategyStatus'];
-        $varnish_planner_status = self::get_varnish_runtime_planner_status($varnish_inputs);
-        $varnish_endpoint_diagnostics = is_array($varnish_cli_settings['endpointDiagnostics'] ?? null)
-            ? $varnish_cli_settings['endpointDiagnostics']
-            : array();
-        $snapshot = array_merge(
-            self::get_varnish_support_status(),
-            array(
-                'enabled' => self::is_varnish_enabled($settings),
-                'connectionConfigured' => self::is_varnish_connection_configured($settings),
-                'sharedCacheDelivery' => self::get_shared_cache_delivery_status($settings),
-                'mode'    => $varnish_mode,
-                'configuredMode' => $varnish_mode,
-                'servers' => $varnish_servers,
-                'endpointCount' => count(array_values(array_filter(array_map('trim', preg_split('/\s+/', $varnish_servers))))),
-                'method'  => ('PURGE' === strtoupper(trim((string) $settings['varnishCliMethod']))) ? 'PURGE' : 'BAN',
-                'effectiveMethod' => (string) ($varnish_strategy_status['effectiveLabel'] ?? 'BAN'),
-                'invalidationStrategy' => $varnish_strategy_status,
-                'adminModeUsed' => ('admin' === $varnish_mode),
-                'httpEndpointModeUsed' => ('http' === $varnish_mode),
-                'secretConfigured' => '' !== (function_exists('ultracache_get_varnish_password') ? ultracache_get_varnish_password() : ''),
-                'timeout' => max(1, min(15, absint($settings['varnishCliTimeoutSeconds']))),
-                'last'    => self::get_varnish_last_result(),
-                'basicTest' => self::get_varnish_basic_test_result(),
-                'endpointCapabilities' => $varnish_inputs['registry'],
-                'runtimePlanner' => $varnish_planner_status,
-                'esiCapability' => self::get_varnish_esi_capability_status(),
-                'flushScope' => self::get_varnish_flush_scope_status($varnish_planner_status['site']),
-                'staleWhileRevalidate' => self::get_varnish_stale_while_revalidate_status($settings),
-                'refillAfterTargetedInvalidation' => !empty($varnish_cli_settings['refillAfterTargetedInvalidation']),
-                'warmDuringManualWarmup' => !empty($varnish_cli_settings['warmWithSiteWarmup']),
-                'warmWithSiteWarmup' => !empty($varnish_cli_settings['warmWithSiteWarmup']),
-                'automationPolicy' => is_array($varnish_cli_settings['automationPolicy'] ?? null) ? $varnish_cli_settings['automationPolicy'] : array(),
-                'endpointDiagnostics' => $varnish_endpoint_diagnostics,
-                'queue' => self::get_varnish_queue_stats(),
-                'metrics' => self::get_varnish_metrics_status(),
-                'performanceSnapshot' => self::get_varnish_performance_snapshot_status(),
-                'hasUnsafeEndpoints' => !empty($varnish_endpoint_diagnostics['unsafe']),
-                'unsafeEndpointMessage' => !empty($varnish_endpoint_diagnostics['messages'][0]) ? (string) $varnish_endpoint_diagnostics['messages'][0] : '',
-            )
-        );
-        $budget = null;
-        return ultracache_redact_sensitive_debug_value('varnish', $snapshot, 0, $budget, true);
     }
 
 public static function get_dashboard_diagnostics($force_storage_refresh = false)
@@ -254,6 +209,14 @@ public static function get_dashboard_diagnostics($force_storage_refresh = false)
             $css_bundle_summary_diagnostics = self::get_css_bundle_summary_diagnostics($settings);
             $cache_storage_diagnostics = self::get_cache_storage_diagnostics($settings, $css_bundle_summary_diagnostics, (bool) $force_storage_refresh);
 
+            $varnish_mode = self::sanitize_varnish_mode($settings['varnishCliMode']);
+            $varnish_servers = self::sanitize_varnish_servers_string($settings['varnishCliServers'], $varnish_mode);
+            $varnish_cli_settings = self::get_varnish_cli_settings();
+            $varnish_strategy_status = self::get_varnish_invalidation_strategy_status($varnish_cli_settings);
+            $varnish_endpoint_diagnostics = is_array($varnish_cli_settings['endpointDiagnostics'] ?? null)
+                ? $varnish_cli_settings['endpointDiagnostics']
+                : array();
+
             $diagnostics = array(
                 'pageCache' => array(
                     'enabled' => !empty($settings['pageCacheEnabled']),
@@ -296,7 +259,8 @@ public static function get_dashboard_diagnostics($force_storage_refresh = false)
                                 'prefix'           => self::sanitize_redis_prefix($settings['redisPrefix']),
                                 'useTls'           => !empty($settings['redisUseTls']),
                                 'persistent'       => !empty($settings['redisPersistent']),
-                                'connectTimeoutMs' => (int) ($settings['redisConnectTimeoutMs'] ?? 200),
+                                'connectTimeoutMs' => self::sanitize_bounded_integer_setting($settings['redisConnectTimeoutMs'], 200, 50, 15000),
+                                'readTimeoutMs'    => self::sanitize_bounded_integer_setting($settings['redisReadTimeoutMs'], 200, 50, 15000),
                             ),
                             isset($object_backend_status['redis']) && is_array($object_backend_status['redis'])
                                 ? array(
@@ -351,14 +315,55 @@ public static function get_dashboard_diagnostics($force_storage_refresh = false)
                 'cssBundleSummary' => $css_bundle_summary_diagnostics,
                 'cacheStorage' => $cache_storage_diagnostics,
                 'securityCorrectness' => self::get_security_cache_correctness_diagnostics($settings),
-                'browserCache' => self::get_browser_cache_rules_diagnostics(!empty($settings['browserCacheRulesEnabled']), (bool) $force_storage_refresh),
+                'browserCache' => array(
+                    'enabled' => !empty($settings['browserCacheRulesEnabled']),
+                    'path'    => $browser_cache_path,
+                    'active'  => file_exists($browser_cache_path) && false !== strpos((string) ultracache_safe_file_get_contents($browser_cache_path, 'dashboard diagnostics'), '# BEGIN UltraCache Browser Cache'),
+                ),
                 'liteSpeed' => method_exists(__CLASS__, 'get_litespeed_diagnostics_status')
                     ? self::get_litespeed_diagnostics_status()
                     : array(),
-                'varnish' => self::get_varnish_dashboard_diagnostics($settings),
+                'varnish' => array_merge(
+                    self::get_varnish_support_status(),
+                    array(
+                        'enabled' => self::is_varnish_enabled($settings),
+                        'connectionConfigured' => self::is_varnish_connection_configured($settings),
+                        'sharedCacheDelivery' => self::get_shared_cache_delivery_status($settings),
+                        'mode'    => $varnish_mode,
+                        'configuredMode' => $varnish_mode,
+                        'servers' => $varnish_servers,
+                        'endpointCount' => count(array_values(array_filter(array_map('trim', preg_split('/\s+/', $varnish_servers))))),
+                        'method'  => ('PURGE' === strtoupper(trim((string) $settings['varnishCliMethod']))) ? 'PURGE' : 'BAN',
+                        'effectiveMethod' => (string) ($varnish_strategy_status['effectiveLabel'] ?? 'BAN'),
+                        'invalidationStrategy' => $varnish_strategy_status,
+                        'adminModeUsed' => ('admin' === $varnish_mode),
+                        'httpEndpointModeUsed' => ('http' === $varnish_mode),
+                        'secretConfigured' => '' !== (function_exists('ultracache_get_varnish_password') ? ultracache_get_varnish_password() : ''),
+                        'timeout' => max(1, min(15, absint($settings['varnishCliTimeoutSeconds']))),
+                        'last'    => self::get_varnish_last_result(),
+                        'basicTest' => self::get_varnish_basic_test_result(),
+                        'endpointCapabilities' => self::get_varnish_endpoint_capability_registry_status(),
+                        'runtimePlanner' => self::get_varnish_runtime_planner_status(),
+                        'esiCapability' => self::get_varnish_esi_capability_status(),
+                        'flushScope' => self::get_varnish_flush_scope_status(),
+                        'staleWhileRevalidate' => self::get_varnish_stale_while_revalidate_status($settings),
+                        'refillAfterTargetedInvalidation' => !empty($varnish_cli_settings['refillAfterTargetedInvalidation']),
+                        'warmDuringManualWarmup' => !empty($varnish_cli_settings['warmWithSiteWarmup']),
+                        'warmWithSiteWarmup' => !empty($varnish_cli_settings['warmWithSiteWarmup']),
+                        'automationPolicy' => is_array($varnish_cli_settings['automationPolicy'] ?? null) ? $varnish_cli_settings['automationPolicy'] : array(),
+                        'refreshAhead' => self::get_varnish_refresh_ahead_status($settings),
+                        'endpointDiagnostics' => $varnish_endpoint_diagnostics,
+                        'queue' => self::get_varnish_queue_stats(),
+                        'metrics' => self::get_varnish_metrics_status(),
+                        'performanceSnapshot' => self::get_varnish_performance_snapshot_status(),
+                        'hasUnsafeEndpoints' => !empty($varnish_endpoint_diagnostics['unsafe']),
+                        'unsafeEndpointMessage' => !empty($varnish_endpoint_diagnostics['messages'][0]) ? (string) $varnish_endpoint_diagnostics['messages'][0] : '',
+                    )
+                ),
                 'reverseProxy' => self::get_reverse_proxy_status(),
                 'loopbackSsl' => ultracache_get_loopback_ssl_status(),
                 'legacyCacheConflicts' => self::get_legacy_cache_conflict_status(),
+                'analytics' => self::get_analytics_hit_backend_diagnostic($settings),
                 'environment' => self::get_advanced_environment_diagnostic(),
                 'mediaRuntime' => self::get_media_runtime_diagnostic(),
                 'cronWarm' => self::get_cron_warm_status(),
@@ -371,6 +376,7 @@ public static function get_dashboard_diagnostics($force_storage_refresh = false)
                     'advancedCache'     => self::get_path_diagnostic($advanced_cache_path, 'file', 'UltraCache advanced-cache drop-in'),
                     'objectCache'       => self::get_path_diagnostic($object_cache_path, 'file', 'UltraCache generated object-cache drop-in'),
                     'runtimeConfig'     => self::get_embedded_runtime_config_diagnostic(),
+                    'analytics'         => self::get_analytics_diagnostic(),
                     'browserCacheRules' => self::get_path_diagnostic($browser_cache_path, 'file', '# BEGIN UltraCache Browser Cache'),
                 ),
                 'lastCacheWrite' => self::get_page_cache_activity_snapshot((bool) $force_storage_refresh),
@@ -380,20 +386,134 @@ public static function get_dashboard_diagnostics($force_storage_refresh = false)
             return self::redact_diagnostics_for_output($diagnostics, 'diagnostics', 0);
         }
 
+public static function are_cache_stats_enabled()
+    {
+        $settings = defined('ULTRACACHE_SETTINGS_KEY') ? get_option(ULTRACACHE_SETTINGS_KEY, array()) : array();
+        if (!is_array($settings)) {
+            return false;
+        }
 
+        return !empty($settings['cacheStatsEnabled']) || !empty($settings['cache_stats_enabled']);
+    }
+
+public static function get_cache_stats_disabled_payload($source = 'stats_disabled')
+    {
+        $opcache = method_exists(__CLASS__, 'get_opcache_status_summary')
+            ? self::get_opcache_status_summary()
+            : array();
+        $apcu = method_exists(__CLASS__, 'get_apcu_status_summary')
+            ? self::get_apcu_status_summary()
+            : array();
+
+        $payload = array(
+            'success' => true,
+            'enabled' => false,
+            'disabled' => true,
+            'cacheStatsEnabled' => false,
+            'message' => __('Cache stats are disabled.', 'ultracache'),
+            'impact' => 'off',
+            'timestamp' => time(),
+            'source' => (string) $source,
+            'dashboardStatsDisabled' => true,
+            'dashboardStatsDisabledReason' => 'Cache stats are disabled.',
+            'dashboardStatsSnapshotCached' => false,
+            'dashboardStatsSnapshotAge' => 0,
+            'dashboardStatsRefreshInterval' => 0,
+            'dashboardStatsPollingDisabled' => true,
+            // Cache Statistics OFF must hard-stop counters/scans/polling, but it must
+            // not hide unrelated runtime tools. OPcache/APCu status is lightweight
+            // admin runtime visibility and keeps the manual flush buttons usable.
+            'opcache' => $opcache,
+            'apcu' => $apcu,
+            'externalCaches' => method_exists(__CLASS__, 'get_external_cache_detection') ? self::get_external_cache_detection(false) : array(),
+            'diagnostics' => array(
+                'cacheStats' => array(
+                    'enabled' => false,
+                    'disabled' => true,
+                    'message' => __('When disabled, UltraCache does not collect, refresh, scan, or poll cache statistics. OPcache/APCu runtime status and manual flush controls remain available.', 'ultracache'),
+                ),
+                'objectCache' => method_exists(__CLASS__, 'get_object_cache_status_diagnostic_lite')
+                    ? self::get_object_cache_status_diagnostic_lite()
+                    : array(),
+            ),
+        );
+
+        return $payload;
+    }
 
 public static function get_dashboard_stats_snapshot($max_age = 60, $allow_refresh = true)
     {
-        // Passive status reads never count requests, scan files/keys or persist
-        // a refreshed snapshot. Only the explicit object-count action writes
-        // the independently retained manual measurement.
+        $now = time();
+        $max_age = max(3, (int) $max_age);
+
+        // Count cache stats OFF is a hard stop for dashboard/stat snapshots.
+        // Do not read persisted snapshots, refresh engine stats, scan storage,
+        // count Redis/APCu keys, scan manifests, or touch analytics here.
+        if (!self::are_cache_stats_enabled()) {
+            return self::get_cache_stats_disabled_payload('snapshot_disabled');
+        }
+
         $record = function_exists('ultracache_get_state_record_read_only')
-            ? ultracache_get_state_record_read_only(self::get_dashboard_stats_state_name()) : array();
-        $stored = isset($record['payload']['stats']) && is_array($record['payload']['stats']) ? $record['payload']['stats'] : array();
-        $status = self::build_dashboard_stats_from_persistent_sources($stored);
-        $status['success'] = true;
-        $status['lastCacheEvent'] = self::get_persistent_last_cache_event();
-        return $status;
+            ? ultracache_get_state_record_read_only(self::get_dashboard_stats_state_name())
+            : array();
+        $stored = isset($record['payload']) && is_array($record['payload']) ? $record['payload'] : array();
+
+        if (isset($stored['time'], $stored['stats']) && is_array($stored['stats'])) {
+            $age = max(0, $now - (int) $stored['time']);
+            if ($age <= $max_age || !$allow_refresh) {
+                $stats = $stored['stats'];
+                $stats['dashboardStatsSnapshotCached'] = true;
+                $stats['dashboardStatsSnapshotPersistent'] = true;
+                $stats['dashboardStatsSnapshotAge'] = $age;
+                $stats['dashboardStatsRefreshInterval'] = $max_age;
+                $stats['dashboardStatsSnapshotState'] = $age <= $max_age ? 'current' : 'stale';
+                return $stats;
+            }
+        }
+
+        if (!$allow_refresh) {
+            $passive = array(
+                'success' => true,
+                'dashboardStatsSnapshotCached' => false,
+                'dashboardStatsSnapshotPersistent' => true,
+                'dashboardStatsRefreshInterval' => $max_age,
+                'dashboardStatsSnapshotState' => empty($stored) ? 'not-measured' : 'stale',
+                'message' => __('Dashboard stats are passive; no refresh was requested.', 'ultracache'),
+            );
+
+            // Initial dashboard bootstrap must not run heavy engine/storage stats,
+            // but lightweight runtime-cache cards should still render before the
+            // user presses Redetect Caches. Keep OPcache/APCu/Varnish visibility
+            // independent from cache counter snapshots.
+            if (method_exists(__CLASS__, 'get_opcache_status_summary')) {
+                $passive['opcache'] = self::get_opcache_status_summary();
+            }
+            if (method_exists(__CLASS__, 'get_apcu_status_summary')) {
+                $passive['apcu'] = self::get_apcu_status_summary();
+            }
+            if (method_exists(__CLASS__, 'get_external_cache_detection')) {
+                $passive['externalCaches'] = self::get_external_cache_detection(false);
+            }
+            if (method_exists(__CLASS__, 'get_dashboard_diagnostics')) {
+                $passive['diagnostics'] = self::get_dashboard_diagnostics();
+            }
+
+            return $passive;
+        }
+
+        $previous_stats = isset($stored['stats']) && is_array($stored['stats']) ? $stored['stats'] : array();
+        $stats = self::build_dashboard_stats_from_persistent_sources($previous_stats);
+        $stats['dashboardStatsSnapshotCached'] = false;
+        $stats['dashboardStatsSnapshotPersistent'] = true;
+        $stats['dashboardStatsSnapshotAge'] = 0;
+        $stats['dashboardStatsRefreshInterval'] = $max_age;
+        $stats['dashboardStatsSnapshotState'] = 'current';
+        $mutation = self::persist_dashboard_stats_snapshot($stats, $now);
+        if (empty($mutation['success'])) {
+            $stats['dashboardStatsSnapshotPersistent'] = false;
+            $stats['dashboardStatsSnapshotPersistenceError'] = (string) ($mutation['reason'] ?? 'write_failed');
+        }
+        return $stats;
     }
 
 private static function should_use_live_settings_support_checks()

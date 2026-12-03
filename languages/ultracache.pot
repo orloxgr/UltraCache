@@ -2,14 +2,14 @@
 # This file is distributed under the GPL-2.0-or-later.
 msgid ""
 msgstr ""
-"Project-Id-Version: UltraCache 3.13.13-dev.1308\n"
+"Project-Id-Version: UltraCache 3.06.05\n"
 "Report-Msgid-Bugs-To: https://wordpress.org/support/plugin/UltraCache\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"POT-Creation-Date: 2026-11-19T20:16:37+00:00\n"
+"POT-Creation-Date: 2026-08-21 09:56+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "X-Generator: UltraCache build pipeline\n"
 "X-Domain: ultracache\n"
@@ -401,6 +401,11 @@ msgstr ""
 
 #: includes/diagnostics/class-diagnostics-trait.php:375
 msgid "Known functional third-party delay patterns"
+msgstr ""
+
+#: includes/diagnostics/class-diagnostics-trait.php:376
+#: includes/admin-dashboard.js:10556
+msgid "Delay Non-Critical Request Chains"
 msgstr ""
 
 #: includes/diagnostics/class-diagnostics-trait.php:376
@@ -1040,6 +1045,10 @@ msgstr ""
 msgid "LiteSpeed Cache helper not available."
 msgstr ""
 
+#: includes/rest/class-rest-cache-trait.php:353
+msgid "Nginx Cache helper not available."
+msgstr ""
+
 #: includes/rest/class-rest-cache-trait.php:363
 msgid "Object cache backend test helper not available."
 msgstr ""
@@ -1589,6 +1598,24 @@ msgstr ""
 msgid "APCu"
 msgstr ""
 
+#: ultracache.php:4961
+#: includes/admin-dashboard.js:5889
+#: includes/admin-dashboard.js:10820
+msgid "Nginx Cache"
+msgstr ""
+
+#: ultracache.php:4966
+msgid "Nginx Helper purge hook detected."
+msgstr ""
+
+#: ultracache.php:4966
+msgid "Nginx was detected, but no safe purge hook/endpoint is configured."
+msgstr ""
+
+#: ultracache.php:4966
+msgid "Nginx Cache was not detected."
+msgstr ""
+
 #: ultracache.php:4969
 #: includes/admin-dashboard.js:5550
 #: includes/admin-dashboard.js:5890
@@ -1618,6 +1645,18 @@ msgstr ""
 
 #: ultracache.php:5035
 msgid "LiteSpeed Cache purge is not available."
+msgstr ""
+
+#: ultracache.php:5082
+msgid "Nginx Cache purge is not available. Configure Nginx Helper or a safe purge integration first."
+msgstr ""
+
+#: ultracache.php:5096
+msgid "Nginx Cache flush triggered."
+msgstr ""
+
+#: ultracache.php:5096
+msgid "Nginx Cache flush failed."
 msgstr ""
 
 #: ultracache.php:5112
@@ -1753,6 +1792,11 @@ msgstr ""
 msgid "Object Entries"
 msgstr ""
 
+#: includes/admin-dashboard.js:1330
+#: includes/admin-dashboard.js:1352
+msgid "Run full object-cache count"
+msgstr ""
+
 #: includes/admin-dashboard.js:1336
 #: includes/admin-dashboard.js:1358
 msgid "Cache Size"
@@ -1776,6 +1820,10 @@ msgstr ""
 #: includes/admin-dashboard.js:1340
 #: includes/admin-dashboard.js:4565
 msgid "Hit Ratio"
+msgstr ""
+
+#: includes/admin-dashboard.js:1344
+msgid "Manual object-cache diagnostics"
 msgstr ""
 
 #: includes/admin-dashboard.js:1358
@@ -2212,6 +2260,10 @@ msgstr ""
 
 #: includes/admin-dashboard.js:4575
 msgid "Brotli encoding"
+msgstr ""
+
+#: includes/admin-dashboard.js:4576
+msgid "Cache writes"
 msgstr ""
 
 #: includes/admin-dashboard.js:4577
@@ -2706,6 +2758,10 @@ msgstr ""
 msgid "Also clear the APCu user cache when Flush All Cache runs. This is always on if APCu cache is used."
 msgstr ""
 
+#: includes/admin-dashboard.js:5889
+msgid "Also trigger the detected Nginx Helper purge hook when Flush All Cache runs."
+msgstr ""
+
 #: includes/admin-dashboard.js:5890
 msgid "Also flush the configured UltraCache Varnish endpoint when Flush All Cache runs."
 msgstr ""
@@ -2716,6 +2772,10 @@ msgstr ""
 
 #: includes/admin-dashboard.js:5921
 msgid "Also empty detected external/server cache layers with each Flush All Cache. Detected or configured Varnish is shown even when purge integration still needs to be enabled/tested."
+msgstr ""
+
+#: includes/admin-dashboard.js:5927
+msgid "No external/server cache layer with a safe flush mechanism is detected. Use Redetect Caches after enabling OPcache/APCu, Varnish settings, Nginx Helper, or after confirming a LiteSpeed/OpenLiteSpeed cache layer."
 msgstr ""
 
 #: includes/admin-dashboard.js:5983
@@ -2832,6 +2892,10 @@ msgstr ""
 #: includes/admin-dashboard.js:6133
 #: includes/admin-dashboard.js:6144
 msgid "Advanced. Default: 200ms. Maximum: 15000ms."
+msgstr ""
+
+#: includes/admin-dashboard.js:6143
+msgid "Read timeout (ms)"
 msgstr ""
 
 #: includes/admin-dashboard.js:6154
@@ -3335,6 +3399,14 @@ msgstr ""
 msgid "Enable safe prefetch-only speculative loading for likely next-page internal navigations through WordPress Core. Logged-in users, query-string links, WooCommerce flows, admin-like paths, nofollow links, and visible excluded paths stay excluded."
 msgstr ""
 
+#: includes/admin-dashboard.js:9927
+msgid "Cache Pages with Safe Tracking Cookies"
+msgstr ""
+
+#: includes/admin-dashboard.js:9928
+msgid "Allow public HTML cache storage when the response sets only cookies from the Safe Tracking Cookies list. UltraCache still never stores or replays Set-Cookie headers. Disable for strict mode where any Set-Cookie must skip cache."
+msgstr ""
+
 #: includes/admin-dashboard.js:9942
 msgid "Controls frontend AVIF/WebP URL rewriting and the related upload, batch, and missing-media queue tools."
 msgstr ""
@@ -3761,8 +3833,29 @@ msgstr ""
 msgid "Control WooCommerce cache safety, frontend request timing, and optional asset cleanup."
 msgstr ""
 
+#: includes/admin-dashboard.js:10300
+msgid "WooCommerce Safe Mode"
+msgstr ""
+
 #: includes/admin-dashboard.js:10301
 msgid "Bypass cart, checkout, account, order endpoints, and cart-changing requests."
+msgstr ""
+
+#: includes/admin-dashboard.js:10310
+msgid "WooCommerce frontend strategy"
+msgstr ""
+
+#: includes/admin-dashboard.js:10311
+msgid "Choose a preset for cart-fragments timing and WooCommerce asset cleanup. Custom appears when the individual controls no longer match a preset."
+msgstr ""
+
+#: includes/admin-dashboard.js:10321
+msgid ""
+"What it does: applies a WooCommerce preset. Off disables UltraCache Woo timing and cleanup. Safe delays cart fragments only. Balanced also enables general Woo asset cleanup and removes Woo Blocks CSS when no Woo blocks are found. Aggressive adds product/gallery cleanup outside product pages and product-filter cleanup when no filter is found. Custom means the small switches no longer match a preset.\n"
+"\n"
+"Why it helps: WooCommerce often loads cart and shop helpers before the visitor needs them.\n"
+"\n"
+"Watch for: test homepage, shop, product, cart, checkout, account, mini-cart, add-to-cart, search, and filters after changing this."
 msgstr ""
 
 #: includes/admin-dashboard.js:10332
@@ -3791,6 +3884,10 @@ msgstr ""
 
 #: includes/admin-dashboard.js:10353
 msgid "Use Delayed JS auto-start"
+msgstr ""
+
+#: includes/admin-dashboard.js:10363
+msgid "Enable WooCommerce asset cleanup"
 msgstr ""
 
 #: includes/admin-dashboard.js:10363
@@ -3845,6 +3942,10 @@ msgstr ""
 msgid "Critical Request Chain Relief"
 msgstr ""
 
+#: includes/admin-dashboard.js:10395
+msgid "Preload known critical requests and let selected non-critical chained assets be delayed so the browser has a shorter critical network chain."
+msgstr ""
+
 #: includes/admin-dashboard.js:10402
 msgid "Fix sliders / hero sections"
 msgstr ""
@@ -3858,7 +3959,7 @@ msgid "Enable Debug"
 msgstr ""
 
 #: includes/admin-dashboard.js:10411
-msgid "Enable diagnostics for UltraCache runtimes, frontend error reporting, timing/counters, and Varnish/LiteSpeed operation metrics. Only UltraCache-managed frontend failures are collected. Also allows source headers when X-UltraCache-Debug: 1 is sent. Server task failures remain recorded when OFF."
+msgid "Allow request-triggered UltraCache debug/source headers such as X-Ultra-Cache-Source when X-UltraCache-Debug: 1 is sent. Keep OFF on production unless actively debugging."
 msgstr ""
 
 #: includes/admin-dashboard.js:10418
@@ -3915,12 +4016,28 @@ msgstr ""
 msgid "General Exclusions"
 msgstr ""
 
+#: includes/admin-dashboard.js:10480
+msgid "General cache, cookie, asset-cleanup, LCP, and request-chain safeguards."
+msgstr ""
+
 #: includes/admin-dashboard.js:10485
 msgid "One path per line. This is the visible/editable cache path safeguard list. Reset restores defaults; Populate re-adds recommended defaults without resetting all settings."
 msgstr ""
 
+#: includes/admin-dashboard.js:10497
+msgid "Safe Tracking Cookies"
+msgstr ""
+
 #: includes/admin-dashboard.js:10498
 msgid "Cookie names or fragments that may be ignored for public cache eligibility and safe Set-Cookie storage decisions. Use this only for analytics/marketing identifiers that do not change the HTML. UltraCache never stores or replays Set-Cookie headers."
+msgstr ""
+
+#: includes/admin-dashboard.js:10510
+msgid "Never Cache When These Cookies Exist"
+msgstr ""
+
+#: includes/admin-dashboard.js:10511
+msgid "Cookie names or fragments that can change visible HTML, cart/session/account state, prices, wishlist, compare, checkout, protected content, or comment forms. Matching requests bypass public HTML cache."
 msgstr ""
 
 #: includes/admin-dashboard.js:10524
@@ -3933,6 +4050,10 @@ msgstr ""
 
 #: includes/admin-dashboard.js:10547
 msgid "Optional newline-separated priority resources for early discovery. Prefix each line with image, style, script, font, or fetch. Use fetch for dynamic frontend requests, slider JSON/assets, or request chains that are not discovered early in the initial HTML. Image entries receive fetchpriority=high."
+msgstr ""
+
+#: includes/admin-dashboard.js:10557
+msgid "Optional newline-separated handle or URL fragments. Matching local scripts are delayed and matching stylesheets are converted to async print/onload loading."
 msgstr ""
 
 #: includes/admin-dashboard.js:10570
@@ -4091,6 +4212,10 @@ msgstr ""
 
 #: includes/admin-dashboard.js:10799
 msgid "Maximum orphan-like CSS bundle files to delete per cleanup run. Lower values are safer on shared hosting; higher values clear test/build leftovers faster. Default: 60. Range: 5–500."
+msgstr ""
+
+#: includes/admin-dashboard.js:10820
+msgid "Detected Nginx cache integration. UltraCache flushes Nginx only when a safe WordPress purge hook/integration is available."
 msgstr ""
 
 #: includes/admin-dashboard.js:10842
@@ -5018,6 +5143,10 @@ msgstr ""
 
 #: includes/admin/js/app.js
 msgid "General Inclusions"
+msgstr ""
+
+#: includes/admin/js/app.js
+msgid "Manual LCP targets, priority preloads, and request-chain delay entries."
 msgstr ""
 
 #: includes/admin/js/app.js
@@ -6356,6 +6485,10 @@ msgstr ""
 msgid "Also purge LiteSpeed Cache when Flush All Cache runs. Uses the official LiteSpeed WordPress hook when available, or a native purge response header only after active LSCache headers have been observed."
 msgstr ""
 
+#: includes/admin/js/cache.js:287
+msgid "No external/server cache layer with a confirmed flush mechanism is detected. Use Redetect Caches after enabling OPcache/APCu, Varnish settings, Nginx Helper, or an active LiteSpeed cache integration."
+msgstr ""
+
 #: includes/admin/js/dashboard-application.js:4507
 msgid "LiteSpeed/OpenLiteSpeed detection and purge transport. Native UltraCache HTML caching uses a signed same-site control response for site-tag and exact URL-tag invalidation; external LiteSpeed integrations retain their confirmed WordPress purge transport."
 msgstr ""
@@ -7153,6 +7286,10 @@ msgstr ""
 
 #: includes/admin/js/cache.js:385
 msgid "Redetect LiteSpeed"
+msgstr ""
+
+#: includes/admin/js/cache.js:501
+msgid "No external/server cache layer with a confirmed flush mechanism is detected. Use Redetect Caches after enabling OPcache/APCu, Varnish settings, or Nginx Helper."
 msgstr ""
 
 #: includes/admin/js/varnish.js
@@ -9415,9 +9552,13 @@ msgstr ""
 msgid "The blocker modal is not attached to an active replacement job."
 msgstr ""
 
+
+
 #: includes/media/replacement/class-media-replacement-files-trait.php
 msgid "An overwritten destination could not be restored before restarting Prepare."
 msgstr ""
+
+
 
 #: includes/admin/js/ui.js
 msgid "Some converted images have a color shift, but I need strict color accuracy. What should I do?"
@@ -10415,6 +10556,10 @@ msgid "What it does: async-loads only the single consolidated bundle-font-mix st
 msgstr ""
 
 #: includes/admin/js/dashboard-application.js
+msgid "What it does: applies a WooCommerce preset. Off disables UltraCache Woo timing and cleanup. Safe delays cart fragments only. Balanced also enables general Woo asset cleanup and removes Woo Blocks CSS when no Woo blocks are found. Aggressive adds product/gallery cleanup outside product pages and product-filter cleanup when no filter is found. Custom means the small switches no longer match a preset.\\n\\nWhy it helps: WooCommerce often loads cart and shop helpers before the visitor needs them.\\n\\nWatch for: test homepage, shop, product, cart, checkout, account, mini-cart, add-to-cart, search, and filters after changing this."
+msgstr ""
+
+#: includes/admin/js/dashboard-application.js
 msgid "AUTOMATION WORKER"
 msgstr ""
 
@@ -10736,6 +10881,10 @@ msgstr ""
 
 #: includes/admin/js/ui.js:966
 msgid "Cache → Cache Engine: check HTML Compression."
+msgstr ""
+
+#: includes/admin/js/ui.js:966
+msgid "Open the HTML Compression dropdown so UltraCache can run the live check. Keep Server managed when the web server already compresses HTML; otherwise select an available UltraCache Brotli or gzip mode."
 msgstr ""
 
 #: includes/admin/js/ui.js:967
@@ -11738,6 +11887,30 @@ msgid "Server-side Apache Static delivery was not verified; UltraCache PHP early
 msgstr ""
 
 #: includes/admin/js/dashboard-settings-actions.js
+msgid "Nginx Helper purge hook detected; the existing Flush All integration was already enabled and was preserved."
+msgstr ""
+
+#: includes/admin/js/dashboard-settings-actions.js
+msgid "Nginx Helper purge hook detected and Flush All integration enabled."
+msgstr ""
+
+#: includes/admin/js/dashboard-settings-actions.js
+msgid "Nginx Helper was detected, but its purge hook is not available. Existing Nginx integration settings were preserved."
+msgstr ""
+
+#: includes/admin/js/dashboard-settings-actions.js
+msgid "Nginx server detected; no Nginx Helper purge integration was found. Existing Nginx integration settings were preserved."
+msgstr ""
+
+#: includes/admin/js/dashboard-settings-actions.js
+msgid "Nginx server detected; Apache-compatible static delivery was verified behind it. No Nginx Helper purge integration was found."
+msgstr ""
+
+#: includes/admin/js/dashboard-settings-actions.js
+msgid "Nginx server detected; Apache Static delivery was not verified, so UltraCache PHP early cache will be used. No Nginx Helper purge integration was found."
+msgstr ""
+
+#: includes/admin/js/dashboard-settings-actions.js
 msgid "Varnish capability verification failed."
 msgstr ""
 
@@ -12120,286 +12293,4 @@ msgstr ""
 
 #: includes/warmup/class-warm-page-pipeline-trait.php
 msgid "The page cache warmed successfully; one or more auxiliary refills reported a non-blocking warning."
-msgstr ""
-
-
-#: includes/diagnostics/class-diagnostics-collection-trait.php:321
-#: includes/admin/js/dashboard-application.js:6667
-msgid "Delay Specific Scripts"
-msgstr ""
-
-#: includes/diagnostics/class-diagnostics-collection-trait.php:322
-#: includes/admin/js/dashboard-application.js:6835
-msgid "Async Specific Stylesheets"
-msgstr ""
-
-#: includes/admin/js/cache.js:478
-msgid "No external/server cache layer with a confirmed flush mechanism is detected. Use Redetect Caches after enabling OPcache/APCu, Varnish settings, or LiteSpeed."
-msgstr ""
-
-#: includes/admin/js/dashboard-application.js:5393
-msgid "Compression detection did not return a result."
-msgstr ""
-
-#: includes/admin/js/dashboard-application.js:6074
-msgid "Checking server compression…"
-msgstr ""
-
-#: includes/admin/js/dashboard-application.js:6357
-msgid "Delays offscreen third-party embeds until they are within 400 pixels of the viewport. Use Advanced → General Exclusions for embeds or pages that should keep their original loading. Explicit loading=eager and no-lazy HTML attributes are respected. HTML retains native lazy loading when the runtime cannot execute; without scripting the browser loads the embed normally."
-msgstr ""
-
-#: includes/admin/js/dashboard-application.js:6668
-msgid "One same-host script handle or URL fragment per line. Matching scripts use the normal Delay runtime and release timer, independently of the automatic local-script selection. Existing JavaScript exclusions, dependencies and compatibility controls apply. Empty means no manual selection."
-msgstr ""
-
-#: includes/admin/js/dashboard-application.js:6827
-msgid "Async Consent Banner CSS"
-msgstr ""
-
-#: includes/admin/js/dashboard-application.js:6828
-msgid "Asynchronously loads recognized consent/banner stylesheets found in the final HTML, respecting CSS exclusions. With no match, adds no helper. Stylesheets inserted later by the consent plugin keep its native timing."
-msgstr ""
-
-#: includes/admin/js/dashboard-application.js:6836
-msgid "One stylesheet handle or URL fragment per line. Matching files use the normal async CSS loader, preserving authored media, callbacks and noscript fallback. Local and external Async CSS exclusions still apply. Empty means no manual selection."
-msgstr ""
-
-#: includes/admin/js/dashboard-application.js:7028
-msgid "Exclude WooCommerce endpoints from cache"
-msgstr ""
-
-#: includes/admin/js/dashboard-application.js:7047
-msgid "Use Ajax instead of ESI for classic mini-cart regions. Useful without mini-cart ESI: the page can arrive before the cart, which appears after a WooCommerce fragments request. Usually leave OFF when mini-cart ESI is already active; Varnish or LiteSpeed alone does not prove this. Requires JavaScript; without it visitors get a cart link. While ON, native fragment updates run immediately, so fragment Delay and Suppress are disabled."
-msgstr ""
-
-#: includes/admin/js/dashboard-application.js:7085
-msgid "Removes unused zoom, flexslider, PhotoSwipe, variation, and single-product assets outside rendered product content. Retained scripts and styles keep their declared WordPress dependencies."
-msgstr ""
-
-#: includes/admin/js/dashboard-application.js:7087
-msgid "Removes unused wc-blocks.css. Keeps styles for rendered WooCommerce blocks and active block-based notice containers, including notices inserted by cart or coupon Ajax actions. Classic cart, checkout, or account page identity alone does not retain Blocks CSS."
-msgstr ""
-
-#: includes/admin/js/dashboard-application.js:7094
-#: includes/admin/js/dashboard-sections.js:201
-msgid "Cookie Database"
-msgstr ""
-
-#: includes/admin/js/dashboard-application.js:7260
-msgid "Preload discovered SR7 slider fetch requests. Manual Priority Preloads and the JavaScript/CSS file selections work independently."
-msgstr ""
-
-#: includes/admin/js/dashboard-application.js:7303
-msgid "General cache, iframe and asset-cleanup exclusions, plus manual LCP hints."
-msgstr ""
-
-#: includes/admin/js/dashboard-application.js:7308
-msgid "Iframe URL Exclusions"
-msgstr ""
-
-#: includes/admin/js/dashboard-application.js:7309
-msgid "One case-insensitive iframe source URL fragment per line. Matching embeds keep their original loading. Empty means no source URL exclusions; providers and URL keywords are not added automatically."
-msgstr ""
-
-#: includes/admin/js/dashboard-application.js:7318
-msgid "Iframe Page Exclusions"
-msgstr ""
-
-#: includes/admin/js/dashboard-application.js:7319
-msgid "One case-insensitive page URL or path fragment per line. Matching pages keep all iframe loading unchanged. Empty means no page exclusions; checkout, account and authentication paths are not added automatically."
-msgstr ""
-
-#: includes/admin/js/dashboard-application.js:7364
-msgid "Manual LCP targets, priority preloads, and specific JavaScript/CSS loading selections."
-msgstr ""
-
-#: includes/admin/js/dashboard-application.js:7932
-#: includes/admin/js/dashboard-sections.js:275
-msgid "Page optimization progress"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:51
-msgid "Shared HTML"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:51
-msgid "Public variant"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:51
-msgid "Private"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:52
-msgid "Local choice"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:52
-msgid "Inherited"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:52
-msgid "Recognition only"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:80
-msgid "Cookie policy saved and applied."
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:104
-msgid "Enter a literal cookie name, optionally ending in * for a prefix."
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:110
-msgid "Cookie policy"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:111
-msgid "Shared HTML keeps the same public HTML regardless of this cookie. Public variant separates public HTML by this cookie’s value. Private excludes matching requests and responses from shared HTML caching."
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:112
-msgid "Choose how cookie names affect public HTML. Local choices override inherited rules; exact names precede the longest matching prefix. Add * at the end for a prefix. Authentication, personal content and active-cart application protections remain in force."
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:115
-msgid "Loading cookie policy…"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:116
-msgid "Inherited source: "
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:116
-msgid "Active rules: "
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:117
-msgid "Native LiteSpeed HTML Cache does not apply the bundled cookie policy. The active column shows the rules actually used; application authentication and cart protections remain in force."
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:119
-msgid "Search cookies or providers"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:120
-msgid "All decisions"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:120
-msgid "Filter decisions"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:121
-msgid "All sources"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:121
-msgid "Filter sources"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:122
-msgid "All"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:122
-msgid "Rows per page"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:125
-#: includes/admin/js/dashboard-sections.js:142
-msgid "Restore inheritance"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:125
-msgid "Bulk decision"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:126
-msgid "Apply to selected"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:127
-msgid "Restore all inherited choices"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:131
-msgid "Select visible cookies"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:139
-msgid "Decision for "
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:151
-msgid "Cookie name or prefix*"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:152
-msgid "New cookie decision"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:153
-msgid "Add cookie"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:155
-msgid "Choices are drafts until Save & Apply succeeds. Active decision shows the currently published policy."
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:157
-msgid "Save & Apply"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:158
-msgid "Reload saved policy"
-msgstr ""
-
-#: includes/admin/js/settings.js:384
-msgid "Server managed is required while the server compresses HTML. UltraCache Gzip and Brotli are unavailable in this mode. PHP encoder availability is separate from server compression."
-msgstr ""
-
-#: includes/admin/js/settings.js:386
-msgid "Choose UltraCache Gzip or Brotli only when the server does not already compress HTML and the corresponding PHP encoder is available. The server is checked on opening Cache and before enabling compression."
-msgstr ""
-
-#: includes/admin/js/ui.js:970
-msgid "Opening Cache runs the live HTML compression check; reopening the dropdown refreshes it. Server managed is required when the server already supplies gzip or Brotli; otherwise select an available UltraCache encoder."
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:133
-msgid "Cookie / provider"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:133
-msgid "Choice"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:133
-msgid "Active decision"
-msgstr ""
-
-#: includes/admin/js/dashboard-sections.js:133
-msgid "Inheritance"
-msgstr ""
-
-#: includes/admin/js/cache.js:840
-msgid "Measure"
-msgstr ""
-
-#: includes/admin/js/cache.js:840
-msgid "Measuring…"
-msgstr ""
-
-#: includes/class-frontend-error-reporter.php
-msgid "UltraCache frontend diagnostics are disabled."
-msgstr ""
-
-#: includes/class-frontend-error-reporter.php
-msgid "Only UltraCache runtime diagnostics are accepted."
-msgstr ""
-
-#: includes/class-frontend-error-reporter.php
-msgid "Only UltraCache-managed stylesheet diagnostics are accepted."
 msgstr ""

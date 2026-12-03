@@ -128,21 +128,14 @@ trait Ultra_Cache_WP_Warm_Coordination_Access_Trait
     }
 
     /**
-     * Write the complete legacy cron state option and verify durable readback.
+     * Write the complete legacy cron state option.
      *
      * @param array<string,mixed> $state Normalized state.
-     * @return bool
+     * @return void
      */
     private static function write_legacy_cron_warm_state_option(array $state)
     {
-        global $wpdb;
         update_option(ULTRACACHE_CRON_WARM_STATE_KEY, $state, false);
-        $raw = $wpdb instanceof wpdb ? $wpdb->get_var($wpdb->prepare('SELECT option_value FROM %i WHERE option_name=%s', $wpdb->options, ULTRACACHE_CRON_WARM_STATE_KEY)) : null;
-        $committed = null !== $raw && maybe_unserialize($raw) === $state;
-        if (!$committed) {
-            foreach (array(ULTRACACHE_CRON_WARM_STATE_KEY, 'alloptions', 'notoptions') as $key) { wp_cache_delete($key, 'options'); }
-        }
-        return $committed;
     }
 
     /**
@@ -152,16 +145,18 @@ trait Ultra_Cache_WP_Warm_Coordination_Access_Trait
      */
     private static function read_legacy_warmup_generation_option()
     {
-        global $wpdb;
-        if ($wpdb instanceof wpdb) {
-            // Long-running workers must observe another connection's flush,
-            // even after WordPress cached the old option in this request.
-            return max(0, (int) $wpdb->get_var($wpdb->prepare(
-                'SELECT option_value FROM %i WHERE option_name=%s',
-                $wpdb->options, 'ultracache_warmup_generation'
-            )));
-        }
         return max(0, (int) get_option('ultracache_warmup_generation', 0));
+    }
+
+    /**
+     * Write the legacy cache-flush generation option.
+     *
+     * @param int $generation Generation value.
+     * @return void
+     */
+    private static function write_legacy_warmup_generation_option($generation)
+    {
+        update_option('ultracache_warmup_generation', max(0, (int) $generation), false);
     }
 
     /**
@@ -243,7 +238,6 @@ trait Ultra_Cache_WP_Warm_Coordination_Access_Trait
      */
     private static function save_cron_warm_state(array $state)
     {
-        unset($state['persistenceFailed']);
         $state = array_merge(self::get_default_cron_warm_state(), $state);
         $state = self::normalize_legacy_cron_warm_decision_state($state);
 
@@ -290,11 +284,7 @@ trait Ultra_Cache_WP_Warm_Coordination_Access_Trait
             unset($state[$rate_field]);
         }
 
-        if (!self::write_legacy_cron_warm_state_option($state)) {
-            $state = array_merge(self::get_default_cron_warm_state(), self::read_legacy_cron_warm_state_option());
-            $state['persistenceFailed'] = true;
-            $state['lastError'] = self::maybe_translate('Warm worker state could not be saved.');
-        }
+        self::write_legacy_cron_warm_state_option($state);
         $state = self::overlay_warm_plan_on_cron_state(
             array_merge(self::get_default_cron_warm_state(), $state)
         );
@@ -392,16 +382,13 @@ trait Ultra_Cache_WP_Warm_Coordination_Access_Trait
     /**
      * Increment the current cache-flush generation.
      *
-     * @param string $reason Diagnostic context for a failed atomic update.
+     * @param string $reason Reserved for the atomic backend migration.
      * @return int
      */
     public static function bump_warmup_generation($reason = 'cache_flush')
     {
-        $generation = ultracache_increment_warmup_generation();
-        if (false === $generation) {
-            ultracache_debug_log('warmup generation update unconfirmed', array('reason' => (string) $reason));
-            return 0;
-        }
+        $generation = self::read_legacy_warmup_generation_option() + 1;
+        self::write_legacy_warmup_generation_option($generation);
         return $generation;
     }
 }

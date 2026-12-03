@@ -9,36 +9,8 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-require_once dirname(__DIR__, 2) . '/core/class-js-source-block-trait.php';
-
 trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
 {
-    use Ultra_Cache_JS_Source_Block_Trait;
-    /** Complete Bokifa's shared Swiper provider graph before script routing. */
-    public function complete_elementor_theme_script_dependencies()
-    {
-        if (!class_exists('Bokifa_Elementor', false) || !function_exists('wp_scripts')) {
-            return;
-        }
-        $scripts = wp_scripts();
-        $base = $scripts->registered['bokifa-elementor-frontend'] ?? null;
-        if (!$base) {
-            return;
-        }
-        // The shared class extends Elementor's SwiperBase and uses jQuery.
-        $base->deps = array_values(array_unique(array_merge((array) $base->deps, array('jquery', 'elementor-frontend-modules'))));
-        // These native widget handlers instantiate bokifaSwiperBase, but the
-        // theme declares only jquery + elementor-frontend for their scripts.
-        foreach (array('banner-carousel', 'brand', 'dokan-store', 'iconbox-list',
-            'image-carousel', 'posts-grid', 'product-authors', 'product-categories',
-            'product-genres', 'products', 'team-box', 'testimonial', 'text-carousel', 'timeline') as $widget) {
-            $consumer = $scripts->registered['bokifa-elementor-' . $widget] ?? null;
-            if ($consumer) {
-                $consumer->deps = array_values(array_unique(array_merge((array) $consumer->deps, array('bokifa-elementor-frontend'))));
-            }
-        }
-    }
-
     /**
      * Build a version/install signature for the persistent Elementor knowledge map.
      *
@@ -159,29 +131,20 @@ trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
         }
 
         $widgets = array();
-        $processor = new WP_HTML_Tag_Processor($html);
-        $template_depth = 0;
-        while ($processor->next_tag(array('tag_closers' => 'visit'))) {
-            // Template contents are inert source, not rendered widget instances.
-            // Use native tag/raw-text handling and the actual nested boundaries.
-            if ('TEMPLATE' === $processor->get_tag()) {
-                $template_depth = $processor->is_tag_closer() ? max(0, $template_depth - 1) : $template_depth + 1;
-                continue;
-            }
-            if ($template_depth > 0 || $processor->is_tag_closer()) { continue; }
-            $raw_widget = $processor->get_attribute('data-widget_type');
-            if (is_string($raw_widget)) {
-                $widget = $this->normalize_elementor_compatibility_widget_name($raw_widget);
+        if (preg_match_all('/\bdata-widget_type\s*=\s*["\']([^"\']+)["\']/i', $html, $matches)) {
+            foreach ((array) ($matches[1] ?? array()) as $raw_widget) {
+                $widget = $this->normalize_elementor_compatibility_widget_name(
+                    html_entity_decode((string) $raw_widget, ENT_QUOTES | ENT_HTML5, 'UTF-8')
+                );
                 if ('' !== $widget) {
                     $widgets[$widget] = true;
                 }
             }
+        }
 
-            $classes = $processor->get_attribute('class');
-            if (!is_string($classes)) { continue; }
-            foreach (preg_split('/[\t\n\f\r ]+/', $classes, -1, PREG_SPLIT_NO_EMPTY) as $class) {
-                if (!preg_match('/^elementor-widget-([a-z0-9_-]+)$/i', $class, $matches)) { continue; }
-                $widget = $this->normalize_elementor_compatibility_widget_name($matches[1]);
+        if (preg_match_all('/\belementor-widget-([a-z0-9_-]+)/i', $html, $matches)) {
+            foreach ((array) ($matches[1] ?? array()) as $raw_widget) {
+                $widget = $this->normalize_elementor_compatibility_widget_name($raw_widget);
                 if ('' !== $widget) {
                     $widgets[$widget] = true;
                 }
@@ -277,15 +240,13 @@ trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
         }
 
         $events = '(?:click|dblclick|mousedown|mouseup|pointerdown|pointerup|touchstart|touchend|keydown|keyup|keypress|submit|change|input|focus|blur)';
-        // jQuery on/one accept space-separated events and namespaces. An
-        // interaction can follow a custom/non-interactive event in that list.
-        $event_token = '[^\s"\'`$]+';
-        $event_list = '\s*(?:' . $event_token . '\s+)*' . $events . '(?:\.' . $event_token . ')?(?:\s+' . $event_token . ')*\s*';
         $patterns = array(
-            // Minified Elementor chunks also use static template literals.
-            '/\.(?:on|one)\s*\(\s*`' . $event_list . '`/i',
-            '/addEventListener\s*\(\s*`' . $events . '`/i',
-            '/\.(?:on|one)\s*\(\s*["\']' . $event_list . '["\']/i',
+            '/\.on\s*\(\s*["\']' . $events . '(?:\.[^"\']+)?["\']/i',
+            '/\.one\s*\(\s*["\']' . $events . '(?:\.[^"\']+)?["\']/i',
+            '/\.on\s*\([\s\S]{0,900}?["\']' . $events . '["\']\s*:/i',
+            '/\.one\s*\([\s\S]{0,900}?["\']' . $events . '["\']\s*:/i',
+            '/\.on\s*\([\s\S]{0,900}?\b' . $events . '\s*:/i',
+            '/\.one\s*\([\s\S]{0,900}?\b' . $events . '\s*:/i',
             '/addEventListener\s*\(\s*["\']' . $events . '["\']/i',
             '/\bon(?:click|dblclick|mousedown|mouseup|pointerdown|pointerup|touchstart|touchend|keydown|keyup|keypress|submit|change|input|focus|blur)\s*=/i',
         );
@@ -296,34 +257,6 @@ trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
             }
         }
 
-        // Object-form bindings belong to their actual argument, not a byte
-        // window that can stop before a later key or borrow a neighboring map.
-        $trivia = '(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*(?:\r?\n|$))*';
-        if (preg_match_all('/\.(?:on|one)\s*\(' . $trivia . '\{/i', $content, $maps, PREG_OFFSET_CAPTURE)) {
-            $key_pattern = '/\G(?:["\']' . $event_list . '["\']|' . $events . ')\s*:/i';
-            foreach ($maps[0] as $map) {
-                $open = $map[1] + strrpos($map[0], '{');
-                $found = false;
-                $property_start = true;
-                $parens = 0;
-                $brackets = 0;
-                $on_code = static function ($position, $depth) use ($content, $key_pattern, &$found, &$property_start, &$parens, &$brackets) {
-                    if ($found || 1 !== $depth) { return; }
-                    $char = $content[$position];
-                    if ($property_start && 0 === $parens && 0 === $brackets && !ctype_space($char)) {
-                        if (preg_match($key_pattern, $content, $unused, 0, $position)) { $found = true; return; }
-                        $property_start = false;
-                    }
-                    if ('(' === $char) { $parens++; }
-                    elseif (')' === $char) { $parens--; }
-                    elseif ('[' === $char) { $brackets++; }
-                    elseif (']' === $char) { $brackets--; }
-                    elseif (',' === $char && 0 === $parens && 0 === $brackets) { $property_start = true; }
-                };
-                $object = $this->runtime_js_scan_extract_js_brace_block_lexical($content, $open, strlen($content) - $open, $on_code);
-                if ('' !== $object && $found) { return true; }
-            }
-        }
         return false;
     }
 
@@ -368,8 +301,11 @@ trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
                 $next_start = max($start, (int) $matches[$index + 1][0][1]);
             }
 
-            // The next widget hook, rather than a byte budget, owns this boundary.
-            $segment_length = max(0, $next_start - $start);
+            // Keep the probe bounded even in a very large generated bootstrap.
+            $segment_length = min(6000, max(0, $next_start - $start));
+            if (0 === $segment_length) {
+                $segment_length = min(6000, max(0, $content_length - $start));
+            }
             $segment = substr($content, $start, $segment_length);
             $interactive = $this->elementor_compatibility_source_has_interaction_evidence($segment);
 
@@ -436,7 +372,7 @@ trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
      * @param array<int,string> $chunk_names    Webpack chunk names.
      * @return array<int,string>
      */
-    private function resolve_elementor_compatibility_chunk_bundle_paths($bootstrap_path, array $chunk_names, $named_chunks = false)
+    private function resolve_elementor_compatibility_chunk_bundle_paths($bootstrap_path, array $chunk_names)
     {
         $bootstrap_path = wp_normalize_path((string) $bootstrap_path);
         $directory = trailingslashit(wp_normalize_path(dirname($bootstrap_path)));
@@ -445,28 +381,19 @@ trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
         }
 
         $filesystem = function_exists('ultracache_get_wp_filesystem') ? ultracache_get_wp_filesystem() : false;
-        $entries = !$named_chunks && $filesystem && method_exists($filesystem, 'dirlist')
-            ? $filesystem->dirlist($directory, false, false) : array();
-        $entries = is_array($entries) ? $entries : array();
+        if (!$filesystem || !method_exists($filesystem, 'dirlist')) {
+            return array();
+        }
+
+        $entries = $filesystem->dirlist($directory, false, false);
+        if (!is_array($entries) || empty($entries)) {
+            return array();
+        }
 
         $resolved = array();
         foreach ($chunk_names as $chunk_name) {
             $chunk_name = trim((string) $chunk_name);
             if ('' === $chunk_name) {
-                continue;
-            }
-            // Current Elementor loads named chunks from assets/js/chunks.
-            // A chunk key is one filename component, never a filesystem path.
-            if ($named_chunks) {
-                if (!preg_match('/^[a-z0-9_-]+$/i', $chunk_name)) { continue; }
-                foreach (array('.js', '.min.js') as $suffix) {
-                    $candidate = $directory . 'chunks/' . $chunk_name . $suffix;
-                    $size = function_exists('ultracache_safe_filesize') ? ultracache_safe_filesize($candidate, 'elementor_compatibility_chunk_probe') : false;
-                    if (false !== $size && (int) $size > 0) {
-                        $resolved[wp_normalize_path($candidate)] = true;
-                        continue 2;
-                    }
-                }
                 continue;
             }
             $quoted = preg_quote($chunk_name, '/');
@@ -479,7 +406,7 @@ trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
                 }
                 $candidate = $directory . $entry_name;
                 $candidate_size = function_exists('ultracache_safe_filesize') ? ultracache_safe_filesize($candidate, 'elementor_compatibility_chunk_probe') : false;
-                if (false === $candidate_size) {
+                if (false === $candidate_size || (int) $candidate_size > 2097152) {
                     continue;
                 }
                 if (false === stripos($entry_name, '.min.js')) {
@@ -501,13 +428,13 @@ trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
 
     /**
      * Inspect one Elementor widget-handler mapping through either the original
-     * module source (when shipped), a webpack bundle, or a named loader chunk.
+     * module source (when shipped) or its generated webpack chunk bundle.
      *
      * @param string $widget        Widget name.
-     * @param string $module        Source module path or native loader chunk key.
+     * @param string $module        Webpack source-comment module path.
      * @param string $segment       Bootstrap source segment for this mapping.
      * @param string $analysis_path Local bootstrap path.
-     * @return array{interactive:bool,evidence:string,chunkSrcPaths?:array<int,string>}
+     * @return array{interactive:bool,evidence:string}
      */
     private function analyze_elementor_compatibility_handler_mapping($widget, $module, $segment, $analysis_path)
     {
@@ -519,48 +446,38 @@ trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
             return array('interactive' => false, 'evidence' => 'handler-mapping');
         }
 
-        $named_chunks = false === strpos($module, '/');
-        $handler_path = !$named_chunks ? $this->resolve_elementor_compatibility_module_path($analysis_path, $module) : '';
+        $handler_path = $this->resolve_elementor_compatibility_module_path($analysis_path, $module);
         $interactive = false;
         $handler_size = '' !== $handler_path && function_exists('ultracache_safe_filesize')
             ? ultracache_safe_filesize($handler_path, 'elementor_compatibility_handler_probe')
             : false;
-        if (false !== $handler_size) {
+        if (false !== $handler_size && (int) $handler_size <= 1048576) {
             $handler_source = ultracache_guarded_asset_file_get_contents($handler_path, 'js', 'elementor_js_handler_compatibility_scan', true);
             $interactive = is_string($handler_source) && $this->elementor_compatibility_source_has_interaction_evidence($handler_source);
         }
 
-        $chunk_names = array();
-        if ($named_chunks) { $chunk_names[$module] = true; }
-        if (!$named_chunks && preg_match_all('/__webpack_require__\.e\([\s\S]{0,260}?["\']([^"\']+)["\']\)/i', $segment, $chunk_matches)) {
-            foreach ((array) ($chunk_matches[1] ?? array()) as $chunk_name) {
-                $chunk_name = trim((string) $chunk_name);
-                if ('' !== $chunk_name) { $chunk_names[$chunk_name] = true; }
+        if (!$interactive) {
+            $chunk_names = array();
+            if (preg_match_all('/__webpack_require__\.e\([\s\S]{0,260}?["\']([^"\']+)["\']\)/i', $segment, $chunk_matches)) {
+                foreach ((array) ($chunk_matches[1] ?? array()) as $chunk_name) {
+                    $chunk_name = trim((string) $chunk_name);
+                    if ('' !== $chunk_name) {
+                        $chunk_names[$chunk_name] = true;
+                    }
+                }
             }
-        }
-        $chunk_src_paths = array();
-        foreach ($this->resolve_elementor_compatibility_chunk_bundle_paths($analysis_path, array_keys($chunk_names), $named_chunks) as $bundle_path) {
-            if (!$interactive) {
+            foreach ($this->resolve_elementor_compatibility_chunk_bundle_paths($analysis_path, array_keys($chunk_names)) as $bundle_path) {
                 $bundle_source = ultracache_guarded_asset_file_get_contents($bundle_path, 'js', 'elementor_js_chunk_compatibility_scan', true);
-                $interactive = is_string($bundle_source) && $this->elementor_compatibility_source_has_interaction_evidence($bundle_source);
-            }
-            // Source analysis prefers readable siblings; the native loader can
-            // serve either installed variant of this exact required chunk.
-            $variants = array($bundle_path);
-            if (!preg_match('/\.min\.js$/i', $bundle_path)) {
-                $minified = (string) preg_replace('/\.js$/i', '.min.js', $bundle_path);
-                if (false !== ultracache_safe_filesize($minified, 'elementor_compatibility_chunk_variant')) { $variants[] = $minified; }
-            }
-            foreach ($variants as $variant) {
-                $path = (string) wp_parse_url(ultracache_public_url_from_local_path($variant), PHP_URL_PATH);
-                if ('' !== $path) { $chunk_src_paths[strtolower($path)] = true; }
+                if (is_string($bundle_source) && $this->elementor_compatibility_source_has_interaction_evidence($bundle_source)) {
+                    $interactive = true;
+                    break;
+                }
             }
         }
 
         return array(
             'interactive' => $interactive,
             'evidence' => $interactive ? 'handler-mapping+interaction-binding' : 'handler-mapping',
-            'chunkSrcPaths' => array_keys($chunk_src_paths),
         );
     }
 
@@ -609,7 +526,7 @@ trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
         }
         $size = (int) $size_value;
         $mtime = (int) $mtime_value;
-        if ($size < 1) {
+        if ($size < 1 || $size > 2097152) {
             return array();
         }
 
@@ -623,10 +540,7 @@ trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
             $unminified_size = '' !== $unminified && function_exists('ultracache_safe_filesize')
                 ? ultracache_safe_filesize($unminified, 'elementor_compatibility_unminified_probe')
                 : false;
-            $unminified_mtime = false !== $unminified_size
-                ? ultracache_safe_filemtime($unminified, 'elementor_compatibility_unminified_freshness') : false;
-            if (false !== $unminified_size && (int) $unminified_size > 0
-                && false !== $unminified_mtime && (int) $unminified_mtime >= $mtime && is_readable($unminified)) {
+            if (false !== $unminified_size && (int) $unminified_size <= 2097152) {
                 $analysis_path = $unminified;
             }
         }
@@ -634,7 +548,7 @@ trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
         $analysis_size = (int) (function_exists('ultracache_safe_filesize') ? ultracache_safe_filesize($analysis_path, 'elementor_compatibility_analysis_probe') : 0);
         $analysis_mtime = (int) (function_exists('ultracache_safe_filemtime') ? ultracache_safe_filemtime($analysis_path, 'elementor_compatibility_analysis_probe') : 0);
         $cache_key = hash('sha256', $handle . '|' . wp_normalize_path($local_path));
-        $fingerprint = '11|' . $mtime . ':' . $size . '|' . hash('sha256', wp_normalize_path($analysis_path)) . '|' . $analysis_mtime . ':' . $analysis_size;
+        $fingerprint = $mtime . ':' . $size . '|' . $analysis_mtime . ':' . $analysis_size;
         if (isset($knowledge['scripts'][$cache_key])
             && is_array($knowledge['scripts'][$cache_key])
             && (string) ($knowledge['scripts'][$cache_key]['fingerprint'] ?? '') === $fingerprint) {
@@ -642,16 +556,7 @@ trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
         }
 
         $content = ultracache_guarded_asset_file_get_contents($analysis_path, 'js', 'elementor_js_compatibility_scan', true);
-        if ((!is_string($content) || '' === $content || strlen($content) !== $analysis_size) && $analysis_path !== $local_path) {
-            // A preferred sibling is optional evidence. A failed/short read must
-            // not erase analysis of the actual nonempty asset served to visitors.
-            $analysis_path = $local_path;
-            $analysis_size = $size;
-            $analysis_mtime = $mtime;
-            $fingerprint = '11|' . $mtime . ':' . $size . '|' . hash('sha256', wp_normalize_path($analysis_path)) . '|' . $analysis_mtime . ':' . $analysis_size;
-            $content = ultracache_guarded_asset_file_get_contents($analysis_path, 'js', 'elementor_js_compatibility_scan', true);
-        }
-        if (!is_string($content) || '' === $content || strlen($content) !== $analysis_size) {
+        if (!is_string($content) || '' === $content) {
             return array();
         }
 
@@ -667,28 +572,18 @@ trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
             $widget_map[$widget] = $mapping;
         }
 
-        if (preg_match_all('/attachHandler\(\s*["\']([^"\']+)["\']\s*,/i', $content, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) {
+        if (preg_match_all('/attachHandler\(\s*["\']([^"\']+)["\'][\s\S]{0,1400}?["\'](\.\.\/modules\/[^"\']+\.js)["\']/i', $content, $matches, PREG_SET_ORDER)) {
             foreach ($matches as $match) {
-                $widget = $this->normalize_elementor_compatibility_widget_name((string) ($match[1][0] ?? ''));
-                $module = '';
-                $open = $match[0][1] + strpos($match[0][0], '(');
-                // The registration owns this complete call. A late module path
-                // is valid; a literal in the next registration is not evidence.
-                $on_code = static function ($position) use ($content, &$module) {
-                    if ('' === $module && in_array($content[$position], array('"', "'"), true)
-                        && preg_match('/\G["\'](\.\.\/modules\/[^"\']+\.js)["\']/i', $content, $path, 0, $position)) {
-                        $module = (string) $path[1];
-                    }
-                };
-                $segment = $this->runtime_js_scan_extract_js_brace_block_lexical($content, $open, strlen($content) - $open, $on_code);
-                if ('' === $widget || '' === $module || '' === $segment) {
+                $widget = $this->normalize_elementor_compatibility_widget_name((string) ($match[1] ?? ''));
+                $module = (string) ($match[2] ?? '');
+                if ('' === $widget || '' === $module) {
                     continue;
                 }
 
                 $mapping = $this->analyze_elementor_compatibility_handler_mapping(
                     $widget,
                     $module,
-                    $segment,
+                    (string) ($match[0] ?? ''),
                     $analysis_path
                 );
                 $interactive = !empty($mapping['interactive']);
@@ -697,7 +592,6 @@ trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
                     $widget_map[$widget] = array(
                         'interactive' => $interactive,
                         'evidence' => $interactive ? 'attach-handler+interaction-binding' : 'attach-handler',
-                        'chunkSrcPaths' => $mapping['chunkSrcPaths'],
                     );
                 }
             }
@@ -708,8 +602,6 @@ trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
         // the bootstrap source. Parse both the initial object map and later
         // conditional assignments, then inspect their installed chunk bundles.
         $core_mapping_patterns = array(
-            '/["\'`]([a-z0-9_-]+)\.default["\'`]\s*:\s*\(\)\s*=>\s*__elementorLoadChunk\(\s*["\'`]([a-z0-9_-]+)["\'`]\s*\)/i',
-            '/elementsHandlers\[["\'`]([a-z0-9_-]+)\.default["\'`]\]\s*=\s*\(\)\s*=>\s*__elementorLoadChunk\(\s*["\'`]([a-z0-9_-]+)["\'`]\s*\)/i',
             '/["\']([a-z0-9_-]+)\.default["\']\s*:\s*\(\)\s*=>[\s\S]{0,1400}?["\'](\.\.\/(?:assets|modules)\/[^"\']+\.js)["\']/i',
             '/elementsHandlers\[["\']([a-z0-9_-]+)\.default["\']\]\s*=\s*\(\)\s*=>[\s\S]{0,1400}?["\'](\.\.\/(?:assets|modules)\/[^"\']+\.js)["\']/i',
         );
@@ -734,7 +626,6 @@ trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
                     $widget_map[$widget] = array(
                         'interactive' => $interactive,
                         'evidence' => $interactive ? 'core-handler-registry+interaction-binding' : 'core-handler-registry',
-                        'chunkSrcPaths' => $mapping['chunkSrcPaths'],
                     );
                 }
             }
@@ -896,21 +787,7 @@ trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
         $knowledge = $this->get_elementor_js_compatibility_knowledge();
         $knowledge_before = wp_json_encode($knowledge);
         $live_dependencies = $this->collect_live_elementor_widget_script_dependencies($widgets);
-        $wp_scripts = function_exists('wp_scripts') ? clone wp_scripts() : (object) array('registered' => array());
-        // A Warm/STORE caller has its own WordPress registry, not the frontend
-        // request's registrations. Use the actual source/dependency identities
-        // already carried by this rendered response, without changing globals
-        // or treating a filename as an owner. Current HTML also supersedes a
-        // same-named registration belonging to the caller's different page.
-        foreach ($this->collect_script_dependency_records_from_html($html) as $record) {
-            if (empty($record['has_src'])) { continue; }
-            $handle = sanitize_key((string) $this->extract_attribute_from_html_tag($record['open'], 'data-ultracache-handle'));
-            if ('' === $handle) { continue; }
-            $declared = (string) $this->extract_attribute_from_html_tag($record['open'], 'data-ultracache-deps');
-            $dependencies = '' !== $declared ? explode(',', $declared) : (array) ($wp_scripts->registered[$handle]->deps ?? array());
-            $dependencies = array_values(array_unique(array_filter(array_map('sanitize_key', $dependencies))));
-            $wp_scripts->registered[$handle] = new _WP_Dependency($handle, (string) $record['src'], $dependencies, null, null);
-        }
+        $wp_scripts = function_exists('wp_scripts') ? wp_scripts() : null;
         $analyses = array();
 
         if (is_object($wp_scripts) && isset($wp_scripts->registered) && is_array($wp_scripts->registered)) {
@@ -957,7 +834,6 @@ trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
                 ? $live_dependencies[$widget]
                 : array();
             $bootstrap_handles = array();
-            $widget_chunk_paths = array();
             $interactive = false;
             $evidence = array();
 
@@ -967,12 +843,11 @@ trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
                     continue;
                 }
 
-                // A declared dependency can own the input bindings while this
-                // mapped bootstrap still creates the widget using that dependency.
-                $bootstrap_handle = sanitize_key((string) ($analysis['handle'] ?? ''));
-                if ('' !== $bootstrap_handle) { $bootstrap_handles[$bootstrap_handle] = true; }
-                foreach ((array) ($mapped_widgets[$widget]['chunkSrcPaths'] ?? array()) as $path) { $widget_chunk_paths[$path] = true; }
                 if (!empty($mapped_widgets[$widget]['interactive'])) {
+                    $bootstrap_handle = sanitize_key((string) ($analysis['handle'] ?? ''));
+                    if ('' !== $bootstrap_handle) {
+                        $bootstrap_handles[$bootstrap_handle] = true;
+                    }
                     $interactive = true;
                     $evidence[] = sanitize_key((string) ($mapped_widgets[$widget]['evidence'] ?? 'handler-interaction'));
                 }
@@ -996,21 +871,27 @@ trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
                 }
             }
 
-            if (!$interactive) { $bootstrap_handles = array(); }
+            $previous = isset($knowledge['widgets'][$widget]) && is_array($knowledge['widgets'][$widget])
+                ? $knowledge['widgets'][$widget]
+                : array();
 
-            // Widget decisions are a projection of this response's current
-            // source facts and declared dependencies. Cached source analyses
-            // remain reusable; an earlier page's positive widget decision must
-            // not overrule fresh contrary evidence or retain obsolete owners.
+            // Reuse positive knowledge from the same installed-version signature.
+            // Negative results are not sticky: later pages/addons can add stronger
+            // handler evidence and promote the widget safely.
+            if (!$interactive && !empty($previous['interactive'])) {
+                $interactive = true;
+                $evidence[] = 'persistent-versioned-knowledge';
+            }
+
             $merged_dependencies = array();
-            foreach ($widget_dependencies as $dependency) {
+            foreach (array_merge((array) ($previous['dependencies'] ?? array()), $widget_dependencies) as $dependency) {
                 $dependency = sanitize_key((string) $dependency);
                 if ('' !== $dependency) {
                     $merged_dependencies[$dependency] = true;
                 }
             }
             $merged_bootstraps = array();
-            foreach (array_keys($bootstrap_handles) as $bootstrap_handle) {
+            foreach (array_merge((array) ($previous['bootstrapHandles'] ?? array()), array_keys($bootstrap_handles)) as $bootstrap_handle) {
                 $bootstrap_handle = sanitize_key((string) $bootstrap_handle);
                 if ('' !== $bootstrap_handle) {
                     $merged_bootstraps[$bootstrap_handle] = true;
@@ -1021,14 +902,13 @@ trait Ultra_Cache_Engine_Elementor_JS_Compatibility_Trait
                 'interactive' => $interactive,
                 'dependencies' => array_keys($merged_dependencies),
                 'bootstrapHandles' => array_keys($merged_bootstraps),
-                'evidence' => array_values(array_unique(array_filter($evidence))),
+                'evidence' => array_values(array_unique(array_filter(array_merge((array) ($previous['evidence'] ?? array()), $evidence)))),
             );
 
             if (!$interactive) {
                 continue;
             }
 
-            $protected_src_paths += $widget_chunk_paths;
             foreach (array_keys($merged_dependencies) as $dependency) {
                 $protected[$dependency] = true;
             }

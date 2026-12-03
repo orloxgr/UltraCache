@@ -108,16 +108,6 @@ function ultracache_woocommerce_endpoint_contract_option_key()
     return 'ultracache_woocommerce_endpoint_contract_v1';
 }
 
-/** Plugin-state hooks run while Woo's classes still exist after deactivation. */
-function ultracache_woocommerce_runtime_is_active()
-{
-    if (isset($GLOBALS['ultracache_woocommerce_runtime_active_override'])
-        && is_bool($GLOBALS['ultracache_woocommerce_runtime_active_override'])) {
-        return $GLOBALS['ultracache_woocommerce_runtime_active_override'];
-    }
-    return class_exists('WooCommerce') || defined('WC_VERSION') || function_exists('WC');
-}
-
 /**
  * Normalize one local WooCommerce page URL to the public request path used by
  * UltraCache's early cache and server-rule layers.
@@ -227,7 +217,7 @@ function ultracache_build_woocommerce_dynamic_query_rule($url)
 function ultracache_get_woocommerce_dynamic_query_rules()
 {
     $contract = ultracache_get_woocommerce_endpoint_contract();
-    if (empty($contract['active'])) {
+    if (empty($contract['active']) || empty($contract['available'])) {
         return array();
     }
 
@@ -265,7 +255,7 @@ function ultracache_get_woocommerce_dynamic_query_rules()
 function ultracache_get_woocommerce_dynamic_query_keys()
 {
     $contract = ultracache_get_woocommerce_endpoint_contract();
-    if (empty($contract['active'])) {
+    if (empty($contract['active']) || empty($contract['available'])) {
         return array();
     }
 
@@ -363,86 +353,21 @@ function ultracache_woocommerce_routing_runtime_ready()
         && method_exists($wp_rewrite, 'get_page_permastruct');
 }
 
-/** Resolve the public route without the operator's permission to read a private page. */
-function ultracache_get_woocommerce_public_page_permalink($page_key, $page_id)
-{
-    $status = get_post_status_object(get_post_status($page_id));
-    if (!$status || empty($status->private)) {
-        return wc_get_page_permalink($page_key, false);
-    }
-
-    // Core chooses a pretty private-page URL only for readers with access.
-    // Admin heartbeat and anonymous workers must not publish different routing
-    // fingerprints and purge each other's HTML. Scope this to the URL lookup:
-    // retain the actual current user, page status and Woo/permalink filters.
-    $public_reader = static function ($caps, $cap, $user_id, $args) use ($page_id) {
-        return 'read_post' === $cap && (int) ($args[0] ?? 0) === (int) $page_id
-            ? array('do_not_allow') : $caps;
-    };
-    add_filter('map_meta_cap', $public_reader, PHP_INT_MAX, 4);
-    try {
-        return wc_get_page_permalink($page_key, false);
-    } finally {
-        remove_filter('map_meta_cap', $public_reader, PHP_INT_MAX);
-    }
-}
-
-/** Resolve real translated assignments through Woo's own page/permalink filters. */
-function ultracache_get_woocommerce_public_page_routes($page_key, $page_id, $url)
-{
-    $routes = array($page_id => $url);
-    $capabilities = function_exists('ultracache_multilingual_get_capabilities')
-        ? ultracache_multilingual_get_capabilities() : array();
-    if ('translated-objects' !== ($capabilities['contentModel'] ?? '')) { return $routes; }
-    foreach (ultracache_multilingual_get_active_language_codes() as $language) {
-        $translated_id = ultracache_multilingual_get_translated_object_id($page_id, 'page', $language);
-        if ($translated_id < 1 || isset($routes[$translated_id])) { continue; }
-        $translated_url = ultracache_multilingual_run_in_language($language, static function () use ($page_key, $translated_id) {
-            $hook = 'woocommerce_get_' . $page_key . '_page_id';
-            $assignment = static function () use ($translated_id) { return $translated_id; };
-            add_filter($hook, $assignment, PHP_INT_MAX);
-            try { return ultracache_get_woocommerce_public_page_permalink($page_key, $translated_id); }
-            finally { remove_filter($hook, $assignment, PHP_INT_MAX); }
-        });
-        if (is_string($translated_url) && '' !== $translated_url) { $routes[$translated_id] = $translated_url; }
-    }
-    return $routes;
-}
-
 /**
  * Build the current WooCommerce public dynamic-page contract from the modern
- * WooCommerce page APIs.
+ * WooCommerce page APIs. UltraCache intentionally does not maintain a legacy
+ * WooCommerce 8.x compatibility resolver.
  *
  * The builder is safe to call during early WordPress bootstrap. When the
  * rewrite runtime has not been initialized yet, it returns an unavailable
- * diagnostic observation instead of calling permalink helpers that require
- * the global WP_Rewrite instance. Incomplete metadata is not cache admission.
+ * fail-closed observation instead of calling permalink helpers that require
+ * the global WP_Rewrite instance.
  *
  * @return array<string,mixed>
  */
 function ultracache_build_woocommerce_endpoint_contract()
 {
-    $capabilities = function_exists('ultracache_multilingual_get_capabilities')
-        ? ultracache_multilingual_get_capabilities() : array();
-    $default_language = function_exists('ultracache_multilingual_get_default_language')
-        ? ultracache_multilingual_get_default_language() : '';
-    if ('translated-objects' === ($capabilities['contentModel'] ?? '')
-        && !empty($capabilities['canSwitchRuntimeLanguage']) && '' !== $default_language) {
-        // Woo's page assignments/permalinks are filtered by the current language.
-        // A stored routing contract describes the site, not its requesting visitor.
-        // Resolve its primary assignments in one stable context; the existing
-        // route collector still includes every configured translation. The
-        // provider owns switching and restoration, including exceptional exits.
-        return ultracache_multilingual_run_in_language($default_language,
-            'ultracache_resolve_woocommerce_endpoint_contract');
-    }
-    return ultracache_resolve_woocommerce_endpoint_contract();
-}
-
-/** Resolve the contract inside its selected provider language context. */
-function ultracache_resolve_woocommerce_endpoint_contract()
-{
-    $active = ultracache_woocommerce_runtime_is_active();
+    $active = class_exists('WooCommerce') || defined('WC_VERSION') || function_exists('WC');
     $modern_api_available = $active
         && function_exists('wc_get_page_id')
         && function_exists('wc_get_page_permalink')
@@ -491,7 +416,7 @@ function ultracache_resolve_woocommerce_endpoint_contract()
 
         // Passing false prevents WooCommerce from falling back to home_url()
         // when an assigned page is missing or has no usable permalink.
-        $url = esc_url_raw((string) ultracache_get_woocommerce_public_page_permalink($page_key, $page_id));
+        $url = esc_url_raw((string) wc_get_page_permalink($page_key, false));
         if ('' === $url) {
             continue;
         }
@@ -502,33 +427,29 @@ function ultracache_resolve_woocommerce_endpoint_contract()
         $contract['pageIds'][$page_key] = $page_id;
         $contract['pageUrls'][$page_key] = $url;
 
-        foreach (ultracache_get_woocommerce_public_page_routes($page_key, $page_id, $url) as $route_id => $route_url) {
-            $path = ultracache_normalize_woocommerce_dynamic_path($route_url);
-            if ('' !== $path) {
-                // A root path is only the WooCommerce page route when WordPress
-                // actually assigns that page as the static front page. This keeps
-                // filtered/fallback root URLs from broadening the contract to '/'.
-                if ('/' !== $path || (
-                    'page' === (string) get_option('show_on_front', '')
-                    && $route_id === absint(get_option('page_on_front', 0))
-                )) {
-                    $contract['dynamicPaths'][$path] = $path;
-                }
+        $path = ultracache_normalize_woocommerce_dynamic_path($url);
+        if ('' !== $path) {
+            // A root path is only the WooCommerce page route when WordPress
+            // actually assigns that page as the static front page. This keeps
+            // filtered/fallback root URLs from broadening the contract to '/'.
+            if ('/' !== $path || (
+                'page' === (string) get_option('show_on_front', '')
+                && $page_id === absint(get_option('page_on_front', 0))
+            )) {
+                $contract['dynamicPaths'][$path] = $path;
             }
+        }
 
-            $query_rule = ultracache_build_woocommerce_dynamic_query_rule($route_url);
-            if (!empty($query_rule)) {
-                $rule_key = hash('sha256', (string) wp_json_encode($query_rule, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
-                $contract['dynamicQueryRules'][$rule_key] = $query_rule;
-            }
+        $query_rule = ultracache_build_woocommerce_dynamic_query_rule($url);
+        if (!empty($query_rule)) {
+            $rule_key = hash('sha256', (string) wp_json_encode($query_rule, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+            $contract['dynamicQueryRules'][$rule_key] = $query_rule;
         }
     }
 
-    $endpoint_query_vars_read = false;
     if (function_exists('WC')) {
         $woocommerce = WC();
         if (is_object($woocommerce) && isset($woocommerce->query) && is_object($woocommerce->query) && method_exists($woocommerce->query, 'get_query_vars')) {
-            $endpoint_query_vars_read = true;
             foreach ((array) $woocommerce->query->get_query_vars() as $endpoint_key => $endpoint_slug) {
                 $endpoint_key = sanitize_key((string) $endpoint_key);
                 $endpoint_slug = trim(sanitize_text_field((string) $endpoint_slug), " \t\n\r\0\x0B/");
@@ -559,12 +480,10 @@ function ultracache_resolve_woocommerce_endpoint_contract()
     }
 
     if ('' !== $root_endpoint_base_key) {
-        if (!$endpoint_query_vars_read) {
+        if (empty($contract['endpointSlugs'])) {
             $contract['available'] = false;
             $contract['reason'] = 'endpoint-query-vars-unavailable';
         } else {
-            // A successfully read empty map means no configured endpoints.
-            // The known base-page routes remain valid, including the homepage.
             $base_url = (string) ($contract['pageUrls'][$root_endpoint_base_key] ?? home_url('/'));
             foreach (array_keys($contract['endpointSlugs']) as $endpoint_key) {
                 $endpoint_url = esc_url_raw((string) wc_get_endpoint_url($endpoint_key, '', $base_url));
@@ -574,6 +493,14 @@ function ultracache_resolve_woocommerce_endpoint_contract()
                 }
             }
         }
+    }
+
+    if (!$contract['available']) {
+        $contract['pageIds'] = array();
+        $contract['pageUrls'] = array();
+        $contract['dynamicPaths'] = array();
+        $contract['dynamicQueryRules'] = array();
+        $contract['dynamicQueryKeys'] = array();
     }
 
     $contract['dynamicPaths'] = array_values($contract['dynamicPaths']);
@@ -624,7 +551,7 @@ function ultracache_resolve_woocommerce_endpoint_contract()
  */
 function ultracache_get_woocommerce_endpoint_contract()
 {
-    $active = ultracache_woocommerce_runtime_is_active();
+    $active = class_exists('WooCommerce') || defined('WC_VERSION') || function_exists('WC');
     $stored = get_option(ultracache_woocommerce_endpoint_contract_option_key(), array());
     $stored = is_array($stored) ? $stored : array();
 
@@ -642,9 +569,20 @@ function ultracache_get_woocommerce_endpoint_contract()
     }
 
     // First install with no persisted contract: return the builder's guarded
-    // incomplete observation. It will be replaced by the live contract once
+    // fail-closed observation. It will be replaced by the live contract once
     // admin_init/shutdown synchronization runs after normal bootstrap.
     return ultracache_build_woocommerce_endpoint_contract();
+}
+
+/**
+ * Whether WooCommerce is active but its modern routing contract is unavailable.
+ *
+ * @return bool
+ */
+function ultracache_woocommerce_endpoint_contract_requires_fail_closed()
+{
+    $contract = ultracache_get_woocommerce_endpoint_contract();
+    return !empty($contract['active']) && empty($contract['available']);
 }
 
 /**
@@ -655,7 +593,7 @@ function ultracache_get_woocommerce_endpoint_contract()
 function ultracache_get_woocommerce_dynamic_paths()
 {
     $contract = ultracache_get_woocommerce_endpoint_contract();
-    if (empty($contract['active'])) {
+    if (empty($contract['active']) || empty($contract['available'])) {
         return array();
     }
 
@@ -670,7 +608,7 @@ function ultracache_get_woocommerce_dynamic_paths()
 }
 
 /**
- * Return the visitor-language WooCommerce base page URL.
+ * Return one resolved WooCommerce base page URL from the endpoint contract.
  *
  * @param string $page_key cart, checkout, or myaccount.
  * @return string
@@ -678,16 +616,6 @@ function ultracache_get_woocommerce_dynamic_paths()
 function ultracache_get_woocommerce_page_url($page_key)
 {
     $page_key = sanitize_key((string) $page_key);
-    if (!in_array($page_key, array('cart', 'checkout', 'myaccount'), true)) { return ''; }
-    if (ultracache_woocommerce_runtime_is_active() && ultracache_woocommerce_routing_runtime_ready()
-        && function_exists('wc_get_page_id') && function_exists('wc_get_page_permalink')) {
-        // The persistent routing identity uses the default language; frontend
-        // navigation must continue to follow Woo's current-language assignment.
-        $page_id = (int) wc_get_page_id($page_key);
-        if ($page_id < 1) { return ''; }
-        $url = esc_url_raw((string) ultracache_get_woocommerce_public_page_permalink($page_key, $page_id));
-        return function_exists('ultracache_is_local_site_url') && !ultracache_is_local_site_url($url) ? '' : $url;
-    }
     $contract = ultracache_get_woocommerce_endpoint_contract();
     $url = isset($contract['pageUrls'][$page_key]) ? esc_url_raw((string) $contract['pageUrls'][$page_key]) : '';
 

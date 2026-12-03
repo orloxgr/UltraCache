@@ -52,21 +52,14 @@ final class Ultra_Cache_Object_Cache_APCu_Backend extends Ultra_Cache_Object_Cac
 		return $this->context->read_apcu_payload($key, $group);
 	}
 
-	protected function preserve_runtime_on_forced_miss($key, $group) {
-		return $this->is_runtime_dirty($key, $group) || parent::preserve_runtime_on_forced_miss($key, $group);
-	}
-
 	protected function write_persistent_payload($key, $group, $payload, $expire) {
 		if ($this->context->write_apcu_payload($key, $group, $payload, (int) $expire)) {
 			$this->clear_runtime_dirty($key, $group);
 			return true;
 		}
-		// Local fallback must not claim success while an old shared value remains.
-		$invalidated = $this->context->delete_persistent_payload($key, $group);
-		if ($invalidated) {
-			$this->mark_runtime_dirty($key, $group);
-		}
-		return $invalidated;
+		$this->mark_runtime_dirty($key, $group);
+		// Preserve the existing request-local success fallback after APCu write failure.
+		return true;
 	}
 
 	public function add($key, $data, $group = 'default', $expire = 0) {
@@ -251,9 +244,9 @@ final class Ultra_Cache_Object_Cache_APCu_Backend extends Ultra_Cache_Object_Cac
 		return parent::flush();
 	}
 
-	public function flush_runtime($persistent_only = false) {
+	public function flush_runtime() {
 		$this->runtime_dirty = array();
-		return parent::flush_runtime($persistent_only);
+		return parent::flush_runtime();
 	}
 
 	public function reset_runtime() {

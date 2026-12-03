@@ -26,10 +26,6 @@ abstract class Ultra_Cache_Object_Cache_Abstract_Backend implements Ultra_Cache_
 		return true;
 	}
 
-	protected function preserve_runtime_on_forced_miss($key, $group) {
-		return $this->context->persistent_read_failed();
-	}
-
 	public function get($key, $group = 'default', $force = false, &$found = null) {
 		$group = $this->context->normalize_group($group);
 		$key = $this->context->normalize_key($key);
@@ -52,15 +48,7 @@ abstract class Ultra_Cache_Object_Cache_Abstract_Backend implements Ultra_Cache_
 		}
 
 		$payload = $this->read_persistent_payload($key, $group);
-		return $this->get_persistent_result($key, $group, $force, $payload, $found);
-	}
-
-	/** Apply the same cache semantics to an individual or batched persistent read. */
-	protected function get_persistent_result($key, $group, $force, $payload, &$found = null) {
 		if (!is_array($payload) || !array_key_exists('value', $payload)) {
-			if ($force && !$this->preserve_runtime_on_forced_miss($key, $group)) {
-				$this->context->runtime_delete($key, $group);
-			}
 			$found = false;
 			$this->context->record_miss();
 			return false;
@@ -80,21 +68,12 @@ abstract class Ultra_Cache_Object_Cache_Abstract_Backend implements Ultra_Cache_
 		return $this->context->runtime_get($key, $group);
 	}
 
-	public function get_multiple($keys, $group = 'default', $force = false) {
-		$values = array();
-		foreach ((array) $keys as $key) {
-			$found = false;
-			$values[$key] = $this->get($key, $group, $force, $found);
-		}
-		return $values;
-	}
-
 	public function set($key, $data, $group = 'default', $expire = 0) {
 		$group = $this->context->normalize_group($group);
 		$key = $this->context->normalize_key($key);
 
+		$this->context->runtime_set($key, $group, $data);
 		if ($this->context->is_non_persistent_group($group)) {
-			$this->context->runtime_set($key, $group, $data);
 			return true;
 		}
 
@@ -102,11 +81,7 @@ abstract class Ultra_Cache_Object_Cache_Abstract_Backend implements Ultra_Cache_
 		if (!is_array($payload)) {
 			return false;
 		}
-		if (!$this->write_persistent_payload($key, $group, $payload, (int) $expire)) {
-			return false;
-		}
-		$this->context->runtime_set($key, $group, $data);
-		return true;
+		return $this->write_persistent_payload($key, $group, $payload, (int) $expire);
 	}
 
 	public function add($key, $data, $group = 'default', $expire = 0) {
@@ -138,8 +113,12 @@ abstract class Ultra_Cache_Object_Cache_Abstract_Backend implements Ultra_Cache_
 		$group = $this->context->normalize_group($group);
 		$key = $this->context->normalize_key($key);
 
-		if ('runtime' === $this->name || $this->context->is_non_persistent_group($group)) {
-			return $this->context->runtime_has($key, $group) ? $this->set($key, $data, $group, (int) $expire) : false;
+		if ($this->context->runtime_has($key, $group)) {
+			return $this->set($key, $data, $group, (int) $expire);
+		}
+
+		if ($this->context->is_non_persistent_group($group)) {
+			return false;
 		}
 
 		$found = false;
@@ -233,13 +212,13 @@ abstract class Ultra_Cache_Object_Cache_Abstract_Backend implements Ultra_Cache_
 
 	public function flush() {
 		$this->context->runtime_clear();
-		$success = $this->context->flush_persistent_cache();
+		$this->context->flush_persistent_cache();
 		$this->context->after_flush();
-		return $success;
+		return true;
 	}
 
-	public function flush_runtime($persistent_only = false) {
-		return $this->context->runtime_clear($persistent_only);
+	public function flush_runtime() {
+		return $this->context->runtime_clear();
 	}
 
 	public function reset_runtime() {
@@ -249,7 +228,8 @@ abstract class Ultra_Cache_Object_Cache_Abstract_Backend implements Ultra_Cache_
 	public function flush_group($group) {
 		$group = $this->context->normalize_group($group);
 		$this->context->runtime_clear_group($group);
-		return $this->context->is_non_persistent_group($group) ? true : $this->context->flush_persistent_group($group);
+		$this->context->flush_persistent_group($group);
+		return true;
 	}
 
 	public function health() {

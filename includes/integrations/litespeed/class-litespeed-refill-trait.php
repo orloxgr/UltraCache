@@ -50,15 +50,15 @@ trait Ultra_Cache_WP_LiteSpeed_Refill_Trait
     private static function get_litespeed_refill_buckets()
     {
         $settings = self::get_dashboard_settings();
-        $policy = function_exists('ultracache_get_html_cache_policy')
-            ? ultracache_get_html_cache_policy()
-            : array('buckets' => array('html'));
+        $policy = function_exists('ultracache_get_html_variant_policy')
+            ? ultracache_get_html_variant_policy($settings)
+            : array('buckets' => array('orig'));
         $buckets = array_values(array_intersect(
-            array('html'),
-            (array) ($policy['buckets'] ?? array('html'))
+            array('orig', 'webp', 'avif'),
+            (array) ($policy['buckets'] ?? array('orig'))
         ));
 
-        return empty($buckets) ? array('html') : $buckets;
+        return empty($buckets) ? array('orig') : $buckets;
     }
 
     /**
@@ -219,10 +219,13 @@ trait Ultra_Cache_WP_LiteSpeed_Refill_Trait
      * @param string $bucket UltraCache HTML bucket.
      * @return array<string,mixed>
      */
-    private static function get_litespeed_refill_request_args()
+    private static function get_litespeed_refill_request_args($bucket)
     {
-        $accept = function_exists('ultracache_get_html_request_accept')
-            ? ultracache_get_html_request_accept()
+        $bucket = in_array((string) $bucket, array('orig', 'webp', 'avif'), true)
+            ? (string) $bucket
+            : 'orig';
+        $accept = function_exists('ultracache_get_accept_header_for_html_bucket')
+            ? ultracache_get_accept_header_for_html_bucket($bucket)
             : 'text/html,application/xhtml+xml';
 
         return array(
@@ -259,7 +262,7 @@ trait Ultra_Cache_WP_LiteSpeed_Refill_Trait
             );
         }
 
-        $args = self::get_litespeed_refill_request_args();
+        $args = self::get_litespeed_refill_request_args($bucket);
         $args['sslverify'] = !function_exists('ultracache_is_local_https_url')
             || !ultracache_is_local_https_url($url);
 
@@ -324,8 +327,7 @@ trait Ultra_Cache_WP_LiteSpeed_Refill_Trait
             'sharedCacheState' => self::get_litespeed_refill_response_header($response, 'x-ultracache-shared-cache-state'),
             'sharedCacheReason' => self::get_litespeed_refill_response_header($response, 'x-ultracache-shared-cache-reason'),
         );
-        // QUIC.cloud metadata describes its own layer, not an origin LSCache HIT.
-        $status_header = strtolower(trim((string) $headers['xLiteSpeedCache']));
+        $status_header = strtolower(trim((string) ($headers['xLiteSpeedCache'] ?: $headers['xQcCache'])));
         $litespeed_control = strtolower(trim((string) $headers['xLiteSpeedCacheControl']));
         $cache_status = 'INCONCLUSIVE';
         if (false !== strpos($status_header, 'bypass')
@@ -348,7 +350,6 @@ trait Ultra_Cache_WP_LiteSpeed_Refill_Trait
         $cookie_policy = function_exists('ultracache_response_cookie_cache_policy')
             ? ultracache_response_cookie_cache_policy($cookie_names, self::get_settings())
             : array('decision' => empty($cookie_names) ? 'none' : 'reject', 'reason' => 'response-cookie-policy-unavailable');
-        $cookie_rejected = 'reject' === (string) ($cookie_policy['decision'] ?? '');
         $ultra_status = strtoupper(trim((string) $headers['ultraCache']));
         $cookie_handoff_deferred = 200 === $http_code
             && !empty($cookie_names)
@@ -357,20 +358,18 @@ trait Ultra_Cache_WP_LiteSpeed_Refill_Trait
             && ('deferred-response-cookie' === sanitize_key((string) $headers['sharedCacheState']) || $explicit_bypass);
 
         return array(
-            'success' => 200 === $http_code && !$cookie_rejected && (!$explicit_bypass || $cookie_handoff_deferred),
+            'success' => 200 === $http_code && (!$explicit_bypass || $cookie_handoff_deferred),
             'warning' => 200 === $http_code && 'INCONCLUSIVE' === $cache_status,
             'httpCode' => $http_code,
             'cacheStatus' => $is_redirect ? 'REDIRECT' : $cache_status,
-            'errorCode' => $cookie_rejected ? 'litespeed_response_cookie_rejected' : ($explicit_bypass && !$cookie_handoff_deferred ? 'litespeed_cache_bypass' : ''),
+            'errorCode' => $explicit_bypass && !$cookie_handoff_deferred ? 'litespeed_cache_bypass' : '',
             'detail' => $is_redirect
                 ? self::maybe_translate_sprintf('HTTP %d redirect refused; the exact queued URL was not warmed.', $http_code)
-                : ($cookie_rejected
-                    ? self::maybe_translate('The response cookie policy rejected this public refill response.')
-                    : ($cookie_handoff_deferred
+                : ($cookie_handoff_deferred
                     ? self::maybe_translate('The public UltraCache response carried an allowed response cookie; LiteSpeed handoff is deferred to one clean follow-up request.')
                     : ($explicit_bypass
                         ? self::maybe_translate('LiteSpeed explicitly bypassed this refill request.')
-                        : 'HTTP ' . $http_code))),
+                        : 'HTTP ' . $http_code)),
             'headers' => $headers,
             'setCookieNames' => $cookie_names,
             'responseCookiePolicy' => $cookie_policy,
@@ -455,7 +454,7 @@ trait Ultra_Cache_WP_LiteSpeed_Refill_Trait
             $initial_cache_status = sanitize_key(strtolower((string) ($first_summary['cacheStatus'] ?? 'inconclusive')));
             $verification_cache_status = '';
             $request_count = 1;
-            $verified = !empty($first_summary['success']) && 'hit' === $initial_cache_status;
+            $verified = 'hit' === $initial_cache_status;
             $cookie_handoff_required = !empty($first_summary['cookieHandoffDeferred']);
             $cookie_handoff_completed = false;
 
@@ -572,7 +571,6 @@ trait Ultra_Cache_WP_LiteSpeed_Refill_Trait
             $summary['initialCacheStatus'] = strtoupper($initial_cache_status);
             $summary['verificationCacheStatus'] = '' !== $verification_cache_status ? strtoupper($verification_cache_status) : '';
             $success = !empty($summary['success']);
-            $variant_retryable = !$success && self::is_litespeed_refill_failure_retryable($summary);
             $all_ok = $all_ok && $success;
             if ($success) {
                 ++$refilled_count;
@@ -582,7 +580,7 @@ trait Ultra_Cache_WP_LiteSpeed_Refill_Trait
                 if (!empty($summary['warning']) || !$verified) {
                     ++$inconclusive_successes;
                 }
-            } elseif ($variant_retryable) {
+            } elseif (self::is_litespeed_refill_failure_retryable($summary)) {
                 ++$retryable_failures;
             } else {
                 ++$terminal_failures;
@@ -591,8 +589,6 @@ trait Ultra_Cache_WP_LiteSpeed_Refill_Trait
             $details[] = array(
                 'bucket' => $bucket,
                 'success' => $success,
-                'retryable' => $variant_retryable,
-                'terminal' => !$success && !$variant_retryable,
                 'verified' => $verified,
                 'requestCount' => $request_count,
                 'initialCacheStatus' => strtoupper($initial_cache_status),
@@ -625,8 +621,7 @@ trait Ultra_Cache_WP_LiteSpeed_Refill_Trait
             }
         }
 
-        // A failed sibling does not revoke another variant's ability to recover.
-        $retryable = !$all_ok && $retryable_failures > 0;
+        $retryable = !$all_ok && $retryable_failures > 0 && 0 === $terminal_failures;
         $all_verified = $all_ok && count($details) > 0 && $verified_count === count($details);
 
         return self::normalize_litespeed_refill_result_state(array(
@@ -644,8 +639,6 @@ trait Ultra_Cache_WP_LiteSpeed_Refill_Trait
             'variantCount' => count($details),
             'refilledCount' => $refilled_count,
             'verifiedCount' => $verified_count,
-            'retryableVariantCount' => $retryable_failures,
-            'terminalVariantCount' => $terminal_failures,
             'details' => $details,
         ));
     }

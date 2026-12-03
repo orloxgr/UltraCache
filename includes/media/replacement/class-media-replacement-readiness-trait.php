@@ -50,8 +50,6 @@ trait Ultra_Cache_Media_Replacement_Readiness_Trait
             'unsupported_variants'     => 0,
             'library_changed'          => false,
             'candidate_count_at_finish'=> 0,
-            'candidate_snapshot'       => '',
-            'candidate_snapshot_at_finish' => '',
             'blocker_samples'          => array(),
             'created_at'               => '',
             'updated_at'               => '',
@@ -71,10 +69,6 @@ trait Ultra_Cache_Media_Replacement_Readiness_Trait
         $state['fallback_format']       = ('avif' === $state['target_format'] && 'webp' === (string) $state['fallback_format']) ? 'webp' : 'original';
         $state['cursor_attachment_id']  = max(0, absint($state['cursor_attachment_id']));
         $state['library_changed']       = !empty($state['library_changed']);
-        foreach (array('candidate_snapshot', 'candidate_snapshot_at_finish') as $key) {
-            $state[$key] = preg_match('/^[a-f0-9]{64}$/', (string) $state[$key]) ? (string) $state[$key] : '';
-        }
-        if ('completed' === $state['status'] && ('' === $state['candidate_snapshot'] || '' === $state['candidate_snapshot_at_finish'])) { $state['library_changed'] = true; }
         $state['last_error']            = sanitize_text_field((string) $state['last_error']);
         $state['last_queue_message']    = sanitize_text_field((string) $state['last_queue_message']);
         $state['last_queue_pause_reason'] = sanitize_key((string) $state['last_queue_pause_reason']);
@@ -179,7 +173,6 @@ trait Ultra_Cache_Media_Replacement_Readiness_Trait
                 'target_format'         => $target_format,
                 'fallback_format'       => $fallback_format,
                 'candidate_attachments' => $this->get_media_replacement_candidate_attachment_count(),
-                'candidate_snapshot'    => $this->get_media_replacement_candidate_snapshot(),
                 'created_at'            => current_time('mysql', true),
                 'updated_at'            => current_time('mysql', true),
             )
@@ -232,9 +225,8 @@ trait Ultra_Cache_Media_Replacement_Readiness_Trait
         };
 
         $append('main', '', $main_file);
-        if (!empty($metadata['sizes']) && is_array($metadata['sizes'])) {
-            $base_file = $this->get_media_replacement_size_base_file($main_file, $metadata);
-            $base_dir = '' !== $base_file ? dirname($base_file) : '';
+        if ('' !== $main_file && !empty($metadata['sizes']) && is_array($metadata['sizes'])) {
+            $base_dir = dirname($main_file);
             foreach ($metadata['sizes'] as $size_name => $size_data) {
                 if (!is_array($size_data) || empty($size_data['file'])) {
                     continue;
@@ -246,20 +238,12 @@ trait Ultra_Cache_Media_Replacement_Readiness_Trait
                 $append(
                     'intermediate',
                     substr(sanitize_key((string) $size_name), 0, 64),
-                    '' !== $base_dir ? trailingslashit($base_dir) . $size_file : ''
+                    trailingslashit($base_dir) . $size_file
                 );
             }
         }
 
         return $variants;
-    }
-
-    /** Size locations can remain known when the separate main-file address is blank. */
-    private function get_media_replacement_size_base_file($main_file, array $metadata)
-    {
-        if ('' !== (string) $main_file) { return wp_normalize_path($main_file); }
-        $metadata_file = $metadata['file'] ?? '';
-        return is_string($metadata_file) ? $this->build_media_replacement_destination_file_path($metadata_file) : '';
     }
 
     private function get_media_replacement_readiness_source_relative_path($source_file)
@@ -372,10 +356,7 @@ trait Ultra_Cache_Media_Replacement_Readiness_Trait
             'encoderAttempts' => array_slice(array_values(array_filter((array) ($unit_diagnostic['encoderAttempts'] ?? array()), 'is_array')), 0, 10),
         );
 
-        if ('' === $source_file) {
-            return array_merge($base, array('status' => 'unsupported', 'reasonCode' => 'source_path_unavailable', 'sourceEligible' => false, 'reason' => __('Attachment metadata does not provide a source path for this variant.', 'ultracache')));
-        }
-        if (!preg_match('/\.(?:jpe?g|png)$/i', $source_file) || '' === (string) $relative_path) {
+        if ('' === $source_file || !preg_match('/\.(?:jpe?g|png)$/i', $source_file) || '' === (string) $relative_path) {
             return array_merge($base, array('status' => 'unsupported', 'reasonCode' => 'unsupported_source', 'sourceEligible' => false, 'reason' => __('The source variant is not a JPG/PNG file inside the WordPress uploads directory.', 'ultracache')));
         }
 
@@ -674,6 +655,176 @@ trait Ultra_Cache_Media_Replacement_Readiness_Trait
         );
     }
 
+    public function get_media_library_replacement_start_guard($args = array())
+    {
+        $args = is_array($args) ? $args : array();
+        list($target_format, $fallback_format) = $this->get_media_replacement_current_output_policy();
+        $state = $this->get_media_replacement_readiness_state();
+        $readiness = $this->get_media_library_replacement_readiness_status();
+        $blockers = array();
+
+        $inventory_complete = 'completed' === $state['status'] && !empty($readiness['inventoryComplete']) && empty($readiness['hasMore']);
+        $current_candidate_count = $inventory_complete
+            ? $this->get_media_replacement_candidate_attachment_count()
+            : (int) $state['candidate_attachments'];
+        if ('idle' === $state['status']) {
+            $this->add_media_replacement_start_guard_blocker(
+                $blockers,
+                'readiness_not_scanned',
+                __('Run the complete replacement readiness inventory before starting Media Library replacement.', 'ultracache')
+            );
+        } elseif ('failed' === $state['status']) {
+            $this->add_media_replacement_start_guard_blocker(
+                $blockers,
+                'readiness_failed',
+                $state['last_error'] ?: __('The replacement readiness inventory failed.', 'ultracache')
+            );
+        } elseif (!$inventory_complete) {
+            $this->add_media_replacement_start_guard_blocker(
+                $blockers,
+                'readiness_incomplete',
+                __('The replacement readiness inventory is not complete.', 'ultracache')
+            );
+        }
+
+        if ($state['target_format'] !== $target_format || $state['fallback_format'] !== $fallback_format) {
+            $this->add_media_replacement_start_guard_blocker(
+                $blockers,
+                'output_policy_changed',
+                __('The image replacement policy changed after the readiness inventory. Run the inventory again.', 'ultracache')
+            );
+        }
+
+        if ($inventory_complete) {
+            $candidate_set_changed = !empty($state['library_changed'])
+                || $state['candidate_attachments'] !== $state['candidate_count_at_finish']
+                || $state['candidate_attachments'] !== $current_candidate_count;
+            if ($candidate_set_changed) {
+                $this->add_media_replacement_start_guard_blocker(
+                    $blockers,
+                    'candidate_set_changed',
+                    __('The Media Library candidate set changed after the readiness inventory. Run the inventory again.', 'ultracache'),
+                    abs($current_candidate_count - (int) $state['candidate_attachments'])
+                );
+            }
+
+            if ($state['candidate_attachments'] <= 0) {
+                $this->add_media_replacement_start_guard_blocker(
+                    $blockers,
+                    'no_candidate_attachments',
+                    __('No JPG/PNG Media Library attachments are available for replacement.', 'ultracache')
+                );
+            }
+
+            if ($state['scanned_attachments'] !== $state['candidate_attachments']) {
+                $this->add_media_replacement_start_guard_blocker(
+                    $blockers,
+                    'candidate_scan_incomplete',
+                    __('Not every candidate attachment was scanned by the readiness inventory.', 'ultracache'),
+                    max(0, (int) $state['candidate_attachments'] - (int) $state['scanned_attachments'])
+                );
+            }
+
+            if ($state['eligible_attachments'] !== $state['candidate_attachments']) {
+                $this->add_media_replacement_start_guard_blocker(
+                    $blockers,
+                    'ineligible_attachments',
+                    __('One or more candidate attachments do not have a complete eligible JPG/PNG source set.', 'ultracache'),
+                    max(0, (int) $state['candidate_attachments'] - (int) $state['eligible_attachments'])
+                );
+            }
+
+            if ($state['required_variants'] <= 0) {
+                $this->add_media_replacement_start_guard_blocker(
+                    $blockers,
+                    'no_required_variants',
+                    __('The readiness inventory did not find any source variants to replace.', 'ultracache')
+                );
+            }
+
+            $variant_blockers = array(
+                'missing_variants'     => array('missing_target_variants', __('Required target-format files are missing.', 'ultracache')),
+                'stale_variants'       => array('stale_target_variants', __('Required target-format files are older than their source files.', 'ultracache')),
+                'failed_variants'      => array('failed_target_variants', __('Required target-format files failed validation or conversion.', 'ultracache')),
+                'pending_variants'     => array('pending_target_variants', __('Required target-format files are still pending or processing.', 'ultracache')),
+                'unsupported_variants' => array('unsupported_source_variants', __('One or more source variants are unsupported for replacement.', 'ultracache')),
+            );
+            foreach ($variant_blockers as $state_key => $definition) {
+                $count = max(0, (int) $state[$state_key]);
+                if ($count > 0) {
+                    $this->add_media_replacement_start_guard_blocker($blockers, $definition[0], $definition[1], $count);
+                }
+            }
+
+            if ($state['ready_variants'] !== $state['required_variants']) {
+                $this->add_media_replacement_start_guard_blocker(
+                    $blockers,
+                    'variant_count_mismatch',
+                    __('Not every required target-format variant is ready.', 'ultracache'),
+                    max(0, (int) $state['required_variants'] - (int) $state['ready_variants'])
+                );
+            }
+
+            if ($state['blocked_attachments'] > 0 || $state['ready_attachments'] !== $state['candidate_attachments']) {
+                $this->add_media_replacement_start_guard_blocker(
+                    $blockers,
+                    'blocked_attachments',
+                    __('One or more Media Library attachments are not fully ready for replacement.', 'ultracache'),
+                    max((int) $state['blocked_attachments'], max(0, (int) $state['candidate_attachments'] - (int) $state['ready_attachments']))
+                );
+            }
+
+        }
+
+        $decision_codes = array(
+            'ineligible_attachments',
+            'missing_target_variants',
+            'stale_target_variants',
+            'failed_target_variants',
+            'pending_target_variants',
+            'unsupported_source_variants',
+            'variant_count_mismatch',
+            'blocked_attachments',
+        );
+        $hard_blockers = array();
+        $decision_blockers = array();
+        foreach ($blockers as $blocker) {
+            if (in_array((string) ($blocker['code'] ?? ''), $decision_codes, true)) {
+                $decision_blockers[] = $blocker;
+            } else {
+                $hard_blockers[] = $blocker;
+            }
+        }
+        $allowed = empty($hard_blockers);
+        $decisions_required = $allowed && !empty($decision_blockers);
+        $message = !$allowed
+            ? __('Media Library replacement Prepare cannot start until the readiness inventory is structurally current.', 'ultracache')
+            : ($decisions_required
+                ? __('Readiness inventory is complete. Prepare will freeze the blocker groups so they can be resolved with Decide Blockers.', 'ultracache')
+                : sprintf(
+                    /* translators: 1: ready target variants, 2: target image format. */
+                    __('Replacement start guard passed. All %1$d required %2$s variants are valid and current.', 'ultracache'),
+                    (int) $state['ready_variants'],
+                    strtoupper($target_format)
+                ));
+
+        return array(
+            'success'                     => true,
+            'allowed'                     => $allowed,
+            'blocked'                     => !$allowed,
+            'decisionsRequired'           => $decisions_required,
+            'status'                      => !$allowed ? 'replacement_start_blocked' : ($decisions_required ? 'replacement_prepare_ready_with_blockers' : 'replacement_start_ready'),
+            'message'                     => $message,
+            'targetFormat'                => $target_format,
+            'fallbackFormat'              => $fallback_format,
+            'currentCandidateAttachments' => $current_candidate_count,
+            'blockers'                    => $blockers,
+            'hardBlockers'                => $hard_blockers,
+            'decisionBlockers'            => $decision_blockers,
+            'readiness'                   => $readiness,
+        );
+    }
+
     private function reset_media_replacement_readiness_verification_pass(array $state)
     {
         foreach (array(
@@ -826,7 +977,7 @@ trait Ultra_Cache_Media_Replacement_Readiness_Trait
                 if ($attachment_queueable && 'failed' !== $queue_status) {
                     if (in_array($queue_status, array('pending', 'processing'), true)) {
                         $queue_attachment_ids[$attachment_id] = absint($attachment_id);
-                    } elseif ($this->upsert_media_queue_item($attachment_id, $target_format, 'pending', '', 0, $force_pending)) {
+                    } elseif (method_exists($this, 'upsert_media_queue_item') && $this->upsert_media_queue_item($attachment_id, $target_format, 'pending', '', 0, $force_pending)) {
                         $queue_attachment_ids[$attachment_id] = absint($attachment_id);
                         $state['queue_enqueued_attachments']++;
                     }
@@ -845,7 +996,7 @@ trait Ultra_Cache_Media_Replacement_Readiness_Trait
                 $batch_scanned++;
             }
 
-            if (!empty($queue_attachment_ids)) {
+            if (!empty($queue_attachment_ids) && method_exists($this, 'process_media_queue_batch')) {
                 $queue_result = $this->process_media_queue_batch(array(
                     'limit'          => min(count($queue_attachment_ids), max(1, $limit)),
                     'format'         => $target_format,
@@ -876,9 +1027,7 @@ trait Ultra_Cache_Media_Replacement_Readiness_Trait
             }
 
             $state['candidate_count_at_finish'] = $this->get_media_replacement_candidate_attachment_count();
-            $state['candidate_snapshot_at_finish'] = $this->get_media_replacement_candidate_snapshot();
-            $state['library_changed'] = $state['candidate_count_at_finish'] !== $state['candidate_attachments']
-                || !hash_equals($state['candidate_snapshot'], $state['candidate_snapshot_at_finish']);
+            $state['library_changed'] = $state['candidate_count_at_finish'] !== $state['candidate_attachments'];
             $needs_verification_pass = (int) $state['queueable_variants'] > 0 && !$state['library_changed'];
             $queue_paused = !empty($queue_result['paused']);
             $pass_progress = $this->get_media_replacement_readiness_pass_progress($state);

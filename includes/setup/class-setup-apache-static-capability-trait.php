@@ -29,17 +29,12 @@ trait Ultra_Cache_WP_Setup_Apache_Static_Capability_Trait
      * The probe never changes the persisted Apache Static setting. It installs
      * the existing rules temporarily, warms one canonical local URL through the
      * existing warm engine, performs an anonymous loopback request, records the
-     * X-Ultra-Cache-Source proof, and restores the current configured rule state.
+     * X-Ultra-Cache-Source proof, and restores the rule state that existed before
+     * the probe.
      *
      * @return array<string,mixed>
      */
     public static function run_apache_static_html_delivery_capability_probe()
-    {
-        self::clear_stored_settings_cache();
-        return self::run_apache_static_html_delivery_capability_probe_request();
-    }
-
-    private static function run_apache_static_html_delivery_capability_probe_request()
     {
         $settings = self::get_dashboard_settings();
         $tested_at = time();
@@ -55,9 +50,8 @@ trait Ultra_Cache_WP_Setup_Apache_Static_Capability_Trait
         $stored_litespeed = isset($stored_layers['litespeed']) && is_array($stored_layers['litespeed'])
             ? $stored_layers['litespeed']
             : array();
-        $current_non_litespeed = false !== stripos($server_software, 'apache') || false !== stripos($server_software, 'nginx');
         $litespeed_detected = !empty($settings['liteSpeedCacheEnabled'])
-            || (!$current_non_litespeed && !empty($stored_litespeed['detected']))
+            || !empty($stored_litespeed['detected'])
             || false !== strpos(strtolower($server_software), 'litespeed');
 
         if ($litespeed_detected) {
@@ -169,7 +163,7 @@ trait Ultra_Cache_WP_Setup_Apache_Static_Capability_Trait
                 $warm_result = $engine->warm_url($url, array(
                     'force_refresh' => true,
                     'skip_css_bundle' => true,
-                    'buckets' => array('html'),
+                    'buckets' => array('orig'),
                     'execution_profile' => 'ui',
                     'force_apache_static_alias' => true,
                 ));
@@ -212,7 +206,7 @@ trait Ultra_Cache_WP_Setup_Apache_Static_Capability_Trait
                             $url,
                             array(
                                 'method' => 'GET',
-                                'timeout' => $php_max_execution > 0 ? min(30, $php_max_execution) : 30,
+                                'timeout' => $php_max_execution,
                                 'redirection' => 0,
                                 'user-agent' => 'Mozilla/5.0 (compatible; UltraCache-Apache-Static-Probe/' . ULTRACACHE_VERSION . '; +https://wordpress.org)',
                                 'headers' => array(
@@ -239,22 +233,21 @@ trait Ultra_Cache_WP_Setup_Apache_Static_Capability_Trait
                         } else {
                             $http_code = (int) wp_remote_retrieve_response_code($response);
                             $source = strtolower(trim((string) wp_remote_retrieve_header($response, 'x-ultra-cache-source')));
-                            $cache_obscured = self::apache_static_probe_response_looks_cache_obscured($response);
-                            $verified = 200 === $http_code && 'apache-static' === $source && !$cache_obscured;
+                            $verified = 200 === $http_code && 'apache-static' === $source;
                             $varnish_observed = !$verified && self::apache_static_probe_response_looks_like_varnish($response);
                             $status = $verified
                                 ? 'verified'
-                                : (($varnish_observed || $cache_obscured) ? 'inconclusive' : (200 === $http_code ? 'unsupported' : 'inconclusive'));
+                                : ($varnish_observed ? 'inconclusive' : (200 === $http_code ? 'unsupported' : 'inconclusive'));
                             $reason = $verified
                                 ? 'apache_static_header_verified'
-                                : ($varnish_observed ? 'varnish_obscured_origin' : ($cache_obscured ? 'cache_obscured_origin' : (200 === $http_code ? 'apache_static_header_not_observed' : 'verification_http_status')));
+                                : ($varnish_observed ? 'varnish_obscured_origin' : (200 === $http_code ? 'apache_static_header_not_observed' : 'verification_http_status'));
                             $message = $verified
                                 ? self::maybe_translate('Apache Static HTML Delivery was verified through the public request path.')
                                 : ($varnish_observed
                                     ? self::maybe_translate('Apache Static HTML Delivery verification was inconclusive because the public probe was answered by a Varnish layer before the Apache origin could be observed.')
-                                    : ($cache_obscured ? self::maybe_translate('Apache Static HTML Delivery verification was inconclusive because a cache layer answered before the origin could be observed.') : (200 === $http_code
+                                    : (200 === $http_code
                                         ? self::maybe_translate('The public request path did not serve the warmed page through Apache Static HTML Delivery.')
-                                        : self::maybe_translate('Apache Static HTML Delivery verification did not return HTTP 200.'))));
+                                        : self::maybe_translate('Apache Static HTML Delivery verification did not return HTTP 200.')));
                             $result = array(
                                 'status' => $status,
                                 'verified' => $verified,
@@ -267,7 +260,6 @@ trait Ultra_Cache_WP_Setup_Apache_Static_Capability_Trait
                                     'cached' => true,
                                 ),
                                 'varnishObserved' => $varnish_observed,
-                                'cacheObscured' => $cache_obscured,
                                 'varnishInvalidation' => $varnish_invalidation,
                             );
                         }
@@ -282,21 +274,8 @@ trait Ultra_Cache_WP_Setup_Apache_Static_Capability_Trait
                 'message' => sanitize_text_field($error->getMessage()),
             );
         } finally {
-            try {
-                self::clear_stored_settings_cache();
-                $current = self::get_dashboard_settings();
-                $restore_enabled = !empty($current['apacheStaticHtmlDeliveryEnabled']) && !empty($current['pageCacheEnabled']);
-                $restored = true === self::sync_apache_static_html_delivery_rules($restore_enabled);
-            } catch (Throwable $restore_error) {
-                $restored = false;
-            }
-            $result['rulesRestored'] = $restored;
-            if (!$restored) {
-                $result['verificationObserved'] = !empty($result['verified']);
-                $result['status'] = 'inconclusive';
-                $result['verified'] = false;
-                $result['reason'] = 'rules_restore_failed';
-                $result['message'] = self::maybe_translate('The Apache capability check could not restore the configured rules. Review the Apache Static setting and retry rule synchronization.');
+            if ($rules_installed || !$previous_enabled) {
+                self::sync_apache_static_html_delivery_rules($previous_enabled);
             }
         }
 
@@ -379,19 +358,6 @@ trait Ultra_Cache_WP_Setup_Apache_Static_Capability_Trait
         $x_varnish = trim((string) wp_remote_retrieve_header($response, 'x-varnish'));
 
         return '' !== $x_varnish || false !== strpos($via, 'varnish');
-    }
-
-    private static function apache_static_probe_response_looks_cache_obscured($response)
-    {
-        if ((int) wp_remote_retrieve_header($response, 'age') > 0) {
-            return true;
-        }
-        foreach (array('x-cache', 'x-proxy-cache', 'cf-cache-status', 'x-litespeed-cache') as $header) {
-            if (preg_match('/(?:^|[\s,])(HIT|STALE|UPDATING)(?:[\s,]|$)/i', (string) wp_remote_retrieve_header($response, $header))) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**

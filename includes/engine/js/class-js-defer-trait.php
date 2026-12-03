@@ -15,9 +15,8 @@ trait Ultra_Cache_Engine_JS_Defer_Trait
     /**
      * Add diagnostic-only WordPress handle/dependency metadata to printed scripts.
      *
-     * Internal inventory, authorized browser scans and raw warm renders retain the declared
-     * graph. The warm caller has no copy of the frontend WP_Scripts registry.
-     * This lets the Console Error Handler and final warm transformation
+     * The metadata is emitted only for the internal JS inventory loopback request,
+     * so normal frontend HTML is unchanged. This lets the Console Error Handler
      * compare UltraCache's effective Delay/Defer strategy with WordPress' declared
      * dependency graph instead of inferring dependencies from filenames.
      *
@@ -28,32 +27,38 @@ trait Ultra_Cache_Engine_JS_Defer_Trait
      */
     public function annotate_runtime_js_inventory_script_tag($tag, $handle, $src)
     {
-        $raw_warm = $this->is_warm_raw_source_loopback_request();
-        $whole_family = $raw_warm || $this->is_runtime_js_scan_request();
-        if (is_admin() || (!$whole_family
-            && '1' !== sanitize_text_field(ultracache_query_value('ultracache_js_inventory')))) {
+        unset($src);
+
+        if (is_admin() || '1' !== sanitize_text_field(ultracache_query_value('ultracache_js_inventory'))) {
             return $tag;
         }
 
-        $handle = (string) $handle;
+        $handle = sanitize_key((string) $handle);
         if ('' === $handle || !class_exists('WP_HTML_Tag_Processor')) {
             return $tag;
         }
 
-        $deps = $this->get_executable_wordpress_script_dependencies($handle);
+        $deps = array();
+        if (function_exists('wp_scripts')) {
+            $wp_scripts = wp_scripts();
+            if (is_object($wp_scripts) && !empty($wp_scripts->registered[$handle]) && is_object($wp_scripts->registered[$handle])) {
+                foreach ((array) ($wp_scripts->registered[$handle]->deps ?? array()) as $dependency) {
+                    $dependency = sanitize_key((string) $dependency);
+                    if ('' !== $dependency) {
+                        $deps[$dependency] = true;
+                    }
+                }
+            }
+        }
 
         try {
             $processor = new WP_HTML_Tag_Processor((string) $tag);
-            while ($processor->next_tag('SCRIPT')) {
-                // A filter may return companions and other unrelated scripts.
-                // Only the actual resource or this handle's own DOM companions
-                // receive the registry's declared ownership.
-                $resource = $processor->get_attribute('src') ?? $processor->get_attribute('data-ultracache-original-src') ?? $processor->get_attribute('data-ultracache-src');
-                if ($whole_family && (string) $resource !== html_entity_decode((string) $src, ENT_QUOTES | ENT_HTML5, 'UTF-8')
-                    && !in_array((string) $processor->get_attribute('id'), array($handle . '-js-before', $handle . '-js-after', $handle . '-js-extra', $handle . '-js-translations'), true)) continue;
-                $processor->set_attribute('data-ultracache-handle', $handle);
-                if (!empty($deps)) $processor->set_attribute('data-ultracache-deps', implode(',', $deps));
-                if (!$whole_family) break;
+            if (!$processor->next_tag('SCRIPT')) {
+                return $tag;
+            }
+            $processor->set_attribute('data-ultracache-handle', $handle);
+            if (!empty($deps)) {
+                $processor->set_attribute('data-ultracache-deps', implode(',', array_keys($deps)));
             }
             $updated = $processor->get_updated_html();
             return is_string($updated) && '' !== $updated ? $updated : $tag;
@@ -103,12 +108,32 @@ trait Ultra_Cache_Engine_JS_Defer_Trait
     public function defer_scripts($tag, $handle, $src)
     {
         $settings = $this->get_settings();
-        if (is_admin() || (function_exists('ultracache_should_bypass_frontend_optimizations') && ultracache_should_bypass_frontend_optimizations())) {
+        if (is_admin() || (function_exists('ultracache_should_bypass_logged_in_frontend_optimizations') && ultracache_should_bypass_logged_in_frontend_optimizations())) {
             return $tag;
         }
 
         $route = $this->ultracache_build_registered_script_route($tag, $handle, $src, $settings);
         return $this->ultracache_apply_registered_script_route($route, $tag, $handle, $src, $settings);
+    }
+
+
+
+    private function should_keep_script_blocking_for_defer_all($handle, $src, $tag = '', array $settings = array())
+    {
+
+        if ($this->is_script_force_blocking($handle, $src, $tag, $settings)) {
+            return true;
+        }
+
+        if (method_exists($this, 'should_protect_woocommerce_variable_product_interaction_script')
+            && $this->should_protect_woocommerce_variable_product_interaction_script($handle, $src, $tag, $settings)) {
+            return true;
+        }
+
+        // Defer all JS is intentionally literal/aggressive: other scripts
+        // kept blocking are those matching the visible Do Not Defer or Delay
+        // fallback field.
+        return $this->is_script_user_defer_excluded($handle, $src, $settings, $tag);
     }
 
 
@@ -139,45 +164,34 @@ trait Ultra_Cache_Engine_JS_Defer_Trait
             return $html;
         }
 
-        $settings = $this->with_registered_native_dependency_snapshot($settings, true, $records);
         $protected_groups = $this->get_user_excluded_script_dependency_groups($records, $settings);
         $protected_indexes = $this->get_user_excluded_script_dependency_indexes($records, $settings);
         $force_defer_groups = $this->get_user_force_deferred_script_dependency_groups($records, $settings);
+        $wpbakery_force_defer_groups = array();
+        $elementor_force_defer_groups = array();
         $optimizer_opt_out_groups = array();
-        $integration_groups = array();
-        $integration_record_lanes = array();
-        $policy = $this->ultracache_build_unified_js_execution_policy($settings);
-        foreach ($records as $index => $record) {
+        foreach ($records as $record) {
             $record_group = isset($record['group']) ? (string) $record['group'] : '';
+            if ('' === $record_group) {
+                continue;
+            }
             $record_handle = isset($record['handle']) ? (string) $record['handle'] : '';
             $record_src = isset($record['src']) ? (string) $record['src'] : '';
             $record_tag = (string) ($record['tag'] ?? '');
             // Explicit optimizer opt-outs remain group-wide interoperability
-            // contracts for this legacy dependency-group pass.
-            if ('' !== $record_group && $this->is_script_tag_optimizer_opted_out($record_tag)) {
+            // contracts for this legacy dependency-group pass. Vendor/CMP identity
+            // does not participate in scheduling here.
+            if ($this->is_script_tag_optimizer_opted_out($record_tag)) {
                 $optimizer_opt_out_groups[$record_group] = true;
             }
-            if ($this->is_ultracache_frontend_js_helper_record($record)) {
+            if (empty($record['has_src'])) {
                 continue;
             }
-            // Reuse the router's explicit opt-in integration decision. The
-            // final pass must not silently undo it, including its companions.
-            // Use the same route for every explicit integration, rather than
-            // another vendor list. Visible lists still win inside the router.
-            $source = !empty($record['delayed']) ? $this->restore_delayed_script_record_tag($record) : $record_tag;
-            if (!empty($record['has_src'])) {
-                $route = $this->ultracache_build_registered_script_route($source, $record_handle, $record_src, $settings);
-            } else {
-                // A companion's visible Defer selection also owns its group.
-                if ('' !== $record_group && !empty($force_defer_groups[$record_group])) {
-                    continue;
-                }
-                $facts = $this->ultracache_build_registered_script_policy_facts($source, $record_handle, '', $settings, $policy, (string) ($record['code'] ?? ''));
-                $route = $this->ultracache_evaluate_unified_js_execution_policy($policy, $facts);
+            if ($this->should_protect_wpbakery_animation_script($record_handle, $record_src, $record_tag, $settings)) {
+                $wpbakery_force_defer_groups[$record_group] = true;
             }
-            if ('explicit-integration' === ($route['rule_id'] ?? '') && in_array($route['lane'] ?? '', array('native', 'defer'), true)) {
-                $integration_record_lanes[$index] = $route['lane'];
-                if ('' !== $record_group) { $integration_groups[$record_group] = $route['lane']; }
+            if ($this->should_protect_elementor_compatibility_script($record_handle, $record_src, $record_tag, $settings)) {
+                $elementor_force_defer_groups[$record_group] = true;
             }
         }
         $replacements = array();
@@ -192,10 +206,12 @@ trait Ultra_Cache_Engine_JS_Defer_Trait
             $group = isset($record['group']) ? (string) $record['group'] : '';
             $optimizer_opted_out = $this->is_script_tag_optimizer_opted_out((string) $record['tag'])
                 || ('' !== $group && !empty($optimizer_opt_out_groups[$group]));
-            $integration_lane = $integration_record_lanes[$index] ?? ($integration_groups[$group] ?? '');
-            $force_defer = 'defer' === $integration_lane
+            $elementor_force_defer = $this->should_protect_elementor_compatibility_script($handle, $src, (string) $record['tag'], $settings)
+                || ('' !== $group && !empty($elementor_force_defer_groups[$group]));
+            $force_defer = $elementor_force_defer
                 || $this->script_record_matches_user_force_defer($record, $settings)
-                || ('' !== $group && !empty($force_defer_groups[$group]));
+                || $this->should_protect_wpbakery_animation_script($handle, $src, (string) $record['tag'], $settings)
+                || ('' !== $group && (!empty($force_defer_groups[$group]) || !empty($wpbakery_force_defer_groups[$group])));
 
             if ($this->is_ultracache_frontend_js_helper_record($record)) {
                 continue;
@@ -210,11 +226,6 @@ trait Ultra_Cache_Engine_JS_Defer_Trait
                 continue;
             }
 
-            if ('native' === $integration_lane) {
-                if (!empty($record['delayed'])) { $replacements[(int) $index] = $source_tag; }
-                continue;
-            }
-
             if (isset($protected_indexes[(int) $index]) || $this->script_record_matches_user_defer_exclusion($record, $settings) || ('' !== $group && !empty($protected_groups[$group]))) {
                 continue;
             }
@@ -223,11 +234,10 @@ trait Ultra_Cache_Engine_JS_Defer_Trait
                 if ('' === $src) {
                     continue;
                 }
-                if (!$this->is_delayable_external_script_tag($source_tag)) {
-                    continue;
-                }
                 if ($force_defer) {
-                    $deferred = $this->add_defer_attribute_to_script_tag($source_tag, true);
+                    $deferred = $elementor_force_defer
+                        ? $this->add_defer_attribute_to_script_tag($source_tag, true)
+                        : $this->add_defer_or_parallel_attribute_to_script_tag($source_tag, $src, $settings, true);
                     if (is_string($deferred) && '' !== $deferred && $deferred !== (string) $record['tag']) {
                         $replacements[(int) $index] = $deferred;
                     }
@@ -242,7 +252,7 @@ trait Ultra_Cache_Engine_JS_Defer_Trait
             }
 
             if ($force_defer) {
-                $externalized = $this->build_deferred_external_inline_script_tag($record, $settings, 'defer' === $integration_lane);
+                $externalized = $this->build_deferred_external_inline_script_tag($record, $settings, $elementor_force_defer);
                 if (is_string($externalized) && '' !== $externalized && $externalized !== (string) $record['tag']) {
                     $replacements[(int) $index] = $externalized;
                 }
@@ -349,22 +359,21 @@ trait Ultra_Cache_Engine_JS_Defer_Trait
         unset($settings, $force_ordered_defer);
 
         $tag = isset($record['tag']) ? (string) $record['tag'] : '';
-        // Inline modules already defer natively; retain their document URL/base
-        // and authored module scheduling instead of routing through a classic dispatcher.
-        if ('module' === strtolower(trim((string) $this->extract_attribute_from_html_tag($tag, 'type')))) {
+        if ('' === $tag || !preg_match('/^<script\\b[^>]*>(.*?)<\\/script>$/is', $tag, $content_match)) {
             return $tag;
         }
-        // Share the lexical body used by discovery/finalization: a quoted >
-        // belongs to its attribute, and valid closing-tag whitespace is HTML.
-        $content = $this->get_inline_script_code_from_tag($tag);
+
+        $content = isset($content_match[1]) ? (string) $content_match[1] : '';
         if ('' === trim($content)) {
             return $tag;
         }
 
         /*
-         * Keep the source available while before/main/after lanes are reconciled.
-         * Finalization publishes a content-addressed external classic script at
-         * this exact position. This intermediate tag never reaches the browser.
+         * 3.12.36: DEFER inline JavaScript is no longer externalized into one
+         * generated file per occurrence. Keep the exact source inline during
+         * server-side lane normalization, mark it as a DEFER candidate, and let
+         * the final Unified Inline Registry pass collect the source once into the
+         * page manifest. This intermediate tag is never sent to the browser.
          */
         $original_attributes = $this->extract_html_tag_attributes($tag);
         $attrs = array();
@@ -385,16 +394,10 @@ trait Ultra_Cache_Engine_JS_Defer_Trait
         }
 
         $attrs['defer'] = true;
-        $attrs['data-ultracache-lane'] = 'defer';
         $attrs['data-ultracache-inline-defer-candidate'] = '1';
         $attrs['data-ultracache-inline-defer-hash'] = substr(hash('sha256', $content), 0, 32);
 
-        // The input is already-rendered script data. Core may add another
-        // CDATA wrapper (and split literal ]]> bytes) when the theme is XHTML.
-        // Use its attribute API, then retain the existing body verbatim.
-        $rebuilt = wp_get_inline_script_tag($content, $attrs);
-        $spans = $this->ultracache_collect_script_tag_spans($rebuilt);
-        return isset($spans[0]['open']) ? $spans[0]['open'] . $content . '</script>' : $tag;
+        return rtrim(wp_get_inline_script_tag($content, $attrs), "\r\n");
     }
 
 
@@ -402,44 +405,45 @@ trait Ultra_Cache_Engine_JS_Defer_Trait
     private function write_deferred_inline_js_asset($content, array $record = array())
     {
         $content = (string) $content;
-        if ('' === trim($content)) {
+        if ('' === trim($content) || !defined('ULTRACACHE_CACHE_DIR')) {
             return array();
         }
 
-        $hash = hash('sha256', $content);
-        $filename = 'defer-' . $hash . '.js';
-        $dir = ultracache_generated_asset_dir('deferred-inline-js');
-        $url = ultracache_generated_asset_url('deferred-inline-js', $filename);
-        if ('' === $dir || '' === $url) {
-            throw new RuntimeException('The deferred inline JavaScript asset location is unavailable.');
+        $hash = substr(hash('sha256', $content), 0, 32);
+        $handle = isset($record['handle']) ? sanitize_key((string) $record['handle']) : '';
+        if ('' === $handle) {
+            $handle = 'inline';
         }
+        $filename = 'defer-' . $handle . '-' . $hash . '.js';
+        $dir = ultracache_generated_asset_dir('deferred-inline-js');
         $file = $dir . $filename;
-        if (!$this->with_cache_file_publication_owner($file,
-            static fn() => ultracache_safe_publish_asset($file, $content, 'deferred_inline_js_asset'))) {
-            throw new RuntimeException('Could not publish deferred inline JavaScript: ' . $filename);
+
+        if (!is_dir($dir) && function_exists('wp_mkdir_p')) {
+            wp_mkdir_p($dir);
+        }
+        if (is_dir($dir)) {
+            $index = $dir . 'index.php';
+            if (!is_file($index)) {
+                ultracache_safe_file_put_contents($index, "<?php\n// Silence is golden.\n", 0, 'deferred_inline_js_index');
+            }
+        }
+
+        if (!is_file($file)) {
+            $payload = $content;
+            if ('' !== $payload && "\n" !== substr($payload, -1)) {
+                $payload .= "\n";
+            }
+            $written = ultracache_safe_file_put_contents($file, $payload, LOCK_EX, 'deferred_inline_js_asset');
+            if (false === $written) {
+                return array();
+            }
         }
 
         return array(
             'hash' => $hash,
             'path' => $file,
-            'url'  => $url,
+            'url'  => ultracache_generated_asset_url('deferred-inline-js', $filename),
         );
-    }
-
-    /** Native deferred execution, with one source unit and no dispatcher. */
-    private function build_native_deferred_inline_script_tag(array $record, $content)
-    {
-        $asset = $this->write_deferred_inline_js_asset($content, $record);
-        if (!$asset) { return (string) $record['tag']; }
-        $attrs = $this->extract_html_tag_attributes((string) $record['open']);
-        foreach (array('src', 'async', 'defer', 'data-wp-strategy', 'data-ultracache-inline-defer-candidate',
-            'data-ultracache-inline-defer-hash') as $attribute) { unset($attrs[$attribute]); }
-        $attrs['src'] = $asset['url'];
-        $attrs['defer'] = true;
-        $attrs['data-ultracache-lane'] = 'defer';
-        $attrs['data-ultracache-inline-source-hash'] = $asset['hash'];
-        $attrs['data-ultracache-finder-bypass'] = '1';
-        return rtrim(wp_get_script_tag($attrs), "\r\n");
     }
 
 
@@ -548,22 +552,21 @@ trait Ultra_Cache_Engine_JS_Defer_Trait
     private function add_defer_attribute_to_script_tag($tag, $force = false)
     {
         $tag = (string) $tag;
-        if ('' === $tag || !preg_match('~^\s*<script(?=[\s/>])~i', $tag)) {
+        if ('' === $tag || false === stripos($tag, '<script') || false === stripos($tag, ' src=')) {
             return $tag;
         }
-        $attributes = $this->extract_html_tag_attributes($tag);
-        if (!isset($attributes['src']) || '' === trim((string) $attributes['src'])) { return $tag; }
 
-        if (!$force && (array_key_exists('defer', $attributes) || array_key_exists('async', $attributes) || 'module' === strtolower(trim((string) ($attributes['type'] ?? ''))))) {
+        if (!$force && (false !== stripos($tag, ' defer') || false !== stripos($tag, ' async') || false !== stripos($tag, ' type="module"'))) {
             return $tag;
         }
 
         if ($force) {
             $tag = $this->remove_html_tag_attribute($tag, 'async');
             $tag = $this->remove_html_tag_attribute($tag, 'data-wp-strategy');
+            $tag = preg_replace('/\s{2,}/', ' ', $tag);
         }
 
-        if (array_key_exists('defer', $attributes)) {
+        if (false !== stripos($tag, ' defer')) {
             return $tag;
         }
 
@@ -579,12 +582,11 @@ trait Ultra_Cache_Engine_JS_Defer_Trait
             return $tag;
         }
 
-        $attributes = $this->extract_html_tag_attributes($tag);
-        if (array_key_exists('async', $attributes) || 'module' === strtolower(trim((string) ($attributes['type'] ?? ''))) || array_key_exists('nomodule', $attributes)) {
+        if (false !== stripos($tag, ' async') || false !== stripos($tag, ' type="module"') || false !== stripos($tag, ' nomodule')) {
             return $tag;
         }
 
-        if (array_key_exists('defer', $attributes)) {
+        if (false !== stripos($tag, ' defer')) {
             $tag = $this->remove_html_tag_attribute($tag, 'defer');
         }
 
@@ -602,8 +604,7 @@ trait Ultra_Cache_Engine_JS_Defer_Trait
             return false;
         }
 
-        $attributes = $this->extract_html_tag_attributes($tag);
-        if (array_key_exists('async', $attributes) || 'module' === strtolower(trim((string) ($attributes['type'] ?? ''))) || array_key_exists('nomodule', $attributes)) {
+        if (false !== stripos((string) $tag, ' async') || false !== stripos((string) $tag, ' type="module"') || false !== stripos((string) $tag, ' nomodule')) {
             return false;
         }
 
@@ -632,13 +633,6 @@ trait Ultra_Cache_Engine_JS_Defer_Trait
     }
 
 
-    private function is_delay_all_js_candidate($handle, $src, $tag = '', array $settings = array())
-    {
-        // Delay chooses when the source is released. Its authored execution
-        // attributes are restored at release, rather than exempting it here.
-        return '' !== trim((string) $src) && $this->is_delayable_external_script_tag($tag);
-    }
-
     private function is_defer_all_js_candidate($handle, $src, $tag = '', array $settings = array())
     {
         $src = trim((string) $src);
@@ -652,12 +646,11 @@ trait Ultra_Cache_Engine_JS_Defer_Trait
             return false;
         }
 
-        $attributes = $this->extract_html_tag_attributes($tag);
-        if (array_key_exists('async', $attributes) || 'module' === strtolower(trim((string) ($attributes['type'] ?? ''))) || array_key_exists('nomodule', $attributes)) {
+        if (false !== stripos($tag, ' async') || false !== stripos($tag, ' type="module"') || false !== stripos($tag, " type='module'") || false !== stripos($tag, ' nomodule')) {
             return false;
         }
 
-        if (array_key_exists('defer', $attributes)) {
+        if (false !== stripos($tag, ' defer')) {
             return false;
         }
 

@@ -938,7 +938,7 @@ function ultracache_get_configured_site_origin()
  * array('strip_query' => true).
  *
  * @param string $url  Public URL or root-relative URL.
- * @param array  $args Optional flags: strip_query, strip_fragment, preserve_path_encoding, preserve_scheme.
+ * @param array  $args Optional flags. Supported: strip_query, strip_fragment.
  * @return string
  */
 function ultracache_normalize_public_url($url, array $args = array())
@@ -969,8 +969,7 @@ function ultracache_normalize_public_url($url, array $args = array())
         return $url;
     }
 
-    $path = isset($parts['path']) ? (string) $parts['path'] : '';
-    if (empty($args['preserve_path_encoding'])) { $path = rawurldecode($path); }
+    $path = isset($parts['path']) ? rawurldecode((string) $parts['path']) : '';
     if ('' !== $path) {
         $path = '/' . ltrim(str_replace('\\', '/', $path), '/');
     }
@@ -980,7 +979,7 @@ function ultracache_normalize_public_url($url, array $args = array())
         $scheme = strtolower((string) $parts['scheme']);
         $host = isset($parts['host']) ? strtolower((string) $parts['host']) : '';
         $home_host = strtolower((string) wp_parse_url($home, PHP_URL_HOST));
-        if (empty($args['preserve_scheme']) && '' !== $home_host && $home_host === $host && '' !== $preferred_scheme) {
+        if ('' !== $home_host && $home_host === $host && '' !== $preferred_scheme) {
             $scheme = strtolower($preferred_scheme);
         }
         $normalized .= $scheme . '://';
@@ -1076,15 +1075,14 @@ function ultracache_path_is_within_root($path, $root)
  * @param string $relative Relative public path.
  * @return string
  */
-function ultracache_canonical_local_path_from_relative($root, $relative, $already_decoded = false)
+function ultracache_canonical_local_path_from_relative($root, $relative)
 {
     $root_real = realpath($root);
     if (!is_string($root_real) || '' === $root_real) {
         return '';
     }
 
-    $relative = str_replace('\\', '/', (string) $relative);
-    if (!$already_decoded) { $relative = rawurldecode($relative); }
+    $relative = rawurldecode(str_replace('\\', '/', (string) $relative));
     $relative = ltrim($relative, '/');
     if ('' === $relative) {
         return '';
@@ -1153,47 +1151,21 @@ function ultracache_public_path_to_local_path($path, array $allowed_exts = array
     }
 
     if (!empty($allowed_exts)) {
-        // This is already the decoded filesystem path; # and ? are filename bytes.
-        $ext = strtolower(pathinfo($path, PATHINFO_EXTENSION));
+        $ext = strtolower(pathinfo((string) wp_parse_url($path, PHP_URL_PATH), PATHINFO_EXTENSION));
         $allowed_exts = array_map('strtolower', array_map('strval', $allowed_exts));
         if ('' === $ext || !in_array($ext, $allowed_exts, true)) {
             return '';
         }
     }
 
-    foreach (ultracache_public_path_local_candidates($path) as $candidate) {
-        $root = isset($candidate[0]) ? (string) $candidate[0] : '';
-        $relative = isset($candidate[1]) ? (string) $candidate[1] : '';
-        if ('' === $root || '' === $relative) {
-            continue;
-        }
-        $resolved = ultracache_canonical_local_path_from_relative($root, $relative, true);
-        if ('' !== $resolved && is_file($resolved) && is_readable($resolved)) {
-            return $resolved;
-        }
-    }
-
-    return '';
-}
-
-/**
- * Yield WordPress-derived candidates in the existing resolution order.
- * Later root metadata is unnecessary once the caller finds a readable file.
- *
- * @param string $path Already decoded root-relative path.
- * @return Generator<array{0:string,1:string}>
- */
-function ultracache_public_path_local_candidates($path)
-{
-    $has_specific_candidate = false;
+    $candidates = array();
 
     $cache_path = ultracache_content_cache_public_path();
     if ('' !== $cache_path && 0 === strpos($path, $cache_path)) {
         $relative = ltrim(substr($path, strlen($cache_path)), '/');
         $cache_root = ultracache_content_cache_storage_dir();
         if ('' !== $cache_root) {
-            $has_specific_candidate = true;
-            yield array($cache_root, $relative);
+            $candidates[] = array($cache_root, $relative);
         }
     }
 
@@ -1202,8 +1174,7 @@ function ultracache_public_path_local_candidates($path)
         $relative = ltrim(substr($path, strlen($uploads_path)), '/');
         $uploads = ultracache_uploads_base_info();
         if (!empty($uploads['basedir'])) {
-            $has_specific_candidate = true;
-            yield array($uploads['basedir'], $relative);
+            $candidates[] = array($uploads['basedir'], $relative);
         }
     }
 
@@ -1211,16 +1182,14 @@ function ultracache_public_path_local_candidates($path)
     $plugins_root = ultracache_plugins_root_dir();
     if ('' !== $plugins_path && '' !== $plugins_root && 0 === strpos($path, $plugins_path)) {
         $relative = ltrim(substr($path, strlen($plugins_path)), '/');
-        $has_specific_candidate = true;
-        yield array($plugins_root, $relative);
+        $candidates[] = array($plugins_root, $relative);
     }
 
     $mu_plugins_path = ultracache_mu_plugins_public_path();
     $mu_plugins_root = ultracache_mu_plugins_root_dir();
     if ('' !== $mu_plugins_path && '' !== $mu_plugins_root && 0 === strpos($path, $mu_plugins_path)) {
         $relative = ltrim(substr($path, strlen($mu_plugins_path)), '/');
-        $has_specific_candidate = true;
-        yield array($mu_plugins_root, $relative);
+        $candidates[] = array($mu_plugins_root, $relative);
     }
 
     foreach (ultracache_theme_public_root_mappings() as $theme_mapping) {
@@ -1230,8 +1199,7 @@ function ultracache_public_path_local_candidates($path)
             continue;
         }
         $relative = ltrim(substr($path, strlen($theme_path)), '/');
-        $has_specific_candidate = true;
-        yield array($theme_root, $relative);
+        $candidates[] = array($theme_root, $relative);
     }
 
     $includes_path = (string) wp_parse_url(includes_url('/'), PHP_URL_PATH);
@@ -1239,28 +1207,22 @@ function ultracache_public_path_local_candidates($path)
     $includes_root = ultracache_wordpress_includes_dir();
     if ('' !== trim($includes_path, '/') && '' !== $includes_root && 0 === strpos($path, $includes_path)) {
         $relative = ltrim(substr($path, strlen($includes_path)), '/');
-        $has_specific_candidate = true;
-        yield array($includes_root, $relative);
+        $candidates[] = array($includes_root, $relative);
     }
 
-    // Other public assets can live directly under the declared content/core URL.
-    // A more-specific uploads/plugin/theme mapping keeps ownership of its URL,
-    // even when its file is missing; do not resolve it through another root.
-    if (!$has_specific_candidate) {
-        $public_roots = array(
-            array(ultracache_content_public_path(), ultracache_wordpress_content_dir()),
-            array(function_exists('site_url') ? ultracache_public_path_from_url(site_url('/')) : '', ultracache_wordpress_core_root_dir()),
-        );
-        foreach ($public_roots as $public_root) {
-            list($prefix, $root) = $public_root;
-            if ('' !== $prefix && '' !== $root && 0 === strpos($path, $prefix)) {
-                $has_specific_candidate = true;
-                yield array($root, ltrim(substr($path, strlen($prefix)), '/'));
-                break;
-            }
+    foreach ($candidates as $candidate) {
+        $root = isset($candidate[0]) ? (string) $candidate[0] : '';
+        $relative = isset($candidate[1]) ? (string) $candidate[1] : '';
+        if ('' === $root || '' === $relative) {
+            continue;
+        }
+        $resolved = ultracache_canonical_local_path_from_relative($root, $relative);
+        if ('' !== $resolved && is_file($resolved) && is_readable($resolved)) {
+            return $resolved;
         }
     }
 
+    return '';
 }
 
 /**
@@ -1272,7 +1234,7 @@ function ultracache_public_path_local_candidates($path)
  */
 function ultracache_local_path_from_public_url($url, array $allowed_exts = array())
 {
-    $url = ultracache_normalize_public_url($url, array('strip_query' => true, 'preserve_path_encoding' => true));
+    $url = ultracache_normalize_public_url($url, array('strip_query' => true));
     if ('' === $url || !ultracache_is_local_site_url($url)) {
         return '';
     }
@@ -1285,9 +1247,6 @@ function ultracache_local_path_from_public_url($url, array $allowed_exts = array
         return '';
     }
 
-    // Web servers resolve repeated literal URL separators to the same file.
-    // Keep encoded bytes and the strict traversal/root checks below intact.
-    $path = preg_replace('~/+~', '/', $path);
     return ultracache_public_path_to_local_path($path, $allowed_exts);
 }
 
@@ -1311,7 +1270,6 @@ function ultracache_local_public_source_identity_descriptor($url, array $allowed
         array(
             'strip_query'    => true,
             'strip_fragment' => true,
-            'preserve_path_encoding' => true,
         )
     );
     if ('' === $normalized_url || !ultracache_is_local_site_url($normalized_url)) {
@@ -1455,7 +1413,6 @@ function ultracache_local_public_source_descriptor($url, array $allowed_exts = a
         array(
             'strip_query'    => true,
             'strip_fragment' => true,
-            'preserve_path_encoding' => true,
         )
     );
     if ('' === $normalized_url || !ultracache_is_local_site_url($normalized_url)) {
@@ -1524,27 +1481,24 @@ function ultracache_local_public_source_descriptor($url, array $allowed_exts = a
         );
     }
 
-    // Resolve each candidate once for this source. Sorting must compare the
-    // actual canonical roots, rather than resolve the same directories again
-    // on every comparison and then once more during the ownership lookup.
-    foreach ($candidates as &$candidate) {
-        $root_real = realpath((string) ($candidate['root'] ?? ''));
-        $candidate['resolvedRoot'] = is_string($root_real) ? wp_normalize_path($root_real) : '';
-    }
-    unset($candidate);
     usort(
         $candidates,
         static function ($left, $right) {
-            return strlen($right['resolvedRoot']) <=> strlen($left['resolvedRoot']);
+            $left_root = realpath((string) ($left['root'] ?? ''));
+            $right_root = realpath((string) ($right['root'] ?? ''));
+            $left_length = is_string($left_root) ? strlen(wp_normalize_path($left_root)) : 0;
+            $right_length = is_string($right_root) ? strlen(wp_normalize_path($right_root)) : 0;
+            return $right_length <=> $left_length;
         }
     );
 
     $matched = array();
     foreach ($candidates as $candidate) {
-        $root_path = untrailingslashit($candidate['resolvedRoot']);
-        if ('' === $root_path) {
+        $root_real = realpath((string) ($candidate['root'] ?? ''));
+        if (!is_string($root_real) || '' === $root_real) {
             continue;
         }
+        $root_path = untrailingslashit(wp_normalize_path($root_real));
         if (!ultracache_path_is_within_root($local_path, $root_path)) {
             continue;
         }
@@ -1634,7 +1588,33 @@ function ultracache_public_url_from_local_path($path)
         return '';
     }
 
-    foreach (ultracache_local_path_public_roots() as $root) {
+    $roots = array();
+    $cache_root = ultracache_content_cache_storage_dir();
+    if ('' !== $cache_root) {
+        $roots[] = array(wp_normalize_path($cache_root), ultracache_content_cache_storage_url());
+    }
+    $uploads = ultracache_uploads_base_info();
+    if (!empty($uploads['basedir']) && !empty($uploads['baseurl'])) {
+        $roots[] = array(wp_normalize_path($uploads['basedir']), $uploads['baseurl']);
+    }
+    $plugins_root = ultracache_plugins_root_dir();
+    if ('' !== $plugins_root) {
+        $roots[] = array(wp_normalize_path($plugins_root), plugins_url());
+    }
+    $mu_plugins_root = ultracache_mu_plugins_root_dir();
+    $mu_plugins_url = ultracache_mu_plugins_root_url();
+    if ('' !== $mu_plugins_root && '' !== $mu_plugins_url) {
+        $roots[] = array(wp_normalize_path($mu_plugins_root), $mu_plugins_url);
+    }
+    if (function_exists('get_theme_root') && function_exists('get_theme_root_uri')) {
+        $roots[] = array(wp_normalize_path(get_theme_root()), get_theme_root_uri());
+    }
+    $includes_root = ultracache_wordpress_includes_dir();
+    if ('' !== $includes_root) {
+        $roots[] = array(wp_normalize_path($includes_root), includes_url('/'));
+    }
+
+    foreach ($roots as $root) {
         $root_path = untrailingslashit((string) $root[0]);
         $root_url = trailingslashit((string) $root[1]);
         if ('' === $root_path || !ultracache_path_is_within_root($path, $root_path)) {
@@ -1644,58 +1624,35 @@ function ultracache_public_url_from_local_path($path)
         if ('' === $relative) {
             continue;
         }
-        $segments = explode('/', $relative);
-        // Existing filenames are source identity, not generated storage names.
-        // Encode each segment without renaming @2x, Unicode, spaces or percent
-        // characters; retain that encoding until the filesystem lookup decodes it.
-        $encoded = implode('/', array_map('rawurlencode', $segments));
-        return ultracache_normalize_public_url($root_url . $encoded, array('preserve_path_encoding' => true));
+        return ultracache_normalize_public_url(ultracache_storage_join_url($root_url, $relative));
     }
 
     return '';
 }
 
-/** Yield canonical public roots only as the reverse lookup needs them. */
-function ultracache_local_path_public_roots()
-{
-    $cache_root = ultracache_content_cache_storage_dir();
-    if ('' !== $cache_root) {
-        yield array(wp_normalize_path($cache_root), ultracache_content_cache_storage_url());
-    }
-    $uploads = ultracache_uploads_base_info();
-    if (!empty($uploads['basedir']) && !empty($uploads['baseurl'])) {
-        yield array(wp_normalize_path($uploads['basedir']), $uploads['baseurl']);
-    }
-    $plugins_root = ultracache_plugins_root_dir();
-    if ('' !== $plugins_root) {
-        yield array(wp_normalize_path($plugins_root), plugins_url());
-    }
-    $mu_plugins_root = ultracache_mu_plugins_root_dir();
-    $mu_plugins_url = ultracache_mu_plugins_root_url();
-    if ('' !== $mu_plugins_root && '' !== $mu_plugins_url) {
-        yield array(wp_normalize_path($mu_plugins_root), $mu_plugins_url);
-    }
-    if (function_exists('get_theme_root') && function_exists('get_theme_root_uri')) {
-        yield array(wp_normalize_path(get_theme_root()), get_theme_root_uri());
-    }
-    $includes_root = ultracache_wordpress_includes_dir();
-    if ('' !== $includes_root) {
-        yield array(wp_normalize_path($includes_root), includes_url('/'));
-    }
-
-}
-
 /**
- * Return WordPress's canonical content directory in PHP host coordinates.
- * Native reads/locks/rename and path guards need this path. Translate only at
- * a WP_Filesystem operation boundary when the provider has a different root.
+ * Resolve the WordPress content directory through the Filesystem API.
  *
- * @return string Normalized, trailing-slashed host path, or an empty string.
+ * WordPress requires cache drop-ins directly in this directory. Using the
+ * active WP_Filesystem transport keeps path discovery aligned with custom
+ * content directories and remote filesystem mappings without reading the
+ * internal content-directory constant in UltraCache drop-in code.
+ *
+ * @return string Normalized, trailing-slashed filesystem path or an empty string.
  */
 function ultracache_wordpress_content_dir()
 {
-    $content_dir = defined('WP_CONTENT_DIR') ? (string) WP_CONTENT_DIR : '';
-    return '' !== trim($content_dir) ? trailingslashit(wp_normalize_path($content_dir)) : '';
+    $filesystem = function_exists('ultracache_get_wp_filesystem') ? ultracache_get_wp_filesystem() : false;
+    if (!$filesystem || !method_exists($filesystem, 'wp_content_dir')) {
+        return '';
+    }
+
+    $content_dir = $filesystem->wp_content_dir();
+    if (!is_string($content_dir) || '' === trim($content_dir)) {
+        return '';
+    }
+
+    return trailingslashit(wp_normalize_path($content_dir));
 }
 
 /**

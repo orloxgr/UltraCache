@@ -21,7 +21,15 @@ trait Ultra_Cache_WP_Varnish_Test_Action_Trait
         return 'ultracache_varnish_diagnostic_basic_v1';
     }
 
-
+    /**
+     * Return the non-autoload option used by the latest HTML variant proof.
+     *
+     * @return string
+     */
+    private static function get_varnish_html_variant_capability_option_name()
+    {
+        return 'ultracache_varnish_html_variant_capability_v1';
+    }
 
     /**
      * Return the UltraCache-owned state record used by the latest basic test.
@@ -33,7 +41,15 @@ trait Ultra_Cache_WP_Varnish_Test_Action_Trait
         return 'ultracache_state:varnish.basic_test';
     }
 
-
+    /**
+     * Return the UltraCache-owned state record used by HTML-variant evidence.
+     *
+     * @return string
+     */
+    private static function get_varnish_html_variant_capability_state_name()
+    {
+        return 'ultracache_state:varnish.html_variants';
+    }
 
     /**
      * Read one Varnish diagnostic state and migrate a legacy option once.
@@ -96,9 +112,78 @@ trait Ultra_Cache_WP_Varnish_Test_Action_Trait
         return !empty($mutation['success']);
     }
 
+    /**
+     * Persist the complete HTML variant capability contract.
+     *
+     * @param array $capability Capability result.
+     * @return array
+     */
+    protected static function set_varnish_html_variant_capability(array $capability)
+    {
+        $capability['time'] = absint($capability['time'] ?? time());
+        $capability = self::bind_varnish_capability_contracts($capability, array('variant'));
+        $capability = self::sanitize_varnish_result($capability);
 
+        self::persist_varnish_diagnostic_state(
+            self::get_varnish_html_variant_capability_state_name(),
+            'capability',
+            $capability
+        );
+        delete_option(self::get_varnish_html_variant_capability_option_name());
 
+        return $capability;
+    }
 
+    /**
+     * Read the current HTML variant capability contract.
+     *
+     * @return array
+     */
+    public static function get_varnish_html_variant_capability_status()
+    {
+        $value = self::read_varnish_diagnostic_state(
+            self::get_varnish_html_variant_capability_state_name(),
+            self::get_varnish_html_variant_capability_option_name(),
+            'capability'
+        );
+        if (!is_array($value) || empty($value)) {
+            $basic = self::read_varnish_diagnostic_state(
+                self::get_varnish_basic_test_state_name(),
+                self::get_varnish_basic_test_option_name(),
+                'result'
+            );
+            $value = is_array($basic['htmlVariantCapability'] ?? null)
+                ? self::sanitize_varnish_result($basic['htmlVariantCapability'])
+                : array();
+            if (!empty($value)
+                && self::varnish_capability_contracts_match($value, array('variant'))) {
+                self::persist_varnish_diagnostic_state(
+                    self::get_varnish_html_variant_capability_state_name(),
+                    'capability',
+                    $value
+                );
+            }
+        }
+        if (!is_array($value) || empty($value)) {
+            return array();
+        }
+
+        $value = self::sanitize_varnish_result($value);
+        if (!self::varnish_capability_contracts_match($value, array('variant'))) {
+            $value['configurationChanged'] = true;
+            $value['supported'] = false;
+            $value['status'] = 'configuration-changed';
+            return $value;
+        }
+
+        // Capability proofs are invalidated by their configuration/contract
+        // fingerprints, not by elapsed wall-clock time. Keep legacy expiry
+        // metadata inert so older persisted PASS results remain valid.
+        $value['proofExpiresAt'] = 0;
+        unset($value['proofExpired']);
+
+        return $value;
+    }
 
     /**
      * Refresh generated delivery artifacts after a Varnish capability changes.
@@ -137,38 +222,35 @@ trait Ultra_Cache_WP_Varnish_Test_Action_Trait
     private static function store_varnish_basic_test_result(array $result, array $tested_settings)
     {
         $result['time'] = absint($result['time'] ?? time());
+        if (is_array($result['htmlVariantCapability'] ?? null)) {
+            $result['htmlVariantCapability'] = self::set_varnish_html_variant_capability(
+                $result['htmlVariantCapability']
+            );
+            $result['htmlVariantsSupported'] = !empty($result['htmlVariantCapability']['supported']);
+        }
+
         $registry = array();
-        if (empty($result['probeException']) && method_exists(static::class, 'sync_varnish_basic_test_result_to_endpoint_registry')) {
+        if (method_exists(static::class, 'sync_varnish_basic_test_result_to_endpoint_registry')) {
             // Synchronize from the complete result before it is persisted.
             $registry = self::sync_varnish_basic_test_result_to_endpoint_registry($result, $tested_settings);
         }
-        $registry_write_failed = !empty($registry['persistenceFailed']);
         if (!empty($result['batchBanCapability'])
-            && empty($result['batchBanCapability']['probeException'])
             && is_array($result['batchBanCapability'])
             && method_exists(static::class, 'set_varnish_batch_ban_capability')) {
             self::set_varnish_batch_ban_capability($result['batchBanCapability']);
         }
         if (!empty($result['flushTopologyCapability'])
-            && empty($result['flushTopologyCapability']['probeException'])
             && is_array($result['flushTopologyCapability'])
             && method_exists(static::class, 'set_varnish_html_flush_capability')) {
             self::set_varnish_html_flush_capability($result['flushTopologyCapability']);
         }
         if (!empty($result['softPurgeCapability'])
-            && empty($result['softPurgeCapability']['probeException'])
             && is_array($result['softPurgeCapability'])
             && method_exists(static::class, 'set_varnish_soft_purge_capability')) {
             self::set_varnish_soft_purge_capability($result['softPurgeCapability']);
         }
         if (method_exists(static::class, 'get_varnish_endpoint_capability_registry_status')) {
             $registry = self::get_varnish_endpoint_capability_registry_status($tested_settings, $result);
-        }
-
-        if ($registry_write_failed || !empty($registry['persistenceFailed'])) {
-            $result['registryPersistenceFailed'] = true;
-            $result['registryPersistenceMessage'] = __('The Varnish capability registry could not be updated. The observed test result is unchanged.', 'ultracache');
-            $result['message'] = trim((string) ($result['message'] ?? '') . ' ' . $result['registryPersistenceMessage']);
         }
 
         $stored_result = self::sanitize_varnish_result($result);
@@ -184,24 +266,26 @@ trait Ultra_Cache_WP_Varnish_Test_Action_Trait
 
         if (!empty($registry)) {
             $stored_result['endpointCapabilityRegistry'] = $registry;
+            if (absint($registry['configuredEndpointCount'] ?? 0) > 1
+                && empty($registry['exactInvalidationVerified'])) {
+                $stored_result['success'] = false;
+                $stored_result['verified'] = false;
+                $stored_result['exactInvalidationVerified'] = false;
+                $stored_result['mixedEndpointTopologyUnverified'] = true;
+                if ('exact-url-canary-per-endpoint' !== (string) ($stored_result['capabilityTest'] ?? '')) {
+                    $stored_result['status'] = 'mixed-topology-unverified';
+                    $stored_result['message'] = __('The aggregate canary cannot assign exact-invalidation proof to multiple Varnish endpoints. Per-endpoint proof is required before runtime invalidation is enabled.', 'ultracache');
+                }
+            }
         }
         $persisted = $stored_result;
         unset($persisted['endpointCapabilityRegistry']);
-        $diagnostic_saved = self::persist_varnish_diagnostic_state(
+        self::persist_varnish_diagnostic_state(
             self::get_varnish_basic_test_state_name(),
             'result',
             $persisted
         );
-        if ($diagnostic_saved) {
-            delete_option(self::get_varnish_basic_test_option_name());
-        } else {
-            $stored_result['diagnosticPersistenceFailed'] = true;
-            $warning = __('The Varnish diagnostic report could not be stored. Committed capability proof is unchanged.', 'ultracache');
-            $stored_result['diagnosticPersistenceMessage'] = $warning;
-            $stored_result['message'] = trim((string) ($stored_result['message'] ?? '') . ' ' . $warning);
-            Ultra_Cache_Error_History::record('varnish', 'basic_diagnostic_write_failed', $warning,
-                array('stage' => 'basic_test_history'), array(), 'varnish-basic-diagnostic-history');
-        }
+        delete_option(self::get_varnish_basic_test_option_name());
         $stored_result['sharedCacheRuntimeSync'] = self::sync_shared_cache_runtime_after_varnish_capability_change();
         return $stored_result;
     }
@@ -241,6 +325,12 @@ trait Ultra_Cache_WP_Varnish_Test_Action_Trait
             unset($value['proofExpired']);
         }
 
+        $variant_capability = self::get_varnish_html_variant_capability_status();
+        if (!empty($variant_capability)) {
+            $value['htmlVariantCapability'] = $variant_capability;
+            $value['htmlVariantsSupported'] = !empty($variant_capability['supported']);
+        }
+
         if (!empty($value) && method_exists(static::class, 'get_varnish_endpoint_capability_registry_status')) {
             $registry = self::get_varnish_endpoint_capability_registry_status();
             $value['endpointCapabilityRegistry'] = $registry;
@@ -269,7 +359,7 @@ trait Ultra_Cache_WP_Varnish_Test_Action_Trait
      * @param array $settings Normalized Varnish settings.
      * @return array
      */
-    protected static function get_varnish_exact_invalidation_capability(array $settings = array(), array $registry = array(), array $strategy_status = array())
+    protected static function get_varnish_exact_invalidation_capability(array $settings = array())
     {
         if (empty($settings)) {
             $settings = self::get_varnish_cli_settings();
@@ -282,12 +372,12 @@ trait Ultra_Cache_WP_Varnish_Test_Action_Trait
             && !empty($settings['servers'])
             && ('admin' !== $mode || !empty($settings['secretConfigured']));
 
-        $registry = $registry ?: (method_exists(static::class, 'get_varnish_endpoint_capability_registry_status')
+        $registry = method_exists(static::class, 'get_varnish_endpoint_capability_registry_status')
             ? self::get_varnish_endpoint_capability_registry_status($settings)
-            : array());
-        $strategy_status = $strategy_status ?: (method_exists(static::class, 'get_varnish_invalidation_strategy_status')
-            ? self::get_varnish_invalidation_strategy_status($settings, '', $registry)
-            : array());
+            : array();
+        $strategy_status = method_exists(static::class, 'get_varnish_invalidation_strategy_status')
+            ? self::get_varnish_invalidation_strategy_status($settings)
+            : array();
         $effective_strategy = sanitize_key((string) ($strategy_status['effective'] ?? ''));
         if ('admin' === $mode) {
             $required_capability = 'exactBan';
@@ -322,31 +412,21 @@ trait Ultra_Cache_WP_Varnish_Test_Action_Trait
 
         $method_label = 'exactBan' === $required_capability ? 'BAN' : 'PURGE';
         $message = self::sanitize_varnish_string((string) ($capability_state['message'] ?? ''));
-        if (!$transport_available) {
-            if (empty($support['available'])) {
-                $message = self::sanitize_varnish_string((string) ($support['message'] ?? __('Varnish integration is unavailable.', 'ultracache')));
-            } elseif (empty($settings['enabled'])) {
-                $message = __('Varnish integration is disabled.', 'ultracache');
-            } elseif (empty($settings['servers'])) {
-                $message = __('No Varnish endpoints are configured.', 'ultracache');
-            } else {
-                $message = __('Varnish Admin mode requires the server admin secret. Save it in the Varnish connection settings, then run Redetect Varnish Capabilities. No invalidation request was sent.', 'ultracache');
-            }
-        } elseif ($verified) {
+        if ($verified) {
             $message = self::maybe_translate_sprintf(
                 'Every configured Varnish endpoint has current isolated-canary proof for exact %s behavior.',
                 $method_label
             );
         } elseif ('partial-topology' === $status) {
             $message = self::maybe_translate_sprintf(
-                'Exact %1$s is verified on %2$d of %3$d configured Varnish endpoints. Configured runtime requests remain available; the remaining behavior is unverified.',
+                'Exact %1$s is verified on %2$d of %3$d configured Varnish endpoints. Runtime invalidation remains disabled until every active endpoint is verified.',
                 $method_label,
                 $verified_endpoint_count,
                 $endpoint_count
             );
         } elseif ('' === $message) {
             $message = self::maybe_translate_sprintf(
-                'Exact %s behavior has not been verified. Redetect can measure it; configured runtime requests do not require a saved test result.',
+                'Run Redetect Varnish Capabilities successfully before UltraCache treats exact %s as a managed runtime capability.',
                 $method_label
             );
         }
@@ -376,16 +456,48 @@ trait Ultra_Cache_WP_Varnish_Test_Action_Trait
      */
     public static function run_varnish_basic_test($diagnostic_enable = false)
     {
+        $probe_requested_url = esc_url_raw(home_url('/'));
+        $probe_resolution = function_exists('ultracache_resolve_anonymous_frontend_url')
+            ? ultracache_resolve_anonymous_frontend_url($probe_requested_url, 'varnish_capability')
+            : array(
+                'success' => '' !== $probe_requested_url,
+                'requestedUrl' => $probe_requested_url,
+                'resolvedUrl' => $probe_requested_url,
+                'httpCode' => 200,
+                'redirected' => false,
+                'redirectCount' => 0,
+            );
+
         if (!is_callable(array(static::class, 'varnish_test_behavior'))) {
-            return array(
+            $unavailable = array(
                 'success' => false,
                 'status' => 'runner-unavailable',
                 'message' => __('Varnish test behavior is unavailable.', 'ultracache'),
                 'time' => time(),
             );
+            $unavailable['requestedUrl'] = $probe_requested_url;
+            $unavailable['requestedLanguage'] = function_exists('ultracache_multilingual_get_public_url_language')
+                ? ultracache_multilingual_get_public_url_language($probe_requested_url)
+                : '';
+            if (is_wp_error($probe_resolution)) {
+                $unavailable['resolvedUrl'] = '';
+                $unavailable['resolvedLanguage'] = '';
+                $unavailable['resolutionError'] = sanitize_key((string) $probe_resolution->get_error_code());
+            } else {
+                $unavailable['resolvedUrl'] = esc_url_raw((string) ($probe_resolution['resolvedUrl'] ?? ''));
+                $unavailable['resolvedLanguage'] = function_exists('ultracache_multilingual_get_public_url_language')
+                    ? ultracache_multilingual_get_public_url_language($unavailable['resolvedUrl'])
+                    : '';
+                $unavailable['redirected'] = !empty($probe_resolution['redirected']);
+                $unavailable['redirectCount'] = max(0, (int) ($probe_resolution['redirectCount'] ?? 0));
+            }
+            return $unavailable;
         }
 
         self::reset_settings_cache();
+        if (method_exists(static::class, 'refresh_reverse_proxy_status')) {
+            self::refresh_reverse_proxy_status();
+        }
         $tested_settings = self::get_varnish_cli_settings();
         $diagnostic_override_active = false;
         if ($diagnostic_enable
@@ -411,6 +523,26 @@ trait Ultra_Cache_WP_Varnish_Test_Action_Trait
                 'message' => __('Varnish test returned an invalid result.', 'ultracache'),
                 'time' => time(),
             );
+        }
+
+        $result['requestedUrl'] = $probe_requested_url;
+        $result['requestedLanguage'] = function_exists('ultracache_multilingual_get_public_url_language')
+            ? ultracache_multilingual_get_public_url_language($probe_requested_url)
+            : '';
+        if (is_wp_error($probe_resolution)) {
+            $result['resolvedUrl'] = '';
+            $result['resolvedLanguage'] = '';
+            $result['resolutionError'] = sanitize_key((string) $probe_resolution->get_error_code());
+            $result['redirected'] = false;
+            $result['redirectCount'] = 0;
+        } else {
+            $result['resolvedUrl'] = esc_url_raw((string) ($probe_resolution['resolvedUrl'] ?? ''));
+            $result['resolvedLanguage'] = function_exists('ultracache_multilingual_get_public_url_language')
+                ? ultracache_multilingual_get_public_url_language($result['resolvedUrl'])
+                : '';
+            $result['resolutionError'] = empty($probe_resolution['success']) ? 'frontend_target_http_status' : '';
+            $result['redirected'] = !empty($probe_resolution['redirected']);
+            $result['redirectCount'] = max(0, (int) ($probe_resolution['redirectCount'] ?? 0));
         }
 
         return self::store_varnish_basic_test_result($result, $tested_settings);

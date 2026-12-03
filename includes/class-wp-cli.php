@@ -51,6 +51,9 @@ if (defined('WP_CLI') && WP_CLI && class_exists('WP_CLI_Command')) {
          * [--limit=<number>]
          * : Limit for commands that support a numeric limit.
          *
+         * [--buckets=<list>]
+         * : Cache buckets, for example orig,webp,avif.
+         *
          * [--purge-first]
          * : Purge before warming where supported.
          *
@@ -127,10 +130,10 @@ if (defined('WP_CLI') && WP_CLI && class_exists('WP_CLI_Command')) {
                 'media-replace' => 'media_replace',
                 'media_replace' => 'media_replace',
                 'settings' => 'settings',
+                'stats' => 'stats',
                 'self_test' => 'self_test',
                 'flush_object_cache' => 'flush_object_cache',
                 'varnish' => 'varnish',
-                'cookie-policy' => 'cookie_policy',
                 'cron_warm' => 'cron_warm',
                 'google_fonts_rebuild' => 'google_fonts_rebuild',
                 'store_profile' => 'store_profile',
@@ -256,13 +259,9 @@ if (defined('WP_CLI') && WP_CLI && class_exists('WP_CLI_Command')) {
                     'title' => __('Status / Diagnostics', 'ultracache'),
                     'commands' => array(
                         array(
-                            'command' => 'wp ultracache status [--section=summary|settings|diagnostics|storage|stats|all] [--format=table|json|yaml]',
+                            'command' => 'wp ultracache status [--section=summary|settings|diagnostics|storage|stats|analytics|all] [--format=table|json|yaml]',
                             'description' => __('Show UltraCache status, settings, diagnostics, storage, or analytics.', 'ultracache'),
                             'examples' => array('wp ultracache status --section=all --format=json'),
-                        ),
-                        array(
-                            'command' => 'wp ultracache cookie-policy [status|reset] [--format=json]',
-                            'description' => __('Show applied panel cookie rules or explicitly reset this site to its WordPress policy. Does not edit panel choices.', 'ultracache'),
                         ),
                         array(
                             'command' => 'wp ultracache inspect <url> [--format=table|json|yaml]',
@@ -295,11 +294,11 @@ if (defined('WP_CLI') && WP_CLI && class_exists('WP_CLI_Command')) {
                             'description' => __('Purge one local URL only.', 'ultracache'),
                         ),
                         array(
-                            'command' => 'wp ultracache warm [--cache-url=<url>] [--limit=<number>] [--purge-first]',
+                            'command' => 'wp ultracache warm [--cache-url=<url>] [--limit=<number>] [--buckets=orig,webp,avif] [--purge-first]',
                             'description' => __('Warm one URL or discovered crawl URLs.', 'ultracache'),
                         ),
                         array(
-                            'command' => 'wp ultracache warm_frontpage_html [--purge-first]',
+                            'command' => 'wp ultracache warm_frontpage_html [--buckets=orig,webp,avif] [--purge-first]',
                             'description' => __('Warm front page HTML cache only.', 'ultracache'),
                         ),
                         array(
@@ -307,11 +306,11 @@ if (defined('WP_CLI') && WP_CLI && class_exists('WP_CLI_Command')) {
                             'description' => __('Warm front page HTML and rebuild the homepage/frontpage CSS bundle.', 'ultracache'),
                         ),
                         array(
-                            'command' => 'wp ultracache warm_html_all [--limit=<number>] [--purge-first]',
+                            'command' => 'wp ultracache warm_html_all [--limit=<number>] [--buckets=orig,webp,avif] [--purge-first]',
                             'description' => __('Warm HTML cache for all crawlable public URLs.', 'ultracache'),
                         ),
                         array(
-                            'command' => 'wp ultracache warm_html_all_css [--limit=<number>] [--purge-first]',
+                            'command' => 'wp ultracache warm_html_all_css [--limit=<number>] [--buckets=orig,webp,avif] [--purge-first]',
                             'description' => __('Warm all crawlable URLs and rebuild CSS bundle output.', 'ultracache'),
                         ),
                         array(
@@ -396,7 +395,10 @@ if (defined('WP_CLI') && WP_CLI && class_exists('WP_CLI_Command')) {
                             'command' => 'wp ultracache settings set <key> <value> [--format=table|json|yaml]',
                             'description' => __('Update one setting key through UltraCache settings persistence.', 'ultracache'),
                         ),
-
+                        array(
+                            'command' => 'wp ultracache stats [show|reset] [--format=table|json]',
+                            'description' => __('Show or reset cache/object-cache analytics counters.', 'ultracache'),
+                        ),
                     ),
                 ),
                 array(
@@ -435,7 +437,7 @@ if (defined('WP_CLI') && WP_CLI && class_exists('WP_CLI_Command')) {
                     'commands' => array(
                         array(
                             'command' => 'wp ultracache varnish test',
-                            'description' => __('Redetect Varnish capabilities with dedicated canaries, including public HTML reuse.', 'ultracache'),
+                            'description' => __('Redetect Varnish Capabilities integration.', 'ultracache'),
                         ),
                         array(
                             'command' => 'wp ultracache varnish flush-all',

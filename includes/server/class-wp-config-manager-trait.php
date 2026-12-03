@@ -14,27 +14,51 @@ trait Ultra_Cache_WP_Config_Manager_Trait
     private static function get_wp_config_path()
     {
         $path = ultracache_loaded_wp_config_path();
-        // WordPress already loaded this exact file. Provider metadata is not
-        // approval to identify it; callers report their actual read/write IO.
-        return '' !== $path ? $path : false;
+        $filesystem = ultracache_get_wp_filesystem();
+        if ('' === $path || !$filesystem) {
+            return false;
+        }
+
+        if (method_exists($filesystem, 'exists') && !$filesystem->exists($path)) {
+            return false;
+        }
+
+        if (method_exists($filesystem, 'is_readable') && !$filesystem->is_readable($path)) {
+            return false;
+        }
+
+        return $path;
     }
 
-    private static function get_managed_constants_block($manage_wp_cache, array $secret_literals, $wp_cache_enabled = true)
+    private static function get_managed_constants_block($manage_wp_cache, $redis_password, $varnish_password)
     {
         $lines = array();
 
         if ($manage_wp_cache) {
             $lines[] = "if ( ! defined( 'WP_CACHE' ) ) {";
-            $lines[] = "\tdefine( 'WP_CACHE', " . ($wp_cache_enabled ? 'true' : 'false') . ' );';
+            $lines[] = "\tdefine( 'WP_CACHE', true );";
             $lines[] = '}';
         }
 
-        foreach ($secret_literals as $name => $literal) {
+        if ('' !== $redis_password) {
             if (!empty($lines)) {
                 $lines[] = '';
             }
-            $lines[] = "if ( ! defined( '" . $name . "' ) ) {";
-            $lines[] = "\tdefine( '" . $name . "', " . $literal . ' );';
+            $lines[] = "if ( ! defined( 'WP_REDIS_PASSWORD' ) ) {";
+            // var_export() intentionally creates a valid PHP string literal for wp-config.php; it is not debug output.
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_var_export -- var_export() creates a valid PHP string literal for the managed wp-config.php constant; it is not diagnostic output.
+            $lines[] = "\tdefine( 'WP_REDIS_PASSWORD', " . var_export($redis_password, true) . ' );';
+            $lines[] = '}';
+        }
+
+        if ('' !== $varnish_password) {
+            if (!empty($lines)) {
+                $lines[] = '';
+            }
+            $lines[] = "if ( ! defined( 'ULTRACACHE_VARNISH_PASSWORD' ) ) {";
+            // var_export() intentionally creates a valid PHP string literal for wp-config.php; it is not debug output.
+            // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_var_export -- var_export() creates a valid PHP string literal for the managed wp-config.php constant; it is not diagnostic output.
+            $lines[] = "\tdefine( 'ULTRACACHE_VARNISH_PASSWORD', " . var_export($varnish_password, true) . ' );';
             $lines[] = '}';
         }
 
@@ -209,8 +233,7 @@ trait Ultra_Cache_WP_Config_Manager_Trait
             $text  = is_array($token) ? (string) $token[1] : (string) $token;
             $len   = strlen($text);
 
-            if (!is_array($token) || !((T_STRING === $token[0] && 'define' === strtolower($text))
-                || (T_NAME_FULLY_QUALIFIED === $token[0] && '\\define' === strtolower($text)))) {
+            if (!is_array($token) || T_STRING !== $token[0] || 'define' !== strtolower($text)) {
                 $offset += $len;
                 continue;
             }
@@ -281,7 +304,6 @@ trait Ultra_Cache_WP_Config_Manager_Trait
                 continue;
             }
 
-            $call_end = $cursor;
             while ($j < $total) {
                 $tail      = $tokens[$j];
                 $tail_text = is_array($tail) ? (string) $tail[1] : (string) $tail;
@@ -308,7 +330,6 @@ trait Ultra_Cache_WP_Config_Manager_Trait
             $matches[$name][] = array(
                 'start'     => $content_start,
                 'end'       => $content_end,
-                'call_end'  => max($content_start, $call_end - $prefix_length),
                 'statement' => substr($contents, $content_start, $content_end - $content_start),
                 'value_raw' => isset($args[1]) ? trim((string) $args[1]) : '',
             );
@@ -395,9 +416,9 @@ trait Ultra_Cache_WP_Config_Manager_Trait
             $start = isset($match['start']) ? (int) $match['start'] : -1;
             $end = isset($match['end']) ? (int) $match['end'] : -1;
             if ($start < 0 || $end <= $start || $end > strlen($contents)) {
-                return new WP_Error('ultracache_wp_config_statement_bounds_invalid', __('UltraCache could not safely normalize the existing constant declaration in wp-config.php.', 'ultracache'));
+                return new WP_Error('ultracache_wp_config_statement_bounds_invalid', __('UltraCache could not safely normalize the existing WP_CACHE declaration in wp-config.php.', 'ultracache'));
             }
-            $contents = substr($contents, 0, $start) . (string) ($match['replacement'] ?? '') . substr($contents, $end);
+            $contents = substr($contents, 0, $start) . substr($contents, $end);
         }
 
         return $contents;
@@ -451,7 +472,43 @@ trait Ultra_Cache_WP_Config_Manager_Trait
 
     private static function write_wp_config_with_verification($config, $contents, $original_contents)
     {
-        return ultracache_write_wp_config_with_verification(ultracache_get_wp_filesystem(), $config, $contents, $original_contents);
+        $filesystem = ultracache_get_wp_filesystem();
+        if (!$filesystem || !method_exists($filesystem, 'put_contents') || !method_exists($filesystem, 'get_contents')) {
+            return new WP_Error('ultracache_wp_filesystem_unavailable', __('The WordPress Filesystem API is unavailable for updating wp-config.php.', 'ultracache'));
+        }
+
+        if (method_exists($filesystem, 'is_writable') && !$filesystem->is_writable($config)) {
+            return new WP_Error('ultracache_wp_config_not_writable', __('wp-config.php is not writable through the WordPress Filesystem API.', 'ultracache'));
+        }
+
+        $mode = defined('FS_CHMOD_FILE') ? FS_CHMOD_FILE : 0644;
+        $written = $filesystem->put_contents($config, (string) $contents, $mode);
+        $verified = false;
+
+        if (false !== $written) {
+            $read_back = $filesystem->get_contents($config);
+            $verified = is_string($read_back)
+                && hash_equals(hash('sha256', (string) $contents), hash('sha256', $read_back));
+        }
+
+        if ($verified) {
+            clearstatcache(true, $config);
+            if (function_exists('opcache_invalidate')) {
+                opcache_invalidate($config, true);
+            }
+            return true;
+        }
+
+        $restored = $filesystem->put_contents($config, (string) $original_contents, $mode);
+        $restored_contents = false !== $restored ? $filesystem->get_contents($config) : false;
+        $rollback_verified = is_string($restored_contents)
+            && hash_equals(hash('sha256', (string) $original_contents), hash('sha256', $restored_contents));
+
+        if (!$rollback_verified) {
+            return new WP_Error('ultracache_wp_config_write_and_rollback_failed', __('The wp-config.php update failed and the original content could not be verified after rollback.', 'ultracache'));
+        }
+
+        return new WP_Error('ultracache_wp_config_write_failed', __('The wp-config.php update failed verification. The original content was restored.', 'ultracache'));
     }
 
     private static function normalize_secret_constant_patch(array $settings)
@@ -472,10 +529,15 @@ trait Ultra_Cache_WP_Config_Manager_Trait
                 ? (string) $settings[$keys['value']]
                 : '';
             $provided = '' !== $raw_value;
-            $value = $raw_value;
+            $value = $provided ? str_replace("\0", '', $raw_value) : '';
 
             if ($clear && $provided) {
                 $patch[$target]['error'] = new WP_Error('ultracache_secret_update_conflict', __('A password cannot be replaced and removed in the same request.', 'ultracache'));
+                continue;
+            }
+
+            if (strlen($value) > 4096) {
+                $patch[$target]['error'] = new WP_Error('ultracache_secret_too_long', __('Redis and Varnish passwords must not exceed 4096 characters.', 'ultracache'));
                 continue;
             }
 
@@ -511,11 +573,11 @@ trait Ultra_Cache_WP_Config_Manager_Trait
         if (!$filesystem || !method_exists($filesystem, 'get_contents')) {
             return new WP_Error('ultracache_wp_filesystem_unavailable', __('The WordPress Filesystem API is unavailable for reading wp-config.php.', 'ultracache'));
         }
-        if (method_exists($filesystem, 'is_writable') && !$filesystem->is_writable(ultracache_filesystem_provider_path($filesystem, $config))) {
+        if (method_exists($filesystem, 'is_writable') && !$filesystem->is_writable($config)) {
             return new WP_Error('ultracache_wp_config_not_writable', __('wp-config.php is not writable through the WordPress Filesystem API.', 'ultracache'));
         }
 
-        $contents = $filesystem->get_contents(ultracache_filesystem_provider_path($filesystem, $config));
+        $contents = $filesystem->get_contents($config);
         if (!is_string($contents) || '' === $contents) {
             return new WP_Error('ultracache_wp_config_read_failed', __('Failed to read wp-config.php through the WordPress Filesystem API.', 'ultracache'));
         }
@@ -538,7 +600,7 @@ trait Ultra_Cache_WP_Config_Manager_Trait
     }
 
 
-    private static function update_wp_config_managed_constants($wp_cache_enabled, array $secret_patch = array(), $retain_disabled_cache_flag = false)
+    private static function update_wp_config_managed_constants($wp_cache_enabled, array $secret_patch = array())
     {
         foreach (array('redis', 'varnish') as $target) {
             if (isset($secret_patch[$target]['error']) && is_wp_error($secret_patch[$target]['error'])) {
@@ -556,7 +618,7 @@ trait Ultra_Cache_WP_Config_Manager_Trait
             return new WP_Error('ultracache_wp_filesystem_unavailable', __('The WordPress Filesystem API is unavailable for reading wp-config.php.', 'ultracache'));
         }
 
-        $raw_contents = $filesystem->get_contents(ultracache_filesystem_provider_path($filesystem, $config));
+        $raw_contents = $filesystem->get_contents($config);
         if (!is_string($raw_contents) || '' === $raw_contents) {
             return new WP_Error('ultracache_wp_config_read_failed', __('Failed to read wp-config.php through the WordPress Filesystem API.', 'ultracache'));
         }
@@ -564,43 +626,58 @@ trait Ultra_Cache_WP_Config_Manager_Trait
         $original_contents = $raw_contents;
         $inventory = self::get_wp_config_constant_inventory($original_contents);
         $external = $inventory['external_matches'];
-        $secret_literals = array();
-        $external_replacements = array();
+        $managed_values = $inventory['managed_values'];
+
+        $redis_password = isset($managed_values['WP_REDIS_PASSWORD']) ? (string) $managed_values['WP_REDIS_PASSWORD'] : '';
+        $varnish_password = isset($managed_values['ULTRACACHE_VARNISH_PASSWORD']) ? (string) $managed_values['ULTRACACHE_VARNISH_PASSWORD'] : '';
 
         $secret_map = array(
-            'redis' => array('constant' => 'WP_REDIS_PASSWORD'),
-            'varnish' => array('constant' => 'ULTRACACHE_VARNISH_PASSWORD'),
+            'redis' => array('constant' => 'WP_REDIS_PASSWORD', 'label' => 'WP_REDIS_PASSWORD'),
+            'varnish' => array('constant' => 'ULTRACACHE_VARNISH_PASSWORD', 'label' => 'ULTRACACHE_VARNISH_PASSWORD'),
         );
 
         foreach ($secret_map as $target => $meta) {
             $change_requested = !empty($secret_patch[$target]['provided']) || !empty($secret_patch[$target]['clear']);
             $externally_defined = !empty($external[$meta['constant']]);
 
-            if ($externally_defined && $change_requested) {
-                // The explicit dashboard action replaces only these define()
-                // calls. Keep their surrounding conditions/expressions intact;
-                // define() returns true on success, including in || guards.
-                foreach ($external[$meta['constant']] as $match) {
-                    $match['end'] = $match['call_end'];
-                    $match['replacement'] = 'true';
-                    $external_replacements[] = $match;
-                }
+            if ($change_requested && $externally_defined) {
+                return new WP_Error(
+                    'ultracache_external_secret_constant',
+                    sprintf(
+                        /* translators: %s: wp-config.php constant name. */
+                        __('%s is defined outside the UltraCache managed block and cannot be changed from the dashboard.', 'ultracache'),
+                        $meta['label']
+                    )
+                );
             }
-            if (!empty($secret_patch[$target]['clear'])) { continue; }
 
-            if (!empty($secret_patch[$target]['provided'])) {
-                // Encode new bytes as PHP, including var_export's concatenated NUL representation.
-                // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_var_export -- Generates wp-config.php source, not diagnostic output.
-                $secret_literals[$meta['constant']] = var_export((string) $secret_patch[$target]['value'], true);
-            } elseif (isset($inventory['managed_matches'][$meta['constant']][0]['value_raw'])) {
-                // An unrelated Save must retain the existing expression without decoding/re-encoding it.
-                $secret_literals[$meta['constant']] = $inventory['managed_matches'][$meta['constant']][0]['value_raw'];
+            if ($externally_defined) {
+                if ('redis' === $target) {
+                    $redis_password = '';
+                } else {
+                    $varnish_password = '';
+                }
+                continue;
+            }
+
+            if (!empty($secret_patch[$target]['clear'])) {
+                if ('redis' === $target) {
+                    $redis_password = '';
+                } else {
+                    $varnish_password = '';
+                }
+            } elseif (!empty($secret_patch[$target]['provided'])) {
+                if ('redis' === $target) {
+                    $redis_password = (string) $secret_patch[$target]['value'];
+                } else {
+                    $varnish_password = (string) $secret_patch[$target]['value'];
+                }
             }
         }
 
         $contents = self::strip_managed_constants_block($original_contents);
         $manage_wp_cache = false;
-        if ($wp_cache_enabled || $retain_disabled_cache_flag) {
+        if ($wp_cache_enabled) {
             $external_wp_cache_matches = isset($external['WP_CACHE']) && is_array($external['WP_CACHE'])
                 ? array_values($external['WP_CACHE'])
                 : array();
@@ -615,19 +692,15 @@ trait Ultra_Cache_WP_Config_Manager_Trait
             }
 
             if (!empty($external_wp_cache_matches)) {
-                $external_replacements = array_merge($external_replacements, $external_wp_cache_matches);
+                $contents = self::remove_wp_config_define_matches($contents, $external_wp_cache_matches);
+                if (is_wp_error($contents)) {
+                    return $contents;
+                }
             }
             $manage_wp_cache = true;
         }
 
-        // Apply all offsets to the same stripped source, in descending order.
-        $contents = self::remove_wp_config_define_matches($contents, $external_replacements);
-        if (is_wp_error($contents)) { return $contents; }
-
-        // A retained owned drop-in must be disabled before included application
-        // configuration can enable WP_CACHE again. Ordinary removal still
-        // removes our flag rather than taking over another cache provider.
-        $block = self::get_managed_constants_block($manage_wp_cache, $secret_literals, $wp_cache_enabled);
+        $block = self::get_managed_constants_block($manage_wp_cache, $redis_password, $varnish_password);
         $contents = self::insert_managed_constants_block($contents, $block);
         if (is_wp_error($contents)) {
             return $contents;
@@ -668,27 +741,15 @@ trait Ultra_Cache_WP_Config_Manager_Trait
             return false;
         }
 
-        $provider_path = ultracache_filesystem_provider_path($filesystem, $transaction['path']);
-        $current = $filesystem->get_contents($provider_path);
-        if (is_string($current) && hash_equals(hash('sha256', (string) $transaction['original']), hash('sha256', $current))) {
-            return true;
-        }
-        if (!is_string($current) || !isset($transaction['updated'])
-            || !hash_equals(hash('sha256', (string) $transaction['updated']), hash('sha256', $current))) {
+        $mode = defined('FS_CHMOD_FILE') ? FS_CHMOD_FILE : 0644;
+        $result = $filesystem->put_contents($transaction['path'], (string) $transaction['original'], $mode);
+        if (false === $result) {
             return false;
         }
-        $mode = defined('FS_CHMOD_FILE') ? FS_CHMOD_FILE : 0644;
-        $filesystem->put_contents($provider_path, (string) $transaction['original'], $mode);
-        $read_back = $filesystem->get_contents($provider_path);
-        $verified = is_string($read_back)
+
+        $read_back = $filesystem->get_contents($transaction['path']);
+        return is_string($read_back)
             && hash_equals(hash('sha256', (string) $transaction['original']), hash('sha256', $read_back));
-        if ($verified) {
-            clearstatcache(true, $transaction['path']);
-            if (function_exists('opcache_invalidate')) {
-                opcache_invalidate($transaction['path'], true);
-            }
-        }
-        return $verified;
     }
 
     public static function get_wp_config_secret_statuses()
@@ -698,10 +759,13 @@ trait Ultra_Cache_WP_Config_Manager_Trait
             'varnish' => array('configured' => false, 'managed' => false, 'external' => false),
         );
 
-        // Present the configuration PHP loads locally. Reading its metadata
-        // does not require connecting a provider selected for managed writes.
         $config = self::get_wp_config_path();
-        $contents = $config && is_readable($config) ? file_get_contents($config) : false;
+        $filesystem = ultracache_get_wp_filesystem();
+        if (!$config || !$filesystem || !method_exists($filesystem, 'get_contents')) {
+            return $statuses;
+        }
+
+        $contents = $filesystem->get_contents($config);
         if (!is_string($contents) || '' === $contents) {
             return $statuses;
         }
@@ -724,9 +788,9 @@ trait Ultra_Cache_WP_Config_Manager_Trait
         return $statuses;
     }
 
-    private static function set_wp_cache_flag($enabled = true, $retain_disabled_cache_flag = false)
+    private static function set_wp_cache_flag($enabled = true)
     {
-        $result = self::update_wp_config_managed_constants((bool) $enabled, array(), $retain_disabled_cache_flag);
+        $result = self::update_wp_config_managed_constants((bool) $enabled, array());
         return is_wp_error($result) ? $result : true;
     }
 }

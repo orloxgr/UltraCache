@@ -58,7 +58,7 @@ trait Ultra_Cache_Media_Replacement_Theme_CSS_Trait
     {
         $state = is_array($state) ? $state : array();
         $defaults = array(
-            'state_version'       => 3,
+            'state_version'       => 2,
             'status'              => 'idle',
             'phase'               => 'idle',
             'roots'               => array(),
@@ -66,8 +66,6 @@ trait Ultra_Cache_Media_Replacement_Theme_CSS_Trait
             'root_index'          => 0,
             'traversal_stack'     => array(),
             'cursor_file_id'      => 0,
-            'retry_cursor_file_id' => 0,
-            'failed_files'        => array(),
             'cursor_file_index'   => 0,
             'total_files'         => 0,
             'discovered_files'    => 0,
@@ -80,7 +78,7 @@ trait Ultra_Cache_Media_Replacement_Theme_CSS_Trait
             'completed_at'        => '',
         );
 
-        if (3 !== absint($state['state_version'] ?? 0)) {
+        if (2 !== absint($state['state_version'] ?? 0)) {
             return $defaults;
         }
 
@@ -89,24 +87,14 @@ trait Ultra_Cache_Media_Replacement_Theme_CSS_Trait
             $status = 'idle';
         }
         $phase = isset($state['phase']) ? sanitize_key((string) $state['phase']) : 'idle';
-        if (!in_array($phase, array('idle', 'discover', 'scan', 'retry', 'validate_file_set', 'complete'), true)) {
+        if (!in_array($phase, array('idle', 'discover', 'scan', 'validate_file_set', 'complete'), true)) {
             $phase = 'idle';
         }
         $roots = $this->normalize_media_replacement_theme_css_roots($state['roots'] ?? array());
         $roots_hash = isset($state['roots_hash']) && preg_match('/^[a-f0-9]{32}$/', (string) $state['roots_hash']) ? (string) $state['roots_hash'] : '';
-        $failed_files = array();
-        foreach ((array) ($state['failed_files'] ?? array()) as $file) {
-            if (!is_array($file) || empty($file['id'])) { continue; }
-            $failed_files[absint($file['id'])] = array(
-                'id' => absint($file['id']), 'file_path' => wp_normalize_path((string) $file['file_path']),
-                'relative_file_path' => (string) $file['relative_file_path'],
-                'code' => sanitize_key((string) $file['code']), 'message' => (string) $file['message'],
-            );
-        }
-        ksort($failed_files, SORT_NUMERIC);
 
         return array(
-            'state_version'       => 3,
+            'state_version'       => 2,
             'status'              => $status,
             'phase'               => $phase,
             'roots'               => $roots,
@@ -114,8 +102,6 @@ trait Ultra_Cache_Media_Replacement_Theme_CSS_Trait
             'root_index'          => isset($state['root_index']) ? max(0, absint($state['root_index'])) : 0,
             'traversal_stack'     => $this->normalize_media_replacement_theme_css_traversal_stack($state['traversal_stack'] ?? array()),
             'cursor_file_id'      => isset($state['cursor_file_id']) ? max(0, absint($state['cursor_file_id'])) : 0,
-            'retry_cursor_file_id' => max(0, absint($state['retry_cursor_file_id'] ?? 0)),
-            'failed_files'        => $failed_files,
             'cursor_file_index'   => isset($state['scanned_files']) ? max(0, absint($state['scanned_files'])) : 0,
             'total_files'         => isset($state['total_files']) ? max(0, absint($state['total_files'])) : 0,
             'discovered_files'    => isset($state['discovered_files']) ? max(0, absint($state['discovered_files'])) : 0,
@@ -155,11 +141,9 @@ trait Ultra_Cache_Media_Replacement_Theme_CSS_Trait
         $roots = array();
         foreach ($paths as $path) {
             $path = untrailingslashit(wp_normalize_path((string) $path));
-            if ('' === $path || isset($roots[$path])) {
+            if ('' === $path || !is_dir($path) || isset($roots[$path])) {
                 continue;
             }
-            $filesystem = $this->optimized_storage_filesystem();
-            if (!$filesystem || !$filesystem->is_dir(ultracache_filesystem_provider_path($filesystem, $path))) { continue; }
             $roots[$path] = array(
                 'path'  => $path,
                 'label' => sanitize_file_name(basename($path)),
@@ -213,7 +197,7 @@ trait Ultra_Cache_Media_Replacement_Theme_CSS_Trait
     private function get_next_media_replacement_theme_css_traversal_entry(array &$state, &$error_message)
     {
         $error_message = '';
-        $filesystem = $this->optimized_storage_filesystem();
+        $excluded_directories = array('.git', 'node_modules', 'vendor', '.cache', 'cache');
 
         while (true) {
             if (empty($state['traversal_stack'])) {
@@ -233,44 +217,38 @@ trait Ultra_Cache_Media_Replacement_Theme_CSS_Trait
             $frame_index = count($state['traversal_stack']) - 1;
             $frame = $state['traversal_stack'][$frame_index];
             try {
-                if (!$filesystem) { throw new RuntimeException('The selected filesystem is unavailable.'); }
-                if (get_class($filesystem) === 'WP_Filesystem_Direct') {
-                    // Preserve an in-progress native iterator's original cursor order.
-                    $iterator = new FilesystemIterator($frame['path'], FilesystemIterator::SKIP_DOTS);
-                    try { $iterator->seek((int) $frame['position']); }
-                    catch (OutOfBoundsException $exception) { array_pop($state['traversal_stack']); continue; }
-                    if (!$iterator->valid()) { array_pop($state['traversal_stack']); continue; }
-                    $item = $iterator->current();
-                    $file_info = array('name' => $item->getFilename(), 'directory' => $item->isDir(), 'link' => $item->isLink(), 'file' => $item->isFile());
-                } else {
-                    $listing = $filesystem->dirlist(ultracache_filesystem_provider_path($filesystem, $frame['path']), true, false);
-                    // Core FTP can return false for a real empty raw LIST.
-                    if (!is_array($listing) && array() === ultracache_safe_scandir($frame['path'], 'media-theme-css-discovery')) { $listing = array(); }
-                    if (!is_array($listing)) { throw new RuntimeException('The selected filesystem could not list the theme directory.'); }
-                    ksort($listing, SORT_STRING);
-                    $names = array_keys($listing);
-                    if (!isset($names[$frame['position']])) { array_pop($state['traversal_stack']); continue; }
-                    $name = (string) $names[$frame['position']];
-                    $type = (string) ($listing[$name]['type'] ?? '');
-                    $file_info = array('name' => $name, 'directory' => 'd' === $type, 'link' => 'l' === $type, 'file' => 'f' === $type);
+                $iterator = new FilesystemIterator($frame['path'], FilesystemIterator::SKIP_DOTS);
+                try {
+                    $iterator->seek((int) $frame['position']);
+                } catch (OutOfBoundsException $exception) {
+                    array_pop($state['traversal_stack']);
+                    continue;
                 }
+                if (!$iterator->valid()) {
+                    array_pop($state['traversal_stack']);
+                    continue;
+                }
+                $file_info = $iterator->current();
                 $state['traversal_stack'][$frame_index]['position'] = (int) $frame['position'] + 1;
-            } catch (Throwable $exception) {
+            } catch (UnexpectedValueException $exception) {
                 $error_message = sprintf(
                     /* translators: %s: unreadable theme directory path. */
                     __('Theme CSS discovery could not read directory: %s', 'ultracache'),
                     $frame['path']
                 );
-                $error_message .= ' ' . $exception->getMessage();
                 return array('done' => false, 'worked' => false, 'file' => array());
             }
 
-            $name = $file_info['name'];
-            if ($file_info['directory']) {
-                if ($file_info['link']) {
+            if (!($file_info instanceof SplFileInfo)) {
+                return array('done' => false, 'worked' => true, 'file' => array());
+            }
+
+            $name = $file_info->getFilename();
+            if ($file_info->isDir()) {
+                if ($file_info->isLink() || in_array($name, $excluded_directories, true)) {
                     return array('done' => false, 'worked' => true, 'file' => array());
                 }
-                $child_path = untrailingslashit(wp_normalize_path(trailingslashit($frame['path']) . $name));
+                $child_path = untrailingslashit(wp_normalize_path($file_info->getPathname()));
                 $state['traversal_stack'][] = array(
                     'path'     => $child_path,
                     'root'     => $frame['root'],
@@ -280,21 +258,19 @@ trait Ultra_Cache_Media_Replacement_Theme_CSS_Trait
                 return array('done' => false, 'worked' => true, 'file' => array());
             }
 
-            if (!$file_info['file']) {
+            if (!$file_info->isFile()) {
                 return array('done' => false, 'worked' => true, 'file' => array());
             }
 
-            $path = wp_normalize_path(trailingslashit($frame['path']) . $name);
+            $path = wp_normalize_path($file_info->getPathname());
             if (!preg_match('/\.css$/i', $path)) {
                 return array('done' => false, 'worked' => true, 'file' => array());
             }
 
-            $stat = $this->get_media_replacement_theme_css_file_stat($path);
-            if (!is_array($stat)) {
-                $error_message = 'Theme CSS file metadata could not be read: ' . $path;
-                return array('done' => false, 'worked' => false, 'file' => array());
+            $size = (int) $file_info->getSize();
+            if ($size < 0) {
+                return array('done' => false, 'worked' => true, 'file' => array());
             }
-            $size = $stat['size'];
 
             return array(
                 'done'   => false,
@@ -303,7 +279,7 @@ trait Ultra_Cache_Media_Replacement_Theme_CSS_Trait
                     'path'     => $path,
                     'relative' => ltrim(str_replace($frame['root'], $frame['label'], $path), '/'),
                     'size'     => $size,
-                    'mtime'    => $stat['mtime'],
+                    'mtime'    => (int) $file_info->getMTime(),
                 ),
             );
         }
@@ -361,18 +337,42 @@ trait Ultra_Cache_Media_Replacement_Theme_CSS_Trait
         if ('' === $table || !($wpdb instanceof wpdb)) {
             return array();
         }
-        try {
-            $rows = $wpdb->get_results($wpdb->prepare(
-                'SELECT id, path_hash, file_path, relative_file_path, file_size, file_mtime, checksum_before, scan_status, validation_status FROM %i WHERE id > %d ORDER BY id ASC LIMIT %d',
-                $table,
-                $after_id,
-                $limit
-            ), ARRAY_A);
-        } catch (Throwable $error) {
-            $this->record_media_replacement_resource_failure('theme-css-scan', 'replacement_work_read_failed', array(), array('message' => $error->getMessage()));
-            throw $error;
+        $rows = $wpdb->get_results($wpdb->prepare(
+            'SELECT id, path_hash, file_path, relative_file_path, file_size, file_mtime, checksum_before, scan_status, validation_status FROM %i WHERE id > %d ORDER BY id ASC LIMIT %d',
+            $table,
+            $after_id,
+            $limit
+        ), ARRAY_A);
+        return is_array($rows) ? $rows : array();
+    }
+
+    private function reset_media_replacement_theme_css_inventory_validation()
+    {
+        global $wpdb;
+        $table = $this->get_media_replacement_theme_css_files_table_name();
+        if ('' === $table || !($wpdb instanceof wpdb)) {
+            return false;
         }
-        return $this->require_media_replacement_work_rows($rows, 'theme-css-scan');
+        return false !== $wpdb->query($wpdb->prepare(
+            'UPDATE %i SET validation_status = %s, updated_at = %s',
+            $table,
+            'pending',
+            current_time('mysql', true)
+        ));
+    }
+
+    private function get_media_replacement_theme_css_unseen_inventory_count()
+    {
+        global $wpdb;
+        $table = $this->get_media_replacement_theme_css_files_table_name();
+        if ('' === $table || !($wpdb instanceof wpdb)) {
+            return 0;
+        }
+        return max(0, (int) $wpdb->get_var($wpdb->prepare(
+            'SELECT COUNT(*) FROM %i WHERE validation_status <> %s',
+            $table,
+            'validated'
+        )));
     }
 
     private function find_media_replacement_item_for_reference_match($match)
@@ -384,22 +384,19 @@ trait Ultra_Cache_Media_Replacement_Theme_CSS_Trait
             return array();
         }
 
-        // Show the intended selected mapping, even if its publication needs
-        // retry. Keep excludes it; an unresolved blocker without an output address
-        // cannot yet provide a mapping and remains visible for its decision.
         $row = $wpdb->get_row(
             $wpdb->prepare(
-                'SELECT id AS item_id, attachment_id, old_relative_path, old_url, new_relative_path, new_url FROM %i WHERE old_path_hash = %s AND status <> %s AND (decision IS NULL OR decision <> %s) AND LENGTH(new_relative_path) > 0 AND LENGTH(new_url) > 0 ORDER BY id ASC LIMIT 1',
+                'SELECT id AS item_id, attachment_id, old_relative_path, old_url, new_relative_path, new_url FROM %i WHERE old_path_hash = %s AND status IN (%s, %s, %s, %s, %s) ORDER BY id ASC LIMIT 1',
                 $items_table,
                 md5($match),
-                'excluded',
-                'exclude_attachment'
+                'metadata_ready',
+                'metadata_updated',
+                'refs_scanned',
+                'cleanup_deleted',
+                'cleanup_failed'
             ),
             ARRAY_A
         );
-        if ('' !== (string) $wpdb->last_error) {
-            throw new Ultra_Cache_Media_Replacement_Storage_Exception(__('Theme CSS image item could not be read.', 'ultracache') . ' ' . (string) $wpdb->last_error);
-        }
         return is_array($row) ? $row : array();
     }
 
@@ -453,29 +450,20 @@ trait Ultra_Cache_Media_Replacement_Theme_CSS_Trait
         if ('' === $table || !($wpdb instanceof wpdb)) {
             return array();
         }
-        $read_error = ''; $row = null;
-        try {
-            $row = $wpdb->get_row(
-                $wpdb->prepare(
-                    'SELECT COUNT(*) AS total_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS pending_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS applied_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS verified_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS failed_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS verify_failed_refs, COUNT(DISTINCT file_path) AS file_count FROM %i',
-                    'pending',
-                    'applied',
-                    'verified',
-                    'failed',
-                    'verify_failed',
-                    $table
-                ),
-                ARRAY_A
-            );
-            $read_error = (string) $wpdb->last_error;
-        } catch (Throwable $error) { $read_error = $error->getMessage(); }
-        if (!is_array($row) || '' !== $read_error) {
-            $message = __('Theme CSS replacement statistics are unavailable.', 'ultracache') . ' ' . $read_error;
-            $this->record_media_replacement_resource_failure('theme-css-statistics', 'theme_css_statistics_read_failed', array(), array('code' => 'theme_css_statistics_read_failed', 'message' => $message));
-            return array_fill_keys(array('total', 'pending', 'applied', 'verified', 'failed', 'verifyFailed', 'files'), null) + array('statisticsAvailable' => false);
-        }
+        $row = $wpdb->get_row(
+            $wpdb->prepare(
+                'SELECT COUNT(*) AS total_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS pending_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS applied_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS verified_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS failed_refs, SUM(CASE WHEN status = %s THEN 1 ELSE 0 END) AS verify_failed_refs, COUNT(DISTINCT file_path) AS file_count FROM %i',
+                'pending',
+                'applied',
+                'verified',
+                'failed',
+                'verify_failed',
+                $table
+            ),
+            ARRAY_A
+        );
+        $row = is_array($row) ? $row : array();
         return array(
-            'statisticsAvailable' => true,
             'total'        => max(0, (int) ($row['total_refs'] ?? 0)),
             'pending'      => max(0, (int) ($row['pending_refs'] ?? 0)),
             'applied'      => max(0, (int) ($row['applied_refs'] ?? 0)),
@@ -486,7 +474,7 @@ trait Ultra_Cache_Media_Replacement_Theme_CSS_Trait
         );
     }
 
-    private function retry_media_replacement_failed_theme_css_references(array &$errors = array())
+    private function retry_media_replacement_failed_theme_css_references()
     {
         global $wpdb;
         $table = $this->get_media_replacement_file_refs_table_name();
@@ -502,24 +490,17 @@ trait Ultra_Cache_Media_Replacement_Theme_CSS_Trait
                 'failed'
             )
         );
-        if (false === $updated) {
-            $message = __('Failed Theme CSS replacement work could not be queued.', 'ultracache') . ' ' . $wpdb->last_error;
-            $errors[] = $message;
-            $this->record_media_replacement_resource_failure('theme-css-retry', 'theme_css_retry_write_failed', array('table_name' => $table), array('code' => 'theme_css_retry_write_failed', 'message' => $message));
-            return 0;
-        }
-        return max(0, (int) $updated);
+        return false === $updated ? 0 : max(0, (int) $updated);
     }
 
-    private function fail_media_replacement_theme_css_scan(array $state, $status, $message, $retry_required = false)
+    private function fail_media_replacement_theme_css_scan(array $state, $status, $message)
     {
-        $state['status'] = $retry_required ? 'scanning' : 'failed';
+        $state['status'] = 'failed';
         $state['updated_at'] = current_time('mysql', true);
         $state = $this->update_media_replacement_theme_css_scan_state($state);
         return array(
             'success'    => false,
-            'blocked'    => !$retry_required,
-            'retryRequired' => (bool) $retry_required,
+            'blocked'    => true,
             'status'     => sanitize_key((string) $status),
             'message'    => wp_strip_all_tags((string) $message),
             'phase'      => $state['phase'],
@@ -542,14 +523,12 @@ trait Ultra_Cache_Media_Replacement_Theme_CSS_Trait
             'hasMore' => (bool) $has_more,
             'batchDiscoveredFiles' => max(0, (int) ($batch['discovered'] ?? 0)),
             'batchScannedFiles' => max(0, (int) ($batch['scanned'] ?? 0)),
-            'batchFailedFiles' => max(0, (int) ($batch['failed'] ?? 0)),
             'batchValidatedFiles' => max(0, (int) ($batch['validated'] ?? 0)),
             'batchMatchedThemeCssRefs' => max(0, (int) ($batch['refs'] ?? 0)),
             'themeCssFilesDiscovered' => (int) $state['discovered_files'],
             'themeCssFilesScanned' => (int) $state['scanned_files'],
             'themeCssFilesValidated' => (int) $state['validated_files'],
             'themeCssFilesTotal' => (int) $state['total_files'],
-            'themeCssFailedFiles' => count($state['failed_files']),
             'themeCssRefs' => (int) ($summary['total'] ?? 0),
             'themeCssPendingRefs' => (int) ($summary['pending'] ?? 0),
             'themeCssAppliedRefs' => (int) ($summary['applied'] ?? 0),
@@ -558,19 +537,6 @@ trait Ultra_Cache_Media_Replacement_Theme_CSS_Trait
             'themeCssFilesWithRefs' => (int) ($summary['files'] ?? 0),
             'nextStep' => (string) $next_step,
         );
-
-        if (!empty($state['failed_files'])) {
-            $failure = reset($state['failed_files']);
-            $response['success'] = false;
-            $response['partial'] = true;
-            $response['blocked'] = false;
-            $response['retryRequired'] = !$has_more;
-            $response['status'] = $has_more ? 'theme_css_scanning_partial' : 'theme_css_retry_required';
-            $response['message'] = $failure['message'];
-            $response['nextStep'] = $has_more
-                ? __('Independent CSS sources continue scanning.', 'ultracache')
-                : __('Repair the failed CSS sources and resume. Only failed sources are retried.', 'ultracache');
-        }
 
         if ('scan' === $phase && $state['total_files'] > 0) {
             $response['progressPercent'] = min(100, round(($state['scanned_files'] / $state['total_files']) * 100, 1));
@@ -611,33 +577,31 @@ trait Ultra_Cache_Media_Replacement_Theme_CSS_Trait
         $offset = isset($args['offset']) ? absint($args['offset']) : 0;
 
         $summary = $this->get_media_replacement_theme_css_summary();
-        $known = !isset($summary['statisticsAvailable']) || $summary['statisticsAvailable'];
-        $total = $known ? (int) $summary['total'] : null;
-        $items = $this->get_media_replacement_theme_css_preview_rows($limit, $offset);
+        $total = (int) $summary['total'];
+        $items = $total > 0 ? $this->get_media_replacement_theme_css_preview_rows($limit, $offset) : array();
 
         $response = array(
             'success' => true,
-            'statisticsAvailable' => $known,
-            'message' => !$known ? __('Theme CSS replacement rows are available; their statistics could not be read. See Error History.', 'ultracache') : ($total > 0
+            'message' => $total > 0
                 /* translators: %1$d: planned replacement count; %2$d: affected file count. */
-                ? sprintf(__('Theme CSS replacement preview is ready with %1$d planned replacements across %2$d files. No theme files were changed by this preview.', 'ultracache'), $total, $known ? (int) $summary['files'] : null)
-                : __('Theme CSS replacement preview found no JPG/PNG references matched to the current Media Library replacement workflow.', 'ultracache')),
+                ? sprintf(__('Theme CSS replacement preview is ready with %1$d planned replacements across %2$d files. No theme files were changed by this preview.', 'ultracache'), $total, (int) $summary['files'])
+                : __('Theme CSS replacement preview found no JPG/PNG references matched to the current Media Library replacement workflow.', 'ultracache'),
             'status' => 'theme_css_preview',
             'hasMore' => false,
             'themeCssRefs' => $total,
-            'themeCssPendingRefs' => $known ? (int) $summary['pending'] : null,
-            'themeCssAppliedRefs' => $known ? (int) $summary['applied'] : null,
-            'themeCssVerifiedRefs' => $known ? (int) $summary['verified'] : null,
-            'themeCssFailedRefs' => $known ? (int) $summary['failed'] : null,
-            'themeCssVerifyFailedRefs' => $known ? (int) $summary['verifyFailed'] : null,
-            'themeCssFilesWithRefs' => $known ? (int) $summary['files'] : null,
+            'themeCssPendingRefs' => (int) $summary['pending'],
+            'themeCssAppliedRefs' => (int) $summary['applied'],
+            'themeCssVerifiedRefs' => (int) $summary['verified'],
+            'themeCssFailedRefs' => (int) $summary['failed'],
+            'themeCssVerifyFailedRefs' => (int) $summary['verifyFailed'],
+            'themeCssFilesWithRefs' => (int) $summary['files'],
             'items' => $items,
-            'nextStep' => !$known || ($total > 0 && (int) $summary['pending'] > 0)
+            'nextStep' => $total > 0 && (int) $summary['pending'] > 0
                 ? __('Next step: Apply Theme CSS Replacements. Backups are written before CSS files are changed.', 'ultracache')
                 : __('No theme CSS replacements are pending.', 'ultracache'),
         );
 
-        return $this->add_media_replacement_confirmation_token_to_response($response, 'theme_css_apply', $issue_confirmation_token);
+        return $this->add_media_replacement_confirmation_token_to_response($response, 'theme_css_apply', $issue_confirmation_token && $total > 0 && (int) $summary['pending'] > 0);
     }
 
     private function build_media_replacement_theme_css_backup_path($file_path)

@@ -5,80 +5,43 @@
 
 defined('ABSPATH') || exit;
 
-require_once __DIR__ . '/object-cache/class-object-cache-full-count-trait.php';
-require_once __DIR__ . '/object-cache/class-object-cache-recovery-store.php';
 
 final class Ultra_Cache_Object_Cache_Manager {
-	use Ultra_Cache_Object_Cache_Full_Count_Trait;
 
 	private static $plugin_settings_cache = null;
 	private static $redis_last_error = '';
 
-	private const DIAGNOSTIC_PAYLOAD_PROBE_BYTES = 262144;
+	private const REDIS_APCU_PAYLOAD_MAX_BYTES = 1048576;
+	private const DISK_PAYLOAD_MAX_BYTES = 8388608;
+	private const DIAGNOSTIC_PAYLOAD_PROBE_MAX_BYTES = 262144;
 	private const SQLITE_DATABASE_DEFAULT_MB = 256;
 	private const SQLITE_WAL_TARGET_BYTES = 16777216;
-
-	/** Selected primary/fallback destinations must not reuse an earlier lifetime. */
-	public static function invalidate_changed_backend_destination(array $previous, array $current, array $secret_patch = array()) {
-		if (empty($current['objectCacheEnabled'])) { return; }
-		$backend = strtolower((string) ($current['objectCacheBackend'] ?? 'redis'));
-		$changed = false;
-		$keys = array('objectCacheEnabled', 'objectCacheBackend');
-		if ('redis' === $backend) {
-			$keys = array_merge($keys, array('redisHost', 'redisPort', 'redisDatabase', 'redisPrefix', 'redisUseTls'));
-		}
-		foreach ($keys as $key) {
-			if (($previous[$key] ?? null) !== ($current[$key] ?? null)) { $changed = true; break; }
-		}
-		$destinations = $changed ? array($backend) : array();
-		if ($changed || ($previous['objectCacheFallbackBackend'] ?? null) !== ($current['objectCacheFallbackBackend'] ?? null)) {
-			$fallback = self::sanitize_fallback_backend($current['objectCacheFallbackBackend'] ?? 'none');
-			if (in_array($fallback, array('apcu', 'sqlite', 'disk'), true) && $fallback !== $backend) {
-				$destinations[] = $fallback;
-			}
-		}
-		if (!$destinations) { return; }
-		foreach ($destinations as $destination) {
-			try {
-				// Use committed settings/current secrets, preserving the existing
-				// diagnostic boundary if reading those credentials fails.
-				self::$plugin_settings_cache = self::plugin_settings_from_dashboard($current, $secret_patch);
-				$outcome = self::flush_cache_with_report(true, false, $destination);
-			} catch (Throwable $error) {
-				$outcome = array('success' => false, 'message' => $error->getMessage(), 'stage' => 'backend-destination');
-			}
-			if (empty($outcome['success'])) {
-				// Preferences have been saved. A real unavailable destination is a
-				// separately reported failure, not permission to replace that choice.
-				self::record_flush_diagnostic($destination . '_destination_invalidation_failed', $outcome['message'],
-					array('action' => 'object_cache_reconfigure', 'stage' => $outcome['stage'] ?? 'backend-destination',
-                        'detail' => sprintf('Target: %s (%s); selected primary: %s.', $destination, $destination === $backend ? 'selected primary' : 'configured fallback', $backend)));
-			}
-		}
-	}
 
 	public static function sync_dropin() {
 		self::reset_plugin_settings_cache();
 		$enabled = self::is_enabled_in_settings();
 
 		if (!$enabled || !self::supports_dropin()) {
-			return self::maybe_remove_dropin();
+			self::maybe_remove_dropin();
+
+			if (function_exists('wp_using_ext_object_cache')) {
+				wp_using_ext_object_cache(false);
+			}
+
+			return false;
 		}
 
-		// Publishing/removing a file does not change this request's loaded cache.
-		// WordPress sets its external-cache flag when it loads the next request.
-		return self::setup_dropin();
+		$installed = self::setup_dropin();
+
+		if ($installed && function_exists('wp_using_ext_object_cache')) {
+			wp_using_ext_object_cache(true);
+		}
+
+		return $installed;
 	}
 
 	public static function supports_dropin() {
 		return true;
-	}
-
-	/** Independent settings do not request installation or repair of this drop-in. */
-	public static function dropin_configuration_changed(array $previous, array $current) {
-		if (!empty($previous['objectCacheEnabled']) !== !empty($current['objectCacheEnabled'])) { return true; }
-		if (empty($current['objectCacheEnabled'])) { return false; }
-		return self::plugin_settings_from_dashboard($previous) !== self::plugin_settings_from_dashboard($current);
 	}
 
 	public static function reset_plugin_settings_cache() {
@@ -256,9 +219,7 @@ final class Ultra_Cache_Object_Cache_Manager {
 			}
 			$fallback_label = self::get_backend_label($status['fallback']);
 			$selected_label = self::get_backend_label($status['selected']);
-			$runtime_reason = $runtime_status_used ? trim((string) ($status['fallbackReason'] ?? '')) : '';
-			$status['fallbackReason'] = '' !== $runtime_reason ? $runtime_reason
-				: ('' !== $backend_error ? $backend_error : $selected_label . ' was selected but did not become active during drop-in bootstrap.');
+			$status['fallbackReason'] = '' !== $backend_error ? $backend_error : $selected_label . ' was selected but did not become active during drop-in bootstrap.';
 			$status['fallbackMessage'] = $selected_label . ' selected, ' . $fallback_label . ' fallback active.' . ('' !== $status['fallbackReason'] ? ' Reason: ' . $status['fallbackReason'] : '');
 		}
 
@@ -266,12 +227,12 @@ final class Ultra_Cache_Object_Cache_Manager {
 	}
 
 	public static function is_dropin_active() {
+		$dropin = ultracache_dropin_path('object-cache.php');
+
 		return (bool) (
 			function_exists('wp_using_ext_object_cache')
 			&& wp_using_ext_object_cache()
-			&& function_exists('ultracache_object_cache_allowed_file_roots')
-			&& isset($GLOBALS['wp_object_cache'])
-			&& is_callable(array($GLOBALS['wp_object_cache'], 'get_backend'))
+			&& self::is_our_dropin($dropin)
 		);
 	}
 
@@ -280,49 +241,25 @@ final class Ultra_Cache_Object_Cache_Manager {
 			wp_mkdir_p(ULTRACACHE_OBJECT_CACHE_DIR);
 		}
 
-		// Disk and SQLite use PHP-native storage, independently of the provider
-		// selected for WordPress installation files.
-		self::apply_cache_path_permissions(ULTRACACHE_OBJECT_CACHE_DIR, 0700);
-		$native_error = '';
-		set_error_handler(static function ($severity, $message) use (&$native_error) { $native_error = (string) $message; return true; });
-		try {
-			$files = array(
-				'index.php' => "<?php\n// Silence is golden.\n",
-				'.htaccess' => "<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nOrder allow,deny\nDeny from all\n</IfModule>\n",
-				'web.config' => '<?xml version="1.0" encoding="UTF-8"?><configuration><system.webServer><security><authorization><remove users="*" roles="" verbs=""/><add accessType="Deny" users="*"/></authorization></security></system.webServer></configuration>',
-			);
-			foreach ($files as $name => $contents) {
-				$path = trailingslashit(ULTRACACHE_OBJECT_CACHE_DIR) . $name;
-				if (file_exists($path)) { continue; }
-				$native_error = '';
-				$allowed = ultracache_is_allowed_writable_path($path, 'object_cache_native_support');
-				if (!$allowed || strlen($contents) !== file_put_contents($path, $contents, LOCK_EX)) {
-					ultracache_filesystem_failure('object cache support file failed', array('path' => $path,
-						'reason' => $allowed ? 'native-write-failed' : 'native-path-outside-owned-storage', 'native_error' => $native_error));
-				}
-			}
-		} finally { restore_error_handler(); }
-	}
+		$index = trailingslashit(ULTRACACHE_OBJECT_CACHE_DIR) . 'index.php';
+		if (!file_exists($index)) {
+			ultracache_safe_file_put_contents($index, "<?php\n// Silence is golden.\n");
+		}
 
-	/** Permission hardening reports its own IO result without cancelling cache data operations. */
-	private static function apply_cache_path_permissions($path, $mode) {
-		$context = array('path' => $path, 'mode' => $mode, 'context' => 'object-cache-permissions');
-		$native_error = '';
-		set_error_handler(static function ($severity, $message) use (&$native_error) { $native_error = (string) $message; return true; });
-		try {
-			if (!ultracache_is_allowed_writable_path($path, 'object_cache_permissions')) {
-				$context['reason'] = 'native-path-outside-owned-storage';
-				return ultracache_filesystem_failure('object cache permissions failed', $context);
-			}
-			if (!chmod($path, $mode)) {
-				$context['native_error'] = $native_error;
-				return ultracache_filesystem_failure('object cache permissions failed', $context);
-			}
-			return true;
-		} catch (Throwable $error) {
-			$context['native_error'] = $error->getMessage();
-			return ultracache_filesystem_failure('object cache permissions failed', $context);
-		} finally { restore_error_handler(); }
+		$htaccess = trailingslashit(ULTRACACHE_OBJECT_CACHE_DIR) . '.htaccess';
+		if (!file_exists($htaccess)) {
+			ultracache_safe_file_put_contents($htaccess, "<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nOrder allow,deny\nDeny from all\n</IfModule>\n");
+		}
+
+		$web_config = trailingslashit(ULTRACACHE_OBJECT_CACHE_DIR) . 'web.config';
+		if (!file_exists($web_config)) {
+			ultracache_safe_file_put_contents($web_config, '<?xml version="1.0" encoding="UTF-8"?><configuration><system.webServer><security><authorization><remove users="*" roles="" verbs=""/><add accessType="Deny" users="*"/></authorization></security></system.webServer></configuration>');
+		}
+
+		$filesystem = function_exists('ultracache_get_wp_filesystem') ? ultracache_get_wp_filesystem() : null;
+		if (is_object($filesystem) && method_exists($filesystem, 'chmod')) {
+			$filesystem->chmod(ULTRACACHE_OBJECT_CACHE_DIR, 0700);
+		}
 	}
 
 
@@ -367,18 +304,11 @@ final class Ultra_Cache_Object_Cache_Manager {
 			return $status;
 		}
 
-		if ('' === $status['build'] || $status['build'] !== $status['expected_build']) {
+		if ('' !== $status['expected_build'] && '' !== $status['build'] && $status['build'] !== $status['expected_build']) {
 			$status['reason'] = 'build_mismatch';
 			return $status;
 		}
 
-		// File currency only: this is an admin/CLI check, not a backend probe.
-		self::reset_plugin_settings_cache();
-		$expected = self::get_dropin_code();
-		if ('' === $expected || $contents !== $expected) {
-			$status['reason'] = '' === $expected ? 'source_unavailable' : 'content_mismatch';
-			return $status;
-		}
 		$status['healthy'] = true;
 		$status['reason'] = 'current';
 
@@ -387,9 +317,6 @@ final class Ultra_Cache_Object_Cache_Manager {
 
 	private static function get_dropin_backend_classes_source() {
 		$files = array(
-			'includes/storage/class-storage-write-authority.php',
-			'includes/storage/class-sql-coordination-connection.php',
-			'includes/object-cache/class-object-cache-recovery-store.php',
 			'includes/object-cache/backends/class-object-cache-backend-interface.php',
 			'includes/object-cache/backends/class-object-cache-backend-context.php',
 			'includes/object-cache/backends/class-object-cache-abstract-backend.php',
@@ -402,7 +329,12 @@ final class Ultra_Cache_Object_Cache_Manager {
 		$source = array();
 
 		foreach ($files as $relative_file) {
-			$contents = (string) ultracache_read_installed_plugin_file($relative_file, 'object_cache_backend_source');
+			$file = ultracache_plugin_dir($relative_file);
+			if (!file_exists($file) || !is_readable($file)) {
+				return '';
+			}
+
+			$contents = (string) ultracache_safe_file_get_contents($file, 'object_cache_backend_source');
 			if ('' === trim($contents)) {
 				return '';
 			}
@@ -418,16 +350,7 @@ final class Ultra_Cache_Object_Cache_Manager {
 	}
 
 	public static function setup_dropin() {
-		$result=Ultra_Cache_Storage_Lifecycle::with_current_configuration(static fn()=>self::setup_dropin_owned());
-		return !is_wp_error($result) && $result;
-	}
-
-	private static function setup_dropin_owned() {
 		self::ensure_cache_directory();
-        if (!Ultra_Cache_Object_Cache_Recovery_Store::ensure_schema()) {
-            self::record_flush_diagnostic('recovery_storage_setup_failed', Ultra_Cache_Object_Cache_Recovery_Store::error(), array('stage' => 'recovery-setup'));
-        }
-
 
 		$dropin = self::get_dropin_path();
 
@@ -438,29 +361,15 @@ final class Ultra_Cache_Object_Cache_Manager {
 			if (!empty($conflict_status['blocked'])) {
 				return false;
 			}
+			if (!ultracache_delete_dropin('object-cache.php')) {
+				return false;
+			}
 		}
 
-		$code = self::get_dropin_code();
-		if ('' === $code) {
-			return false;
-		}
-		// The writer stages and verifies all bytes before replacing the old file.
-        $previous = ultracache_read_dropin('object-cache.php');
-        $written = ultracache_write_dropin('object-cache.php', $code);
-        if ($written && $previous !== $code) {
-            // Re-enabling or replacing the drop-in must not revive options from
-            // a prior APCu lifetime, including changes made while it was absent.
-            // Report coordination failure separately from the completed write.
-            self::invalidate_apcu_option_epochs();
-        }
-        return $written;
-	}
-
-	private static function get_dropin_code() {
 		$settings = self::get_plugin_settings();
 		$backend_classes_source = self::get_dropin_backend_classes_source();
 		if ('' === $backend_classes_source) {
-			return '';
+			return false;
 		}
 
 		$placeholders = array(
@@ -471,36 +380,46 @@ final class Ultra_Cache_Object_Cache_Manager {
 			'__ULTRACACHE_SELECTED_BACKEND__' => ultracache_php_string_literal(self::get_selected_backend()),
 			'__ULTRACACHE_FALLBACK_BACKEND__' => ultracache_php_string_literal(self::get_selected_fallback_backend()),
 			'__ULTRACACHE_SQLITE_DATABASE_MAX_BYTES__' => (string) self::get_sqlite_database_max_bytes($settings),
-            '__ULTRACACHE_RECOVERY_TABLE__' => ultracache_php_string_literal(Ultra_Cache_Object_Cache_Recovery_Store::table()),
-            '__ULTRACACHE_RECOVERY_STORAGE__' => var_export(array('revision' => Ultra_Cache_Storage_Lifecycle::REVISION,
-                'incarnation' => defined('ULTRACACHE_STORAGE_INCARNATION') ? ULTRACACHE_STORAGE_INCARNATION : Ultra_Cache_Storage_Lifecycle::current_hint()), true),
+			'__ULTRACACHE_CACHE_STATS_ENABLED__' => !empty($settings['cache_stats_enabled']) ? 'true' : 'false',
 			'__ULTRACACHE_REDIS_HOST__'       => ultracache_php_string_literal((string) ($settings['redis_host'] ?? '127.0.0.1')),
 			'__ULTRACACHE_REDIS_PORT__'       => (string) max(1, absint($settings['redis_port'] ?? 6379)),
 			'__ULTRACACHE_REDIS_USERNAME__'   => ultracache_php_string_literal((string) ($settings['redis_username'] ?? '')),
-			'__ULTRACACHE_REDIS_DATABASE__'   => (string) (int) ($settings['redis_database'] ?? 0),
+			'__ULTRACACHE_REDIS_DATABASE__'   => (string) max(0, absint($settings['redis_database'] ?? 0)),
 			'__ULTRACACHE_REDIS_PREFIX__'     => ultracache_php_string_literal(self::get_redis_prefix($settings)),
 			'__ULTRACACHE_SITE_NAMESPACE_SEED__' => ultracache_php_string_literal(ultracache_site_namespace_seed()),
 			'__ULTRACACHE_REDIS_USE_TLS__'    => !empty($settings['redis_use_tls']) ? 'true' : 'false',
 			'__ULTRACACHE_REDIS_PERSISTENT__' => !empty($settings['redis_persistent']) ? 'true' : 'false',
-			'__ULTRACACHE_REDIS_CONNECT_TIMEOUT__' => ultracache_php_float_literal(((int) ($settings['redis_connect_timeout_ms'] ?? 200)) / 1000),
+			'__ULTRACACHE_REDIS_CONNECT_TIMEOUT__' => ultracache_php_float_literal(max(0.05, ((int) ($settings['redis_connect_timeout_ms'] ?? 200)) / 1000)),
+			'__ULTRACACHE_REDIS_READ_TIMEOUT__'    => ultracache_php_float_literal(max(0.05, ((int) ($settings['redis_read_timeout_ms'] ?? 200)) / 1000)),
 		);
 
-		$code = (string) ultracache_read_installed_plugin_file('templates/object-cache-template.php', 'object_cache_template');
-		if ('' === $code) {
-			return '';
+		$template = ultracache_plugin_dir('templates/object-cache-template.php');
+		if (!file_exists($template) || !is_readable($template)) {
+			return false;
 		}
 
-		return str_replace(array_keys($placeholders), array_values($placeholders), $code);
+		$code = (string) ultracache_safe_file_get_contents($template, 'object_cache_template');
+		if ('' === $code) {
+			return false;
+		}
+
+		$code = str_replace(array_keys($placeholders), array_values($placeholders), $code);
+
+		if (ultracache_dropin_exists('object-cache.php')) {
+			$existing = ultracache_read_dropin('object-cache.php');
+			if (is_string($existing) && $existing === $code) {
+				return true;
+			}
+		}
+
+		return ultracache_write_dropin('object-cache.php', $code);
 	}
 
 	public static function maybe_remove_dropin() {
 		$dropin = self::get_dropin_path();
-		if ('' === $dropin) { return false; }
-		if (!ultracache_dropin_exists('object-cache.php')) { return true; }
 		if (self::is_our_dropin($dropin)) {
-			return ultracache_delete_dropin('object-cache.php') && !ultracache_dropin_exists('object-cache.php');
+			ultracache_delete_dropin('object-cache.php');
 		}
-		return is_string(ultracache_read_dropin('object-cache.php'));
 	}
 
 	public static function flush_cache($force_hard = false, $reset_plugin_state = true) {
@@ -513,6 +432,7 @@ final class Ultra_Cache_Object_Cache_Manager {
 		$reset_plugin_state = (bool) $reset_plugin_state;
 		$requested_backend = self::sanitize_flush_backend($backend);
 		$target_backend = self::resolve_flush_backend($requested_backend);
+		$pre_files = self::capture_cache_file_state(ULTRACACHE_OBJECT_CACHE_DIR);
 		$report = array(
 			'success' => false,
 			'forceHard' => $force_hard,
@@ -520,6 +440,12 @@ final class Ultra_Cache_Object_Cache_Manager {
 			'targetBackend' => $target_backend,
 			'dropinFlushCalled' => false,
 			'dropinFlushResult' => false,
+			'preFlushEntries' => count($pre_files),
+			'postFlushEntries' => 0,
+			'staleEntries' => 0,
+			'recreatedEntries' => 0,
+			'staleFiles' => array(),
+			'recreatedFiles' => array(),
 			'semanticStatus' => 'unknown',
 			'startedAt' => microtime(true),
 			'completedAt' => 0,
@@ -527,70 +453,57 @@ final class Ultra_Cache_Object_Cache_Manager {
 		);
 
 		global $wp_object_cache;
-		$runtime_flushed = false;
 		if (is_object($wp_object_cache) && method_exists($wp_object_cache, 'flush_runtime')) {
-			$runtime_flushed = false !== $wp_object_cache->flush_runtime();
-		} elseif ('runtime' === $target_backend && function_exists('wp_cache_flush_runtime')) {
-			$runtime_flushed = (bool) wp_cache_flush_runtime();
+			$wp_object_cache->flush_runtime();
 		}
 
-		$backend_outcome = array();
 		if ('redis' === $target_backend) {
 			$report['dropinFlushCalled'] = false;
-			$backend_outcome = self::flush_redis_namespace();
-			$report['dropinFlushResult'] = !empty($backend_outcome['success']);
+			$report['dropinFlushResult'] = self::flush_redis_namespace();
 			$report['success'] = (bool) $report['dropinFlushResult'];
 			$report['semanticStatus'] = $report['success'] ? 'redis_namespace_flushed' : 'redis_flush_failed';
 		} elseif ('apcu' === $target_backend) {
 			$report['dropinFlushCalled'] = false;
-			$apcu_error = '';
-            $report['dropinFlushResult'] = self::flush_apcu_namespace(self::get_apcu_prefix(), $apcu_error);
-            $report['apcuNamespaceError'] = $apcu_error;
-            if ('' !== $apcu_error) { $report['stage'] = 'apcu-namespace'; }
-			$shared_error = '';
-			$shared = self::invalidate_apcu_option_epochs($shared_error);
-			$report['apcuNamespaceFlushed'] = (bool) $report['dropinFlushResult'];
-			$report['apcuSharedOptionsInvalidated'] = (bool) $shared;
-			$report['apcuSharedOptionsError'] = $shared_error;
-			$report['success'] = $report['apcuNamespaceFlushed'] && $shared;
-			$report['semanticStatus'] = !$report['apcuNamespaceFlushed'] ? 'apcu_flush_failed'
-				: ($shared ? 'apcu_namespace_flushed' : 'apcu_shared_options_invalidation_failed');
+			$report['dropinFlushResult'] = self::flush_apcu_namespace(self::get_apcu_prefix());
+			$report['success'] = (bool) $report['dropinFlushResult'];
+			$report['semanticStatus'] = $report['success'] ? 'apcu_namespace_flushed' : 'apcu_flush_failed';
 		} elseif ('sqlite' === $target_backend) {
 			$report['dropinFlushCalled'] = false;
-			$backend_outcome = self::flush_sqlite_object_cache();
-			$report['dropinFlushResult'] = !empty($backend_outcome['success']);
+			$report['dropinFlushResult'] = self::flush_sqlite_object_cache();
 			$report['success'] = (bool) $report['dropinFlushResult'];
 			$report['semanticStatus'] = $report['success'] ? 'sqlite_cache_flushed' : 'sqlite_flush_failed';
 		} elseif ('disk' === $target_backend) {
-			$backend_outcome = self::flush_disk_cache_files();
-			$report['dropinFlushCalled'] = !empty($backend_outcome['dropinFlushCalled']);
+			self::flush_disk_cache_files();
 			self::ensure_cache_directory();
-			$report['dropinFlushResult'] = !empty($backend_outcome['success']);
-			$report['success'] = $report['dropinFlushResult'];
-			$report['semanticStatus'] = $report['success'] ? 'disk_cache_flushed' : 'disk_flush_failed';
+			$report['dropinFlushResult'] = true;
+			$report['success'] = true;
+			$report['semanticStatus'] = 'disk_cache_flushed';
 		} else {
-			$report['success'] = $runtime_flushed;
-			$report['semanticStatus'] = $runtime_flushed ? 'runtime_cache_flushed' : 'runtime_flush_failed';
+			$report['success'] = true;
+			$report['semanticStatus'] = 'runtime_cache_flushed';
 		}
 
 		self::ensure_cache_directory();
 		if ($reset_plugin_state) {
 			self::reset_plugin_state_cache();
 		}
+		self::prune_cache_directory();
+		self::flush_stale_temp_files(ULTRACACHE_OBJECT_CACHE_DIR);
 		clearstatcache(true);
 		$report['completedAt'] = microtime(true);
 
-		// Report the native backend outcome. Disk inventories and expiry cleanup
-		// belong to their own reads/maintenance, not this selected flush.
-		$report['message'] = self::build_backend_flush_report_message($report);
-		if (!empty($report['apcuNamespaceError'])) { $report['message'] .= ' ' . $report['apcuNamespaceError']; }
-        if (!empty($report['apcuSharedOptionsError'])) { $report['message'] .= ' ' . $report['apcuSharedOptionsError']; }
-		if (empty($report['success']) && !empty($backend_outcome['message'])) {
-			$report['message'] .= ' ' . $backend_outcome['message'];
-			$context = array('action' => 'object_cache_flush', 'stage' => $backend_outcome['stage']);
-			if ('sqlite' === $target_backend) { $context['file'] = self::get_sqlite_path(); }
-			self::record_flush_diagnostic($target_backend . '_flush_failed', $backend_outcome['message'], $context);
+		$post_files = self::capture_cache_file_state(ULTRACACHE_OBJECT_CACHE_DIR);
+		$classified = self::classify_flush_cache_files($pre_files, $post_files, $report['completedAt']);
+		$report['postFlushEntries'] = count($post_files);
+		$report['staleEntries'] = count($classified['stale']);
+		$report['recreatedEntries'] = count($classified['recreated']);
+		$report['staleFiles'] = self::limit_cache_file_samples($classified['stale']);
+		$report['recreatedFiles'] = self::limit_cache_file_samples($classified['recreated']);
+		if ('disk' === $target_backend) {
+			$report['semanticStatus'] = self::determine_flush_semantic_status($report['staleEntries'], $report['recreatedEntries']);
+			$report['success'] = (0 === $report['staleEntries']);
 		}
+		$report['message'] = self::build_backend_flush_report_message($report);
 		self::store_last_flush_report($report);
 		return $report;
 	}
@@ -606,9 +519,6 @@ final class Ultra_Cache_Object_Cache_Manager {
 
 	private static function resolve_flush_backend($backend) {
 		$backend = self::sanitize_flush_backend($backend);
-		// A saved backend preference is not an active persistent cache. Keep
-		// explicit backend actions and an already loaded drop-in effective.
-		if ('active' === $backend && !self::is_enabled_in_settings() && !self::is_dropin_active()) { return 'runtime'; }
 		$status = self::get_backend_status();
 		if ('selected' === $backend) {
 			$selected = isset($status['selected']) ? strtolower((string) $status['selected']) : self::get_selected_backend();
@@ -624,14 +534,19 @@ final class Ultra_Cache_Object_Cache_Manager {
 	private static function build_backend_flush_report_message($report) {
 		$backend = isset($report['targetBackend']) ? strtolower((string) $report['targetBackend']) : 'object';
 		$label = 'redis' === $backend ? 'Redis' : ('apcu' === $backend ? 'APCu' : ('sqlite' === $backend ? 'SQLite' : ('disk' === $backend ? 'Disk' : 'Runtime')));
-		if ('apcu' === $backend && !empty($report['apcuNamespaceFlushed']) && empty($report['apcuSharedOptionsInvalidated'])) {
-			return __('APCu namespace cleared, but shared WordPress option invalidation failed.', 'ultracache');
-		}
 		if (empty($report['success'])) {
 			return sprintf(
 				/* translators: %s: object cache backend label, for example Redis. */
 				__('%s object cache flush failed.', 'ultracache'),
 				$label
+			);
+		}
+		if ('disk' === $backend) {
+			$base = self::build_flush_report_message($report);
+			return sprintf(
+				/* translators: %s: disk object cache flush report message. */
+				__('Disk object cache: %s', 'ultracache'),
+				$base
 			);
 		}
 		if ('apcu' === $backend && defined('WP_CLI') && WP_CLI) {
@@ -890,6 +805,8 @@ final class Ultra_Cache_Object_Cache_Manager {
 		);
 		self::ensure_cache_directory();
 		$result['available'] = is_dir(ULTRACACHE_OBJECT_CACHE_DIR)
+			&& function_exists('ultracache_path_is_writable')
+			&& ultracache_path_is_writable(ULTRACACHE_OBJECT_CACHE_DIR)
 			&& function_exists('flock');
 		if (!$result['available']) {
 			$result['message'] = 'Disk object cache directory or file locking is unavailable.';
@@ -902,20 +819,9 @@ final class Ultra_Cache_Object_Cache_Manager {
 		$lock_file = $base . '.lock';
 		$value = 'ultracache:' . md5($base . microtime(true));
 		$lock_handle = false;
-		$native_errors = array();
-		$delete_probe = static function ($path) use (&$native_errors) {
-			if (!ultracache_is_allowed_writable_path($path, 'object_cache_disk_probe_cleanup')) {
-				$native_errors[] = 'Disk probe cleanup path is blocked: ' . $path;
-				return false;
-			}
-			return !file_exists($path) || unlink($path);
-		};
-		set_error_handler(static function ($severity, $message) use (&$native_errors) { $native_errors[] = (string) $message; return true; });
 		try {
-			foreach (array($lock_file, $tmp_file, $final_file) as $path) {
-				if (!ultracache_is_allowed_writable_path($path, 'object_cache_disk_probe')) {
-					throw new RuntimeException('Disk object cache probe path is blocked: ' . $path);
-				}
+			if (!function_exists('ultracache_is_allowed_writable_path') || !ultracache_is_allowed_writable_path($lock_file, 'object_cache_disk_probe_lock')) {
+				throw new RuntimeException('Disk object cache lock path is blocked.');
 			}
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- A native handle is required for flock(); the lock path is validated by ultracache_is_allowed_writable_path() immediately above.
 			$lock_handle = @fopen($lock_file, 'c+b');
@@ -924,12 +830,13 @@ final class Ultra_Cache_Object_Cache_Manager {
 				throw new RuntimeException('Disk object cache lock probe failed.');
 			}
 
-			$written = file_put_contents($tmp_file, $value, LOCK_EX);
-			$result['checks']['write'] = strlen($value) === $written;
+			$written = ultracache_safe_file_put_contents($tmp_file, $value, LOCK_EX, 'object_cache_disk_probe_write');
+			$result['checks']['write'] = false !== $written;
 			$result['checks']['rename'] = $result['checks']['write']
-				&& rename($tmp_file, $final_file);
+				&& function_exists('ultracache_safe_rename')
+				&& ultracache_safe_rename($tmp_file, $final_file, 'object_cache_disk_probe_rename');
 			$read = $result['checks']['rename'] && is_readable($final_file)
-				? file_get_contents($final_file)
+				? ultracache_safe_file_get_contents($final_file, 'object_cache_disk_probe_read')
 				: false;
 			$result['checks']['read'] = (string) $read === (string) $value;
 
@@ -937,9 +844,9 @@ final class Ultra_Cache_Object_Cache_Manager {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Releases the validated native flock() probe handle.
 			@fclose($lock_handle);
 			$lock_handle = false;
-			$deleted_final = $delete_probe($final_file);
-			$deleted_tmp = $delete_probe($tmp_file);
-			$deleted_lock = $delete_probe($lock_file);
+			$deleted_final = ultracache_safe_unlink($final_file, 'object_cache_disk_probe_delete');
+			$deleted_tmp = ultracache_safe_unlink($tmp_file, 'object_cache_disk_probe_temp_cleanup');
+			$deleted_lock = ultracache_safe_unlink($lock_file, 'object_cache_disk_probe_lock_cleanup');
 			$result['checks']['delete'] = $deleted_final && $deleted_tmp && $deleted_lock;
 			$result['success'] = !in_array(false, $result['checks'], true);
 			$result['message'] = $result['success']
@@ -954,17 +861,15 @@ final class Ultra_Cache_Object_Cache_Manager {
 				@fclose($lock_handle);
 			}
 			if (file_exists($final_file)) {
-				$delete_probe($final_file);
+				ultracache_safe_unlink($final_file, 'object_cache_disk_probe_final_cleanup');
 			}
 			if (file_exists($tmp_file)) {
-				$delete_probe($tmp_file);
+				ultracache_safe_unlink($tmp_file, 'object_cache_disk_probe_temp_cleanup');
 			}
 			if (file_exists($lock_file)) {
-				$delete_probe($lock_file);
+				ultracache_safe_unlink($lock_file, 'object_cache_disk_probe_lock_cleanup');
 			}
-			restore_error_handler();
 		}
-		if ($native_errors) { $result['message'] .= ' ' . implode(' | ', array_unique($native_errors)); }
 		return $result;
 	}
 
@@ -973,28 +878,20 @@ final class Ultra_Cache_Object_Cache_Manager {
 		return is_array($report) ? $report : array();
 	}
 
-	/** Blank masked test inputs preserve the stored credential; explicit removal is separate. */
-	private static function get_redis_test_password_override(array $override) {
-		if (filter_var($override['clearRedisPassword'] ?? $override['clear_redis_password'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
-			return '';
-		}
-		$password = array_key_exists('redisPassword', $override) ? (string) $override['redisPassword']
-			: (array_key_exists('redis_password', $override) ? (string) $override['redis_password'] : null);
-		return null !== $password && '' !== $password ? $password : null;
-	}
 	public static function test_redis_connection($override = array()) {
 		$settings = self::get_plugin_settings();
 		if (is_array($override) && !empty($override)) {
 			$settings = array_merge($settings, array_filter(array(
 				'redis_host' => isset($override['redisHost']) ? (string) $override['redisHost'] : (isset($override['redis_host']) ? (string) $override['redis_host'] : null),
 				'redis_port' => isset($override['redisPort']) ? absint($override['redisPort']) : (isset($override['redis_port']) ? absint($override['redis_port']) : null),
-				'redis_username' => isset($override['redisUsername']) ? (string) $override['redisUsername'] : (isset($override['redis_username']) ? (string) $override['redis_username'] : null),
-				'redis_password' => self::get_redis_test_password_override($override),
-				'redis_database' => isset($override['redisDatabase']) ? (int) $override['redisDatabase'] : (isset($override['redis_database']) ? (int) $override['redis_database'] : null),
+				'redis_username' => isset($override['redisUsername']) ? sanitize_text_field((string) $override['redisUsername']) : (isset($override['redis_username']) ? sanitize_text_field((string) $override['redis_username']) : null),
+				'redis_password' => array_key_exists('redisPassword', $override) ? (string) $override['redisPassword'] : (array_key_exists('redis_password', $override) ? (string) $override['redis_password'] : null),
+				'redis_database' => isset($override['redisDatabase']) ? absint($override['redisDatabase']) : (isset($override['redis_database']) ? absint($override['redis_database']) : null),
 				'redis_prefix' => isset($override['redisPrefix']) ? (string) $override['redisPrefix'] : (isset($override['redis_prefix']) ? (string) $override['redis_prefix'] : null),
 				'redis_use_tls' => isset($override['redisUseTls']) ? (bool) $override['redisUseTls'] : (isset($override['redis_use_tls']) ? (bool) $override['redis_use_tls'] : null),
 				'redis_persistent' => isset($override['redisPersistent']) ? (bool) $override['redisPersistent'] : (isset($override['redis_persistent']) ? (bool) $override['redis_persistent'] : null),
-				'redis_connect_timeout_ms' => isset($override['redisConnectTimeoutMs']) ? (int) $override['redisConnectTimeoutMs'] : (isset($override['redis_connect_timeout_ms']) ? (int) $override['redis_connect_timeout_ms'] : null),
+				'redis_connect_timeout_ms' => isset($override['redisConnectTimeoutMs']) ? absint($override['redisConnectTimeoutMs']) : (isset($override['redis_connect_timeout_ms']) ? absint($override['redis_connect_timeout_ms']) : null),
+				'redis_read_timeout_ms' => isset($override['redisReadTimeoutMs']) ? absint($override['redisReadTimeoutMs']) : (isset($override['redis_read_timeout_ms']) ? absint($override['redis_read_timeout_ms']) : null),
 			), static function($value) { return null !== $value; }));
 		}
 
@@ -1004,12 +901,13 @@ final class Ultra_Cache_Object_Cache_Manager {
 			'available' => self::redis_supported(),
 			'host' => !empty($settings['redis_host']) ? (string) $settings['redis_host'] : '127.0.0.1',
 			'port' => max(1, absint($settings['redis_port'] ?? 6379)),
-			'database' => (int) ($settings['redis_database'] ?? 0),
+			'database' => max(0, absint($settings['redis_database'] ?? 0)),
 			'prefix' => self::get_redis_prefix($settings),
 			'useTls' => !empty($settings['redis_use_tls']),
 			'persistent' => !empty($settings['redis_persistent']),
-			'connectTimeoutMs' => (int) ($settings['redis_connect_timeout_ms'] ?? 200),
-			'usernameConfigured' => '' !== (string) ($settings['redis_username'] ?? ''),
+			'connectTimeoutMs' => max(50, absint($settings['redis_connect_timeout_ms'] ?? 200)),
+			'readTimeoutMs' => max(50, absint($settings['redis_read_timeout_ms'] ?? 200)),
+			'usernameConfigured' => '' !== trim((string) ($settings['redis_username'] ?? '')),
 			'message' => '',
 		);
 
@@ -1051,13 +949,14 @@ final class Ultra_Cache_Object_Cache_Manager {
 			$settings = array_merge($settings, array_filter(array(
 				'redis_host' => isset($override['redisHost']) ? (string) $override['redisHost'] : (isset($override['redis_host']) ? (string) $override['redis_host'] : null),
 				'redis_port' => isset($override['redisPort']) ? absint($override['redisPort']) : (isset($override['redis_port']) ? absint($override['redis_port']) : null),
-				'redis_username' => isset($override['redisUsername']) ? (string) $override['redisUsername'] : (isset($override['redis_username']) ? (string) $override['redis_username'] : null),
-				'redis_password' => self::get_redis_test_password_override($override),
-				'redis_database' => isset($override['redisDatabase']) ? (int) $override['redisDatabase'] : (isset($override['redis_database']) ? (int) $override['redis_database'] : null),
+				'redis_username' => isset($override['redisUsername']) ? sanitize_text_field((string) $override['redisUsername']) : (isset($override['redis_username']) ? sanitize_text_field((string) $override['redis_username']) : null),
+				'redis_password' => array_key_exists('redisPassword', $override) ? (string) $override['redisPassword'] : (array_key_exists('redis_password', $override) ? (string) $override['redis_password'] : null),
+				'redis_database' => isset($override['redisDatabase']) ? absint($override['redisDatabase']) : (isset($override['redis_database']) ? absint($override['redis_database']) : null),
 				'redis_prefix' => isset($override['redisPrefix']) ? (string) $override['redisPrefix'] : (isset($override['redis_prefix']) ? (string) $override['redis_prefix'] : null),
 				'redis_use_tls' => isset($override['redisUseTls']) ? (bool) $override['redisUseTls'] : (isset($override['redis_use_tls']) ? (bool) $override['redis_use_tls'] : null),
 				'redis_persistent' => isset($override['redisPersistent']) ? (bool) $override['redisPersistent'] : (isset($override['redis_persistent']) ? (bool) $override['redis_persistent'] : null),
-				'redis_connect_timeout_ms' => isset($override['redisConnectTimeoutMs']) ? (int) $override['redisConnectTimeoutMs'] : (isset($override['redis_connect_timeout_ms']) ? (int) $override['redis_connect_timeout_ms'] : null),
+				'redis_connect_timeout_ms' => isset($override['redisConnectTimeoutMs']) ? absint($override['redisConnectTimeoutMs']) : (isset($override['redis_connect_timeout_ms']) ? absint($override['redis_connect_timeout_ms']) : null),
+				'redis_read_timeout_ms' => isset($override['redisReadTimeoutMs']) ? absint($override['redisReadTimeoutMs']) : (isset($override['redis_read_timeout_ms']) ? absint($override['redis_read_timeout_ms']) : null),
 			), static function($value) { return null !== $value; }));
 		}
 
@@ -1107,6 +1006,22 @@ final class Ultra_Cache_Object_Cache_Manager {
 	}
 
 
+	private static function get_diagnostic_payload_limit_bytes($backend) {
+		$backend = strtolower((string) $backend);
+		if (in_array($backend, array('sqlite', 'disk'), true)) {
+			return self::DISK_PAYLOAD_MAX_BYTES;
+		}
+		return self::REDIS_APCU_PAYLOAD_MAX_BYTES;
+	}
+
+	private static function get_diagnostic_payload_probe_size_bytes($backend) {
+		$limit = self::get_diagnostic_payload_limit_bytes($backend);
+		$size = (int) floor($limit / 4);
+		$size = max(1024, $size);
+		return min(self::DIAGNOSTIC_PAYLOAD_PROBE_MAX_BYTES, $size);
+	}
+
+
 	public static function test_runtime_object_cache_payloads() {
 		$backend_status = self::get_backend_status();
 		$result = array(
@@ -1140,9 +1055,10 @@ final class Ultra_Cache_Object_Cache_Manager {
 			return $result;
 		}
 
-		// This is a diagnostic sample size, not a cache-entry admission limit.
-		$safe_probe_bytes = self::DIAGNOSTIC_PAYLOAD_PROBE_BYTES;
-		$result['payloadLimitBytes'] = null;
+		$active_backend = isset($backend_status['active']) ? strtolower((string) $backend_status['active']) : 'runtime';
+		$payload_limit_bytes = self::get_diagnostic_payload_limit_bytes($active_backend);
+		$safe_probe_bytes = self::get_diagnostic_payload_probe_size_bytes($active_backend);
+		$result['payloadLimitBytes'] = (int) $payload_limit_bytes;
 		$result['safeProbeBytes'] = (int) $safe_probe_bytes;
 
 		$object = new stdClass();
@@ -1202,48 +1118,145 @@ final class Ultra_Cache_Object_Cache_Manager {
 		$result['success'] = (bool) $all_ok;
 		$result['backendStatus'] = self::get_backend_status();
 		$result['message'] = $all_ok
-			? 'Object cache payload probe passed for string, array, object, and sample-size values. Tested sample: ' . size_format($safe_probe_bytes) . '.'
-			: 'Object cache payload probe failed. Tested sample: ' . size_format($safe_probe_bytes) . '.';
+			? 'Object cache payload probe passed for string, array, object, and safe-size values. Tested safe payload: ' . size_format($safe_probe_bytes) . ' / limit ' . size_format($payload_limit_bytes) . '.'
+			: 'Object cache payload probe failed below the configured payload limit. Tested safe payload: ' . size_format($safe_probe_bytes) . ' / limit ' . size_format($payload_limit_bytes) . '.';
 		return $result;
 	}
 
+	private static function get_metrics_file() {
+		return trailingslashit(ULTRACACHE_OBJECT_CACHE_DIR) . 'object-cache-metrics.json';
+	}
 
+	private static function read_metrics_snapshot() {
+		$data = array('hits' => 0, 'misses' => 0);
+		$file = self::get_metrics_file();
+		if (!file_exists($file) || !is_readable($file)) {
+			return $data;
+		}
+		$raw = ultracache_safe_file_get_contents($file);
+		if (false === $raw || '' === $raw) {
+			return $data;
+		}
+		$decoded = json_decode($raw, true);
+		if (!is_array($decoded)) {
+			return $data;
+		}
+		return array_replace($data, $decoded);
+	}
 
+	public static function reset_metrics() {
+		$file = self::get_metrics_file();
+		if (file_exists($file)) {
+			ultracache_safe_unlink($file);
+		}
+		return true;
+	}
+
+	private static function capture_cache_file_state($dir) {
+		$state = array();
+		$files = self::collect_cache_files($dir, 'cache');
+		foreach ($files as $file) {
+			clearstatcache(true, $file);
+			$state[$file] = array(
+				'mtime' => max(0, (int) ultracache_safe_filemtime($file, 'object_cache_flush_state_filemtime')),
+				'size' => max(0, (int) ultracache_safe_filesize($file, 'object_cache_flush_state_filesize')),
+			);
+		}
+		return $state;
+	}
+
+	private static function classify_flush_cache_files($pre_files, $post_files, $completed_at) {
+		$classified = array(
+			'stale' => array(),
+			'recreated' => array(),
+		);
+		$completed_second = (int) floor((float) $completed_at);
+		foreach ($post_files as $file => $meta) {
+			$post_mtime = isset($meta['mtime']) ? (int) $meta['mtime'] : 0;
+			$post_size = isset($meta['size']) ? (int) $meta['size'] : 0;
+			if (!isset($pre_files[$file])) {
+				$classified['recreated'][] = $file;
+				continue;
+			}
+			$pre_meta = is_array($pre_files[$file]) ? $pre_files[$file] : array();
+			$pre_mtime = isset($pre_meta['mtime']) ? (int) $pre_meta['mtime'] : 0;
+			$pre_size = isset($pre_meta['size']) ? (int) $pre_meta['size'] : 0;
+			if ($post_mtime > $pre_mtime || $post_size !== $pre_size || $post_mtime > $completed_second) {
+				$classified['recreated'][] = $file;
+				continue;
+			}
+			$classified['stale'][] = $file;
+		}
+		return $classified;
+	}
+
+	private static function determine_flush_semantic_status($stale_count, $recreated_count) {
+		$stale_count = max(0, (int) $stale_count);
+		$recreated_count = max(0, (int) $recreated_count);
+		if ($stale_count > 0) {
+			return 'stale_entries_remained';
+		}
+		if ($recreated_count > 0) {
+			return 'recreated_after_flush';
+		}
+		return 'fully_flushed';
+	}
+
+	private static function build_flush_report_message($report) {
+		$stale_count = max(0, (int) ($report['staleEntries'] ?? 0));
+		$recreated_count = max(0, (int) ($report['recreatedEntries'] ?? 0));
+		if ($stale_count > 0) {
+			if ($recreated_count > 0) {
+				return sprintf(
+					/* translators: 1: stale cache entry count, 2: singular/plural suffix, 3: recreated cache entry count, 4: singular/plural suffix. */
+					__('Object cache flush completed, but %1$d stale entr%2$s remained. %3$d entr%4$s were recreated after flush by live runtime activity.', 'ultracache'),
+					$stale_count,
+					1 === $stale_count ? 'y' : 'ies',
+					$recreated_count,
+					1 === $recreated_count ? 'y' : 'ies'
+				);
+			}
+			return sprintf(
+				/* translators: 1: stale cache entry count, 2: singular/plural suffix. */
+				__('Object cache flush completed, but %1$d stale entr%2$s remained.', 'ultracache'),
+				$stale_count,
+				1 === $stale_count ? 'y' : 'ies'
+			);
+		}
+		if ($recreated_count > 0) {
+			return sprintf(
+				/* translators: 1: recreated cache entry count, 2: singular/plural suffix. */
+				__('Object cache flushed. No stale entries remained. %1$d entr%2$s were recreated after flush by live runtime activity.', 'ultracache'),
+				$recreated_count,
+				1 === $recreated_count ? 'y' : 'ies'
+			);
+		}
+		return __('Object cache flushed. No cache entries remained after flush.', 'ultracache');
+	}
+
+	private static function limit_cache_file_samples($files, $limit = 10) {
+		$normalized = array();
+		$limit = max(1, (int) $limit);
+		foreach (array_slice((array) $files, 0, $limit) as $file) {
+			$normalized[] = self::normalize_cache_file_path((string) $file);
+		}
+		return $normalized;
+	}
+
+	private static function normalize_cache_file_path($file) {
+		$file = (string) $file;
+		$root = trailingslashit(ULTRACACHE_OBJECT_CACHE_DIR);
+		if ('' !== $root && 0 === strpos($file, $root)) {
+			return ltrim(substr($file, strlen($root)), '/\\');
+		}
+		return $file;
+	}
 
 	private static function store_last_flush_report($report) {
 		if ((defined('ULTRACACHE_UNINSTALL_IN_PROGRESS') && ULTRACACHE_UNINSTALL_IN_PROGRESS) || !is_array($report)) {
 			return;
 		}
-		$key = 'ultracache_object_cache_last_flush_report';
-		global $wpdb;
-		try {
-			if (update_option($key, $report, false)) { return; }
-			// WordPress also returns false for an unchanged value. Keep the
-			// actual write error before a read or History query can replace it.
-			$cause = (string) ($wpdb->last_error ?? '');
-			if (get_option($key, null) === $report) { return; }
-			if ('' === $cause) { $cause = (string) ($wpdb->last_error ?? ''); }
-			if ('' === $cause) { $cause = 'The object cache flush report was not saved.'; }
-		} catch (\Throwable $error) { $cause = $error->getMessage(); }
-
-		// The selected backend has already been flushed. Diagnostic storage
-		// failure must remain visible without turning that work into failure.
-		self::record_flush_diagnostic('flush_report_save_failed', $cause,
-			array('action' => 'object_cache_flush', 'stage' => 'flush-report-save', 'source_identity' => $key));
-	}
-
-	private static function record_flush_diagnostic($code, $cause, array $context) {
-		$delivery_error = '';
-		try {
-			if (class_exists('Ultra_Cache_Error_History')) {
-				if (Ultra_Cache_Error_History::record('object-cache', $code, $cause, $context)) { return; }
-				$delivery_error = Ultra_Cache_Error_History::get_record_error();
-			}
-		} catch (\Throwable $error) { $delivery_error = $error->getMessage(); }
-		try {
-			error_log('UltraCache object cache diagnostic (' . $code . '): ' . $cause
-				. ('' !== $delivery_error ? ' History delivery failed: ' . $delivery_error : ''));
-		} catch (\Throwable $error) { /* Diagnostic delivery does not cancel the flush. */ }
+		update_option('ultracache_object_cache_last_flush_report', $report, false);
 	}
 
 	public static function get_lightweight_stats() {
@@ -1256,6 +1269,11 @@ final class Ultra_Cache_Object_Cache_Manager {
 			$fallback_backend = $fallback_active ? $active_backend : (!empty($backend_status['apcu']['available']) ? 'apcu' : 'runtime');
 		}
 
+		$metrics = self::read_metrics_snapshot();
+		$hits = max(0, (int) ($metrics['hits'] ?? 0));
+		$misses = max(0, (int) ($metrics['misses'] ?? 0));
+		$ratio = ($hits + $misses) > 0 ? round(($hits / ($hits + $misses)) * 100, 1) : 0.0;
+
 		return array(
 			'objectCacheBackend' => $active_backend,
 			'objectCacheSelectedBackend' => $selected_backend,
@@ -1267,25 +1285,14 @@ final class Ultra_Cache_Object_Cache_Manager {
 			'objectCacheBackendStatus' => $backend_status,
 			'objectCacheStatsSource' => $active_backend,
 			'objectCacheStatsBackendLabel' => strtoupper((string) $active_backend),
+			'objectCacheHits' => $hits,
+			'objectCacheMisses' => $misses,
+			'objectCacheHitRatio' => $ratio,
+			'objectCacheRuntimeMetricsOnly' => true,
 		);
 	}
 
-	public static function get_stats($full_count = false, $collected_counts = null) {
-		if ($full_count && null === $collected_counts) {
-			$state = array();
-			do {
-				$batch = self::run_full_count_batch($state);
-				if (is_wp_error($batch)) {
-					$stats = self::get_stats(false);
-					$stats['objectCacheStatsMode'] = 'full'; $stats['objectCacheStatsPartial'] = true;
-					$stats['objectCacheStatsPartialReason'] = $batch->get_error_message();
-					return $stats;
-				}
-				$state = $batch['state'];
-			} while (empty($batch['done']));
-			return $batch['stats'];
-		}
-		$collected_counts = is_array($collected_counts) ? $collected_counts : array();
+	public static function get_stats($full_count = false) {
 		$backend_status = self::get_backend_status();
 		$selected_backend = isset($backend_status['selected']) ? (string) $backend_status['selected'] : self::get_selected_backend();
 		$active_backend = isset($backend_status['active']) ? (string) $backend_status['active'] : $selected_backend;
@@ -1313,7 +1320,7 @@ final class Ultra_Cache_Object_Cache_Manager {
 
 		$should_collect_disk_stats = in_array('disk', array($selected_backend, $active_backend, $fallback_backend), true);
 		if ($should_collect_disk_stats) {
-			$disk_stats = $collected_counts['disk'] ?? self::collect_disk_cache_stats(false);
+			$disk_stats = self::collect_disk_cache_stats((bool) $full_count);
 			$disk_entries = (int) ($disk_stats['entries'] ?? 0);
 			$disk_bytes = (int) ($disk_stats['bytes'] ?? 0);
 			$disk_stats_partial = !empty($disk_stats['partial']);
@@ -1322,9 +1329,9 @@ final class Ultra_Cache_Object_Cache_Manager {
 		}
 
 		if (('redis' === $selected_backend || 'redis' === $active_backend) && self::redis_supported()) {
-			$redis = isset($collected_counts['redis']) ? null : self::connect_redis();
-			if (isset($collected_counts['redis']) || $redis instanceof Redis) {
-				$redis_stats = $collected_counts['redis'] ?? self::collect_redis_namespace_stats($redis, self::get_redis_prefix(), false);
+			$redis = self::connect_redis();
+			if ($redis instanceof Redis) {
+				$redis_stats = self::collect_redis_namespace_stats($redis, self::get_redis_prefix(), (bool) $full_count);
 				$redis_entries = (int) ($redis_stats['entries'] ?? 0);
 				$redis_bytes = (int) ($redis_stats['bytes'] ?? 0);
 				if ('redis' === $active_backend) {
@@ -1337,7 +1344,7 @@ final class Ultra_Cache_Object_Cache_Manager {
 			}
 		}
 
-		$apcu_stats = $collected_counts['apcu'] ?? self::collect_apcu_namespace_stats(self::get_apcu_prefix(), false);
+		$apcu_stats = self::collect_apcu_namespace_stats(self::get_apcu_prefix(), (bool) $full_count);
 		$apcu_entries = (int) ($apcu_stats['entries'] ?? 0);
 		$apcu_bytes = (int) ($apcu_stats['bytes'] ?? 0);
 		if ('apcu' === $active_backend) {
@@ -1348,7 +1355,7 @@ final class Ultra_Cache_Object_Cache_Manager {
 
 		$should_collect_sqlite_stats = in_array('sqlite', array($selected_backend, $active_backend, $fallback_backend), true);
 		if ($should_collect_sqlite_stats) {
-			$sqlite_stats = $collected_counts['sqlite'] ?? self::collect_sqlite_cache_stats();
+			$sqlite_stats = self::collect_sqlite_cache_stats();
 			$sqlite_entries = (int) ($sqlite_stats['entries'] ?? 0);
 			$sqlite_bytes = (int) ($sqlite_stats['bytes'] ?? 0);
 			if ('sqlite' === $active_backend) {
@@ -1375,6 +1382,11 @@ final class Ultra_Cache_Object_Cache_Manager {
 			$partial_reason = $disk_stats_partial_reason;
 			$stats_limit = $disk_stats_limit;
 		}
+
+		$metrics = self::read_metrics_snapshot();
+		$hits = (int) ($metrics['hits'] ?? 0);
+		$misses = (int) ($metrics['misses'] ?? 0);
+		$ratio = ($hits + $misses) > 0 ? round(($hits / ($hits + $misses)) * 100, 1) : 0.0;
 
 		return array(
 			'objectCacheBackend'      => $active_backend,
@@ -1407,6 +1419,9 @@ final class Ultra_Cache_Object_Cache_Manager {
 			'objectCacheDiskStatsPartial' => (bool) $disk_stats_partial,
 			'objectCacheDiskStatsLimit' => $disk_stats_limit,
 			'objectCacheDiskStatsPartialReason' => $disk_stats_partial_reason,
+			'objectCacheHits'         => $hits,
+			'objectCacheMisses'       => $misses,
+			'objectCacheHitRatio'     => $ratio,
 			'objectCacheStatsPartial' => (bool) $partial,
 			'objectCacheStatsLimit'   => $stats_limit,
 			'objectCacheStatsMode'    => $full_count ? 'full' : 'sampled',
@@ -1531,20 +1546,11 @@ final class Ultra_Cache_Object_Cache_Manager {
 
 		$deadline = microtime(true) + $deadline_seconds;
 		try {
-			$pattern = '/^' . preg_quote($prefix, '/') . '(?!namespace$|group_version:|lock:)/';
-			if (class_exists('APCUIterator')) {
-				// Fetch bounded metadata chunks rather than materializing the pool.
-				$entries = new APCUIterator($pattern, APC_ITER_KEY | APC_ITER_MEM_SIZE, 128);
-			} else {
-				$info = @apcu_cache_info(false);
-				if (!is_array($info) || !isset($info['cache_list']) || !is_array($info['cache_list'])) {
-					$stats['partial'] = true;
-					$stats['partialReason'] = 'APCu scan unavailable';
-					return $stats;
-				}
-				$entries = $info['cache_list'];
+			$info = @apcu_cache_info(false);
+			if (!is_array($info) || empty($info['cache_list']) || !is_array($info['cache_list'])) {
+				return $stats;
 			}
-			foreach ($entries as $entry) {
+			foreach ($info['cache_list'] as $entry) {
 				if (!is_array($entry)) {
 					continue;
 				}
@@ -1555,7 +1561,7 @@ final class Ultra_Cache_Object_Cache_Manager {
 						break;
 					}
 				}
-				if ('' === $key || !preg_match($pattern, $key)) {
+				if ('' === $key || 0 !== strpos($key, $prefix)) {
 					continue;
 				}
 				$stats['entries']++;
@@ -1602,23 +1608,14 @@ final class Ultra_Cache_Object_Cache_Manager {
 			return $stats;
 		}
 
-		$pattern = self::escape_redis_match_literal($prefix) . '*';
+		$pattern = $prefix . '*';
 		$deadline = microtime(true) + $deadline_seconds;
 
 		try {
-			$cursor = '0';
-			do {
-				$reply = self::with_redis_error_handler_static(function () use ($redis, $cursor, $pattern) {
-					return $redis->rawCommand('SCAN', $cursor, 'MATCH', $pattern, 'COUNT', 250);
-				}, false);
-				if (!is_array($reply) || count($reply) !== 2 || !isset($reply[0], $reply[1])
-					|| !preg_match('/^\d+$/D', (string) $reply[0]) || !is_array($reply[1])) {
-					$stats['partial'] = true;
-					$stats['partialReason'] = 'Redis scan failed before completion';
-					break;
-				}
-				$cursor = (string) $reply[0];
-				$keys = $reply[1];
+			$iterator = null;
+			while (false !== ($keys = self::with_redis_error_handler_static(function () use ($redis, &$iterator, $pattern) {
+				return $redis->scan($iterator, $pattern, 250);
+			}, false))) {
 				if (!empty($keys)) {
 					foreach ($keys as $key) {
 						$stats['entries']++;
@@ -1627,10 +1624,6 @@ final class Ultra_Cache_Object_Cache_Manager {
 						}, false);
 						if (is_int($strlen) || ctype_digit((string) $strlen)) {
 							$stats['bytes'] += (int) $strlen;
-						} else {
-							$stats['partial'] = true;
-							$stats['partialReason'] = 'Redis entry size read failed before completion';
-							break 2;
 						}
 
 						if (!$full_count && $max_keys > 0 && $stats['entries'] >= $max_keys) {
@@ -1647,12 +1640,10 @@ final class Ultra_Cache_Object_Cache_Manager {
 					}
 				}
 
-				if (microtime(true) >= $deadline && '0' !== $cursor) {
-					$stats['partial'] = true;
-					$stats['partialReason'] = $full_count ? 'full count timed out before scan completed' : 'sampled, Redis scan timed out';
+				if (0 === $iterator) {
 					break;
 				}
-			} while ('0' !== $cursor);
+			}
 		} catch (Throwable $e) {
 			$stats['partial'] = true;
 			$stats['partialReason'] = 'Redis scan failed before completion';
@@ -1705,43 +1696,6 @@ final class Ultra_Cache_Object_Cache_Manager {
 		return $removed;
 	}
 
-	/** Keep each maintenance read/check/delete in the existing Disk writer domain. */
-	private static function with_disk_cleanup_ownership(callable $operation, $resource) {
-		global $wp_object_cache;
-		$handle = null; $cause = ''; $failure = ''; $result = false;
-		set_error_handler(static function ($severity, $message) use (&$cause) { $cause = (string) $message; return true; });
-		try {
-			if (is_object($wp_object_cache) && method_exists($wp_object_cache, 'with_disk_cache_ownership')) {
-				$result = $wp_object_cache->with_disk_cache_ownership($operation);
-			} else {
-				// A retained writer can outlive the loaded drop-in. Use its same
-				// stable native lock file, never a separate cleanup approval.
-				$path = trailingslashit(ULTRACACHE_OBJECT_CACHE_DIR) . '.locks/global.lock';
-				if (!ultracache_is_allowed_writable_path($path, 'object_cache_cleanup_lock')) {
-					throw new RuntimeException('Disk cleanup lock is outside owned storage: ' . $path);
-				}
-				if (!is_dir(dirname($path)) && !wp_mkdir_p(dirname($path))) {
-					throw new RuntimeException('Disk cleanup lock directory could not be created: ' . dirname($path));
-				}
-				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Same validated native flock inode as retained Disk writers.
-				$handle = fopen($path, 'c+b');
-				if (!is_resource($handle) || !flock($handle, LOCK_EX)) {
-					throw new RuntimeException('Disk cleanup ownership could not be acquired: ' . $path);
-				}
-				$result = $operation();
-			}
-		} catch (Throwable $error) { $failure = $error->getMessage(); }
-		finally {
-			if (is_resource($handle)) { flock($handle, LOCK_UN); fclose($handle); }
-			restore_error_handler();
-		}
-		if ('' !== $failure) {
-			self::record_flush_diagnostic('expiry_cleanup_failed', $failure . ('' !== $cause ? ' ' . $cause : ''),
-				array('action' => 'object_cache_expiry_cleanup', 'stage' => 'disk-resource-cleanup', 'file' => $resource));
-		}
-		return $result;
-	}
-
 	private static function cleanup_expired_directory($dir) {
 		if (!is_dir($dir) || is_link($dir)) {
 			return 0;
@@ -1775,12 +1729,11 @@ final class Ultra_Cache_Object_Cache_Manager {
 				continue;
 			}
 
-			$removed += (int) self::with_disk_cleanup_ownership(static function () use ($path) {
-				if (!is_file($path) || is_link($path)) { return 0; }
-				$payload = self::read_payload_for_cleanup($path);
-				$expired = !is_array($payload) || (!empty($payload['expires_at']) && (int) $payload['expires_at'] < time());
-				return $expired && ultracache_safe_unlink($path) ? 1 : 0;
-			}, $path);
+			$payload = self::read_payload_for_cleanup($path);
+			$expired = !is_array($payload) || (!empty($payload['expires_at']) && (int) $payload['expires_at'] < time());
+			if ($expired && ultracache_safe_unlink($path)) {
+				$removed++;
+			}
 		}
 
 		return $removed;
@@ -1853,7 +1806,7 @@ final class Ultra_Cache_Object_Cache_Manager {
 		}
 
 		$contents = ultracache_read_dropin('object-cache.php');
-		return ultracache_is_owned_dropin_contents('object-cache.php', $contents);
+		return (is_string($contents) && false !== strpos($contents, 'UltraCache generated object-cache drop-in'));
 	}
 
 	private static function collect_cache_files($dir, $ext) {
@@ -1876,62 +1829,98 @@ final class Ultra_Cache_Object_Cache_Manager {
 		return $files;
 	}
 
-	private static function flush_disk_cache_files() {
-		global $wp_object_cache;
-		$handle = null; $causes = array(); $success = false; $called = false;
-		set_error_handler(static function ($severity, $message) use (&$causes) {
-			if (!in_array((string) $message, $causes, true)) { $causes[] = (string) $message; }
-			return true;
-		});
-		try {
-			if (is_object($wp_object_cache) && method_exists($wp_object_cache, 'get_backend')
-				&& 'disk' === $wp_object_cache->get_backend() && self::is_our_dropin(self::get_dropin_path())) {
-				// Reuse the managed storage operation and its native reentrant owner.
-				$called = true; $success = (bool) $wp_object_cache->flush();
-			} else {
-				// Retained writers can outlive the drop-in. Keep their stable inode.
-				$path = trailingslashit(ULTRACACHE_OBJECT_CACHE_DIR) . '.locks/global.lock';
-				if (!ultracache_is_allowed_writable_path($path, 'object_cache_disk_flush_lock')) {
-					throw new RuntimeException('Disk flush lock is outside owned storage: ' . $path);
-				}
-				if (!is_dir(dirname($path)) && !wp_mkdir_p(dirname($path))) {
-					throw new RuntimeException('Disk flush lock directory could not be created: ' . dirname($path));
-				}
-				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Same validated native flock resource as the managed Disk backend.
-				$handle = @fopen($path, 'c+b');
-				if (!is_resource($handle) || !@flock($handle, LOCK_EX)) {
-					throw new RuntimeException('Disk flush ownership could not be acquired: ' . $path);
-				}
-				$success = self::flush_disk_cache_directory(ULTRACACHE_OBJECT_CACHE_DIR, $causes);
-			}
-		} catch (Throwable $error) { $causes[] = $error->getMessage(); }
-		finally {
-			if (is_resource($handle)) { @flock($handle, LOCK_UN); @fclose($handle); }
-			restore_error_handler();
+	private static function recursive_delete($dir) {
+		if (!is_dir($dir) || is_link($dir)) {
+			return;
 		}
-		return array('success' => $success, 'dropinFlushCalled' => $called, 'stage' => 'disk-flush',
-			'message' => implode(' | ', $causes) ?: ($success ? '' : 'The native Disk cache flush did not complete.'));
+		$items = ultracache_safe_scandir($dir, 'object_cache_recursive_delete scandir');
+		if (!is_array($items)) {
+			return;
+		}
+		foreach ($items as $item) {
+			if ('.' === $item || '..' === $item) {
+				continue;
+			}
+			$path = $dir . DIRECTORY_SEPARATOR . $item;
+			if (is_link($path)) {
+				continue;
+			}
+			if (is_dir($path)) {
+				self::recursive_delete($path);
+			} else {
+				ultracache_safe_unlink($path);
+			}
+		}
+		ultracache_safe_rmdir_empty($dir, 'object_cache_recursive_delete empty root rmdir');
 	}
 
-	private static function flush_disk_cache_directory($dir, array &$causes) {
-		if (!is_dir($dir)) { return true; }
-		if (is_link($dir)) { $causes[] = 'Disk flush refused a symlink: ' . $dir; return false; }
-		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_scandir -- Disk payloads and their global flock use the same native filesystem.
-		$items = @scandir($dir);
-		if (!is_array($items)) { return false; }
-		$success = true;
+	private static function flush_disk_cache_files() {
+		foreach (self::collect_cache_files(ULTRACACHE_OBJECT_CACHE_DIR, 'cache') as $file) {
+			ultracache_safe_unlink($file, 'object_cache_disk_flush');
+		}
+		self::remove_empty_cache_directories(ULTRACACHE_OBJECT_CACHE_DIR, false);
+	}
+
+	private static function remove_empty_cache_directories($dir, $remove_root = true) {
+		if (!is_dir($dir) || is_link($dir)) {
+			return;
+		}
+		$items = ultracache_safe_scandir($dir, 'object_cache_remove_empty_directories scandir');
+		if (!is_array($items)) {
+			return;
+		}
 		foreach ($items as $item) {
-			if ('.' === $item || '..' === $item || ('.locks' === $item && wp_normalize_path($dir) === wp_normalize_path(ULTRACACHE_OBJECT_CACHE_DIR))) { continue; }
+			if ('.' === $item || '..' === $item) {
+				continue;
+			}
 			$path = $dir . DIRECTORY_SEPARATOR . $item;
-			if (is_link($path)) { $causes[] = 'Disk flush refused a symlink: ' . $path; $success = false; continue; }
-			if (is_dir($path)) {
-				$success = self::flush_disk_cache_directory($path, $causes) && $success;
-			} elseif ('cache' === strtolower((string) pathinfo($path, PATHINFO_EXTENSION))) {
-				// phpcs:ignore WordPress.WP.AlternativeFunctions.unlink_unlink -- Deletes native Disk payloads beneath the validated root under its actual global lock.
-				$success = @unlink($path) && $success;
+			if (is_dir($path) && !is_link($path)) {
+				self::remove_empty_cache_directories($path, true);
 			}
 		}
-		return $success;
+		if ($remove_root) {
+			ultracache_safe_rmdir_empty($dir, 'object_cache_remove_empty_directories rmdir');
+		}
+	}
+
+
+	private static function prune_cache_directory() {
+		if (!is_dir(ULTRACACHE_OBJECT_CACHE_DIR)) {
+			return;
+		}
+
+		$preserve = array(
+			'index.php',
+			'.htaccess',
+			'web.config',
+			'object-cache-metrics.json',
+			basename(self::get_sqlite_path()),
+			basename(self::get_sqlite_path()) . '-wal',
+			basename(self::get_sqlite_path()) . '-shm',
+		);
+
+		$items = ultracache_safe_scandir(ULTRACACHE_OBJECT_CACHE_DIR, 'object_cache_prune_root scandir');
+		if (!is_array($items)) {
+			return;
+		}
+
+		foreach ($items as $item) {
+			if ('.' === $item || '..' === $item) {
+				continue;
+			}
+			if (in_array($item, $preserve, true)) {
+				continue;
+			}
+			$path = ULTRACACHE_OBJECT_CACHE_DIR . DIRECTORY_SEPARATOR . $item;
+			if (is_link($path)) {
+				continue;
+			}
+			if (is_dir($path)) {
+				self::recursive_delete($path);
+			} elseif (file_exists($path)) {
+				ultracache_safe_unlink($path);
+			}
+		}
 	}
 
 	private static function reset_plugin_state_cache() {
@@ -1985,11 +1974,16 @@ final class Ultra_Cache_Object_Cache_Manager {
 	}
 
 	private static function harden_sqlite_storage_permissions() {
-		self::apply_cache_path_permissions(ULTRACACHE_OBJECT_CACHE_DIR, 0700);
+		$filesystem = function_exists('ultracache_get_wp_filesystem') ? ultracache_get_wp_filesystem() : null;
+		if (!is_object($filesystem) || !method_exists($filesystem, 'chmod')) {
+			return;
+		}
+
+		$filesystem->chmod(ULTRACACHE_OBJECT_CACHE_DIR, 0700);
 		$path = self::get_sqlite_path();
 		foreach (array($path, $path . '-wal', $path . '-shm') as $sqlite_file) {
 			if (file_exists($sqlite_file)) {
-				self::apply_cache_path_permissions($sqlite_file, 0600);
+				$filesystem->chmod($sqlite_file, 0600);
 			}
 		}
 	}
@@ -2027,41 +2021,11 @@ final class Ultra_Cache_Object_Cache_Manager {
 		return $applied > 0 && $applied <= ($max_pages + 1.0);
 	}
 
-	private static function get_sqlite_public_storage_roots() {
-		yield array(WP_CONTENT_DIR, content_url('/'));
-		yield array(ABSPATH, site_url('/'));
-		yield array(ultracache_get_wordpress_home_path(), home_url('/'));
-		$home = wp_parse_url(home_url('/'));
-		$origin = $home['scheme'] . '://' . $home['host'] . (isset($home['port']) ? ':' . $home['port'] : '');
-		yield array(ultracache_get_server_document_root_path(), $origin . '/');
-		// Custom public aliases outside these roots still use WordPress's
-		// actual mappings; ordinary content paths need no unrelated metadata.
-		yield from ultracache_local_path_public_roots();
-	}
-
 	private static function get_sqlite_public_url() {
-		$path = wp_normalize_path(self::get_sqlite_path());
-		$real = realpath($path);
-		$paths = array_unique(array_filter(array($path, false !== $real ? wp_normalize_path($real) : '')));
-		// Prefer the configured public alias before resolving symlinks. Testing
-		// a different alias of the same file could hide a public exposure.
-		foreach ($paths as $candidate) {
-			foreach (self::get_sqlite_public_storage_roots() as $root) {
-				$real_root = realpath($root[0]);
-				$root_paths = array_unique(array_filter(array(wp_normalize_path($root[0]), false !== $real_root ? wp_normalize_path($real_root) : '')));
-				foreach ($root_paths as $root_path) {
-					$root_path = untrailingslashit($root_path);
-					$compare_path = 'Windows' === PHP_OS_FAMILY ? strtolower($candidate) : $candidate;
-					$compare_root = 'Windows' === PHP_OS_FAMILY ? strtolower($root_path) : $root_path;
-					$within = '' === $root_path ? str_starts_with($candidate, '/') : ultracache_path_is_within_root($compare_path, $compare_root);
-					if (!$within) { continue; }
-					$relative = ltrim(substr($candidate, strlen($root_path)), '/');
-					if ('' === $relative) { continue; }
-					return trailingslashit($root[1]) . implode('/', array_map('rawurlencode', explode('/', $relative)));
-				}
-			}
+		if (!function_exists('ultracache_object_cache_storage_url')) {
+			return '';
 		}
-		return '';
+		return ultracache_object_cache_storage_url(basename(self::get_sqlite_path()));
 	}
 
 	public static function get_sqlite_public_exposure_status() {
@@ -2072,23 +2036,15 @@ final class Ultra_Cache_Object_Cache_Manager {
 			'message' => '',
 		);
 
+		$url = self::get_sqlite_public_url();
 		if (!file_exists(self::get_sqlite_path())) {
 			$sqlite = self::open_sqlite_database();
 			if ($sqlite instanceof SQLite3) {
 				$sqlite->close();
 			}
 		}
-		if (!file_exists(self::get_sqlite_path())) {
+		if ('' === $url || !file_exists(self::get_sqlite_path())) {
 			$status['message'] = __('SQLite public exposure test could not resolve the database URL.', 'ultracache');
-			return $status;
-		}
-		$url = self::get_sqlite_public_url();
-		if ('' === $url) {
-			// Actual storage outside the known public filesystem roots needs no
-			// loopback approval to an unrelated default uploads URL.
-			$status['checked'] = true;
-			$status['checkType'] = 'outside_public_roots';
-			$status['message'] = __('The SQLite database is outside the WordPress public storage and document roots.', 'ultracache');
 			return $status;
 		}
 
@@ -2097,7 +2053,7 @@ final class Ultra_Cache_Object_Cache_Manager {
 			$probe_url,
 			array(
 				'method'              => 'GET',
-				'timeout'             => 0,
+				'timeout'             => 5,
 				'redirection'         => 0,
 				'decompress'          => false,
 				'limit_response_size' => 32,
@@ -2112,8 +2068,7 @@ final class Ultra_Cache_Object_Cache_Manager {
 		);
 
 		if (is_wp_error($response)) {
-			$status['errorCode'] = $response->get_error_code();
-			$status['message'] = __('SQLite public exposure test could not complete the loopback request.', 'ultracache') . ' ' . $response->get_error_message();
+			$status['message'] = __('SQLite public exposure test could not complete the loopback request.', 'ultracache');
 			return $status;
 		}
 
@@ -2127,17 +2082,14 @@ final class Ultra_Cache_Object_Cache_Manager {
 		return $status;
 	}
 
-	private static function open_sqlite_database(&$failure = null) {
-		$failure = '';
+	private static function open_sqlite_database() {
 		if (!self::sqlite_supported()) {
-			$failure = 'PHP SQLite3 is not available for this runtime.';
 			return false;
 		}
 		self::ensure_cache_directory();
 		$path = self::get_sqlite_path();
 		$root = trailingslashit(wp_normalize_path(ULTRACACHE_OBJECT_CACHE_DIR));
 		if (0 !== strpos(wp_normalize_path($path), $root)) {
-			$failure = 'The SQLite database path is outside the object cache directory.';
 			return false;
 		}
 		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_set_error_handler -- Scoped handler converts SQLite open warnings into exceptions and is restored immediately.
@@ -2153,42 +2105,35 @@ final class Ultra_Cache_Object_Cache_Manager {
 			$sqlite->busyTimeout(250);
 			$journal_mode = strtolower((string) $sqlite->querySingle('PRAGMA journal_mode=WAL'));
 			if ('wal' !== $journal_mode) {
-				$failure = 'SQLite did not select WAL journal mode (returned ' . $journal_mode . ').';
 				$sqlite->close();
 				return false;
 			}
 			if (!self::configure_sqlite_database($sqlite)) {
-				$failure = $sqlite->lastErrorMsg();
 				$sqlite->close();
 				return false;
 			}
 			$schema_version = (int) $sqlite->querySingle('PRAGMA user_version');
 			if ($schema_version < 1) {
 				if (!$sqlite->exec('CREATE TABLE IF NOT EXISTS ultracache_object_cache (cache_id TEXT PRIMARY KEY NOT NULL, cache_scope TEXT NOT NULL, cache_group TEXT NOT NULL, payload BLOB NOT NULL, expires_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)')) {
-					$failure = $sqlite->lastErrorMsg();
 					$sqlite->close();
 					return false;
 				}
 				if (!$sqlite->exec('CREATE INDEX IF NOT EXISTS ultracache_object_cache_scope_group ON ultracache_object_cache (cache_scope, cache_group)') || !$sqlite->exec('CREATE INDEX IF NOT EXISTS ultracache_object_cache_expiry ON ultracache_object_cache (expires_at)')) {
-					$failure = $sqlite->lastErrorMsg();
 					$sqlite->close();
 					return false;
 				}
 				if (!$sqlite->exec('PRAGMA user_version=1')) {
-					$failure = $sqlite->lastErrorMsg();
 					$sqlite->close();
 					return false;
 				}
 			}
 			if (!self::apply_sqlite_database_limit($sqlite)) {
-				$failure = $sqlite->lastErrorMsg();
 				$sqlite->close();
 				return false;
 			}
 			self::harden_sqlite_storage_permissions();
 			return $sqlite;
 		} catch (Throwable $e) {
-			$failure = $e->getMessage();
 			if (isset($sqlite) && $sqlite instanceof SQLite3) {
 				$sqlite->close();
 			}
@@ -2199,42 +2144,23 @@ final class Ultra_Cache_Object_Cache_Manager {
 	}
 
 	private static function flush_sqlite_object_cache() {
-		$failure = '';
-		$sqlite = self::open_sqlite_database($failure);
-		$outcome = array('success' => false, 'message' => $failure, 'stage' => 'sqlite-open');
+		$sqlite = self::open_sqlite_database();
 		if (!$sqlite instanceof SQLite3) {
-			return $outcome;
+			return false;
 		}
-		$outcome['stage'] = 'sqlite-delete';
+		$success = false;
 		try {
-			$outcome['success'] = (bool) $sqlite->exec('DELETE FROM ultracache_object_cache');
-			if (!$outcome['success']) { $outcome['message'] = $sqlite->lastErrorMsg(); }
+			$success = (bool) $sqlite->exec('DELETE FROM ultracache_object_cache');
+			if ($success) {
+				$sqlite->exec('PRAGMA wal_checkpoint(TRUNCATE)');
+				$sqlite->exec('PRAGMA optimize');
+				self::harden_sqlite_storage_permissions();
+			}
 		} catch (Throwable $e) {
-			$outcome['message'] = $e->getMessage();
+			$success = false;
 		}
-		if ($outcome['success']) {
-			// These operations maintain storage after the committed DELETE.
-			// Their failures do not undo it or cancel independent maintenance.
-			foreach (array('sqlite-checkpoint' => 'PRAGMA wal_checkpoint(TRUNCATE)', 'sqlite-optimize' => 'PRAGMA optimize') as $stage => $query) {
-				try {
-					if (!$sqlite->exec($query)) { throw new RuntimeException($sqlite->lastErrorMsg()); }
-				} catch (Throwable $error) {
-					self::record_flush_diagnostic('sqlite_flush_maintenance_failed', $error->getMessage(),
-						array('action' => 'object_cache_flush', 'stage' => $stage, 'file' => self::get_sqlite_path()));
-				}
-			}
-			try { self::harden_sqlite_storage_permissions(); }
-			catch (Throwable $error) {
-				self::record_flush_diagnostic('sqlite_flush_maintenance_failed', $error->getMessage(),
-					array('action' => 'object_cache_flush', 'stage' => 'sqlite-permissions', 'file' => self::get_sqlite_path()));
-			}
-		}
-		try { $sqlite->close(); }
-		catch (Throwable $error) {
-			self::record_flush_diagnostic('sqlite_flush_maintenance_failed', $error->getMessage(),
-				array('action' => 'object_cache_flush', 'stage' => 'sqlite-close', 'file' => self::get_sqlite_path()));
-		}
-		return $outcome;
+		$sqlite->close();
+		return $success;
 	}
 
 	public static function reset_settings_cache() {
@@ -2251,32 +2177,29 @@ final class Ultra_Cache_Object_Cache_Manager {
 			self::$plugin_settings_cache = array();
 			return self::$plugin_settings_cache;
 		}
-		self::$plugin_settings_cache = self::plugin_settings_from_dashboard($saved);
-		return self::$plugin_settings_cache;
-	}
 
-	private static function plugin_settings_from_dashboard(array $saved, array $secret_patch = array()) {
         $redis_credentials = function_exists('ultracache_get_redis_credentials')
             ? ultracache_get_redis_credentials()
             : array('username' => '', 'password' => '');
-		if (!empty($secret_patch['redis']['clear'])) { $redis_credentials['password'] = ''; }
-		elseif (!empty($secret_patch['redis']['provided'])) { $redis_credentials['password'] = (string) $secret_patch['redis']['value']; }
-		return array(
+		self::$plugin_settings_cache = array(
 			'object_cache_enabled' => !empty($saved['objectCacheEnabled']),
 			'object_cache_backend' => !empty($saved['objectCacheBackend']) ? (string) $saved['objectCacheBackend'] : 'redis',
 			'object_cache_fallback_backend' => isset($saved['objectCacheFallbackBackend']) ? self::sanitize_fallback_backend($saved['objectCacheFallbackBackend']) : 'apcu',
 			'sqlite_database_size_mb' => self::sanitize_sqlite_database_size_mb($saved['sqliteDatabaseSizeMb'] ?? self::SQLITE_DATABASE_DEFAULT_MB),
+			'cache_stats_enabled'  => !empty($saved['cacheStatsEnabled']),
 			'redis_host'           => !empty($saved['redisHost']) ? (string) $saved['redisHost'] : '127.0.0.1',
 			'redis_port'           => isset($saved['redisPort']) ? absint($saved['redisPort']) : 6379,
-			'redis_username'       => array_key_exists('redisUsername', $saved) ? (string) $saved['redisUsername'] : (string) ($redis_credentials['username'] ?? ''),
+			'redis_username'       => '' !== trim((string) ($redis_credentials['username'] ?? '')) ? sanitize_text_field((string) $redis_credentials['username']) : (isset($saved['redisUsername']) ? sanitize_text_field((string) $saved['redisUsername']) : ''),
 			'redis_password'       => isset($redis_credentials['password']) ? (string) $redis_credentials['password'] : '',
-			'redis_database'       => isset($saved['redisDatabase']) ? (int) $saved['redisDatabase'] : 0,
-			'redis_prefix'         => isset($saved['redisPrefix']) ? (string) $saved['redisPrefix'] : '',
+			'redis_database'       => isset($saved['redisDatabase']) ? absint($saved['redisDatabase']) : 0,
+			'redis_prefix'         => isset($saved['redisPrefix']) ? trim((string) $saved['redisPrefix']) : '',
 			'redis_use_tls'        => !empty($saved['redisUseTls']),
 			'redis_persistent'     => !empty($saved['redisPersistent']),
-			'redis_connect_timeout_ms' => isset($saved['redisConnectTimeoutMs']) ? (int) $saved['redisConnectTimeoutMs'] : 200,
+			'redis_connect_timeout_ms' => isset($saved['redisConnectTimeoutMs']) ? absint($saved['redisConnectTimeoutMs']) : 200,
+			'redis_read_timeout_ms'    => isset($saved['redisReadTimeoutMs']) ? absint($saved['redisReadTimeoutMs']) : 200,
 		);
 
+		return self::$plugin_settings_cache;
 	}
 
 	private static function get_apcu_prefix($settings = null) {
@@ -2287,10 +2210,12 @@ final class Ultra_Cache_Object_Cache_Manager {
 	}
 
 	private static function get_redis_prefix($settings = null) {
-		$settings = is_array($settings) ? $settings : self::get_plugin_settings();
-		if (is_array($settings) && isset($settings['redis_prefix']) && '' !== (string) $settings['redis_prefix']) {
-			$prefix = (string) $settings['redis_prefix'];
-			return ':' === substr($prefix, -1) ? $prefix : $prefix . ':';
+		if (is_array($settings) && !empty($settings['redis_prefix'])) {
+			$prefix = preg_replace('/[^A-Za-z0-9:_\-]/', '', (string) $settings['redis_prefix']);
+			$prefix = trim((string) $prefix, ':');
+			if ('' !== $prefix) {
+				return $prefix . ':';
+			}
 		}
 
 		$seed = ultracache_site_namespace_seed();
@@ -2298,30 +2223,12 @@ final class Ultra_Cache_Object_Cache_Manager {
 		return 'ultracache:' . substr((string) $hash, 0, 12) . ':';
 	}
 
-	private static function escape_redis_match_literal($value) {
-		return strtr((string) $value, array('\\' => '\\\\', '*' => '\\*', '?' => '\\?', '[' => '\\[', ']' => '\\]'));
-	}
-
 	private static function with_redis_error_handler_static($callback, $default = false) {
-		// Native transport failures can warn and return false without throwing.
-		// Retain that cause while leaving the Redis operation's return value intact.
-		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_set_error_handler -- Scoped native Redis diagnostic capture; restored immediately.
-		$causes = array();
-		set_error_handler(static function ($severity, $message) use (&$causes) {
-			$message = (string) $message;
-			if (!in_array($message, $causes, true)) { $causes[] = $message; }
-			self::$redis_last_error = implode(' | ', $causes);
-			return true;
-		});
 		try {
 			return $callback();
 		} catch (Throwable $e) {
-			$message = sanitize_text_field($e->getMessage());
-			if (!in_array($message, $causes, true)) { $causes[] = $message; }
-			self::$redis_last_error = implode(' | ', $causes);
+			self::$redis_last_error = sanitize_text_field($e->getMessage());
 			return $default;
-		} finally {
-			restore_error_handler();
 		}
 	}
 
@@ -2366,12 +2273,13 @@ final class Ultra_Cache_Object_Cache_Manager {
 			$host = 'tls://' . ltrim($host, '/');
 		}
 		$port = max(1, absint($settings['redis_port'] ?? 6379));
-		$username = isset($settings['redis_username']) ? (string) $settings['redis_username'] : '';
+		$username = isset($settings['redis_username']) ? trim((string) $settings['redis_username']) : '';
 		$password = isset($settings['redis_password']) ? (string) $settings['redis_password'] : '';
-		$database = (int) ($settings['redis_database'] ?? 0);
+		$database = max(0, absint($settings['redis_database'] ?? 0));
 		$persistent = !empty($settings['redis_persistent']);
 		$prefix = self::get_redis_prefix($settings);
-		$connect_timeout = ((int) ($settings['redis_connect_timeout_ms'] ?? 200)) / 1000;
+		$connect_timeout = max(0.05, ((int) ($settings['redis_connect_timeout_ms'] ?? 200)) / 1000);
+		$read_timeout = max(0.05, ((int) ($settings['redis_read_timeout_ms'] ?? 200)) / 1000);
 
 		$target_validation = self::validate_redis_socket_target($settings, 'object_cache_redis_connect');
 		if (is_wp_error($target_validation)) {
@@ -2404,7 +2312,13 @@ final class Ultra_Cache_Object_Cache_Manager {
 					return true;
 				}, true);
 			}
-			if ('' !== $password || '' !== $username) {
+			if (defined('Redis::OPT_READ_TIMEOUT')) {
+				self::with_redis_error_handler_static(function () use ($redis, $read_timeout) {
+					$redis->setOption(Redis::OPT_READ_TIMEOUT, $read_timeout);
+					return true;
+				}, true);
+			}
+			if ('' !== $password) {
 				$authed = self::with_redis_error_handler_static(function () use ($redis, $username, $password) {
 					if ('' !== $username) {
 						return $redis->auth(array($username, $password));
@@ -2413,18 +2327,21 @@ final class Ultra_Cache_Object_Cache_Manager {
 				}, false);
 				if (!$authed) {
 					if ('' === self::$redis_last_error) {
-						self::$redis_last_error = $redis->getLastError() ?: ('' !== $username ? 'Redis ACL authentication failed.' : 'Redis authentication failed.');
+						self::$redis_last_error = '' !== $username ? 'Redis ACL authentication failed.' : 'Redis authentication failed.';
 					}
 					return null;
 				}
+			} elseif ('' !== $username) {
+				self::$redis_last_error = 'Redis username was provided without a password.';
+				return null;
 			}
-			if (0 !== $database) {
+			if ($database > 0) {
 				$selected = self::with_redis_error_handler_static(function () use ($redis, $database) {
 					return $redis->select($database);
 				}, false);
 				if (!$selected) {
 					if ('' === self::$redis_last_error) {
-						self::$redis_last_error = $redis->getLastError() ?: 'Redis database select failed.';
+						self::$redis_last_error = 'Redis database select failed.';
 					}
 					return null;
 				}
@@ -2436,104 +2353,46 @@ final class Ultra_Cache_Object_Cache_Manager {
 		}
 	}
 
-	private static function flush_redis_namespace($settings = null) {
-		$outcome = array('success' => false, 'stage' => 'redis-connect', 'message' => '');
-		$settings = is_array($settings) ? $settings : self::get_plugin_settings();
-		$redis = self::connect_redis($settings);
+	private static function flush_redis_namespace() {
+		$redis = self::connect_redis();
 		if (!$redis instanceof Redis) {
-			$outcome['message'] = '' !== self::$redis_last_error ? self::$redis_last_error : 'Redis connection could not be opened.';
-			return $outcome;
+			return false;
 		}
-		$pattern = self::escape_redis_match_literal(self::get_redis_prefix($settings)) . '*';
+		$pattern = self::get_redis_prefix(self::get_plugin_settings()) . '*';
 		try {
-			$cursor = '0';
-			do {
-				$outcome['stage'] = 'redis-scan';
-				$reply = self::with_redis_error_handler_static(function () use ($redis, $cursor, $pattern) {
-					return $redis->rawCommand('SCAN', $cursor, 'MATCH', $pattern, 'COUNT', 500);
-				}, false);
-				if (!is_array($reply) || count($reply) !== 2 || !isset($reply[0], $reply[1])
-					|| !preg_match('/^\d+$/D', (string) $reply[0]) || !is_array($reply[1])) {
-					throw new RuntimeException(self::$redis_last_error ?: ($redis->getLastError() ?: 'Redis SCAN did not return a complete cursor and key batch.'));
+			$iterator = null;
+			while (false !== ($keys = self::with_redis_error_handler_static(function () use ($redis, &$iterator, $pattern) {
+				return $redis->scan($iterator, $pattern, 500);
+			}, false))) {
+				if (!empty($keys)) {
+					self::with_redis_error_handler_static(function () use ($redis, $keys) {
+						$redis->del($keys);
+						return true;
+					}, true);
 				}
-				$cursor = (string) $reply[0];
-				if ($reply[1]) {
-					$outcome['stage'] = 'redis-delete';
-					if (!self::with_redis_error_handler_static(function () use ($redis, $reply) {
-						$deleted = $redis->del($reply[1]);
-						return is_int($deleted) && $deleted >= 0;
-					}, false)) {
-						throw new RuntimeException(self::$redis_last_error ?: ($redis->getLastError() ?: 'Redis DEL did not acknowledge namespace deletion.'));
-					}
+				if (0 === $iterator) {
+					break;
 				}
-			} while ('0' !== $cursor);
-			$outcome['success'] = true;
+			}
+			return true;
 		} catch (Throwable $e) {
-			$outcome['message'] = $e->getMessage();
+			return false;
 		}
-		return $outcome;
 	}
 
-    private static function invalidate_apcu_option_epochs(&$failure = null) {
-        $failure = '';
-        global $wp_object_cache, $wpdb;
-        if (is_object($wp_object_cache) && method_exists($wp_object_cache, 'invalidate_option_epochs')) {
-            if ($wpdb instanceof wpdb) { $wpdb->last_error = ''; }
-            try {
-                $result = $wp_object_cache->invalidate_option_epochs(null, true);
-                if (!$result) {
-                    $failure = (string) ($wpdb->last_error ?? '');
-                    if ('' === $failure) { $failure = 'Shared APCu option invalidation did not complete.'; }
-                }
-                return (bool) $result;
-            } catch (Throwable $error) {
-                $failure = $error->getMessage();
-                self::record_flush_diagnostic('apcu_option_epoch_failed', $failure,
-                    array('action' => 'object_cache_flush', 'stage' => 'shared-option-invalidation'));
-                return false;
-            }
-        }
-        // Installation can run before our generated drop-in is present.
-        if (!($wpdb instanceof wpdb)) { return true; }
-        $previous = $wpdb->suppress_errors(true);
-        try {
-            $result = $wpdb->query($wpdb->prepare('UPDATE %i SET option_value=%s WHERE option_name LIKE %s',
-                $wpdb->base_prefix . 'options', sha1(uniqid('ultracache-options-install-', true)), $wpdb->esc_like('ultracache_apcu_epoch_') . '%'));
-            if (false !== $result) { return true; }
-            $failure = (string) $wpdb->last_error;
-            $message = 'APCu settings invalidation failed: ' . $failure;
-        } catch (Throwable $error) { $failure = $error->getMessage(); $message = 'APCu settings invalidation failed: ' . $failure; }
-        finally { $wpdb->suppress_errors($previous); }
-        try {
-            Ultra_Cache_Error_History::record('object_cache', 'apcu_option_epoch_write_failed', $message,
-                array('table' => $wpdb->base_prefix . 'options', 'stage' => 'dropin-option-invalidation'));
-        } catch (Throwable $ignored) { /* Diagnostic storage cannot cancel the installed drop-in. */ }
-        return false;
-    }
-
-	private static function flush_apcu_namespace($prefix, &$error = '') {
-        $error = '';
-        if (!function_exists('apcu_store')) {
-            $error = __('Required APCu functions are unavailable in this PHP runtime.', 'ultracache');
-            return false;
-        }
-        if (function_exists('apcu_enabled') && !apcu_enabled()) {
-            $error = __('APCu is disabled in this PHP runtime.', 'ultracache');
-            return false;
-        }
+	private static function flush_apcu_namespace($prefix) {
+		if (!function_exists('apcu_store') || (function_exists('apcu_enabled') && !apcu_enabled())) {
+			return false;
+		}
 		$prefix = is_string($prefix) ? trim($prefix) : '';
-        if ('' === $prefix) {
-            $error = __('APCu namespace prefix is empty.', 'ultracache');
-            return false;
-        }
-        try {
-            $stored = (bool) @apcu_store($prefix . 'namespace', sha1(uniqid('ultracache-apcu-flush-', true)));
-            if (!$stored) { $error = __('APCu rejected the namespace update.', 'ultracache'); }
-            return $stored;
-        } catch (Throwable $e) {
-            $error = $e->getMessage();
-            return false;
-        }
+		if ('' === $prefix) {
+			return false;
+		}
+		try {
+			return (bool) @apcu_store($prefix . 'namespace', sha1(uniqid('ultracache-apcu-flush-', true)));
+		} catch (Throwable $e) {
+			return false;
+		}
 	}
 }
 

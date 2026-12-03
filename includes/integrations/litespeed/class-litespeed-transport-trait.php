@@ -187,8 +187,8 @@ trait Ultra_Cache_WP_LiteSpeed_Transport_Trait
             || false !== strpos($runtime_server, 'openlitespeed')
             || false !== strpos($evidence_server, 'openlitespeed');
 
-        // A provider's general ESI flag does not identify the server edition.
         $enterprise = in_array($server_type_constant, array('LITESPEED_SERVER_ENT', 'LITESPEED_SERVER_ADC'), true)
+            || (null !== $esi_support_constant && $esi_support_constant && '' !== $server_type_constant)
             || ('' !== $runtime_server && false !== strpos($runtime_server, 'litespeed') && false === strpos($runtime_server, 'openlitespeed'))
             || (!empty($evidence['serverDetected'])
                 && '' !== $evidence_server
@@ -265,20 +265,6 @@ trait Ultra_Cache_WP_LiteSpeed_Transport_Trait
             );
         }
 
-        // An explicit successful Redetect can replace old evidence. Hidden/CDN
-        // headers and transport failures remain inconclusive, rather than revoking it.
-        $definitive_probe = $force && !empty($probe['success'])
-            && (int) ($probe['httpCode'] ?? 0) >= 200 && (int) ($probe['httpCode'] ?? 0) < 300
-            && ($detected || 1 === preg_match('/\b(?:Apache|nginx|Microsoft-IIS|Caddy|PHP.*Development Server)\b/i', $server));
-        if ($definitive_probe) {
-            $next = array_merge($next, array(
-                'detected' => false, 'serverDetected' => false, 'cacheHeaderDetected' => $quic_cloud_cache_header_detected,
-                'liteSpeedCacheHeaderDetected' => false, 'quicCloudCacheHeaderDetected' => $quic_cloud_cache_header_detected,
-                'server' => $server, 'xLiteSpeedCache' => '', 'xQcCache' => $x_qc_cache,
-                'source' => $source, 'confirmedAt' => 0, 'confirmedAtHuman' => '',
-            ));
-        }
-
         if ($detected) {
             $positive_change = empty($current['detected'])
                 || ($server_detected && empty($current['serverDetected']))
@@ -312,13 +298,7 @@ trait Ultra_Cache_WP_LiteSpeed_Transport_Trait
 
         $meaningful_change = $force || $configuration_changed || $next !== $current;
         if ($meaningful_change) {
-            $saved = update_option(self::get_litespeed_detection_option_name(), $next, false);
-            if (!$saved) {
-                global $wpdb;
-                $stored = $wpdb->get_var($wpdb->prepare('SELECT option_value FROM %i WHERE option_name=%s', $wpdb->options, self::get_litespeed_detection_option_name()));
-                $saved = '' === (string) $wpdb->last_error && $next === maybe_unserialize($stored);
-            }
-            if (!$saved) { $next['persistenceFailed'] = true; }
+            update_option(self::get_litespeed_detection_option_name(), $next, false);
         }
 
         return $next;
@@ -326,11 +306,9 @@ trait Ultra_Cache_WP_LiteSpeed_Transport_Trait
 
     private static function get_litespeed_http_timeout()
     {
-        $execution_limit = function_exists('ultracache_get_php_max_execution_time_seconds')
+        return function_exists('ultracache_get_php_max_execution_time_seconds')
             ? ultracache_get_php_max_execution_time_seconds()
             : max(0, (int) ini_get('max_execution_time'));
-        $timeout = max(1, min(30, (int) apply_filters('ultracache_litespeed_http_timeout_seconds', 10)));
-        return $execution_limit > 0 ? min($execution_limit, $timeout) : $timeout;
     }
 
     private static function observe_litespeed_http_response($response, $source = 'http-response', $force = false)
@@ -426,9 +404,8 @@ trait Ultra_Cache_WP_LiteSpeed_Transport_Trait
             $duration_ms = max(0, (int) round((microtime(true) - $started_at) * 1000));
             $evidence = self::observe_litespeed_http_response($response, 'origin-probe', true);
             self::refresh_litespeed_esi_capability_from_persisted_detection('origin-probe');
-            $rules_sync_success = true;
             if (method_exists(__CLASS__, 'sync_litespeed_cache_rules')) {
-                $rules_sync_success = (bool) self::sync_litespeed_cache_rules();
+                self::sync_litespeed_cache_rules();
             }
             $probe_time = time();
 
@@ -446,9 +423,7 @@ trait Ultra_Cache_WP_LiteSpeed_Transport_Trait
             );
 
             return array(
-                'success' => !is_wp_error($response) && wp_remote_retrieve_response_code($response) >= 200 && wp_remote_retrieve_response_code($response) < 300,
-                'rulesSyncSuccess' => $rules_sync_success,
-                'evidencePersistenceFailed' => !empty($evidence['persistenceFailed']),
+                'success' => !is_wp_error($response),
                 'detected' => !empty($evidence['serverDetected']) || !empty($evidence['liteSpeedCacheHeaderDetected']),
                 'httpCode' => is_wp_error($response) ? 0 : (int) wp_remote_retrieve_response_code($response),
                 'errorCode' => is_wp_error($response) ? sanitize_key((string) $response->get_error_code()) : '',
@@ -507,16 +482,6 @@ trait Ultra_Cache_WP_LiteSpeed_Transport_Trait
         $reverse_server = isset($reverse_proxy['server']) ? (string) $reverse_proxy['server'] : '';
         $x_litespeed_cache = isset($reverse_proxy['x_litespeed_cache']) ? trim((string) $reverse_proxy['x_litespeed_cache']) : '';
         $x_qc_cache = isset($reverse_proxy['x_qc_cache']) ? trim((string) $reverse_proxy['x_qc_cache']) : '';
-        $latest = self::get_persistent_litespeed_detection_evidence();
-        if ('origin-probe' === ($latest['source'] ?? '') && empty($latest['detected'])
-            && !empty($latest['lastProbe']['success'])
-            && (int) ($latest['lastProbe']['time'] ?? 0) >= (int) ($reverse_proxy['testedAt'] ?? 0)
-            && 1 === preg_match('/\b(?:Apache|nginx|Microsoft-IIS|Caddy|PHP.*Development Server)\b/i', (string) ($latest['server'] ?? ''))) {
-            // An older cached proxy snapshot cannot reintroduce evidence revoked by Redetect.
-            $reverse_server = '';
-            $x_litespeed_cache = '';
-            $x_qc_cache = '';
-        }
 
         $current_server_detected = false !== stripos($server_software, 'LiteSpeed')
             || false !== stripos($server_software, 'OpenLiteSpeed')
@@ -566,7 +531,7 @@ trait Ultra_Cache_WP_LiteSpeed_Transport_Trait
         $legacy_namespaced_purge = class_exists('\LiteSpeed\Purge') && method_exists('\LiteSpeed\Purge', 'purge_all');
         $legacy_function_purge = function_exists('litespeed_purge_all');
 
-        $official_hook_available = $purge_tag_hook_registered || $purge_hook_registered;
+        $official_hook_available = $purge_hook_registered;
         $signed_control_configured = method_exists(__CLASS__, 'is_native_litespeed_html_cache_enabled')
             && self::is_native_litespeed_html_cache_enabled();
         $native_header_available = $litespeed_cache_header_detected
@@ -586,7 +551,7 @@ trait Ultra_Cache_WP_LiteSpeed_Transport_Trait
         // metadata, not proof that the origin web server is LiteSpeed.
         $detected = $server_detected || $litespeed_cache_header_detected;
         $enabled = $signed_control_available
-            || $native_header_available
+            || $cache_header_detected
             || $official_hook_available
             || $legacy_class_purge
             || $legacy_namespaced_purge
@@ -603,13 +568,13 @@ trait Ultra_Cache_WP_LiteSpeed_Transport_Trait
             $method = 'signed REST control response';
         } elseif ($official_hook_available) {
             $transport = 'official_wordpress_hook';
-            $method = $purge_tag_hook_registered ? 'do_action(litespeed_purge, *)' : 'do_action(litespeed_purge_all)';
+            $method = 'do_action(litespeed_purge_all)';
         } elseif ($native_header_available) {
             $transport = 'native_response_header';
             $method = 'X-LiteSpeed-Purge response header';
         } elseif ($legacy_class_purge) {
             $transport = 'legacy_class_api';
-            $method = is_callable(array('LiteSpeed_Cache_API', 'purge')) ? 'LiteSpeed_Cache_API::purge(*)' : 'LiteSpeed_Cache_API::purge_all';
+            $method = 'LiteSpeed_Cache_API::purge_all';
         } elseif ($legacy_namespaced_purge) {
             $transport = 'legacy_namespaced_api';
             $method = '\LiteSpeed\Purge::purge_all';
@@ -733,22 +698,14 @@ trait Ultra_Cache_WP_LiteSpeed_Transport_Trait
         $status = is_array($status) ? $status : array();
 
         if (!empty($status['officialHookAvailable'])) {
-            $public_tags_available = !empty($status['officialTagHookAvailable']);
-            $method = $public_tags_available ? 'do_action(litespeed_purge, *)' : 'do_action(litespeed_purge_all)';
             try {
-                if ($public_tags_available) {
-                    // Purge public pages without deleting LSCWP CSS/JS or resetting independent object/OPcache stores.
-                    // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Official LiteSpeed Cache interoperability hook.
-                    do_action('litespeed_purge', '*');
-                } else {
-                    // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Older integration exposes only the all-cache hook.
-                    do_action('litespeed_purge_all');
-                }
+                // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Official LiteSpeed Cache interoperability hook.
+                do_action('litespeed_purge_all');
 
                 return array(
                     'success' => true,
                     'message' => __('LiteSpeed Cache purge request dispatched through the official WordPress hook.', 'ultracache'),
-                    'method' => $method,
+                    'method' => 'do_action(litespeed_purge_all)',
                     'transport' => 'official_wordpress_hook',
                 );
             } catch (Throwable $throwable) {
@@ -759,7 +716,7 @@ trait Ultra_Cache_WP_LiteSpeed_Transport_Trait
                         __('LiteSpeed Cache purge hook failed: %s', 'ultracache'),
                         $throwable->getMessage()
                     ),
-                    'method' => $method,
+                    'method' => 'do_action(litespeed_purge_all)',
                     'transport' => 'official_wordpress_hook',
                 );
             }
@@ -770,11 +727,8 @@ trait Ultra_Cache_WP_LiteSpeed_Transport_Trait
         }
 
         if (class_exists('LiteSpeed_Cache_API') && method_exists('LiteSpeed_Cache_API', 'purge_all')) {
-            $public_tags_available = is_callable(array('LiteSpeed_Cache_API', 'purge'));
-            $method = $public_tags_available ? 'LiteSpeed_Cache_API::purge(*)' : 'LiteSpeed_Cache_API::purge_all';
             try {
-                // Keep independently prepared CSS/JS and object/OPcache stores intact.
-                $result = $public_tags_available ? LiteSpeed_Cache_API::purge('*') : LiteSpeed_Cache_API::purge_all();
+                $result = @LiteSpeed_Cache_API::purge_all();
                 $success = false !== $result;
 
                 return array(
@@ -782,14 +736,14 @@ trait Ultra_Cache_WP_LiteSpeed_Transport_Trait
                     'message' => $success
                         ? __('LiteSpeed Cache purge request dispatched through the legacy class API.', 'ultracache')
                         : __('The legacy LiteSpeed class API rejected the purge request.', 'ultracache'),
-                    'method' => $method,
+                    'method' => 'LiteSpeed_Cache_API::purge_all',
                     'transport' => 'legacy_class_api',
                 );
             } catch (Throwable $throwable) {
                 return array(
                     'success' => false,
                     'message' => $throwable->getMessage(),
-                    'method' => $method,
+                    'method' => 'LiteSpeed_Cache_API::purge_all',
                     'transport' => 'legacy_class_api',
                 );
             }

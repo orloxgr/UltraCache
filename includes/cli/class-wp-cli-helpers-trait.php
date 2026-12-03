@@ -216,21 +216,8 @@ trait ULTRACACHE_CLI_Helpers_Trait
     private function output_assoc($payload, $format = 'table')
     {
         $format = strtolower((string) $format);
-        if (!in_array($format, array('table', 'json', 'yaml'), true)) {
-            WP_CLI::error('Invalid format. Use table, json, or yaml.');
-        }
-
-        if ('yaml' === $format) {
-            $json = wp_json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION);
-            if (false === $json) {
-                WP_CLI::error('Unable to encode YAML output: ' . json_last_error_msg());
-            }
-            $value = json_decode($json);
-            if (JSON_ERROR_NONE !== json_last_error()) {
-                WP_CLI::error('Unable to prepare YAML output: ' . json_last_error_msg());
-            }
-            WP_CLI::line($this->format_yaml_value($value));
-            return;
+        if (!in_array($format, array('table', 'json'), true)) {
+            WP_CLI::error('Invalid format. Use table or json.');
         }
 
         if ('json' === $format) {
@@ -254,33 +241,6 @@ trait ULTRACACHE_CLI_Helpers_Trait
         \WP_CLI\Utils\format_items('table', $rows, array('key', 'value'));
     }
 
-    /** Render the CLI JSON data model as YAML blocks with precise JSON scalars. */
-    private function format_yaml_value($value, $indent = 0)
-    {
-        if (!is_array($value) && !is_object($value)) {
-            return wp_json_encode($value, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION);
-        }
-
-        $sequence = is_array($value);
-        $entries = $sequence ? $value : get_object_vars($value);
-        if (empty($entries)) {
-            return $sequence ? '[]' : '{}';
-        }
-
-        $lines = array();
-        foreach ($entries as $key => $child) {
-            $label = $sequence ? '-' : wp_json_encode((string) $key, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . ':';
-            $prefix = str_repeat(' ', $indent) . $label;
-            if ((is_array($child) || is_object($child)) && !empty((array) $child)) {
-                $lines[] = $prefix;
-                $lines[] = $this->format_yaml_value($child, $indent + 2);
-            } else {
-                $lines[] = $prefix . ' ' . $this->format_yaml_value($child);
-            }
-        }
-        return implode("\n", $lines);
-    }
-
     private function parse_bool_cli_value($value)
     {
         $value = strtolower(trim((string) $value));
@@ -298,18 +258,6 @@ trait ULTRACACHE_CLI_Helpers_Trait
 
     private function coerce_setting_value($key, $value)
     {
-        if ('warmAfterSave' === $key) {
-            if (!in_array($value, array('off', 'saved', 'related'), true)) {
-                WP_CLI::error('Warm after content changes must be off, saved or related.');
-            }
-            return $value;
-        }
-        if ('sqliteDatabaseSizeMb' === $key) {
-            $valid = rest_validate_value_from_schema($value,
-                array('type' => 'integer', 'enum' => array(32, 64, 128, 256, 512, 1024, 2048)), $key);
-            if (true !== $valid) { WP_CLI::error('Invalid SQLite database size. Use one of the available size choices.'); }
-            return (int) $value;
-        }
         $boolean_keys = array(
             'pageCacheEnabled',
             'purgeAfterCoreUpdatesEnabled',
@@ -318,6 +266,7 @@ trait ULTRACACHE_CLI_Helpers_Trait
             'objectCacheEnabled',
             'brotliEnabled',
             'gzipEnabled',
+            'cacheStatsEnabled',
             'mediaOptimizationEnabled',
             'deferJsEnabled',
             'delayAllJsEnabled',
@@ -353,13 +302,13 @@ trait ULTRACACHE_CLI_Helpers_Trait
             'apacheStaticHtmlDeliveryEnabled',
             'varnishCliEnabled',
             'varnishConnectionConfigured',
-            'buildCacheOnVisit',
-            'purgeAfterSaveEnabled',
+            'preRenderOnSave',
             'alsoWarmTranslationPagesEnabled',
             'woocommerceSafeModeEnabled',
             'cacheCleanupEnabled',
             'cronWarmStartAfterCleanup',
             'cronWarmStartAfterManualPurge',
+            'warmUncachedUrlsOnFirstVisit',
             'warmCssBundlesEnabled',
             'staleWhileRevalidateEnabled',
             'cacheQueryStringsEnabled',
@@ -372,6 +321,7 @@ trait ULTRACACHE_CLI_Helpers_Trait
             'redisPort',
             'redisDatabase',
             'redisConnectTimeoutMs',
+            'redisReadTimeoutMs',
             'varnishCliTimeoutSeconds',
             'varnishInvalidationsPerMinute',
             'cronWarmPagesPerMinute',
@@ -411,18 +361,6 @@ trait ULTRACACHE_CLI_Helpers_Trait
         }
 
         if (in_array($key, $integer_keys, true)) {
-            if (in_array($key, array('cronWarmPagesPerMinute', 'scheduledWarmLimit'), true)) {
-                $candidate = trim((string) $value);
-                $minimum = 'scheduledWarmLimit' === $key ? 1 : 0;
-                $integer = (int) $candidate;
-                $digits = ltrim($candidate, '0');
-                // Compare the actual integer conversion so an overflowing input
-                // cannot silently become a different selected limit or rate.
-                if (!preg_match('/^\d+$/', $candidate) || $integer < $minimum || (string) $integer !== ('' === $digits ? '0' : $digits)) {
-                    WP_CLI::error(sprintf('Invalid %s. Use a whole number of at least %d within this platform\'s integer range.', $key, $minimum));
-                }
-                return $integer;
-            }
             return absint($value);
         }
 

@@ -13,7 +13,7 @@ function ultracache_request_profile_token_valid()
 {
     $token = trim((string) ultracache_query_value('ultracache_rt'));
     if ('' === $token) {
-        $token = ultracache_runtime_control_request_token();
+        $token = trim((string) ultracache_server_value('HTTP_X_ULTRACACHE_TOKEN'));
     }
 
     return ultracache_validate_runtime_control_token($token);
@@ -65,7 +65,7 @@ function ultracache_request_profile_sanitize_stage($stage)
     $stage = preg_replace('/[^a-z0-9_\-.]+/', '_', $stage);
     $stage = trim((string) $stage, '_-.');
 
-    return '' !== $stage ? $stage : 'checkpoint';
+    return '' !== $stage ? substr($stage, 0, 96) : 'checkpoint';
 }
 
 function ultracache_request_profile_current_hook_summary($hook_name)
@@ -222,6 +222,8 @@ function ultracache_request_profile_compact_stages()
         'page_generation_lock_acquire_start' => true,
         'page_generation_lock_acquired' => true,
         'page_generation_lock_checked' => true,
+        'record_analytics_miss_start' => true,
+        'record_analytics_miss_end' => true,
         'send_debug_headers_start' => true,
         'send_debug_headers_end' => true,
         'buffer_start' => true,
@@ -237,17 +239,6 @@ function ultracache_request_profile_compact_stages()
         'wp_enqueue_scripts_end' => true,
         'wp_head_end' => true,
         'shutdown_start' => true,
-        'js_native_adjacency_fallback' => true,
-        'js_registered_dependencies_start' => true,
-        'js_registered_dependencies_end' => true,
-        'js_source_dependency_routes_start' => true,
-        'js_source_dependency_routes_end' => true,
-        'js_source_analysis_start' => true,
-        'js_source_analysis_end' => true,
-        'css_ordered_collection_start' => true,
-        'css_ordered_collection_end' => true,
-        'css_ordered_build_start' => true,
-        'css_ordered_build_end' => true,
         'cache_output_callback_start' => true,
         'store_profile_start' => true,
         'store_profile_diagnostic_skip_start' => true,
@@ -455,17 +446,17 @@ function ultracache_request_profile_record_callback_timing($hook_name, $priority
     }
 }
 
-function ultracache_get_request_profile_callback_timings($limit = null)
+function ultracache_get_request_profile_callback_timings($limit = 120)
 {
     $timings = isset($GLOBALS['ultracache_request_profile_callback_timings']) && is_array($GLOBALS['ultracache_request_profile_callback_timings']) ? $GLOBALS['ultracache_request_profile_callback_timings'] : array();
     usort($timings, function ($a, $b) {
         return (int) ($b['duration_ms'] ?? 0) <=> (int) ($a['duration_ms'] ?? 0);
     });
 
-    return null === $limit ? $timings : array_slice($timings, 0, max(1, (int) $limit));
+    return array_slice($timings, 0, max(1, (int) $limit));
 }
 
-function ultracache_get_request_profile_callback_timing_summary($limit = null)
+function ultracache_get_request_profile_callback_timing_summary($limit = 80)
 {
     $summary = isset($GLOBALS['ultracache_request_profile_callback_timing_summary']) && is_array($GLOBALS['ultracache_request_profile_callback_timing_summary']) ? array_values($GLOBALS['ultracache_request_profile_callback_timing_summary']) : array();
     foreach ($summary as $i => $row) {
@@ -482,125 +473,11 @@ function ultracache_get_request_profile_callback_timing_summary($limit = null)
         return $b_total <=> $a_total;
     });
 
-    return null === $limit ? $summary : array_slice($summary, 0, max(1, (int) $limit));
-}
-
-/** Exclude only the collector's own introspection from recursive hook measurement. */
-function ultracache_request_profile_instrumentation($stage, Closure $operation, $hook = '')
-{
-    $outer = empty($GLOBALS['ultracache_request_profile_instrumentation_depth']);
-    $start = $outer ? microtime(true) : 0;
-    $GLOBALS['ultracache_request_profile_instrumentation_depth'] = (int) ($GLOBALS['ultracache_request_profile_instrumentation_depth'] ?? 0) + 1;
-    try {
-        return $operation();
-    } catch (Throwable $error) {
-        $GLOBALS['ultracache_request_profile_callback_failures'][] = array(
-            'stage' => (string) $stage,
-            'hook' => (string) $hook,
-            'message' => $error->getMessage(),
-        );
-        try {
-            if (class_exists('Ultra_Cache_Error_History')) {
-                Ultra_Cache_Error_History::record('speed_diagnostics', 'callback_collection_failed', $error->getMessage(), array('stage' => (string) $stage, 'action' => (string) $hook));
-            }
-        } catch (Throwable $ignored) { /* Diagnostic storage cannot interrupt a callback. */ }
-        return null;
-    } finally {
-        $GLOBALS['ultracache_request_profile_instrumentation_depth']--;
-        if ($outer) {
-            $GLOBALS['ultracache_request_profile_callback_overhead'] = (float) ($GLOBALS['ultracache_request_profile_callback_overhead'] ?? 0) + microtime(true) - $start;
-        }
-    }
-}
-
-function ultracache_request_profile_observe_hook($hook)
-{
-    if (!empty($GLOBALS['ultracache_request_profile_instrumentation_depth'])) {
-        return;
-    }
-    ultracache_request_profile_instrumentation('hook-observation', static function () use ($hook) {
-        $GLOBALS['ultracache_request_profile_observed_hooks'][(string) $hook] = true;
-        ultracache_request_profile_wrap_hook_callbacks((string) $hook);
-        ultracache_request_profile_wrap_hook_callbacks('all');
-    }, $hook);
-}
-
-function ultracache_request_profile_start_callback_observation()
-{
-    if (!empty($GLOBALS['ultracache_request_profile_callback_observation_started'])) {
-        return;
-    }
-    if (!ultracache_request_callback_profiler_enabled()) {
-        return;
-    }
-    $GLOBALS['ultracache_request_profile_callback_observation_started'] = microtime(true);
-    ultracache_request_profile_instrumentation('observation-start', static function () {
-        add_action('all', 'ultracache_request_profile_observe_hook', PHP_INT_MIN, 1);
-        ultracache_request_profile_wrap_hook_callbacks('all');
-    });
-}
-
-function ultracache_get_request_profile_callback_coverage()
-{
-    $started = (float) ($GLOBALS['ultracache_request_profile_callback_observation_started'] ?? 0);
-    $failures = $GLOBALS['ultracache_request_profile_callback_failures'] ?? array();
-    $empty_checks = array_values($GLOBALS['ultracache_request_profile_empty_callback_checks'] ?? array());
-    return array(
-        'observing' => $started > 0,
-        'startedAtMs' => $started > 0 ? (int) round(max(0, $started - ultracache_request_profile_request_started_at()) * 1000) : 0,
-        'capturedAtMs' => (int) round(max(0, microtime(true) - ultracache_request_profile_request_started_at()) * 1000),
-        'hooks' => array_keys($GLOBALS['ultracache_request_profile_observed_hooks'] ?? array()),
-        'failures' => count($failures),
-        'errors' => $failures,
-        'collectionOverheadMs' => (int) round((float) ($GLOBALS['ultracache_request_profile_callback_overhead'] ?? 0) * 1000),
-        'emptyCallbackCheckCount' => array_sum(array_column($empty_checks, 'checks')),
-        'emptyCallbackChecks' => $empty_checks,
-    );
-}
-
-/** An omitted argument must stay omitted when forwarding named default gaps. */
-enum Ultra_Cache_Profiler_Omitted_Argument
-{
-    case VALUE;
-}
-
-/** Preserve references and names without evaluating the callback's defaults. */
-function ultracache_request_profile_callback_wrapper($callback, Closure $invoke)
-{
-    $reflection = new ReflectionFunction(Closure::fromCallable($callback));
-    $parameters = $reflection->getParameters();
-    $names = array_map(static fn($parameter) => $parameter->getName(), $parameters);
-    $prefix = '__ultracache_profile_';
-    while (array_filter($names, static fn($name) => str_starts_with($name, $prefix))) { $prefix .= '_'; }
-    $signature = array(); $detect = ''; $forward = ''; $variadic = '';
-    $provided = '$' . $prefix . 'provided'; $named = '$' . $prefix . 'named'; $args = '$' . $prefix . 'args';
-    $key = '$' . $prefix . 'key'; $value = '$' . $prefix . 'value';
-    foreach ($parameters as $index => $parameter) {
-        $name = '$' . $parameter->getName(); $reference = $parameter->isPassedByReference() ? '&' : '';
-        if ($parameter->isVariadic()) { $signature[] = $reference . '...' . $name; $variadic = $name; break; }
-        $signature[] = $reference . $name . ' = \\Ultra_Cache_Profiler_Omitted_Argument::VALUE';
-        $present = 'array_key_exists(' . $index . ', ' . $provided . ')';
-        $detect .= 'if (' . $present . ' && ' . $name . ' === \\Ultra_Cache_Profiler_Omitted_Argument::VALUE) { ' . $named . ' = true; }';
-        $forward .= 'if (' . $present . ' && ' . $name . ' !== \\Ultra_Cache_Profiler_Omitted_Argument::VALUE) {'
-            . $args . '[' . $named . ' ? ' . var_export($parameter->getName(), true) . ' : ' . $index . '] =& ' . $name . ';}';
-    }
-    if ('' === $variadic) { $variadic = '$' . $prefix . 'extra'; $signature[] = '...' . $variadic; }
-    $invoker_name = $prefix . 'invoke'; ${$invoker_name} = $invoke;
-    // Only reflected parameter identifiers and fixed forwarding code are emitted.
-    // Values/default expressions and request data never become PHP source.
-    return eval('return function (' . implode(', ', $signature) . ') use ($' . $invoker_name . ') {'
-        . $provided . ' = func_get_args(); ' . $named . ' = false; ' . $detect . $args . ' = array(); ' . $forward
-        . 'foreach (' . $variadic . ' as ' . $key . ' => &' . $value . ') {'
-        . 'if (is_int(' . $key . ')) { ' . $args . '[] =& ' . $value . '; } else { ' . $args . '[' . $key . '] =& ' . $value . '; }}'
-        . 'unset(' . $value . '); return $' . $invoker_name . '(' . $args . '); };');
+    return array_slice($summary, 0, max(1, (int) $limit));
 }
 
 function ultracache_request_profile_wrap_hook_callbacks($hook_name, $priorities = null)
 {
-    if (!empty($GLOBALS['ultracache_request_profile_callback_observation_started']) && empty($GLOBALS['ultracache_request_profile_instrumentation_depth'])) {
-        ultracache_request_profile_instrumentation('callback-wrapping', static function () use ($hook_name, $priorities) { ultracache_request_profile_wrap_hook_callbacks($hook_name, $priorities); }, $hook_name);
-        return;
-    }
     if (!ultracache_request_callback_profiler_enabled()) {
         return;
     }
@@ -608,26 +485,7 @@ function ultracache_request_profile_wrap_hook_callbacks($hook_name, $priorities 
     global $wp_filter;
     $hook_name = (string) $hook_name;
     if ('' === $hook_name || empty($wp_filter[$hook_name]) || !is_object($wp_filter[$hook_name]) || empty($wp_filter[$hook_name]->callbacks) || !is_array($wp_filter[$hook_name]->callbacks)) {
-        // This is an empty housekeeping check, not a skipped application call.
-        // Keep its full count and time range; only explicit verbose tracing
-        // emits a separate checkpoint for every such internal check.
-        $now_ms = (int) round(max(0, microtime(true) - ultracache_request_profile_request_started_at()) * 1000);
-        if (!isset($GLOBALS['ultracache_request_profile_empty_callback_checks'][$hook_name])) {
-            $GLOBALS['ultracache_request_profile_empty_callback_checks'][$hook_name] = array(
-                'hook' => $hook_name, 'checks' => 0, 'firstAtMs' => $now_ms, 'lastAtMs' => $now_ms,
-            );
-        }
-        $GLOBALS['ultracache_request_profile_empty_callback_checks'][$hook_name]['checks']++;
-        $GLOBALS['ultracache_request_profile_empty_callback_checks'][$hook_name]['lastAtMs'] = $now_ms;
-        if (ultracache_request_profile_verbose_enabled()) {
-            ultracache_request_profile_checkpoint('callback_wrap_skipped', array('target_hook' => $hook_name, 'reason' => 'no_callbacks'));
-        }
-        return;
-    }
-
-    $previous = $GLOBALS['ultracache_request_profile_wrapped_hook_tables'][$hook_name] ?? null;
-    if (is_array($previous) && $previous['hook'] === $wp_filter[$hook_name]
-        && $previous['callbacks'] === $wp_filter[$hook_name]->callbacks) {
+        ultracache_request_profile_checkpoint('callback_wrap_skipped', array('target_hook' => $hook_name, 'reason' => 'no_callbacks'));
         return;
     }
 
@@ -642,7 +500,6 @@ function ultracache_request_profile_wrap_hook_callbacks($hook_name, $priorities 
     $target_priorities = null === $priorities ? $available_priorities : array_map('intval', (array) $priorities);
     $wrapped = 0;
     $priority_counts = array();
-    $complete_table = null === $priorities;
 
     foreach ($target_priorities as $priority) {
         $priority_key = (string) $priority;
@@ -657,39 +514,29 @@ function ultracache_request_profile_wrap_hook_callbacks($hook_name, $priorities 
             $priority_counts[$priority_key] = 0;
             continue;
         }
-        if (ReflectionReference::fromArrayElement($wp_filter[$hook_name]->callbacks, $actual_priority)) {
-            $complete_table = false;
-        }
 
         $index = 0;
         foreach ($wp_filter[$hook_name]->callbacks[$actual_priority] as $callback_id => $item) {
             if (!is_array($item) || !array_key_exists('function', $item)) {
-                $complete_table = false;
                 $index++;
                 continue;
             }
-            if (ReflectionReference::fromArrayElement($wp_filter[$hook_name]->callbacks[$actual_priority], $callback_id)
-                || ReflectionReference::fromArrayElement($item, 'function')) {
-                $complete_table = false;
-            }
 
             $wrapped_key = (string) $actual_priority . ':' . (is_scalar($callback_id) ? (string) $callback_id : (string) $index);
-            if (($GLOBALS['ultracache_request_profile_wrapped_callbacks'][$hook_name][$wrapped_key] ?? null) === $item['function']) {
+            if (!empty($GLOBALS['ultracache_request_profile_wrapped_callbacks'][$hook_name][$wrapped_key])) {
                 $index++;
                 continue;
             }
 
             $original_callback = $item['function'];
-            if ($original_callback === 'ultracache_request_profile_observe_hook') {
+            if (!is_callable($original_callback)) {
                 $index++;
                 continue;
             }
-            if (!is_callable($original_callback)) {
-                // The same registered name may become callable later in the
-                // request, without any change to WordPress's callback array.
-                $complete_table = false;
-                $index++;
-                continue;
+
+            $accepted_args = isset($item['accepted_args']) ? (int) $item['accepted_args'] : 1;
+            if ($accepted_args < 0) {
+                $accepted_args = 0;
             }
 
             $label = ultracache_request_profile_callback_label($original_callback);
@@ -698,47 +545,35 @@ function ultracache_request_profile_wrap_hook_callbacks($hook_name, $priorities 
             $current_id = is_scalar($callback_id) ? (string) $callback_id : 'callback_' . (string) $current_index;
             $current_priority = (string) $actual_priority;
 
-            $wrapper = ultracache_request_profile_callback_wrapper($original_callback, function (array $args) use ($hook_name, $original_callback, $current_priority, $current_index, $current_id, $label, $origin) {
-                if (!empty($GLOBALS['ultracache_request_profile_instrumentation_depth'])) {
-                    return call_user_func_array($original_callback, $args);
+            $wp_filter[$hook_name]->callbacks[$actual_priority][$callback_id]['function'] = function () use ($hook_name, $original_callback, $accepted_args, $current_priority, $current_index, $current_id, $label, $origin) {
+                $args = func_get_args();
+                if ($accepted_args >= 0) {
+                    $args = array_slice($args, 0, $accepted_args);
                 }
-                $enabled = ultracache_request_profile_instrumentation('callback-mode', static fn() => ultracache_request_callback_profiler_enabled(), $hook_name);
-                if (!$enabled) {
-                    return call_user_func_array($original_callback, $args);
-                }
+
                 $request_start = ultracache_request_profile_request_started_at();
-                $overhead = (float) ($GLOBALS['ultracache_request_profile_callback_overhead'] ?? 0);
                 $start = microtime(true);
                 $result = null;
                 try {
                     $result = call_user_func_array($original_callback, $args);
                 } finally {
                     $end = microtime(true);
-                    $duration = max(0, $end - $start - ((float) ($GLOBALS['ultracache_request_profile_callback_overhead'] ?? 0) - $overhead));
-                    ultracache_request_profile_instrumentation('callback-timing', static function () use ($hook_name, $current_priority, $current_index, $current_id, $label, $origin, $start, $request_start, $duration) {
-                        ultracache_request_profile_record_callback_timing(
-                            $hook_name,
-                            $current_priority,
-                            $current_index,
-                            $current_id,
-                            $label,
-                            $origin,
-                            (int) round(max(0, $start - $request_start) * 1000),
-                            (int) round($duration * 1000)
-                        );
-                        if (!empty($GLOBALS['ultracache_request_profile_callback_observation_started'])) {
-                            ultracache_request_profile_wrap_hook_callbacks($hook_name);
-                            if ('all' === $hook_name) {
-                                ultracache_request_profile_wrap_hook_callbacks(current_filter());
-                            }
-                        }
-                    }, $hook_name);
+                    ultracache_request_profile_record_callback_timing(
+                        $hook_name,
+                        $current_priority,
+                        $current_index,
+                        $current_id,
+                        $label,
+                        $origin,
+                        (int) round(max(0, $start - $request_start) * 1000),
+                        (int) round(max(0, $end - $start) * 1000)
+                    );
                 }
 
                 return $result;
-            });
-            $wp_filter[$hook_name]->callbacks[$actual_priority][$callback_id]['function'] = $wrapper;
-            $GLOBALS['ultracache_request_profile_wrapped_callbacks'][$hook_name][$wrapped_key] = $wrapper;
+            };
+
+            $GLOBALS['ultracache_request_profile_wrapped_callbacks'][$hook_name][$wrapped_key] = true;
             $wrapped++;
             $index++;
         }
@@ -746,44 +581,15 @@ function ultracache_request_profile_wrap_hook_callbacks($hook_name, $priorities 
         $priority_counts[$priority_key] = $index;
     }
 
-    if ($complete_table) {
-        // PHP shares this exact callback table until it changes (copy on write).
-        // Reuse only completed wrapping; additions, replacements, priorities or
-        // accepted-argument changes still trigger the ordinary complete scan.
-        $GLOBALS['ultracache_request_profile_wrapped_hook_tables'][$hook_name] = array(
-            'hook' => $wp_filter[$hook_name],
-            'callbacks' => $wp_filter[$hook_name]->callbacks,
-        );
-    } else {
-        unset($GLOBALS['ultracache_request_profile_wrapped_hook_tables'][$hook_name]);
-    }
-
-    if ($wrapped > 0) {
-        ultracache_request_profile_checkpoint('callback_wrap_done', array(
-            'target_hook' => $hook_name,
-            'wrapped_count' => (string) $wrapped,
-            'priority_counts' => $priority_counts,
-        ));
-    }
-}
-
-function ultracache_request_profile_record_collection_failure($stage, $reason)
-{
-    try {
-        if (class_exists('Ultra_Cache_Error_History')) {
-            Ultra_Cache_Error_History::record('speed_diagnostics', 'checkpoint_collection_failed',
-                __('Speed diagnostic checkpoint details could not be encoded.', 'ultracache'),
-                array('stage' => (string) $stage, 'detail' => (string) $reason));
-        }
-    } catch (Throwable $error) { /* Collection diagnostics cannot interrupt the website. */ }
+    ultracache_request_profile_checkpoint('callback_wrap_done', array(
+        'target_hook' => $hook_name,
+        'wrapped_count' => (string) $wrapped,
+        'priority_counts' => $priority_counts,
+    ));
 }
 
 function ultracache_request_profile_checkpoint($stage, array $extra = array())
 {
-    if (!empty($GLOBALS['ultracache_request_profile_callback_observation_started']) && empty($GLOBALS['ultracache_request_profile_instrumentation_depth'])) {
-        ultracache_request_profile_instrumentation('checkpoint', static function () use ($stage, $extra) { ultracache_request_profile_checkpoint($stage, $extra); });
-        return;
-    }
     if (!ultracache_request_profiler_enabled()) {
         return;
     }
@@ -796,18 +602,6 @@ function ultracache_request_profile_checkpoint($stage, array $extra = array())
     if (!isset($GLOBALS['ultracache_request_profile_checkpoints']) || !is_array($GLOBALS['ultracache_request_profile_checkpoints'])) {
         $GLOBALS['ultracache_request_profile_checkpoints'] = array();
     }
-    if (empty($GLOBALS['ultracache_request_profile_checkpoints'])) {
-        $GLOBALS['ultracache_request_profile_checkpoint_bytes'] = 0;
-    }
-    $redacted_extra = ultracache_redact_complete_diagnostic_report($extra);
-    if (!empty($extra) && empty($redacted_extra)) {
-        // Timings remain measurable when optional metadata really cannot be
-        // serialized. Expose the failure in both the row and Error History.
-        $redacted_extra['extra_error'] = 'encoding_failed';
-        ultracache_request_profile_record_collection_failure($stage, 'extra_encoding_failed');
-    }
-    $extra = $redacted_extra;
-    $source = isset($extra['source']) && is_scalar($extra['source']) ? (string) $extra['source'] : 'plugin';
 
     $now = microtime(true);
     $request_start = ultracache_request_profile_request_started_at();
@@ -816,15 +610,15 @@ function ultracache_request_profile_checkpoint($stage, array $extra = array())
         : $request_start;
 
     $current_hook = function_exists('current_filter') ? (string) current_filter() : '';
-    $checkpoint = array_merge($extra, array(
+    $checkpoint = array_merge(array(
         'stage' => $stage,
-        'source' => $source,
+        'source' => 'plugin',
         'hook' => $current_hook,
         'at_ms' => (int) round(max(0, $now - $request_start) * 1000),
         'since_previous_ms' => (int) round(max(0, $now - $last) * 1000),
         'memory_bytes' => function_exists('memory_get_usage') ? (int) memory_get_usage(true) : 0,
         'peak_memory_bytes' => function_exists('memory_get_peak_usage') ? (int) memory_get_peak_usage(true) : 0,
-    ));
+    ), $extra);
 
     if (ultracache_request_profile_verbose_enabled() && '' !== $current_hook && !isset($checkpoint['hook_summary'])) {
         $summary = ultracache_request_profile_current_hook_summary($current_hook);
@@ -833,13 +627,6 @@ function ultracache_request_profile_checkpoint($stage, array $extra = array())
         }
     }
 
-    $encoded = wp_json_encode($checkpoint);
-    $bytes = (int) ($GLOBALS['ultracache_request_profile_checkpoint_bytes'] ?? 0);
-    if (!is_string($encoded)) {
-        ultracache_request_profile_record_collection_failure($stage, 'checkpoint_encoding_failed');
-        return;
-    }
-    $GLOBALS['ultracache_request_profile_checkpoint_bytes'] = $bytes + strlen($encoded);
     $GLOBALS['ultracache_request_profile_checkpoints'][] = $checkpoint;
     $GLOBALS['ultracache_request_profile_last_checkpoint_at'] = $now;
 }

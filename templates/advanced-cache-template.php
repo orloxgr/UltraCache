@@ -9,101 +9,6 @@ if (!defined('ABSPATH')) {
     return;
 }
 
-/*__ULTRACACHE_PAGE_CACHE_SNAPSHOT_FUNCTIONS__*/
-
-$ultracache_finalize_entry = ultracache_varnish_reuse_finalization_entry($_SERVER,
-    defined('ULTRACACHE_VARNISH_PASSWORD') ? ULTRACACHE_VARNISH_PASSWORD : '');
-if (null !== $ultracache_finalize_entry) {
-    // This internal phase must terminate here even on refusal. It cannot fall
-    // through to a normal page, provider bootstrap, canonical redirect or issuer.
-    $ultracache_finalize_result = null;
-    $ultracache_finalize_output = '';
-    if (is_array($ultracache_finalize_entry)) {
-        $ultracache_finalize_module = __ULTRACACHE_REUSE_FINALIZATION_FILE__;
-        if (is_readable($ultracache_finalize_module)) {
-            ob_start();
-            try {
-                require_once $ultracache_finalize_module;
-                $ultracache_finalize_result = Ultra_Cache_Varnish_Reuse_Finalization_Bootstrap::run($_SERVER, ULTRACACHE_VARNISH_PASSWORD);
-            } catch (Throwable $ultracache_finalize_error) {
-                $ultracache_finalize_result = null;
-            } finally { $ultracache_finalize_output = ob_get_clean(); }
-        }
-    }
-    $ultracache_finalize_cookies = array_filter(headers_list(), static fn($line) => preg_match('/\ASet-Cookie(?:2)?\s*:/i', $line));
-    $ultracache_finalize_remaining = is_array($ultracache_finalize_result)
-        ? (int) ($ultracache_finalize_result['reuse']['admission']['validUntil'] ?? 0) - time() : 0;
-    $ultracache_finalize_json = $ultracache_finalize_remaining > 0 && '' === $ultracache_finalize_output && !$ultracache_finalize_cookies
-        ? json_encode($ultracache_finalize_result, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) : false;
-    header_remove('Set-Cookie'); header_remove('Set-Cookie2'); header_remove('Content-Length');
-    header_remove('ETag'); header_remove('Last-Modified'); header_remove('Expires');
-    header('Cache-Control: private, no-store'); header('Surrogate-Control: no-store');
-    if (is_string($ultracache_finalize_json)) {
-        http_response_code(200);
-        header('Content-Type: application/vnd.ultracache.reuse+json');
-        header('X-UltraCache-Delivery-Reuse-Outcome: finalized');
-        header('X-UltraCache-Delivery-Reuse-Fresh-Remaining: ' . $ultracache_finalize_remaining);
-        echo $ultracache_finalize_json;
-    } else {
-        http_response_code(false === $ultracache_finalize_entry ? 403 : 204);
-        // A verified pending observer is recoverable; an unknown result,
-        // protocol side effect or error remains a terminal refusal. No pending
-        // response is a cache object or permission to reuse private content.
-        $ultracache_finalize_pending = is_array($ultracache_finalize_entry) && '' === $ultracache_finalize_output
-            && !$ultracache_finalize_cookies && function_exists('is_wp_error') && is_wp_error($ultracache_finalize_result)
-            && 'ultracache_private_finalization_pending' === $ultracache_finalize_result->get_error_code();
-        header('X-UltraCache-Delivery-Reuse-Outcome: ' . ($ultracache_finalize_pending ? 'pending' : 'declined'));
-        $ultracache_finalize_reason = false === $ultracache_finalize_entry ? 'invalid-entry' : 'finalization-unavailable';
-        if ($ultracache_finalize_cookies) { $ultracache_finalize_reason = 'unexpected-protocol-cookie'; }
-        elseif ('' !== $ultracache_finalize_output) { $ultracache_finalize_reason = 'unexpected-protocol-output'; }
-        elseif (function_exists('is_wp_error') && is_wp_error($ultracache_finalize_result)) {
-            $ultracache_finalize_data = $ultracache_finalize_result->get_error_data();
-            $ultracache_finalize_reason = is_array($ultracache_finalize_data)
-                ? ($ultracache_finalize_data['reason'] ?? $ultracache_finalize_result->get_error_code()) : $ultracache_finalize_result->get_error_code();
-        } elseif (is_array($ultracache_finalize_result)) { $ultracache_finalize_reason = 'finalization-deadline-unavailable'; }
-        if (is_string($ultracache_finalize_reason) && preg_match('/\A[a-z][a-z0-9:_-]*\z/D', $ultracache_finalize_reason)) {
-            header('X-UltraCache-Delivery-Reuse-Reason: ' . $ultracache_finalize_reason);
-        }
-    }
-    exit;
-}
-
-// Fragment operations always bootstrap their real application/session. Their
-// signed batch and any native authorization are verified by the common owner.
-if (array_key_exists('ultracache_fragment_delivery', $_GET)) { return; }
-
-$ultracache_public_selection_entry = ultracache_varnish_public_selection_entry($_SERVER,
-    defined('ULTRACACHE_VARNISH_PASSWORD') ? ULTRACACHE_VARNISH_PASSWORD : '');
-if (null !== $ultracache_public_selection_entry) {
-    if (false === $ultracache_public_selection_entry) { ultracache_varnish_delivery_refuse(403, 'public-selection-entry'); }
-    $GLOBALS['ultracache_varnish_public_selection_entry'] = $ultracache_public_selection_entry;
-    return; // Real provider bootstrap chooses the target; no old source manifest exists yet.
-}
-
-// Do not serve public HTML to an authenticated, request-owned prepare operation.
-// No URL/query rewriting: filter_input and plugins see the actual original page.
-$ultracache_delivery_entry = ultracache_varnish_delivery_entry($_SERVER,
-    defined('ULTRACACHE_VARNISH_PASSWORD') ? ULTRACACHE_VARNISH_PASSWORD : '');
-if (null !== $ultracache_delivery_entry) {
-    if (false === $ultracache_delivery_entry) {
-        http_response_code(403);
-        header('Cache-Control: private, no-store');
-        header('Surrogate-Control: no-store');
-        exit;
-    }
-    $GLOBALS['ultracache_varnish_delivery_entry'] = $ultracache_delivery_entry;
-}
-
-// A native application fetch needs the real execution owner and its receipt,
-// even if anonymous HTML is already stored. The native cache can still serve
-// a complete HIT before this boundary. Header presence only selects the normal
-// bootstrap; the producer authenticates it and grants no authority from this.
-// Authenticated snapshot/finalization phases retain their own early owners.
-if (null === $ultracache_delivery_entry
-    && isset($_SERVER['HTTP_X_ULTRACACHE_MUTATION_CONTEXT'])
-    && is_string($_SERVER['HTTP_X_ULTRACACHE_MUTATION_CONTEXT'])
-    && '' !== $_SERVER['HTTP_X_ULTRACACHE_MUTATION_CONTEXT']) { return; }
-
 function ultracache_advanced_cache_normalize_cache_host_segment($host) {
     $host = strtolower(rtrim(trim((string) $host), '.'));
     if ('' === $host) {
@@ -127,7 +32,9 @@ function ultracache_advanced_cache_normalize_query_policy_key($key) {
     if (is_array($key) || is_object($key)) {
         return '';
     }
-    return (string) $key;
+    $key = strtolower((string) $key);
+    $key = preg_replace('/[^a-z0-9_-]/', '', $key);
+    return is_string($key) ? $key : '';
 }
 
 function ultracache_advanced_cache_normalize_query_policy_keys($keys) {
@@ -136,7 +43,7 @@ function ultracache_advanced_cache_normalize_query_policy_keys($keys) {
     }
     $normalized = array();
     foreach ((array) $keys as $key) {
-        $key = ultracache_advanced_cache_normalize_query_policy_key(trim((string) $key));
+        $key = ultracache_advanced_cache_normalize_query_policy_key($key);
         if ('' !== $key) {
             $normalized[$key] = true;
         }
@@ -146,9 +53,28 @@ function ultracache_advanced_cache_normalize_query_policy_keys($keys) {
     return $normalized;
 }
 
+function ultracache_advanced_cache_query_policy_hard_blocked_defaults() {
+    return array(
+        '_ajax_nonce', '_wpnonce', 'access_token', 'auth', 'auth_token', 'cancel_order',
+        'customer-logout', 'download_file', 'key', 'logout', 'nonce', 'order_key',
+        'pass', 'password', 'pay_for_order', 'pwd', 'redirect_to', 'rest_route',
+        'security', 'token', 'ultracache_bucket', 'ultracache_callback_profile',
+        'ultracache_probe_compression', 'ultracache_profile_bypass', 'ultracache_profile_run',
+        'ultracache_revalidate', 'ultracache_rt', 'ultracache_runtime_js_scan',
+        'ultracache_runtime_js_scan_id', 'ultracache_runtime_js_scan_token', 'ultracache_runtime_js_scan_nonce',
+        'ultracache_runtime_js_scan_mode', 'ultracache_runtime_js_scan_context', 'ultracache_rv',
+        'ultracache_sqlite_exposure_probe', 'ultracache_store_profile',
+        'ultracache_store_profile_verbose', 'ultracache_store_profile_verbose_settings',
+        'ultracache_varnish_canary',
+    );
+}
+
 function ultracache_advanced_cache_build_query_cache_policy($enabled, $allowlist = array(), $excluded_query_args = array()) {
     $configured_allowlist = ultracache_advanced_cache_normalize_query_policy_keys($allowlist);
-    $hard_blocked_keys = ultracache_advanced_cache_normalize_query_policy_keys($excluded_query_args);
+    $hard_blocked_keys = ultracache_advanced_cache_normalize_query_policy_keys(array_merge(
+        ultracache_advanced_cache_query_policy_hard_blocked_defaults(),
+        is_array($excluded_query_args) ? $excluded_query_args : preg_split('/\r?\n/', (string) $excluded_query_args)
+    ));
     $hard_lookup = array_fill_keys($hard_blocked_keys, true);
     $effective_allowlist = array_values(array_filter($configured_allowlist, static function ($key) use ($hard_lookup) {
         return !isset($hard_lookup[$key]);
@@ -157,8 +83,8 @@ function ultracache_advanced_cache_build_query_cache_policy($enabled, $allowlist
     $fingerprint_material = implode("\n", array(
         'ultracache-query-cache-policy-v1',
         $enabled ? '1' : '0',
-        json_encode($effective_allowlist),
-        json_encode($hard_blocked_keys),
+        implode(',', $effective_allowlist),
+        implode(',', $hard_blocked_keys),
     ));
     return array(
         'version' => 1,
@@ -410,10 +336,43 @@ function ultracache_advanced_cache_safe_filemtime($file) {
     return ultracache_advanced_cache_is_allowed_file_path($file, true) && is_file($file) ? filemtime($file) : false;
 }
 
-function ultracache_advanced_cache_get_validator_metadata($file, $encoding_bucket = 'identity', $html = null, $snapshot = null) {
-    if (null === $snapshot && null === $html) { $snapshot = ultracache_page_cache_open_snapshot($file); }
-    if (null === $html && is_array($snapshot)) { $html = ultracache_page_cache_read_snapshot($snapshot); }
-    return ultracache_page_cache_validator_metadata($html, $encoding_bucket, is_array($snapshot) ? $snapshot : array());
+function ultracache_advanced_cache_get_validator_metadata($file, $encoding_bucket = 'identity') {
+    if (!ultracache_advanced_cache_is_allowed_file_path($file, true) || !is_readable($file)) {
+        return array();
+    }
+
+    clearstatcache(true, $file);
+    $stat = stat($file);
+    if (!is_array($stat)) {
+        return array();
+    }
+
+    $mtime = max(0, (int) ($stat['mtime'] ?? 0));
+    $size = max(0, (int) ($stat['size'] ?? 0));
+    $inode = max(0, (int) ($stat['ino'] ?? 0));
+    if ($mtime <= 0 || $size <= 0) {
+        return array();
+    }
+
+    $encoding_bucket = strtolower(trim((string) $encoding_bucket));
+    if (!in_array($encoding_bucket, array('identity', 'gzip', 'brotli'), true)) {
+        $encoding_bucket = 'identity';
+    }
+
+    $signature = hash('sha256', implode('|', array(
+        basename($file),
+        (string) $mtime,
+        (string) $size,
+        (string) $inode,
+        $encoding_bucket,
+    )));
+
+    return array(
+        'etag' => 'W/"uc-' . substr($signature, 0, 32) . '"',
+        // phpcs:ignore WordPress.DateTime.RestrictedFunctions.date_date -- HTTP Last-Modified requires a non-localized IMF-fixdate in GMT.
+        'last_modified' => gmdate('D, d M Y H:i:s', $mtime) . ' GMT',
+        'mtime' => $mtime,
+    );
 }
 
 function ultracache_advanced_cache_send_validator_headers(array $metadata) {
@@ -422,9 +381,9 @@ function ultracache_advanced_cache_send_validator_headers(array $metadata) {
     }
     if (!empty($metadata['etag'])) {
         header('ETag: ' . (string) $metadata['etag'], true);
-        if (!empty($metadata['date'])) { header('Date: ' . gmdate('D, d M Y H:i:s', $metadata['date']) . ' GMT', true); }
-        if (!empty($metadata['last_modified'])) { header('Last-Modified: ' . gmdate('D, d M Y H:i:s', $metadata['last_modified']) . ' GMT', true); }
-        else { header_remove('Last-Modified'); }
+    }
+    if (!empty($metadata['last_modified'])) {
+        header('Last-Modified: ' . (string) $metadata['last_modified'], true);
     }
 }
 
@@ -437,7 +396,7 @@ function ultracache_advanced_cache_normalize_etag_for_comparison($etag) {
 }
 
 function ultracache_advanced_cache_if_none_match_matches($request_value, $current_etag) {
-    $request_value = trim((string) $request_value);
+    $request_value = trim(substr((string) $request_value, 0, 4096));
     $current_etag = ultracache_advanced_cache_normalize_etag_for_comparison($current_etag);
     if ('' === $request_value || '' === $current_etag) {
         return false;
@@ -465,7 +424,14 @@ function ultracache_advanced_cache_request_is_not_modified(array $metadata, $met
         return ultracache_advanced_cache_if_none_match_matches($if_none_match, (string) ($metadata['etag'] ?? ''));
     }
 
-    return ultracache_page_cache_if_modified_since_matches(ultracache_advanced_cache_server_var('HTTP_IF_MODIFIED_SINCE'), $metadata);
+    $if_modified_since = trim(substr(ultracache_advanced_cache_server_var('HTTP_IF_MODIFIED_SINCE'), 0, 255));
+    $mtime = max(0, (int) ($metadata['mtime'] ?? 0));
+    if ('' === $if_modified_since || $mtime <= 0) {
+        return false;
+    }
+
+    $request_time = strtotime($if_modified_since);
+    return false !== $request_time && $mtime <= (int) $request_time;
 }
 
 function ultracache_advanced_cache_send_not_modified_status() {
@@ -592,12 +558,12 @@ function ultracache_advanced_cache_is_valid_cache_payload_file($path, $base_dir)
     }
 
     return 1 === preg_match(
-        '/\Aindex-[a-f0-9]{32}\.html(?:\.[a-f0-9]{64})?(?:\.(?:gz|br))?\z/',
+        '/\Aindex-(?:orig|avif|webp)-[a-f0-9]{32}\.html(?:\.(?:gz|br))?\z/',
         basename($resolved)
     );
 }
 
-function ultracache_advanced_cache_get_esi_metadata($cache_file, $base_dir, $publication = null) {
+function ultracache_advanced_cache_get_esi_metadata($cache_file, $base_dir) {
     $cache_file = is_string($cache_file) ? trim($cache_file) : '';
     $base_dir = is_string($base_dir) ? trim($base_dir) : '';
     if (
@@ -608,26 +574,41 @@ function ultracache_advanced_cache_get_esi_metadata($cache_file, $base_dir, $pub
         return array();
     }
 
-    $metadata = $publication['esi'] ?? null;
+    $marker = $cache_file . '.esi';
+    if (
+        !ultracache_advanced_cache_is_cache_path($marker, $base_dir, true) ||
+        1 !== preg_match('/\Aindex-(?:orig|avif|webp)-[a-f0-9]{32}\.html\.esi\z/', basename($marker)) ||
+        !is_readable($marker)
+    ) {
+        return array();
+    }
+
+    $size = filesize($marker);
+    if (!is_int($size) || $size <= 0 || $size > 2048) {
+        return array();
+    }
+
+    $raw = ultracache_advanced_cache_safe_file_get_contents($marker);
+    $metadata = is_string($raw) ? json_decode($raw, true) : null;
     if (!is_array($metadata)) {
         return array();
     }
 
     $version = (int) ($metadata['version'] ?? 0);
-    if (4 !== $version) {
+    if (!in_array($version, array(1, 2, 3, 4), true)) {
         return array();
     }
 
-    $fragment_count = max(0, (int) ($metadata['fragmentCount'] ?? 0));
+    $fragment_count = max(0, min(64, (int) ($metadata['fragmentCount'] ?? 0)));
     $public_count = max(0, min($fragment_count, (int) ($metadata['publicCount'] ?? $fragment_count)));
     $private_count = max(0, min($fragment_count - $public_count, (int) ($metadata['privateCount'] ?? 0)));
-    if (($fragment_count <= 0 || ($public_count + $private_count) <= 0) && true !== ($metadata['cookieDelivery'] ?? false)) {
+    if ($fragment_count <= 0 || ($public_count + $private_count) <= 0) {
         return array();
     }
 
     $unique_fragment_count = max(0, min($fragment_count, (int) ($metadata['uniqueFragmentCount'] ?? $fragment_count)));
-    $min_ttl = max(0, (int) ($metadata['minTtl'] ?? 0));
-    $max_ttl = max($min_ttl, (int) ($metadata['maxTtl'] ?? $min_ttl));
+    $min_ttl = max(0, min(604800, (int) ($metadata['minTtl'] ?? 0)));
+    $max_ttl = max($min_ttl, min(604800, (int) ($metadata['maxTtl'] ?? $min_ttl)));
 
     return array(
         'version' => 4,
@@ -636,15 +617,12 @@ function ultracache_advanced_cache_get_esi_metadata($cache_file, $base_dir, $pub
         'privateCount' => $private_count,
         'uniqueFragmentCount' => $unique_fragment_count,
         'woocommerceMiniCart' => 4 === $version && !empty($metadata['woocommerceMiniCart']) && $private_count > 0,
-        'deliveryPrepare' => ultracache_page_cache_delivery_prepare($metadata),
-            'deliveryManifest' => is_array($metadata['deliveryManifest'] ?? null) ? $metadata['deliveryManifest'] : array(),
-        'cookieDelivery' => true === ($metadata['cookieDelivery'] ?? false),
         'minTtl' => $min_ttl,
         'maxTtl' => $max_ttl,
     );
 }
 
-function ultracache_advanced_cache_get_litespeed_esi_metadata($cache_file, $base_dir, $publication = null, $snapshot = null) {
+function ultracache_advanced_cache_get_litespeed_esi_metadata($cache_file, $base_dir) {
     $cache_file = is_string($cache_file) ? trim($cache_file) : '';
     $base_dir = is_string($base_dir) ? trim($base_dir) : '';
     if (
@@ -655,9 +633,36 @@ function ultracache_advanced_cache_get_litespeed_esi_metadata($cache_file, $base
         return array();
     }
 
-    $snapshot = is_array($snapshot) ? $snapshot : ultracache_page_cache_open_snapshot($cache_file);
-    if (!$snapshot) { return array(); }
-    return ultracache_litespeed_esi_metadata_for_snapshot($snapshot);
+    $marker = $cache_file . '.lsesi';
+    if (
+        !ultracache_advanced_cache_is_cache_path($marker, $base_dir, true) ||
+        1 !== preg_match('/\Aindex-(?:orig|avif|webp)-[a-f0-9]{32}\.html\.lsesi\z/', basename($marker)) ||
+        !is_readable($marker)
+    ) {
+        return array();
+    }
+
+    $size = filesize($marker);
+    if (!is_int($size) || $size <= 0 || $size > 1024) {
+        return array();
+    }
+
+    $raw = ultracache_advanced_cache_safe_file_get_contents($marker);
+    $metadata = is_string($raw) ? json_decode($raw, true) : null;
+    if (!is_array($metadata) || 1 !== (int) ($metadata['version'] ?? 0)) {
+        return array();
+    }
+
+    $fragment_count = max(0, min(64, (int) ($metadata['fragmentCount'] ?? 0)));
+    if ($fragment_count <= 0) {
+        return array();
+    }
+
+    return array(
+        'version' => 1,
+        'fragmentCount' => $fragment_count,
+        'woocommerceMiniCart' => !empty($metadata['woocommerceMiniCart']),
+    );
 }
 
 function ultracache_advanced_cache_create_runtime_control_token($secret, $issued_at = null) {
@@ -729,6 +734,35 @@ function ultracache_advanced_cache_runtime_control_secret() {
         : hash_hmac('sha256', 'ultracache-revalidate-v1', implode('|', $material));
 }
 
+function ultracache_advanced_cache_redis_credentials() {
+    $username = '';
+    $password = '';
+    if (defined('WP_REDIS_PASSWORD')) {
+        $value = constant('WP_REDIS_PASSWORD');
+        if (is_array($value)) {
+            if (array_key_exists(0, $value) && is_scalar($value[0])) {
+                $username = trim((string) $value[0]);
+            } elseif (isset($value['username']) && is_scalar($value['username'])) {
+                $username = trim((string) $value['username']);
+            } elseif (isset($value['user']) && is_scalar($value['user'])) {
+                $username = trim((string) $value['user']);
+            }
+            if (array_key_exists(1, $value) && is_scalar($value[1])) {
+                $password = (string) $value[1];
+            } elseif (isset($value['password']) && is_scalar($value['password'])) {
+                $password = (string) $value['password'];
+            }
+        } elseif (is_scalar($value)) {
+            $password = (string) $value;
+        }
+    }
+    if ('' === $username && defined('WP_REDIS_USERNAME')) {
+        $value = constant('WP_REDIS_USERNAME');
+        $username = is_scalar($value) ? trim((string) $value) : '';
+    }
+    return array('username' => $username, 'password' => $password);
+}
+
 function ultracache_advanced_cache_clean_server_text($value) {
     if (is_array($value) || is_object($value)) {
         return '';
@@ -772,10 +806,6 @@ function ultracache_advanced_cache_normalize_request_uri($uri) {
     return $uri;
 }
 
-// Keep the ordinary early public-cache admission and selectors authoritative.
-// An internal prepare must not fall through to provider bootstrap after a refusal.
-$ultracache_delivery_selection_complete = false;
-try {
 $ultracache_read_file = static function ($file) {
     return ultracache_advanced_cache_safe_file_get_contents($file);
 };
@@ -803,9 +833,6 @@ $ultracache_advanced_cache_is_cache_path = static function ($path, $base_dir = n
     return ultracache_advanced_cache_is_cache_path($path, $base_dir, (bool) $must_exist);
 };
 
-// Use the same existing document boundary as the full WordPress engine.
-if (!ultracache_page_cache_accepts_html(ultracache_advanced_cache_server_var('HTTP_ACCEPT', ''))) { return; }
-
 $method = strtoupper((string) ultracache_advanced_cache_server_var('REQUEST_METHOD', 'GET'));
 if (!in_array($method, array('GET', 'HEAD'), true)) {
     return;
@@ -818,9 +845,6 @@ if ('' !== $authorization || '' !== $redirect_authorization || '' !== $php_auth_
     return;
 }
 
-// Browser reload/DevTools directives control the browser cache; they do not
-// force a server HTML rebuild. Signed UltraCache refreshes are checked below.
-
 $raw_http_host = ultracache_advanced_cache_server_var('HTTP_HOST', '');
 $request_uri = ultracache_advanced_cache_normalize_request_uri(ultracache_advanced_cache_server_var('REQUEST_URI', ''));
 if ('' === $raw_http_host || '' === $request_uri) {
@@ -828,6 +852,20 @@ if ('' === $raw_http_host || '' === $request_uri) {
 }
 if (strpos($request_uri, '/wp-admin/') === 0 || strpos($request_uri, '/wp-login.php') === 0) {
     return;
+}
+
+foreach (array_keys((array) ($_COOKIE ?? array())) as $cookie_name) {
+    $cookie_name = ultracache_advanced_cache_clean_server_text($cookie_name);
+    foreach (array(
+        'wordpress_logged_in_',
+        'wordpress_sec_',
+        'comment_author_',
+        'wp-postpass_',
+    ) as $needle) {
+        if (false !== strpos((string) $cookie_name, $needle)) {
+            return;
+        }
+    }
 }
 
 $runtime_config = array(
@@ -855,7 +893,7 @@ $runtime_config = array(
         'ultracache_revalidate',
         'ultracache_rt',
         'ultracache_rv',
-
+        'ultracache_bucket',
         'ultracache_store_profile',
         'ultracache_callback_profile',
         'ultracache_store_profile_verbose',
@@ -875,13 +913,18 @@ $runtime_config = array(
     'cache_query_allowlist'          => array(),
     'query_cache_policy'             => ultracache_advanced_cache_build_query_cache_policy(false, array(), array()),
     'wpml_parameter_cache'            => ultracache_advanced_cache_normalize_wpml_parameter_cache_contract(array()),
-    'multilingual_cache_provider'     => 'none',
     'litespeed_query_cache_key_proof' => ultracache_advanced_cache_build_litespeed_query_cache_key_proof(ultracache_advanced_cache_build_query_cache_policy(false, array(), array())),
-    'cookie_policy_rules'           => array(),
-    'cookie_policy_digest'          => '',
-    'application_public_variants'    => false,
-    'unused_php_session_cache_enabled' => false,
-    'php_session_settings_identity' => '',
+    'cache_safe_tracking_cookies'    => true,
+    'safe_tracking_cookie_patterns'  => array(),
+    'unsafe_cache_cookie_patterns'   => array(
+        'wordpress_logged_in_',
+        'wordpress_sec_',
+        'comment_author_',
+        'wp-postpass_',
+        'woocommerce_items_in_cart',
+        'woocommerce_cart_hash',
+        'wp_woocommerce_session_',
+    ),
     'woo_safe_mode'                  => false,
     'woocommerce_contract_active'    => false,
     'woocommerce_contract_available' => false,
@@ -889,24 +932,38 @@ $runtime_config = array(
     'woocommerce_dynamic_paths'      => array(),
     'woocommerce_dynamic_query_rules' => array(),
     'woocommerce_dynamic_query_keys' => array(),
+    'cache_stats_enabled'            => false,
     'debug_headers_enabled'          => false,
-    'gzip_enabled'                   => false,
-    'brotli_enabled'                 => false,
     'shared_cache_delivery_enabled'  => false,
+    'shared_cache_control_verified'  => false,
+    'shared_cache_control_proof_expires_at' => 0,
     'shared_cache_delivery_mode'     => 'disabled',
     'shared_cache_ttl_minutes'       => 0,
     'shared_cache_managed_ttl_minutes' => 1440,
+    'shared_cache_ttl_only_minutes'  => 10,
     'varnish_enabled'                => false,
-    'varnish_connection_mode'        => '',
     'varnish_stale_while_revalidate_seconds' => 0,
     'litespeed_enabled'               => false,
     'litespeed_site_tag'              => '',
     'configured_site_base'           => '',
     'home_url'                       => '',
+    'html_vary_accept'               => false,
+    'html_variant_buckets'           => array('orig'),
     'stale_while_revalidate_enabled' => false,
     'cache_fresh_ttl_minutes'        => 1440,
     'cache_max_stale_minutes'        => 2880,
     'trusted_hosts'                  => array(),
+    'object_cache_enabled'           => false,
+    'object_cache_backend'           => 'redis',
+    'redis_host'                     => '127.0.0.1',
+    'redis_port'                     => 6379,
+    'redis_username'                 => '',
+    'redis_database'                 => 0,
+    'redis_prefix'                   => '',
+    'redis_use_tls'                  => false,
+    'redis_persistent'               => false,
+    'redis_connect_timeout_ms'       => 200,
+    'redis_read_timeout_ms'          => 200,
 );
 $ultracache_normalize_runtime_string_list = static function ($value, $pattern = null) {
     $items = is_array($value) ? $value : preg_split('/\r?\n/', (string) $value);
@@ -954,7 +1011,7 @@ $ultracache_normalize_runtime_path_list = static function ($value) use ($ultraca
             $path_rule = substr($path_rule, 0, -1);
         }
         $path_rule = $ultracache_normalize_runtime_path($path_rule);
-        $paths[$path_rule . ($wildcard ? '*' : '')] = true;
+        $paths[$path_rule . ($wildcard && '/' !== $path_rule ? '*' : '')] = true;
     }
 
     $paths = array_keys($paths);
@@ -976,8 +1033,8 @@ $ultracache_normalize_woocommerce_query_rules = static function ($rules) use ($u
                 $valid = false;
                 break;
             }
-            $key = (string) $key;
-
+            $key = strtolower((string) $key);
+            $key = preg_replace('/[^a-z0-9_-]/', '', $key);
             if (!is_string($key) || '' === $key) {
                 $valid = false;
                 break;
@@ -1002,7 +1059,7 @@ $ultracache_normalize_woocommerce_query_rules = static function ($rules) use ($u
 $ultracache_normalize_runtime_config = static function ($config) use ($runtime_config, $ultracache_normalize_runtime_string_list, $ultracache_normalize_runtime_path_list, $ultracache_normalize_woocommerce_query_rules) {
     $config = is_array($config) ? $config : array();
 
-    $excluded_query_args = ultracache_advanced_cache_normalize_query_policy_keys($config['excluded_query_args'] ?? $runtime_config['excluded_query_args']);
+    $excluded_query_args = $ultracache_normalize_runtime_string_list($config['excluded_query_args'] ?? $runtime_config['excluded_query_args'], '/[^a-z0-9_-]/');
     $query_cache_policy = ultracache_advanced_cache_normalize_query_cache_policy(
         $config['query_cache_policy'] ?? ($runtime_config['query_cache_policy'] ?? array()),
         array(
@@ -1019,7 +1076,16 @@ $ultracache_normalize_runtime_config = static function ($config) use ($runtime_c
     $fresh_ttl_minutes = isset($config['cache_fresh_ttl_minutes']) ? (int) $config['cache_fresh_ttl_minutes'] : (int) $runtime_config['cache_fresh_ttl_minutes'];
     $fresh_ttl_minutes = max(1, min(525600, $fresh_ttl_minutes));
     $max_stale_minutes = isset($config['cache_max_stale_minutes']) ? (int) $config['cache_max_stale_minutes'] : (int) $runtime_config['cache_max_stale_minutes'];
-    $max_stale_minutes = max(1, min(525600, $max_stale_minutes));
+    $max_stale_minutes = max($fresh_ttl_minutes, min(525600, $max_stale_minutes));
+    $html_variant_buckets = array('orig');
+    foreach ((array) ($config['html_variant_buckets'] ?? $runtime_config['html_variant_buckets']) as $html_variant_bucket) {
+        $html_variant_bucket = strtolower(preg_replace('/[^a-z0-9_-]/', '', (string) $html_variant_bucket));
+        if (in_array($html_variant_bucket, array('webp', 'avif'), true)) {
+            $html_variant_buckets[] = $html_variant_bucket;
+        }
+    }
+    $html_variant_buckets = array_values(array_unique($html_variant_buckets));
+
     return array(
         'excluded_paths'                 => $ultracache_normalize_runtime_path_list($config['excluded_paths'] ?? $runtime_config['excluded_paths']),
         'excluded_query_args'            => $excluded_query_args,
@@ -1027,62 +1093,87 @@ $ultracache_normalize_runtime_config = static function ($config) use ($runtime_c
         'cache_query_allowlist'          => $cache_query_allowlist,
         'query_cache_policy'             => $query_cache_policy,
         'wpml_parameter_cache'            => $wpml_parameter_cache,
-        'multilingual_cache_provider'     => in_array((string) ($config['multilingual_cache_provider'] ?? 'none'), array('none', 'wpml', 'translatepress', 'polylang', 'ambiguous', 'blocked'), true) ? (string) ($config['multilingual_cache_provider'] ?? 'none') : 'blocked',
         'litespeed_query_cache_key_proof' => $litespeed_query_cache_key_proof,
-        'cookie_policy_rules'           => is_array($config['cookie_policy_rules'] ?? null) ? $config['cookie_policy_rules'] : array(),
-        'cookie_policy_digest'          => (string) ($config['cookie_policy_digest'] ?? ''),
-        'application_public_variants'    => !empty($config['application_public_variants']),
-        'unused_php_session_cache_enabled' => !empty($config['unused_php_session_cache_enabled']),
-        'php_session_settings_identity' => (string) ($config['php_session_settings_identity'] ?? ''),
+        'cache_safe_tracking_cookies'    => array_key_exists('cache_safe_tracking_cookies', (array) $config) ? !empty($config['cache_safe_tracking_cookies']) : !empty($runtime_config['cache_safe_tracking_cookies']),
+        'safe_tracking_cookie_patterns'  => $ultracache_normalize_runtime_string_list($config['safe_tracking_cookie_patterns'] ?? $runtime_config['safe_tracking_cookie_patterns'], '/[^a-z0-9_\-.\*]/'),
+        'unsafe_cache_cookie_patterns'   => $ultracache_normalize_runtime_string_list($config['unsafe_cache_cookie_patterns'] ?? $runtime_config['unsafe_cache_cookie_patterns'], '/[^a-z0-9_\-.\*]/'),
         'woo_safe_mode'                  => !empty($config['woo_safe_mode']),
         'woocommerce_contract_active'    => !empty($config['woocommerce_contract_active']),
         'woocommerce_contract_available' => !empty($config['woocommerce_contract_available']),
         'woocommerce_contract_fingerprint' => isset($config['woocommerce_contract_fingerprint']) && 1 === preg_match('/\A[a-f0-9]{64}\z/', (string) $config['woocommerce_contract_fingerprint']) ? (string) $config['woocommerce_contract_fingerprint'] : '',
         'woocommerce_dynamic_paths'      => $ultracache_normalize_runtime_path_list($config['woocommerce_dynamic_paths'] ?? $runtime_config['woocommerce_dynamic_paths']),
         'woocommerce_dynamic_query_rules' => $ultracache_normalize_woocommerce_query_rules($config['woocommerce_dynamic_query_rules'] ?? $runtime_config['woocommerce_dynamic_query_rules']),
-        'woocommerce_dynamic_query_keys' => ultracache_advanced_cache_normalize_query_policy_keys($config['woocommerce_dynamic_query_keys'] ?? $runtime_config['woocommerce_dynamic_query_keys']),
+        'woocommerce_dynamic_query_keys' => $ultracache_normalize_runtime_string_list($config['woocommerce_dynamic_query_keys'] ?? $runtime_config['woocommerce_dynamic_query_keys'], '/[^a-z0-9_-]/'),
+        'cache_stats_enabled'            => !empty($config['cache_stats_enabled']),
         'debug_headers_enabled'          => !empty($config['debug_headers_enabled']),
-        'gzip_enabled'                   => !empty($config['gzip_enabled']),
-        'brotli_enabled'                 => !empty($config['brotli_enabled']),
         'shared_cache_delivery_enabled'  => !empty($config['shared_cache_delivery_enabled']),
+        'shared_cache_control_verified'  => !empty($config['shared_cache_control_verified']),
+        'shared_cache_control_proof_expires_at' => max(0, isset($config['shared_cache_control_proof_expires_at']) ? (int) $config['shared_cache_control_proof_expires_at'] : 0),
         'shared_cache_delivery_mode'     => in_array(strtolower(trim((string) ($config['shared_cache_delivery_mode'] ?? 'disabled'))), array('managed', 'ttl-only', 'disabled'), true) ? strtolower(trim((string) $config['shared_cache_delivery_mode'])) : 'disabled',
         'shared_cache_ttl_minutes'       => max(0, min(525600, isset($config['shared_cache_ttl_minutes']) ? (int) $config['shared_cache_ttl_minutes'] : 0)),
         'shared_cache_managed_ttl_minutes' => max(1, min(525600, isset($config['shared_cache_managed_ttl_minutes']) ? (int) $config['shared_cache_managed_ttl_minutes'] : 1440)),
+        'shared_cache_ttl_only_minutes'  => max(1, min(1440, isset($config['shared_cache_ttl_only_minutes']) ? (int) $config['shared_cache_ttl_only_minutes'] : 10)),
         'varnish_enabled'                => !empty($config['varnish_enabled']),
-        'varnish_connection_mode'        => in_array($config['varnish_connection_mode'] ?? '', array('http', 'admin'), true) ? $config['varnish_connection_mode'] : '',
-        'varnish_stale_while_revalidate_seconds' => max(0, isset($config['varnish_stale_while_revalidate_seconds']) ? (int) $config['varnish_stale_while_revalidate_seconds'] : 0),
+        'varnish_stale_while_revalidate_seconds' => max(0, min(86400, isset($config['varnish_stale_while_revalidate_seconds']) ? (int) $config['varnish_stale_while_revalidate_seconds'] : 0)),
         'litespeed_enabled'               => !empty($config['litespeed_enabled']),
         'litespeed_site_tag'              => isset($config['litespeed_site_tag']) && 1 === preg_match('/\Auc_s_[a-f0-9]{20}\z/', (string) $config['litespeed_site_tag']) ? (string) $config['litespeed_site_tag'] : '',
         'configured_site_base'           => isset($config['configured_site_base']) && is_scalar($config['configured_site_base']) ? trim(preg_replace('/[\x00-\x1F\x7F]/', '', (string) $config['configured_site_base'])) : '',
         'home_url'                       => isset($config['home_url']) && is_scalar($config['home_url']) ? trim(preg_replace('/[\x00-\x1F\x7F]/', '', (string) $config['home_url'])) : '',
+        'html_vary_accept'               => !empty($config['html_vary_accept']) && count($html_variant_buckets) > 1,
+        'html_variant_buckets'           => $html_variant_buckets,
         'stale_while_revalidate_enabled' => !empty($config['stale_while_revalidate_enabled']),
         'cache_fresh_ttl_minutes'        => $fresh_ttl_minutes,
         'cache_max_stale_minutes'        => $max_stale_minutes,
         'trusted_hosts'                  => $ultracache_normalize_runtime_string_list($config['trusted_hosts'] ?? $runtime_config['trusted_hosts']),
+        'object_cache_enabled'           => !empty($config['object_cache_enabled']),
+        'object_cache_backend'           => in_array(strtolower(trim((string) ($config['object_cache_backend'] ?? 'redis'))), array('redis', 'apcu', 'sqlite', 'disk'), true) ? strtolower(trim((string) ($config['object_cache_backend'] ?? 'redis'))) : 'redis',
+        'redis_host'                     => isset($config['redis_host']) && is_scalar($config['redis_host']) ? trim((string) $config['redis_host']) : '127.0.0.1',
+        'redis_port'                     => max(1, min(65535, (int) ($config['redis_port'] ?? 6379))),
+        'redis_username'                 => isset($config['redis_username']) && is_scalar($config['redis_username']) ? trim((string) $config['redis_username']) : '',
+        'redis_database'                 => max(0, (int) ($config['redis_database'] ?? 0)),
+        'redis_prefix'                   => isset($config['redis_prefix']) && is_scalar($config['redis_prefix']) ? preg_replace('/[^A-Za-z0-9:_\-]/', '', (string) $config['redis_prefix']) : '',
+        'redis_use_tls'                  => !empty($config['redis_use_tls']),
+        'redis_persistent'               => !empty($config['redis_persistent']),
+        'redis_connect_timeout_ms'       => max(50, min(15000, (int) ($config['redis_connect_timeout_ms'] ?? 200))),
+        'redis_read_timeout_ms'          => max(50, min(15000, (int) ($config['redis_read_timeout_ms'] ?? 200))),
     );
 };
 $embedded_runtime_config = json_decode(__ULTRACACHE_RUNTIME_CONFIG_JSON__, true);
 if (is_array($embedded_runtime_config)) {
-    if (!array_key_exists('multilingual_cache_provider', $embedded_runtime_config)
-        && !empty($embedded_runtime_config['wpml_parameter_cache']['enabled'])) {
-        $embedded_runtime_config['multilingual_cache_provider'] = 'wpml';
-    }
     $runtime_config = array_merge($runtime_config, $embedded_runtime_config);
 }
 $runtime_config = $ultracache_normalize_runtime_config($runtime_config);
-// Real provider resolution selects a cached public variant after WordPress boots.
-// This does not change any Shared/Variant/Private cookie decision.
-if (!empty($runtime_config['application_public_variants']) && null === $ultracache_delivery_entry) { return; }
-if (is_array($ultracache_delivery_entry)
-    && (empty($runtime_config['varnish_enabled']) || 'http' !== $runtime_config['varnish_connection_mode'])) {
-    ultracache_varnish_delivery_refuse(403, 'site-credential-unavailable');
-}
-if (in_array($runtime_config['multilingual_cache_provider'], array('ambiguous', 'blocked'), true)
-    || (!empty($runtime_config['wpml_parameter_cache']['enabled']) && !in_array($runtime_config['multilingual_cache_provider'], array('wpml', 'polylang'), true))) {
+if (!empty($runtime_config['woocommerce_contract_active']) && empty($runtime_config['woocommerce_contract_available'])) {
     return;
 }
 
 $ultracache_runtime_control_secret = ultracache_advanced_cache_runtime_control_secret();
+$ultracache_redis_credentials = ultracache_advanced_cache_redis_credentials();
+
+$ultracache_cookie_name_matches_pattern = static function ($cookie_name, $pattern) {
+    $cookie_name = strtolower(trim((string) $cookie_name));
+    $pattern = strtolower(trim((string) $pattern));
+    if ('' === $cookie_name || '' === $pattern || '*' === $pattern) {
+        return false;
+    }
+
+    if (false !== strpos($pattern, '*')) {
+        $regex = '/^' . str_replace('\*', '.*', preg_quote($pattern, '/')) . '$/i';
+        return 1 === preg_match($regex, $cookie_name);
+    }
+
+    return false !== strpos($cookie_name, $pattern);
+};
+
+$ultracache_cookie_name_matches_any_pattern = static function ($cookie_name, $patterns) use ($ultracache_cookie_name_matches_pattern) {
+    foreach ((array) $patterns as $pattern) {
+        if ($ultracache_cookie_name_matches_pattern($cookie_name, $pattern)) {
+            return true;
+        }
+    }
+
+    return false;
+};
 
 $ultracache_is_woocommerce_session_cookie_name = static function ($cookie_name) {
     $cookie_name = strtolower(trim((string) $cookie_name));
@@ -1095,34 +1186,24 @@ $ultracache_is_woocommerce_session_cookie_name = static function ($cookie_name) 
 };
 
 $ultracache_has_woocommerce_session_cookie = false;
-$ultracache_has_native_woocommerce_session = false;
-$ultracache_native_session_name = !empty($runtime_config['unused_php_session_cache_enabled']) && function_exists('session_name') ? session_name() : '';
-$ultracache_native_session_candidate = false;
-foreach (ultracache_page_cache_cookie_policy_request_names((array) ($_COOKIE ?? array()), ultracache_advanced_cache_server_var('HTTP_COOKIE', '')) as $cookie_name) {
-    if ($ultracache_native_session_name !== '' && $cookie_name === $ultracache_native_session_name) { $ultracache_native_session_candidate = true; }
-    $ultracache_panel_cookie_rule = ultracache_page_cache_cookie_policy_rule($cookie_name, $runtime_config['cookie_policy_rules']);
-    if ('private' === ($ultracache_panel_cookie_rule['action'] ?? '')) {
-        // Defer only the central default for the actual native provider. The
-        // snapshot and current state still have to approve delivery below.
-        if ($cookie_name !== $ultracache_native_session_name || ($ultracache_panel_cookie_rule['scope'] ?? '') !== 'central') { return; }
-    }
-}
-foreach (ultracache_page_cache_request_cookie_names((array) ($_COOKIE ?? array()), ultracache_advanced_cache_server_var('HTTP_COOKIE', '')) as $cookie_name) {
+foreach (array_keys((array) ($_COOKIE ?? array())) as $cookie_name) {
     $cookie_name = ultracache_advanced_cache_clean_server_text($cookie_name);
     if ($ultracache_is_woocommerce_session_cookie_name($cookie_name)) {
         $ultracache_has_woocommerce_session_cookie = true;
+        continue;
     }
-    if (0 === strpos($cookie_name, 'wp_woocommerce_session_')) { $ultracache_has_native_woocommerce_session = true; }
+
+    if ($ultracache_cookie_name_matches_any_pattern($cookie_name, $runtime_config['unsafe_cache_cookie_patterns'] ?? array())) {
+        return;
+    }
 }
+
+$ultracache_cache_stats_enabled = !empty($runtime_config['cache_stats_enabled']);
 
 $ultracache_initial_query_vars = array();
 $ultracache_initial_query_string = ultracache_advanced_cache_server_var('QUERY_STRING', '');
 if ('' !== $ultracache_initial_query_string) {
     parse_str($ultracache_initial_query_string, $ultracache_initial_query_vars);
-}
-$ultracache_runtime_request_token = ultracache_advanced_cache_server_var('HTTP_X_ULTRACACHE_RUNTIME_TOKEN', '');
-if ('' === $ultracache_runtime_request_token) {
-    $ultracache_runtime_request_token = ultracache_advanced_cache_server_var('HTTP_X_ULTRACACHE_TOKEN', '');
 }
 $revalidate_flag = isset($ultracache_initial_query_vars['ultracache_revalidate']) && is_scalar($ultracache_initial_query_vars['ultracache_revalidate'])
     ? ultracache_advanced_cache_clean_server_text($ultracache_initial_query_vars['ultracache_revalidate'])
@@ -1130,7 +1211,7 @@ $revalidate_flag = isset($ultracache_initial_query_vars['ultracache_revalidate']
 $revalidate_header = ultracache_advanced_cache_server_var('HTTP_X_ULTRACACHE_REVALIDATE', '');
 $revalidate_token = isset($ultracache_initial_query_vars['ultracache_rt']) && is_scalar($ultracache_initial_query_vars['ultracache_rt'])
     ? ultracache_advanced_cache_clean_server_text($ultracache_initial_query_vars['ultracache_rt'])
-    : $ultracache_runtime_request_token;
+    : ultracache_advanced_cache_server_var('HTTP_X_ULTRACACHE_TOKEN', '');
 $is_revalidate_request = (
     ('1' === $revalidate_flag || '1' === $revalidate_header)
     && '1' === ultracache_advanced_cache_server_var('HTTP_X_ULTRACACHE_INTERNAL_REQUEST', '')
@@ -1142,7 +1223,7 @@ if ($is_revalidate_request) {
 }
 
 $profile_bypass_header = ultracache_advanced_cache_server_var('HTTP_X_ULTRACACHE_PROFILE_BYPASS', '');
-$profile_bypass_token = $ultracache_runtime_request_token;
+$profile_bypass_token = ultracache_advanced_cache_server_var('HTTP_X_ULTRACACHE_TOKEN', '');
 $is_profile_bypass_request = (
     ('1' === $profile_bypass_header || 'true' === strtolower((string) $profile_bypass_header))
     && '' !== $ultracache_runtime_control_secret
@@ -1161,6 +1242,7 @@ if (!empty($ultracache_initial_query_vars) && is_array($ultracache_initial_query
         'ultracache_revalidate' => true,
         'ultracache_rt' => true,
         'ultracache_rv' => true,
+        'ultracache_bucket' => true,
         'ultracache_store_profile' => true,
         'ultracache_callback_profile' => true,
         'ultracache_store_profile_verbose' => true,
@@ -1175,7 +1257,7 @@ if (!empty($ultracache_initial_query_vars) && is_array($ultracache_initial_query
         'ultracache_runtime_js_scan_context' => true,
     );
     foreach (array_keys($ultracache_initial_query_vars) as $ultracache_initial_query_key) {
-        $ultracache_initial_query_key = (string) $ultracache_initial_query_key;
+        $ultracache_initial_query_key = preg_replace('/[^a-z0-9_-]/', '', strtolower((string) $ultracache_initial_query_key));
         if (isset($ultracache_initial_internal_keys[$ultracache_initial_query_key])) {
             $ultracache_initial_internal_control = true;
             break;
@@ -1185,7 +1267,6 @@ if (!empty($ultracache_initial_query_vars) && is_array($ultracache_initial_query
 if (!$ultracache_initial_internal_control) {
     foreach (array(
         'HTTP_X_ULTRACACHE_REVALIDATE',
-        'HTTP_X_ULTRACACHE_RUNTIME_TOKEN',
         'HTTP_X_ULTRACACHE_TOKEN',
         'HTTP_X_ULTRACACHE_PROFILE_BYPASS',
         'HTTP_X_ULTRACACHE_STORE_PROFILE',
@@ -1206,7 +1287,7 @@ if ($ultracache_initial_internal_control) {
 $force_refresh_header = strtolower((string) ultracache_advanced_cache_server_var('HTTP_X_ULTRACACHE_FORCE_REFRESH', ''));
 $internal_header = (string) ultracache_advanced_cache_server_var('HTTP_X_ULTRACACHE_INTERNAL_REQUEST', '');
 $warm_header = (string) ultracache_advanced_cache_server_var('HTTP_X_ULTRACACHE_WARM', '');
-$force_refresh_token = $ultracache_runtime_request_token;
+$force_refresh_token = (string) ultracache_advanced_cache_server_var('HTTP_X_ULTRACACHE_TOKEN', '');
 $force_refresh_valid = ('1' === $force_refresh_header || 'true' === $force_refresh_header)
     && ('1' === $internal_header || '1' === $warm_header)
     && '' !== $ultracache_runtime_control_secret
@@ -1218,13 +1299,364 @@ if ($force_refresh_valid) {
     return;
 }
 
-$ultracache_queue_revalidate = static function ($target_url, $secret, $configured_site_base, array $public_cookies = array()) {
+$ultracache_analytics_file = $ultracache_cache_base_dir . '/analytics.json';
+$ultracache_analytics_hit_buffer_file = $ultracache_cache_base_dir . '/analytics-hit-buffer.log';
+$ultracache_analytics_apcu_prefix = 'ultracache_analytics_hit_buffer_' . md5(__ULTRACACHE_SITE_NAMESPACE_SEED__) . '_';
+$ultracache_analytics_buffer_flush_threshold = 50;
+$ultracache_analytics_buffer_flush_interval = 30;
+$ultracache_analytics_file_flush_threshold = 65536;
+$ultracache_default_analytics = static function () {
+    return array(
+        'version' => 1,
+        'pageHits' => 0,
+        'pageMisses' => 0,
+        'pageBypasses' => 0,
+        'pageStores' => 0,
+        'pageStoreSkips' => 0,
+        'pageStaleHits' => 0,
+        'pageBackgroundRevalidations' => 0,
+        'bucketHits' => array('orig' => 0, 'webp' => 0, 'avif' => 0),
+        'encodingHits' => array('identity' => 0, 'gzip' => 0, 'brotli' => 0),
+        'bypassReasons' => array(),
+        'lastPurge' => array(),
+        'lastWarm' => array(),
+        'warmSuccess' => 0,
+        'warmFailed' => 0,
+    );
+};
+$ultracache_read_analytics = static function () use ($ultracache_default_analytics) {
+    // Aggregate analytics storage moved to DB in 2.57.147. The drop-in runs before
+    // WordPress/$wpdb, so it only buffers hits in APCu/Redis and lets WordPress drain them.
+    return $ultracache_default_analytics();
+};
+$ultracache_write_analytics = static function ($data) {
+    // DB aggregate writes require WordPress runtime; never write analytics.json from the drop-in.
+    return false;
+};
+$ultracache_analytics_apcu_available = static function () {
+    if (!function_exists('apcu_fetch') || !function_exists('apcu_add') || !function_exists('apcu_inc') || !function_exists('apcu_dec') || !function_exists('apcu_delete') || !function_exists('apcu_store')) {
+        return false;
+    }
+    if (function_exists('apcu_enabled') && !apcu_enabled()) {
+        return false;
+    }
+    return true;
+};
+$ultracache_analytics_counters = array('pageHits', 'pageStaleHits', 'bucket_orig', 'bucket_webp', 'bucket_avif', 'encoding_identity', 'encoding_gzip', 'encoding_brotli');
+$ultracache_analytics_redis = null;
+$ultracache_analytics_redis_attempted = false;
+$ultracache_analytics_redis_prefix = static function () use (&$runtime_config) {
+    $prefix = isset($runtime_config['redis_prefix']) ? preg_replace('/[^A-Za-z0-9:_\-]/', '', (string) $runtime_config['redis_prefix']) : '';
+    $prefix = trim((string) $prefix, ':');
+    if ('' !== $prefix) {
+        $prefix .= ':';
+    } else {
+        $seed = __ULTRACACHE_SITE_NAMESPACE_SEED__;
+        $prefix = 'ultracache:' . substr((string) (function_exists('hash') ? hash('sha256', 'ultracache-redis|' . $seed) : md5('ultracache-redis|' . $seed)), 0, 12) . ':';
+    }
+    return $prefix . 'analytics-hit-buffer:';
+};
+$ultracache_get_analytics_redis = static function () use (&$ultracache_analytics_redis, &$ultracache_analytics_redis_attempted, &$runtime_config, &$ultracache_redis_credentials) {
+    if ($ultracache_analytics_redis_attempted) {
+        return $ultracache_analytics_redis;
+    }
+    $ultracache_analytics_redis_attempted = true;
+    if (empty($runtime_config['object_cache_enabled']) || 'redis' !== (string) ($runtime_config['object_cache_backend'] ?? '') || !class_exists('Redis')) {
+        return null;
+    }
+    try {
+        $redis = new Redis();
+        $host = trim((string) ($runtime_config['redis_host'] ?? '127.0.0.1'));
+        if ('' === $host) {
+            $host = '127.0.0.1';
+        }
+        if (!empty($runtime_config['redis_use_tls']) && 0 !== strpos($host, 'tls://')) {
+            $host = 'tls://' . ltrim($host, '/');
+        }
+        $port = max(1, min(65535, (int) ($runtime_config['redis_port'] ?? 6379)));
+        $connect_timeout = max(0.05, ((int) ($runtime_config['redis_connect_timeout_ms'] ?? 200)) / 1000);
+        $read_timeout = max(0.05, ((int) ($runtime_config['redis_read_timeout_ms'] ?? 200)) / 1000);
+        $database = max(0, (int) ($runtime_config['redis_database'] ?? 0));
+        $persistent = !empty($runtime_config['redis_persistent']);
+        if ($persistent) {
+            $connected = @$redis->pconnect($host, $port, $connect_timeout, 'ultracache-analytics-' . md5($host . '|' . $port . '|' . $database));
+        } else {
+            $connected = @$redis->connect($host, $port, $connect_timeout);
+        }
+        if (!$connected) {
+            return null;
+        }
+        if (defined('Redis::OPT_SERIALIZER') && defined('Redis::SERIALIZER_NONE')) {
+            @$redis->setOption(Redis::OPT_SERIALIZER, Redis::SERIALIZER_NONE);
+        }
+        if (defined('Redis::OPT_READ_TIMEOUT')) {
+            @$redis->setOption(Redis::OPT_READ_TIMEOUT, $read_timeout);
+        }
+        $username = isset($ultracache_redis_credentials['username']) ? trim((string) $ultracache_redis_credentials['username']) : trim((string) ($runtime_config['redis_username'] ?? ''));
+        $password = isset($ultracache_redis_credentials['password']) ? (string) $ultracache_redis_credentials['password'] : '';
+        if ('' !== $password) {
+            $authenticated = '' !== $username ? @$redis->auth(array($username, $password)) : @$redis->auth($password);
+            if (!$authenticated) {
+                return null;
+            }
+        } elseif ('' !== $username) {
+            return null;
+        }
+        if ($database > 0 && !@$redis->select($database)) {
+            return null;
+        }
+        $ultracache_analytics_redis = $redis;
+        return $ultracache_analytics_redis;
+    } catch (Throwable $e) {
+        return null;
+    }
+};
+$ultracache_collect_redis_analytics_hit_buffer = static function () use ($ultracache_get_analytics_redis, $ultracache_analytics_redis_prefix, $ultracache_analytics_counters) {
+    $redis = $ultracache_get_analytics_redis();
+    if (!$redis instanceof Redis) {
+        return array();
+    }
+    $prefix = $ultracache_analytics_redis_prefix();
+    $deltas = array();
+    foreach ($ultracache_analytics_counters as $counter) {
+        try {
+            $value = $redis->get($prefix . $counter);
+        } catch (Throwable $e) {
+            $value = false;
+        }
+        $value = is_numeric($value) ? max(0, (int) $value) : 0;
+        if ($value > 0) {
+            $deltas[$counter] = $value;
+        }
+    }
+    return $deltas;
+};
+$ultracache_decrement_redis_analytics_hit_buffer = static function ($deltas) use ($ultracache_get_analytics_redis, $ultracache_analytics_redis_prefix) {
+    $redis = $ultracache_get_analytics_redis();
+    if (!$redis instanceof Redis || empty($deltas)) {
+        return;
+    }
+    $prefix = $ultracache_analytics_redis_prefix();
+    foreach ($deltas as $counter => $amount) {
+        $amount = max(0, (int) $amount);
+        if ($amount <= 0) {
+            continue;
+        }
+        try {
+            $redis->decrBy($prefix . (string) $counter, $amount);
+        } catch (Throwable $e) {
+        }
+    }
+    try {
+        $redis->del($prefix . 'total');
+        $redis->setEx($prefix . 'last_flush', 3600, (string) time());
+    } catch (Throwable $e) {
+    }
+};
+$ultracache_acquire_redis_analytics_flush_lock = static function () use ($ultracache_get_analytics_redis, $ultracache_analytics_redis_prefix) {
+    $redis = $ultracache_get_analytics_redis();
+    if (!$redis instanceof Redis) {
+        return false;
+    }
+    try {
+        return (bool) $redis->set($ultracache_analytics_redis_prefix() . 'flush_lock', '1', array('nx', 'ex' => 10));
+    } catch (Throwable $e) {
+        return false;
+    }
+};
+$ultracache_release_redis_analytics_flush_lock = static function () use ($ultracache_get_analytics_redis, $ultracache_analytics_redis_prefix) {
+    $redis = $ultracache_get_analytics_redis();
+    if ($redis instanceof Redis) {
+        try {
+            $redis->del($ultracache_analytics_redis_prefix() . 'flush_lock');
+        } catch (Throwable $e) {
+        }
+    }
+};
+$ultracache_apply_analytics_hit_delta = static function (&$data, $counter, $amount) {
+    $amount = max(0, (int) $amount);
+    if ($amount <= 0) {
+        return;
+    }
+    $counter = (string) $counter;
+    if ('pageHits' === $counter || 'pageStaleHits' === $counter) {
+        $data[$counter] = (int) ($data[$counter] ?? 0) + $amount;
+        return;
+    }
+    if (0 === strpos($counter, 'bucket_')) {
+        $bucket = substr($counter, 7);
+        if (!in_array($bucket, array('orig', 'webp', 'avif'), true)) {
+            return;
+        }
+        if (!isset($data['bucketHits']) || !is_array($data['bucketHits'])) {
+            $data['bucketHits'] = array('orig' => 0, 'webp' => 0, 'avif' => 0);
+        }
+        $data['bucketHits'][$bucket] = (int) ($data['bucketHits'][$bucket] ?? 0) + $amount;
+        return;
+    }
+    if (0 === strpos($counter, 'encoding_')) {
+        $encoding = substr($counter, 9);
+        if (!in_array($encoding, array('identity', 'gzip', 'brotli'), true)) {
+            return;
+        }
+        if (!isset($data['encodingHits']) || !is_array($data['encodingHits'])) {
+            $data['encodingHits'] = array('identity' => 0, 'gzip' => 0, 'brotli' => 0);
+        }
+        $data['encodingHits'][$encoding] = (int) ($data['encodingHits'][$encoding] ?? 0) + $amount;
+    }
+};
+$ultracache_collect_apcu_analytics_hit_buffer = static function () use ($ultracache_analytics_apcu_available, $ultracache_analytics_apcu_prefix) {
+    if (!$ultracache_analytics_apcu_available()) {
+        return array();
+    }
+    $deltas = array();
+    foreach (array('pageHits', 'pageStaleHits', 'bucket_orig', 'bucket_webp', 'bucket_avif', 'encoding_identity', 'encoding_gzip', 'encoding_brotli') as $counter) {
+        $ok = false;
+        $value = apcu_fetch($ultracache_analytics_apcu_prefix . $counter, $ok);
+        $value = $ok ? max(0, (int) $value) : 0;
+        if ($value > 0) {
+            $deltas[$counter] = $value;
+        }
+    }
+    return $deltas;
+};
+$ultracache_consume_file_analytics_hit_buffer = static function () use ($ultracache_analytics_hit_buffer_file, $ultracache_advanced_cache_is_cache_path) {
+    if (!$ultracache_advanced_cache_is_cache_path($ultracache_analytics_hit_buffer_file) || !file_exists($ultracache_analytics_hit_buffer_file) || !is_readable($ultracache_analytics_hit_buffer_file)) {
+        return array();
+    }
+    // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- A native handle is required for flock()/truncate; the analytics buffer path is validated as an UltraCache cache path immediately above.
+    $handle = @fopen($ultracache_analytics_hit_buffer_file, 'c+');
+    if (!$handle) {
+        return array();
+    }
+    $raw = '';
+    if (@flock($handle, LOCK_EX)) {
+        rewind($handle);
+        $raw = stream_get_contents($handle);
+        ftruncate($handle, 0);
+        rewind($handle);
+        @flock($handle, LOCK_UN);
+    }
+    // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Releases the validated analytics buffer lock handle.
+    fclose($handle);
+    if (!is_string($raw) || '' === trim($raw)) {
+        return array();
+    }
+    $deltas = array();
+    foreach (preg_split('/\r?\n/', trim($raw)) as $line) {
+        if ('' === $line) {
+            continue;
+        }
+        $parts = explode("\t", $line);
+        if (count($parts) < 3) {
+            continue;
+        }
+        $state = strtoupper((string) $parts[0]);
+        $bucket = in_array($parts[1], array('orig', 'webp', 'avif'), true) ? $parts[1] : 'orig';
+        $encoding = in_array($parts[2], array('identity', 'gzip', 'brotli'), true) ? $parts[2] : 'identity';
+        $hit_counter = ('S' === $state) ? 'pageStaleHits' : 'pageHits';
+        foreach (array($hit_counter, 'bucket_' . $bucket, 'encoding_' . $encoding) as $counter) {
+            if (!isset($deltas[$counter])) {
+                $deltas[$counter] = 0;
+            }
+            $deltas[$counter]++;
+        }
+    }
+    return $deltas;
+};
+$ultracache_flush_analytics_hit_buffer = static function () {
+    // The advanced-cache drop-in cannot use $wpdb safely. Keep hit counters in
+    // APCu/Redis until a normal WordPress request/dashboard read drains them into DB.
+    return false;
+};
+$ultracache_record_hit = static function ($bucket, $encoding_bucket, $stale = false) use ($ultracache_cache_stats_enabled, $ultracache_analytics_apcu_available, $ultracache_analytics_apcu_prefix, $ultracache_analytics_buffer_flush_threshold, $ultracache_analytics_buffer_flush_interval, $ultracache_flush_analytics_hit_buffer, $ultracache_get_analytics_redis, $ultracache_analytics_redis_prefix) {
+    if (!$ultracache_cache_stats_enabled) {
+        return false;
+    }
+    $bucket = in_array($bucket, array('orig', 'webp', 'avif'), true) ? $bucket : 'orig';
+    $encoding_bucket = in_array($encoding_bucket, array('identity', 'gzip', 'brotli'), true) ? $encoding_bucket : 'identity';
+    $counters = array($stale ? 'pageStaleHits' : 'pageHits', 'bucket_' . $bucket, 'encoding_' . $encoding_bucket);
+
+    if ($ultracache_analytics_apcu_available()) {
+        foreach ($counters as $counter) {
+            @apcu_add($ultracache_analytics_apcu_prefix . $counter, 0, 3600);
+            @apcu_inc($ultracache_analytics_apcu_prefix . $counter, 1);
+        }
+        @apcu_add($ultracache_analytics_apcu_prefix . 'total', 0, 3600);
+        $total = (int) @apcu_inc($ultracache_analytics_apcu_prefix . 'total', 1);
+        $last_flush = (int) @apcu_fetch($ultracache_analytics_apcu_prefix . 'last_flush');
+        // Do not flush aggregate analytics from the drop-in; WordPress drains APCu into DB.
+        return true;
+    }
+
+    $redis = $ultracache_get_analytics_redis();
+    if ($redis instanceof Redis) {
+        $prefix = $ultracache_analytics_redis_prefix();
+        try {
+            foreach ($counters as $counter) {
+                $redis->incr($prefix . $counter);
+                $redis->expire($prefix . $counter, 3600);
+            }
+            $total = (int) $redis->incr($prefix . 'total');
+            $redis->expire($prefix . 'total', 3600);
+            $last_flush = (int) $redis->get($prefix . 'last_flush');
+            // Do not flush aggregate analytics from the drop-in; WordPress drains Redis into DB.
+            return true;
+        } catch (Throwable $e) {
+            return false;
+        }
+    }
+
+    // No APCu and no usable Redis: disable per-hit analytics entirely.
+    return false;
+};
+$ultracache_record_background_revalidation = static function () {
+    // Aggregate DB analytics are recorded by the WordPress runtime, not the drop-in.
+    return false;
+};
+$ultracache_get_revalidate_lock_path = static function ($cache_file) {
+    return (string) $cache_file . '.revalidate.lock';
+};
+$ultracache_try_acquire_revalidate_lock = static function ($lock_file, $max_stale_seconds) use ($ultracache_get_filemtime, $ultracache_make_dir, $ultracache_delete_file, $ultracache_advanced_cache_is_cache_path) {
+    if (!$ultracache_advanced_cache_is_cache_path($lock_file)) {
+        return false;
+    }
+
+    $dir = dirname($lock_file);
+    if (!file_exists($dir) && !$ultracache_make_dir($dir, 0755, true)) {
+        return false;
+    }
+
+    $lock_ttl = max(30, min(300, (int) $max_stale_seconds));
+    for ($attempt = 0; $attempt < 2; $attempt++) {
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen -- Exclusive create is required for an atomic pre-WordPress stale-revalidation lease.
+        $handle = @fopen($lock_file, 'x');
+        if (is_resource($handle)) {
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite -- Bounded timestamp written to an exclusively created cache-root lock.
+            $written = @fwrite($handle, (string) time());
+            // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- Releases the validated stale-revalidation lease handle.
+            fclose($handle);
+            if (false !== $written) {
+                return true;
+            }
+            $ultracache_delete_file($lock_file);
+            return false;
+        }
+
+        $mtime = $ultracache_get_filemtime($lock_file);
+        if (!$mtime || (time() - (int) $mtime) <= $lock_ttl) {
+            return false;
+        }
+        $ultracache_delete_file($lock_file);
+    }
+
+    return false;
+};
+$ultracache_queue_revalidate = static function ($target_url, $secret, $configured_site_base) {
     $secret = (string) $secret;
     if ('' === $target_url || '' === $secret) {
         return false;
     }
-    $public_cookie_header = ultracache_page_cache_public_cookie_header($public_cookies);
-    if (false === $public_cookie_header) { return false; }
     $token = ultracache_advanced_cache_create_runtime_control_token($secret);
     if ('' === $token) {
         return false;
@@ -1236,7 +1668,6 @@ $ultracache_queue_revalidate = static function ($target_url, $secret, $configure
         $request_nonce = substr(hash_hmac('sha256', $target_url . '|' . sprintf('%.6F', microtime(true)) . '|' . getmypid() . '|' . memory_get_usage(), $secret), 0, 24);
     }
     $request_url = $target_url . $separator . 'ultracache_revalidate=1&ultracache_rt=' . rawurlencode($token) . '&ultracache_rv=' . rawurlencode($request_nonce);
-    $accept = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
 
     // phpcs:ignore WordPress.WP.AlternativeFunctions.parse_url_parse_url -- The advanced-cache drop-in loads before wp_parse_url() is available.
     $parts = parse_url($request_url);
@@ -1282,11 +1713,8 @@ $ultracache_queue_revalidate = static function ($target_url, $secret, $configure
     $out .= "X-UltraCache-Internal-Request: 1\r\n";
     $out .= "X-UltraCache-Force-Refresh: 1\r\n";
     $out .= "X-UltraCache-Revalidate: 1\r\n";
-    $out .= "X-UltraCache-Runtime-Token: {$token}\r\n";
+    $out .= "X-UltraCache-Token: {$token}\r\n";
     $out .= "X-UltraCache-VCL-Signature: {$signature}\r\n";
-    $out .= "Accept: {$accept}\r\n";
-    $out .= "Accept-Encoding: identity\r\n";
-    if ('' !== $public_cookie_header) { $out .= "Cookie: {$public_cookie_header}\r\n"; }
     $out .= "Cache-Control: no-cache, no-store, must-revalidate, max-age=0\r\n";
     $out .= "Pragma: no-cache\r\n\r\n";
     $written = ultracache_advanced_cache_write_all($fp, $out);
@@ -1308,21 +1736,22 @@ $path_matches_rule = static function ($path, $rule) use ($normalize_path) {
         return false;
     }
 
-    $wildcard = '*' === substr($rule, -1);
-    if ($wildcard) {
+    $wildcard = false;
+    if ('*' === substr($rule, -1)) {
+        $wildcard = true;
         $rule = substr($rule, 0, -1);
     }
 
     $rule = $normalize_path($rule);
     if ('/' === $rule) {
-        return $wildcard || '/' === $path;
+        return '/' === $path;
     }
 
     if ($path === $rule) {
         return true;
     }
 
-    return 0 === strpos($path, $rule);
+    return $wildcard || 0 === strpos($path, $rule);
 };
 
 $ultracache_sort_query_value = static function ($value) use (&$ultracache_sort_query_value) {
@@ -1352,7 +1781,7 @@ $ultracache_normalize_query_vars = static function ($query_vars, $allowlist) use
 
     $lookup = array();
     foreach ((array) $allowlist as $allowed_key) {
-        $allowed_key = (string) $allowed_key;
+        $allowed_key = preg_replace('/[^a-z0-9_-]/', '', strtolower((string) $allowed_key));
         if ('' !== $allowed_key) {
             $lookup[$allowed_key] = true;
         }
@@ -1360,7 +1789,7 @@ $ultracache_normalize_query_vars = static function ($query_vars, $allowlist) use
 
     $filtered = array();
     foreach ($query_vars as $query_key => $query_value) {
-        $normalized_key = (string) $query_key;
+        $normalized_key = preg_replace('/[^a-z0-9_-]/', '', strtolower((string) $query_key));
         if ('' === $normalized_key) {
             continue;
         }
@@ -1380,7 +1809,7 @@ $ultracache_normalize_query_vars = static function ($query_vars, $allowlist) use
 };
 
 $ultracache_normalize_query_key = static function ($query_key) {
-    $query_key = (string) $query_key;
+    $query_key = preg_replace('/[^a-z0-9_-]/', '', strtolower((string) $query_key));
     return is_string($query_key) ? $query_key : '';
 };
 
@@ -1554,16 +1983,15 @@ $ultracache_hard_security_paths = array_merge(
         '/wc-api/',
         '/ultracache-varnishtest/',
     ),
-    !empty($runtime_config['woo_safe_mode']) ? (array) ($runtime_config['woocommerce_dynamic_paths'] ?? array()) : array()
+    (array) ($runtime_config['woocommerce_dynamic_paths'] ?? array())
 );
 $ultracache_hard_security_paths = array_values(array_unique($ultracache_hard_security_paths));
 
 $ultracache_internal_control_query_args = array(
-    'ultracache_critical_css_source',
     'ultracache_revalidate',
     'ultracache_rt',
     'ultracache_rv',
-
+    'ultracache_bucket',
     'ultracache_store_profile',
     'ultracache_callback_profile',
     'ultracache_store_profile_verbose',
@@ -1597,7 +2025,6 @@ $ultracache_has_internal_control_query_marker = static function ($query_vars) us
 $ultracache_has_internal_control_header_marker = static function () {
     foreach (array(
         'HTTP_X_ULTRACACHE_REVALIDATE',
-        'HTTP_X_ULTRACACHE_RUNTIME_TOKEN',
         'HTTP_X_ULTRACACHE_TOKEN',
         'HTTP_X_ULTRACACHE_PROFILE_BYPASS',
         'HTTP_X_ULTRACACHE_STORE_PROFILE',
@@ -1729,7 +2156,9 @@ if (!empty($parts['query'])) {
 }
 
 $ultracache_normalize_woo_query_key = static function ($key) {
-    return (string) $key;
+    $key = strtolower((string) $key);
+    $key = preg_replace('/[^a-z0-9_-]/', '', $key);
+    return is_string($key) ? $key : '';
 };
 $normalized_woo_query_vars = array();
 foreach ((array) $query_vars as $query_key => $query_value) {
@@ -1742,8 +2171,7 @@ foreach ((array) $query_vars as $query_key => $query_value) {
     }
 }
 
-$woo_route_query_rules = !empty($runtime_config['woo_safe_mode']) ? (array) ($runtime_config['woocommerce_dynamic_query_rules'] ?? array()) : array();
-foreach ($woo_route_query_rules as $woo_query_rule) {
+foreach ((array) ($runtime_config['woocommerce_dynamic_query_rules'] ?? array()) as $woo_query_rule) {
     if (!is_array($woo_query_rule) || $path !== (string) ($woo_query_rule['path'] ?? '/')) {
         continue;
     }
@@ -1802,81 +2230,85 @@ if ('' === $cache_key_path) {
     $cache_key_path = 'index';
 }
 
+$accept = (string) ultracache_advanced_cache_server_var('HTTP_ACCEPT', '');
+$active_html_buckets = array_fill_keys((array) ($runtime_config['html_variant_buckets'] ?? array('orig')), true);
+$ultracache_accept_allows_exact_media_type = static function ($header_value, $media_type) {
+    $media_type = strtolower(trim((string) $media_type));
+    if (1 !== preg_match('/\A[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+\z/', $media_type)) {
+        return false;
+    }
+
+    $header_value = substr(strtolower((string) $header_value), 0, 8192);
+    $allowed = false;
+    foreach (array_slice(explode(',', $header_value), 0, 64) as $range) {
+        $parts = array_map('trim', explode(';', (string) $range));
+        $token = (string) array_shift($parts);
+        if ($token !== $media_type) {
+            continue;
+        }
+
+        $quality = 1.0;
+        foreach ($parts as $parameter) {
+            $parameter = trim((string) $parameter);
+            if (1 !== preg_match('/\Aq\s*=/i', $parameter)) {
+                continue;
+            }
+            if (1 === preg_match('/\Aq\s*=\s*(0(?:\.\d+)?|1(?:\.0+)?)\z/i', $parameter, $matches)) {
+                $quality = max(0.0, min(1.0, (float) $matches[1]));
+            }
+            break;
+        }
+
+        if ($quality <= 0.0) {
+            return false;
+        }
+        $allowed = true;
+    }
+
+    return $allowed;
+};
+$bucket = 'orig';
+if (isset($active_html_buckets['avif']) && $ultracache_accept_allows_exact_media_type($accept, 'image/avif')) {
+    $bucket = 'avif';
+} elseif (isset($active_html_buckets['webp']) && $ultracache_accept_allows_exact_media_type($accept, 'image/webp')) {
+    $bucket = 'webp';
+}
+
 $normalized = $scheme . '://' . strtolower((string) $parts['host']) . (isset($parts['port']) ? ':' . (int) $parts['port'] : '') . '/' . ltrim((string) ($parts['path'] ?? '/'), '/');
 if (!empty($normalized_query_vars)) {
-    $cache_key_path .= '/.query-family-' . md5($normalized);
     $normalized .= '?' . http_build_query($normalized_query_vars, '', '&', PHP_QUERY_RFC3986);
 }
 $hash = md5($normalized);
-if (ultracache_page_cache_has_cookie_variants($runtime_config['cookie_policy_rules'])) {
-    $ultracache_public_cookies = ultracache_page_cache_public_cookie_values($runtime_config['cookie_policy_rules'],
-        (array) ($_COOKIE ?? array()), ultracache_advanced_cache_server_var('HTTP_COOKIE', ''));
-    $cache_key_path .= '/.cookie-' . ultracache_page_cache_cookie_variant_key($ultracache_public_cookies);
-}
-$cache_file = $ultracache_cache_base_dir . '/' . $host . '/' . $cache_key_path . '/index-' . $hash . '.html';
-if (!ultracache_advanced_cache_is_valid_cache_payload_file($cache_file, $ultracache_cache_base_dir) || !is_readable($cache_file) || @filesize($cache_file) < 1) {
+$cache_file = $ultracache_cache_base_dir . '/' . $host . '/' . $cache_key_path . '/index-' . $bucket . '-' . $hash . '.html';
+if (!ultracache_advanced_cache_is_valid_cache_payload_file($cache_file, $ultracache_cache_base_dir) || !file_exists($cache_file) || !is_readable($cache_file)) {
     return;
 }
 
-$publication_snapshot = ultracache_page_cache_open_snapshot($cache_file);
-if (!$publication_snapshot) {
-    if ($ultracache_native_session_candidate) { $GLOBALS['ultracache_php_session_hit_refusal'] = 'approval-unavailable'; }
-    return;
-}
-$publication = $publication_snapshot['metadata'];
-$ultracache_session_approval = $publication['php_session_public'] ?? null;
-if (array_key_exists('php_session_public',$publication)) {
-    if (empty($runtime_config['unused_php_session_cache_enabled'])) { $GLOBALS['ultracache_php_session_hit_refusal'] = 'feature-disabled'; return; }
-    if (!is_array($ultracache_session_approval)
-        || ($ultracache_session_approval['version'] ?? null) !== 1
-        || !is_string($ultracache_session_approval['settings_identity'] ?? null)
-        || !hash_equals($runtime_config['php_session_settings_identity'],$ultracache_session_approval['settings_identity'])) {
-        $GLOBALS['ultracache_php_session_hit_refusal'] = 'approval-not-current'; return;
-    }
-    // A settings save can replace this file while FPM still executes its old
-    // OPcache entry. Reuse the existing small drop-in header as the current
-    // configuration authority; never query SQL/bootstrap WP for a session HIT.
-    $ultracache_live_dropin = @fopen(__FILE__,'rb');
-    $ultracache_live_header = $ultracache_live_dropin ? fread($ultracache_live_dropin,512) : false;
-    if ($ultracache_live_dropin) { fclose($ultracache_live_dropin); }
-    if (!is_string($ultracache_live_header)
-        || !preg_match('/Embedded Runtime Config Hash: ([a-f0-9]{64})/',$ultracache_live_header,$ultracache_live_match)
-        || !hash_equals('__ULTRACACHE_RUNTIME_CONFIG_HASH__',$ultracache_live_match[1])
-        || !preg_match('/Drop-in Build: ([^\r\n]+)/',$ultracache_live_header,$ultracache_live_match)
-        || trim($ultracache_live_match[1]) !== '__ULTRACACHE_DROPIN_BUILD__') {
-        $GLOBALS['ultracache_php_session_hit_refusal'] = 'runtime-policy-not-current'; return;
-    }
-} elseif ($ultracache_native_session_candidate) { $GLOBALS['ultracache_php_session_hit_refusal'] = 'approval-unavailable'; return; }
-$esi_metadata = ultracache_advanced_cache_get_esi_metadata($cache_file, $ultracache_cache_base_dir, $publication);
+$esi_metadata = ultracache_advanced_cache_get_esi_metadata($cache_file, $ultracache_cache_base_dir);
 $is_esi_parent = !empty($esi_metadata);
-// Settings invalidation normally retires this file. A retained publication
-// still requires its proxy; never send raw directives after ESI delivery OFF.
-if ($is_esi_parent && empty($runtime_config['varnish_enabled'])) { return; }
 $litespeed_esi_metadata = !empty($runtime_config['litespeed_enabled'])
-    ? ultracache_advanced_cache_get_litespeed_esi_metadata($cache_file, $ultracache_cache_base_dir, $publication, $publication_snapshot)
+    ? ultracache_advanced_cache_get_litespeed_esi_metadata($cache_file, $ultracache_cache_base_dir)
     : array();
 $is_litespeed_esi_parent = !empty($litespeed_esi_metadata);
 
 /*
  * WooCommerce session cookies remain a normal full-page cache bypass unless
- * this exact cache object is a verified Woo mini-cart ESI parent for the
- * selected native provider. A Varnish candidate can refill its proxy cache
- * from these already-public stored bytes, without rendering/storing a new
- * personalized document. All earlier request/path/cookie checks still apply.
+ * this exact cache object is a verified native LiteSpeed Woo mini-cart ESI
+ * parent. The exception is intentionally evaluated only after the canonical
+ * cache file and its `.lsesi` sidecar have both been validated, so it cannot
+ * affect Varnish, non-ESI LiteSpeed pages, dynamic WooCommerce paths, query
+ * requests, logged-in sessions, or any other unsafe cookie.
  */
 $ultracache_litespeed_woocommerce_shared_parent = false;
-$ultracache_varnish_woocommerce_shared_parent = false;
 if ($ultracache_has_woocommerce_session_cookie) {
     $ultracache_litespeed_woocommerce_shared_parent = !empty($runtime_config['litespeed_enabled'])
         && empty($runtime_config['varnish_enabled'])
         && $is_litespeed_esi_parent
         && !empty($litespeed_esi_metadata['woocommerceMiniCart']);
 
-    $ultracache_varnish_woocommerce_shared_parent = ultracache_page_cache_is_varnish_woo_esi_cached_parent(
-        !empty($runtime_config['varnish_enabled']), $esi_metadata,
-        ultracache_advanced_cache_server_var('HTTP_X_ULTRACACHE_ESI_CANDIDATE', ''),
-        ultracache_advanced_cache_server_var('HTTP_SURROGATE_CAPABILITY', '')
-    );
+    if (!$ultracache_litespeed_woocommerce_shared_parent) {
+        return;
+    }
 }
 
 $ultracache_get_accept_encoding_quality = static function ($header_value, $encoding_name) {
@@ -1924,7 +2356,7 @@ $gzip_quality = $ultracache_get_accept_encoding_quality($encoding, 'gzip');
 
 if (!$is_esi_parent && !$is_litespeed_esi_parent && $brotli_quality > 0.0) {
     $encoding_candidates[] = array(
-        'file'     => ultracache_page_cache_encoded_path($cache_file, $publication, 'br'),
+        'file'     => $cache_file . '.br',
         'bucket'   => 'brotli',
         'header'   => 'br',
         'quality'  => $brotli_quality,
@@ -1933,7 +2365,7 @@ if (!$is_esi_parent && !$is_litespeed_esi_parent && $brotli_quality > 0.0) {
 }
 if (!$is_litespeed_esi_parent && $gzip_quality > 0.0) {
     $encoding_candidates[] = array(
-        'file'     => ultracache_page_cache_encoded_path($cache_file, $publication, 'gz'),
+        'file'     => $cache_file . '.gz',
         'bucket'   => 'gzip',
         'header'   => 'gzip',
         'quality'  => $gzip_quality,
@@ -1953,11 +2385,8 @@ usort(
 
 foreach ($encoding_candidates as $candidate) {
     $candidate_file = (string) $candidate['file'];
-    if (!$ultracache_advanced_cache_is_cache_path($candidate_file)) { continue; }
-    if (!is_file($candidate_file) || !is_readable($candidate_file) || @filesize($candidate_file) < 1) {
-        // A referenced encoding disappeared. WordPress can restore it from
-        // the cached HTML and report real IO failure through Error History.
-        return;
+    if (!$ultracache_advanced_cache_is_cache_path($candidate_file) || !file_exists($candidate_file) || !is_readable($candidate_file)) {
+        continue;
     }
 
     $serve_file = $candidate_file;
@@ -1966,18 +2395,8 @@ foreach ($encoding_candidates as $candidate) {
     break;
 }
 
-
-
-$ultracache_delivery_selection_complete = true;
-} finally {
-    if (is_array($ultracache_delivery_entry) && !$ultracache_delivery_selection_complete) {
-        if (!headers_sent()) {
-            foreach (ultracache_varnish_delivery_publication_conflict_headers($_SERVER,
-                defined('ULTRACACHE_VARNISH_PASSWORD') ? ULTRACACHE_VARNISH_PASSWORD : '',
-                'public-publication-unavailable', headers_list()) as $name => $value) { header($name . ': ' . $value); }
-        }
-        ultracache_varnish_delivery_refuse(409, 'public-publication-unavailable');
-    }
+if (!ultracache_advanced_cache_is_valid_cache_payload_file($serve_file, $ultracache_cache_base_dir) || !is_readable($serve_file)) {
+    return;
 }
 
 /**
@@ -2059,12 +2478,22 @@ function ultracache_advanced_cache_get_litespeed_url_tag($url, $home_url = '')
 }
 
 
-/** Read the validated semantic LiteSpeed tags stored with one cached HTML object. */
-function ultracache_advanced_cache_get_litespeed_semantic_tags($cache_file, $base_dir, $publication = null)
+/** Read bounded semantic LiteSpeed tags stored beside one cached HTML object. */
+function ultracache_advanced_cache_get_litespeed_semantic_tags($cache_file, $base_dir)
 {
     $cache_file = (string) $cache_file;
-    if (!ultracache_advanced_cache_is_valid_cache_payload_file($cache_file, $base_dir)) { return array(); }
-    $decoded = is_array($publication) ? array('version' => 1, 'tags' => $publication['tags']) : null;
+    $marker = $cache_file . '.lstags';
+    if (!ultracache_advanced_cache_is_valid_cache_payload_file($cache_file, $base_dir)
+        || !ultracache_advanced_cache_is_allowed_file_path($marker, true)
+        || !is_readable($marker)) {
+        return array();
+    }
+
+    $raw = ultracache_advanced_cache_safe_file_get_contents($marker);
+    if (!is_string($raw) || '' === trim($raw)) {
+        return array();
+    }
+    $decoded = json_decode($raw, true);
     if (!is_array($decoded) || 1 !== (int) ($decoded['version'] ?? 0) || !is_array($decoded['tags'] ?? null)) {
         return array();
     }
@@ -2079,6 +2508,9 @@ function ultracache_advanced_cache_get_litespeed_semantic_tags($cache_file, $bas
             continue;
         }
         $tags[$tag] = $tag;
+        if (count($tags) >= 48) {
+            break;
+        }
     }
     return array_values($tags);
 }
@@ -2088,6 +2520,7 @@ function ultracache_advanced_cache_get_litespeed_semantic_tags($cache_file, $bas
  *
  * @param array  $config    Runtime configuration.
  * @param bool   $cacheable Whether this response should receive a positive shared TTL.
+ * @param string $bucket    Active UltraCache HTML bucket.
  * @param string    $url                 Exact public request URL.
  * @param bool|null $litespeed_cacheable Optional LSCache-specific override.
  * @param array     $esi_metadata        Optional normalized Varnish ESI parent metadata.
@@ -2096,44 +2529,40 @@ function ultracache_advanced_cache_get_litespeed_semantic_tags($cache_file, $bas
  * @param bool      $litespeed_woocommerce_shared_parent Whether this request uses the Woo ESI shared-parent vary bucket.
  * @return void
  */
-function ultracache_advanced_cache_send_shared_html_headers(array $config, $cacheable = true, $url = '', $litespeed_cacheable = null, array $esi_metadata = array(), array $litespeed_semantic_tags = array(), array $litespeed_esi_metadata = array(), $litespeed_woocommerce_shared_parent = false, $varnish_public_snapshot = false)
+function ultracache_advanced_cache_send_shared_html_headers(array $config, $cacheable = true, $bucket = 'orig', $url = '', $litespeed_cacheable = null, array $esi_metadata = array(), array $litespeed_semantic_tags = array(), array $litespeed_esi_metadata = array(), $litespeed_woocommerce_shared_parent = false)
 {
     $shared_cache_enabled = !empty($config['shared_cache_delivery_enabled']);
+    $shared_cache_proof_expires_at = max(0, (int) ($config['shared_cache_control_proof_expires_at'] ?? 0));
+    $shared_cache_control_verified = !empty($config['shared_cache_control_verified'])
+        && (0 === $shared_cache_proof_expires_at || $shared_cache_proof_expires_at > time());
     $litespeed_enabled = !empty($config['litespeed_enabled']);
     $litespeed_esi_parent = $litespeed_enabled
         && !empty($litespeed_esi_metadata)
-        && 2 === (int) ($litespeed_esi_metadata['version'] ?? 0)
+        && 1 === (int) ($litespeed_esi_metadata['version'] ?? 0)
         && (int) ($litespeed_esi_metadata['fragmentCount'] ?? 0) > 0;
-    if (headers_sent()) { return; }
-    if (!$shared_cache_enabled) {
-        // Match PHP delivery: cached HTML must recheck cookies on navigation.
-        $browser_policy_present = false;
-        foreach (headers_list() as $line) {
-            if (0 === stripos($line, 'Cache-Control:')) { $browser_policy_present = true; break; }
-        }
-        if (!$cacheable || !$browser_policy_present) {
-            header('Cache-Control: ' . ($cacheable ? 'max-age=0, must-revalidate' : 'private, no-store, max-age=0, must-revalidate'), true);
-        }
-        if (!$litespeed_enabled) { return; }
+    if (headers_sent() || (!$shared_cache_enabled && !$litespeed_enabled)) {
+        return;
     }
 
-    $shared_cache_minutes = max(1, min(525600, (int) ($config['cache_fresh_ttl_minutes'] ?? $config['shared_cache_managed_ttl_minutes'] ?? 1440)));
+    $shared_cache_minutes = $shared_cache_control_verified
+        ? max(1, min(525600, (int) ($config['shared_cache_managed_ttl_minutes'] ?? 1440)))
+        : max(1, min(1440, (int) ($config['shared_cache_ttl_only_minutes'] ?? 10)));
     $shared_cache_seconds = $shared_cache_minutes * 60;
     $litespeed_minutes = max(1, min(525600, (int) ($config['cache_fresh_ttl_minutes'] ?? 1440)));
     $litespeed_seconds = $litespeed_minutes * 60;
 
     if ($shared_cache_enabled) {
-        $is_esi_parent = (int) ($esi_metadata['fragmentCount'] ?? 0) > 0 && in_array((int) ($esi_metadata['version'] ?? 0), array(1, 2, 3, 4), true);
+        $is_esi_parent = !empty($esi_metadata) && in_array((int) ($esi_metadata['version'] ?? 0), array(1, 2, 3, 4), true);
         if ($is_esi_parent && function_exists('header_remove')) {
             header_remove('ETag');
             header_remove('Last-Modified');
         }
-        $esi_count = $is_esi_parent ? max(1, (int) ($esi_metadata['fragmentCount'] ?? 1)) : 0;
+        $esi_count = $is_esi_parent ? max(1, min(64, (int) ($esi_metadata['fragmentCount'] ?? 1))) : 0;
         $esi_public_count = $is_esi_parent ? max(0, min($esi_count, (int) ($esi_metadata['publicCount'] ?? $esi_count))) : 0;
         $esi_private_count = $is_esi_parent ? max(0, min($esi_count - $esi_public_count, (int) ($esi_metadata['privateCount'] ?? 0))) : 0;
         $esi_unique_count = $is_esi_parent ? max(1, min($esi_count, (int) ($esi_metadata['uniqueFragmentCount'] ?? $esi_count))) : 0;
-        $esi_min_ttl = $is_esi_parent ? max(0, (int) ($esi_metadata['minTtl'] ?? 0)) : 0;
-        $esi_max_ttl = $is_esi_parent ? max($esi_min_ttl, (int) ($esi_metadata['maxTtl'] ?? $esi_min_ttl)) : 0;
+        $esi_min_ttl = $is_esi_parent ? max(0, min(604800, (int) ($esi_metadata['minTtl'] ?? 0))) : 0;
+        $esi_max_ttl = $is_esi_parent ? max($esi_min_ttl, min(604800, (int) ($esi_metadata['maxTtl'] ?? $esi_min_ttl))) : 0;
 
         if (!$cacheable) {
             header('Cache-Control: private, no-store, max-age=0, must-revalidate', true);
@@ -2151,20 +2580,15 @@ function ultracache_advanced_cache_send_shared_html_headers(array $config, $cach
                 header('X-UltraCache-ESI-TTL-Max: ' . (string) $esi_max_ttl);
             }
         } else {
-            $stale_seconds = max(0, (int) ($config['varnish_stale_while_revalidate_seconds'] ?? 0));
-            $cache_control = 'public, max-age=0, s-maxage=' . (string) $shared_cache_seconds
-                . ', stale-while-revalidate=' . (string) $stale_seconds;
+            $stale_seconds = $shared_cache_control_verified
+                ? max(0, min(86400, (int) ($config['varnish_stale_while_revalidate_seconds'] ?? 0)))
+                : 0;
+            $cache_control = 'public, max-age=0, s-maxage=' . (string) $shared_cache_seconds;
+            if ($stale_seconds > 0) {
+                $cache_control .= ', stale-while-revalidate=' . (string) $stale_seconds;
+            }
 
-            $browser_policy_present = false;
-            foreach (headers_list() as $line) {
-                if (0 === stripos($line, 'Cache-Control:')) { $browser_policy_present = true; break; }
-            }
-            if (!$browser_policy_present) { header('Cache-Control: ' . $cache_control, true); }
-            if (true === ($esi_metadata['cookieDelivery'] ?? false) && !empty($esi_metadata['deliveryPrepare'])) {
-                header('X-UltraCache-Cookie-Delivery: 1');
-                header('X-UltraCache-Delivery-Prepare: ' . $esi_metadata['deliveryPrepare']);
-                header('X-UltraCache-ESI-Private-Count: 0');
-            }
+            header('Cache-Control: ' . $cache_control, true);
             if ($is_esi_parent) {
                 header('Surrogate-Control: content="ESI/1.0"', true);
                 header('X-UltraCache-ESI: 1');
@@ -2175,17 +2599,15 @@ function ultracache_advanced_cache_send_shared_html_headers(array $config, $cach
                 header('X-UltraCache-ESI-TTL-Min: ' . (string) $esi_min_ttl);
                 header('X-UltraCache-ESI-TTL-Max: ' . (string) $esi_max_ttl);
                 $esi_candidate = ultracache_advanced_cache_server_var('HTTP_X_ULTRACACHE_ESI_CANDIDATE', '');
-                if ($esi_private_count > 0 && ('1' !== $esi_candidate || $varnish_public_snapshot)) {
+                $esi_woocommerce_mini_cart = !empty($esi_metadata['woocommerceMiniCart']);
+                if ($esi_private_count > 0 && $esi_woocommerce_mini_cart && '1' !== $esi_candidate) {
                     header('X-UltraCache-ESI-Shared-Parent: 1');
-                    if (!empty($esi_metadata['deliveryPrepare'])) {
-                        header('X-UltraCache-Delivery-Prepare: ' . $esi_metadata['deliveryPrepare']);
-                    }
                 }
             }
             header('X-UltraCache-Cacheable: 1');
             header('X-UltraCache-Surrogate-TTL: ' . (string) $shared_cache_seconds);
             header('X-UltraCache-Stale-While-Revalidate: ' . (string) $stale_seconds);
-            header('X-UltraCache-Shared-Cache-Mode: managed');
+            header('X-UltraCache-Shared-Cache-Mode: ' . ($shared_cache_control_verified ? 'managed' : 'ttl-only'));
         }
     }
 
@@ -2196,9 +2618,7 @@ function ultracache_advanced_cache_send_shared_html_headers(array $config, $cach
     // phpcs:ignore WordPress.WP.AlternativeFunctions.parse_url_parse_url -- The advanced-cache drop-in loads before wp_parse_url() is available.
     $url_parts = parse_url((string) $url);
     $litespeed_cacheable = null === $litespeed_cacheable ? $cacheable : (bool) $litespeed_cacheable;
-    $litespeed_cacheable = $litespeed_cacheable && (!is_array($url_parts) || empty($url_parts['query']))
-        && !ultracache_page_cache_public_cookie_values((array) ($config['cookie_policy_rules'] ?? array()),
-            (array) ($_COOKIE ?? array()), ultracache_advanced_cache_server_var('HTTP_COOKIE', ''));
+    $litespeed_cacheable = $litespeed_cacheable && (!is_array($url_parts) || empty($url_parts['query']));
     if (!$litespeed_cacheable) {
         header('X-LiteSpeed-Cache-Control: no-cache' . ($litespeed_esi_parent ? ',esi=on' : ''), true);
         if ($litespeed_esi_parent) {
@@ -2232,162 +2652,41 @@ function ultracache_advanced_cache_send_shared_html_headers(array $config, $cach
         header('X-LiteSpeed-Tag: ' . implode(',', array_values(array_unique($tags))), true);
     }
 
-    if ($litespeed_woocommerce_shared_parent) {
+    if (!empty($config['html_vary_accept'])) {
+        $bucket = in_array((string) $bucket, array('orig', 'webp', 'avif'), true) ? (string) $bucket : 'orig';
+        $vary_value = $litespeed_woocommerce_shared_parent ? 'uc_woo_esi_' . $bucket : 'uc_' . $bucket;
+        header('X-LiteSpeed-Vary: value=' . $vary_value, true);
+    } elseif ($litespeed_woocommerce_shared_parent) {
         header('X-LiteSpeed-Vary: value=uc_woo_esi', true);
     }
 }
 
-$ultracache_delivery_snapshot_captured = false;
-try {
-$litespeed_semantic_tags = (!empty($runtime_config['litespeed_enabled']) || $is_litespeed_esi_parent)
-    ? ultracache_advanced_cache_get_litespeed_semantic_tags($cache_file, $ultracache_cache_base_dir, $publication)
-    : array();
+$litespeed_semantic_tags = ultracache_advanced_cache_get_litespeed_semantic_tags($cache_file, $ultracache_cache_base_dir);
 
 $fresh_ttl = max(60, (int) ($runtime_config['cache_fresh_ttl_minutes'] ?? 1440) * 60);
 $max_stale = max($fresh_ttl, (int) ($runtime_config['cache_max_stale_minutes'] ?? 2880) * 60);
-// Freshness belongs to the captured atomic HTML publication.
-$freshness_mtime = $publication_snapshot['mtime'];
-$age = $freshness_mtime ? max(0, time() - (int) $freshness_mtime) : 0;
-// An expired Apache alias returns through the ordinary WordPress cache
-// reader, which renews expired HTML or republishes its current static alias.
-if (!empty($_SERVER['REDIRECT_UC_STATIC_REBUILD'])) {
-    return;
+$freshness_mtime = $ultracache_get_filemtime($cache_file . '.fresh');
+if (!$freshness_mtime) {
+    $freshness_mtime = $ultracache_get_filemtime($cache_file);
 }
+$age = $freshness_mtime ? max(0, time() - (int) $freshness_mtime) : 0;
 $serve_until = !empty($runtime_config['stale_while_revalidate_enabled']) ? $max_stale : $fresh_ttl;
 if ($age > $serve_until) {
     return;
 }
 
-// Native WordPress can resolve DB-backed salts only after bootstrap. Let its
-// normal stale-response path send the response and authenticate the background
-// refresh, rather than claiming it was queued with an unavailable early key.
-if (!empty($runtime_config['stale_while_revalidate_enabled']) && $age > $fresh_ttl
-    && '' === $ultracache_runtime_control_secret) {
-    return;
-}
-
-// Keep the selected payload stable through validator calculation and output.
-// No reader lock, body-size limit or metadata sidecar is required for this snapshot.
-$cached_html = 'identity' === $encoding_bucket
-    ? ultracache_page_cache_read_snapshot($publication_snapshot)
-    : ultracache_advanced_cache_safe_file_get_contents($serve_file);
-if ((!is_string($cached_html) || '' === $cached_html) && 'identity' !== $encoding_bucket) {
-    $cached_html = ultracache_page_cache_read_snapshot($publication_snapshot);
-    $serve_file = $cache_file; $encoding_bucket = 'identity'; $content_encoding = '';
-}
-if (!is_string($cached_html) || '' === $cached_html) {
-    return;
-}
-
-if (is_array($ultracache_delivery_entry)) {
-    $delivery_manifest = ultracache_varnish_delivery_bind_snapshot($ultracache_delivery_entry, $publication_snapshot,
-        $normalized, 'html', $ultracache_public_cookies ?? array(), $runtime_config['cookie_policy_digest']);
-    if (false === $delivery_manifest) {
-        if (!headers_sent()) {
-            foreach (ultracache_varnish_delivery_publication_conflict_headers($_SERVER,
-                defined('ULTRACACHE_VARNISH_PASSWORD') ? ULTRACACHE_VARNISH_PASSWORD : '',
-                'publication-binding-mismatch', headers_list()) as $name => $value) { header($name . ': ' . $value); }
-        }
-        ultracache_varnish_delivery_refuse(409, 'publication-binding-mismatch');
-    }
-    $GLOBALS['ultracache_varnish_delivery_snapshot'] = array('snapshot' => $publication_snapshot, 'manifest' => $delivery_manifest,
-        'file' => $cache_file,
-        'remainingFresh' => max(0, (int) floor($freshness_mtime + $fresh_ttl - $publication_snapshot['captured_at'])),
-        'remainingAllowed' => max(0, (int) floor($freshness_mtime + $serve_until - $publication_snapshot['captured_at'])));
-    $ultracache_delivery_snapshot_captured = true;
-    if ('parent-snapshot' === $ultracache_delivery_entry['phase']) {
-        $remaining_fresh = max(0, (int) floor($freshness_mtime + $fresh_ttl - microtime(true)));
-        $remaining_stale = max(0, (int) floor($freshness_mtime + $serve_until - microtime(true)) - $remaining_fresh);
-        header('Content-Type: text/html; charset=UTF-8');
-        ultracache_page_cache_send_variant_headers( $runtime_config['cookie_policy_rules'],
-            $runtime_config['cookie_policy_digest'], !empty($publication['cookie_vary_owned']));
-        ultracache_advanced_cache_send_shared_html_headers($runtime_config, true, $normalized, true,
-            $esi_metadata, $litespeed_semantic_tags, $litespeed_esi_metadata, false, true);
-        header('Cache-Control: public, max-age=0, s-maxage=' . $remaining_fresh . ', stale-while-revalidate=' . $remaining_stale, true);
-        ultracache_page_cache_send_response_headers($publication['response_headers'] ?? null);
-        header('X-UltraCache-Surrogate-TTL: ' . $remaining_fresh);
-        header('X-UltraCache-Stale-While-Revalidate: ' . $remaining_stale);
-        header('X-UltraCache-Delivery-Recovery: public-snapshot-v1');
-        header('X-UltraCache-Delivery-Request: ' . $ultracache_delivery_entry['requestId']);
-        header('X-UltraCache-Delivery-Original-URL: ' . $ultracache_delivery_entry['originalUrl']);
-        echo $publication_snapshot['body']; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Bound public publication.
-        exit;
-    }
-    if (!defined('DONOTCACHEPAGE')) { define('DONOTCACHEPAGE', true); }
-    return; // WordPress and real providers now run against the unchanged original route.
-}
-
-// A Shared native session can be empty or contain a real cart/one-shot notice.
-// This is not a cookie-policy bypass: let Woo validate/load its own state, then
-// WordPress can still serve the same public HIT when that actual state permits.
-// The native continuation already performs that bootstrap before delivery; keep
-// its provider-free public snapshot path intact. Native LiteSpeed keeps its own
-// existing ESI/identity path.
-$ultracache_has_owned_prepare_path = !empty($runtime_config['varnish_enabled'])
-    && '1' === ultracache_advanced_cache_server_var('HTTP_X_ULTRACACHE_ESI_CANDIDATE', '')
-    && preg_match('~\bESI/1\.0\b~i', ultracache_advanced_cache_server_var('HTTP_SURROGATE_CAPABILITY', ''))
-    && !empty($esi_metadata['deliveryPrepare']) && !empty($esi_metadata['privateCount']);
-if (!empty($runtime_config['woocommerce_contract_active']) && $ultracache_has_native_woocommerce_session
-    && empty($runtime_config['litespeed_enabled']) && !$ultracache_has_owned_prepare_path) {
-    $GLOBALS['ultracache_woocommerce_application_bootstrap'] = true;
-    return;
-}
-
-$ultracache_native_session_hit = null;
-$ultracache_prepare_session_hit = static function () use ($ultracache_session_approval, $runtime_config, &$ultracache_native_session_hit) {
-    if ($ultracache_session_approval === null) { return true; }
-    $module = __ULTRACACHE_PHP_SESSION_HIT_FILE__;
-    if (!is_readable($module)) { $GLOBALS['ultracache_php_session_hit_refusal'] = 'native-module-unavailable'; return false; }
-    require_once $module;
-    $ultracache_native_session_hit = Ultra_Cache_PHP_Session_Public_Hit::prepare($ultracache_session_approval,
-        $runtime_config['php_session_settings_identity'], (array)($_COOKIE ?? array()), ultracache_advanced_cache_server_var('HTTP_COOKIE',''));
-    if (!in_array($ultracache_native_session_hit['reason'],array('approved-current-empty-session','approved-new-native-session'),true)) {
-        $GLOBALS['ultracache_php_session_hit_refusal'] = $ultracache_native_session_hit['reason']; return false;
-    }
-    return true;
-};
-$ultracache_send_session_hit_headers = static function () use (&$ultracache_native_session_hit) {
-    if ($ultracache_native_session_hit === null) { return; }
-    // Proxy objects have no same-request native state authority. They must pass
-    // this response; UltraCache's local HTML HIT still avoids WordPress entirely.
-    header('Cache-Control: private, no-store'); header('Surrogate-Control: no-store');
-    header('X-LiteSpeed-Cache-Control: no-cache'); header('X-Accel-Expires: 0');
-    header('X-UltraCache-Cacheable: 0'); header('X-UltraCache-Page-Cacheable: 0');
-    header('X-UltraCache-Surrogate-TTL: 0'); header('X-UltraCache-Stale-While-Revalidate: 0');
-    header('X-UltraCache-Shared-Cache-State: native-session-current-state-required');
-    header('X-UltraCache-PHP-Session: '.$ultracache_native_session_hit['reason']);
-};
-$ultracache_send_delivery_parent_source = static function () use ($runtime_config, $esi_metadata, &$ultracache_native_session_hit) {
-    // Ephemeral origin provenance: this branch served an existing public
-    // publication without bootstrapping WordPress or running its providers.
-    // Never write this proof into publication response-header metadata.
-    if (empty($runtime_config['varnish_enabled']) || $ultracache_native_session_hit !== null
-        || (empty($esi_metadata['privateCount']) && empty($esi_metadata['cookieDelivery'])) || empty($esi_metadata['deliveryPrepare'])) { return; }
-    foreach (headers_list() as $field) {
-        if (preg_match('/\ASet-Cookie\s*:/i', $field)) { return; }
-    }
-    header('X-UltraCache-Delivery-Parent-Source: public-snapshot-v1');
-};
-
 if (!empty($runtime_config['stale_while_revalidate_enabled']) && $age > $fresh_ttl && $age <= $max_stale) {
-    // Confirm that the signed request was sent before claiming it was queued.
-    // On a transport failure, normal WordPress still serves this stale object
-    // and its dispatcher records the actual cause through Error History.
-    if (!$ultracache_queue_revalidate($normalized, $ultracache_runtime_control_secret, (string) ($runtime_config['configured_site_base'] ?? ''), $ultracache_public_cookies ?? array())) {
-        return;
-    }
-    if (!$ultracache_prepare_session_hit()) { return; }
+    $lock_file = $ultracache_get_revalidate_lock_path($cache_file);
+    $should_revalidate = $ultracache_try_acquire_revalidate_lock($lock_file, $max_stale);
+
+    $ultracache_record_hit($bucket, $encoding_bucket, true);
     $validator_metadata = (empty($esi_metadata) && !$is_litespeed_esi_parent)
-        ? ultracache_advanced_cache_get_validator_metadata($serve_file, $encoding_bucket, $cached_html, $publication_snapshot)
+        ? ultracache_advanced_cache_get_validator_metadata($serve_file, $encoding_bucket)
         : array();
     header('Content-Type: text/html; charset=UTF-8');
-    ultracache_page_cache_send_variant_headers( $runtime_config['cookie_policy_rules'],
-        $runtime_config['cookie_policy_digest'], !empty($publication_snapshot['metadata']['cookie_vary_owned']));
-    ultracache_advanced_cache_send_shared_html_headers($runtime_config, false, $normalized, null, $esi_metadata, $litespeed_semantic_tags, $litespeed_esi_metadata, $ultracache_litespeed_woocommerce_shared_parent, $ultracache_varnish_woocommerce_shared_parent);
+    header('Vary: ' . (!empty($runtime_config['html_vary_accept']) ? 'Accept, Accept-Encoding' : 'Accept-Encoding'), false);
+    ultracache_advanced_cache_send_shared_html_headers($runtime_config, false, $bucket, $normalized, null, $esi_metadata, $litespeed_semantic_tags, $litespeed_esi_metadata, $ultracache_litespeed_woocommerce_shared_parent);
     ultracache_advanced_cache_send_validator_headers($validator_metadata);
-    ultracache_page_cache_send_response_headers($publication_snapshot['metadata']['response_headers'] ?? null);
-    $ultracache_send_session_hit_headers();
-    $ultracache_send_delivery_parent_source();
     if (!empty($esi_metadata) && ultracache_advanced_cache_debug_headers_enabled()) {
         header('X-UltraCache-ESI-Validators: disabled');
     }
@@ -2395,6 +2694,7 @@ if (!empty($runtime_config['stale_while_revalidate_enabled']) && $age > $fresh_t
         header('X-UltraCache-LiteSpeed-ESI-Validators: disabled');
     }
     if (!empty($runtime_config['shared_cache_delivery_enabled']) || !empty($runtime_config['varnish_enabled']) || ultracache_advanced_cache_debug_headers_enabled()) {
+        header('X-UltraCache-Variant: ' . $bucket);
     }
     if ('' !== $content_encoding) {
         header('Content-Encoding: ' . $content_encoding);
@@ -2405,21 +2705,39 @@ if (!empty($runtime_config['stale_while_revalidate_enabled']) && $age > $fresh_t
         header('X-Ultra-Cache-Source: advanced-cache');
     }
     header('X-Ultra-Cache-Age: ' . (string) $age);
-    header('X-Ultra-Cache-Revalidate: queued');
+    header('X-Ultra-Cache-Revalidate: ' . ($should_revalidate ? 'queued' : 'pending'));
     if ('HEAD' !== $method) {
-        // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Exact validated full-page cache snapshot.
-        echo $cached_html;
+        $ultracache_advanced_cache_safe_readfile($serve_file);
     }
 
+    if ($should_revalidate) {
+        if (function_exists('fastcgi_finish_request')) {
+            fastcgi_finish_request();
+        } else {
+            if (function_exists('ob_get_level')) {
+                while (ob_get_level() > 0) {
+                    @ob_end_flush();
+                }
+            }
+            @flush();
+        }
+
+        $queued = $ultracache_queue_revalidate($normalized, $ultracache_runtime_control_secret, (string) ($runtime_config['configured_site_base'] ?? ''));
+        if ($queued) {
+            $ultracache_record_background_revalidation();
+        } else {
+            $ultracache_delete_file($lock_file);
+        }
+    }
     exit;
 }
 
+$ultracache_record_hit($bucket, $encoding_bucket, false);
 $is_esi_parent = !empty($esi_metadata);
-if (!$ultracache_prepare_session_hit()) { return; }
 $is_dynamic_esi_parent = $is_esi_parent || $is_litespeed_esi_parent;
 $validator_metadata = $is_dynamic_esi_parent
     ? array()
-    : ultracache_advanced_cache_get_validator_metadata($serve_file, $encoding_bucket, $cached_html, $publication_snapshot);
+    : ultracache_advanced_cache_get_validator_metadata($serve_file, $encoding_bucket);
 $not_modified = !$is_dynamic_esi_parent
     && !headers_sent()
     && !empty($validator_metadata)
@@ -2428,16 +2746,9 @@ $not_modified = !$is_dynamic_esi_parent
 if (!$not_modified) {
     header('Content-Type: text/html; charset=UTF-8');
 }
-ultracache_page_cache_send_variant_headers( $runtime_config['cookie_policy_rules'],
-    $runtime_config['cookie_policy_digest'], !empty($publication_snapshot['metadata']['cookie_vary_owned']));
-// The selected body and metadata come from this validated public publication.
-// Earlier Woo/application admission remains separate from ESI parent approval.
-ultracache_advanced_cache_send_shared_html_headers($runtime_config, true, $normalized, !$not_modified, $esi_metadata, $litespeed_semantic_tags, $litespeed_esi_metadata, $ultracache_litespeed_woocommerce_shared_parent, true);
+header('Vary: ' . (!empty($runtime_config['html_vary_accept']) ? 'Accept, Accept-Encoding' : 'Accept-Encoding'), false);
+ultracache_advanced_cache_send_shared_html_headers($runtime_config, true, $bucket, $normalized, !$not_modified, $esi_metadata, $litespeed_semantic_tags, $litespeed_esi_metadata, $ultracache_litespeed_woocommerce_shared_parent);
 ultracache_advanced_cache_send_validator_headers($validator_metadata);
-ultracache_page_cache_send_response_headers($publication_snapshot['metadata']['response_headers'] ?? null, $not_modified);
-ultracache_page_cache_send_processing_header($publication_snapshot['metadata']);
-$ultracache_send_session_hit_headers();
-$ultracache_send_delivery_parent_source();
 if ($is_esi_parent && ultracache_advanced_cache_debug_headers_enabled()) {
     header('X-UltraCache-ESI-Validators: disabled');
 }
@@ -2445,6 +2756,7 @@ if ($is_litespeed_esi_parent && ultracache_advanced_cache_debug_headers_enabled(
     header('X-UltraCache-LiteSpeed-ESI-Validators: disabled');
 }
 if (!empty($runtime_config['shared_cache_delivery_enabled']) || !empty($runtime_config['varnish_enabled']) || ultracache_advanced_cache_debug_headers_enabled()) {
+    header('X-UltraCache-Variant: ' . $bucket);
 }
 if (!$not_modified && '' !== $content_encoding) {
     header('Content-Encoding: ' . $content_encoding);
@@ -2462,13 +2774,6 @@ if ($not_modified) {
     exit;
 }
 if ('HEAD' !== $method) {
-    // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Exact validated full-page cache snapshot.
-    echo $cached_html;
+    $ultracache_advanced_cache_safe_readfile($serve_file);
 }
 exit;
-
-} finally {
-    if (is_array($ultracache_delivery_entry) && !$ultracache_delivery_snapshot_captured) {
-        ultracache_varnish_delivery_refuse(409, 'public-publication-unavailable');
-    }
-}

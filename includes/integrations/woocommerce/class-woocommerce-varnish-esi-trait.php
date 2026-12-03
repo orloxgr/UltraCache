@@ -8,16 +8,11 @@
 if (!defined('ABSPATH')) {
     exit;
 }
-require_once __DIR__ . '/class-woocommerce-blocks-esi-trait.php';
 
 trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
 {
-    use Ultra_Cache_Engine_WooCommerce_Blocks_ESI_Trait;
     /** @var bool */
     private $woocommerce_varnish_esi_mini_cart_rendered = false;
-
-    /** A real semantic template render was replaced by its signed fragment. */
-    private $woocommerce_varnish_esi_semantic_mini_cart_present = false;
 
     /** @var bool */
     private $woocommerce_varnish_esi_fragment_registered = false;
@@ -33,9 +28,6 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
 
     /** @var array<string,string> */
     private $woocommerce_varnish_esi_secondary_fragment_snapshot = array();
-
-    /** Successfully retained secondary-fragment diagnostics in this request. */
-    private $woocommerce_varnish_esi_secondary_fragment_errors = array();
 
     /** @var bool */
     private $woocommerce_varnish_esi_secondary_fragments_collected = false;
@@ -53,12 +45,7 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
      */
     private function register_woocommerce_varnish_esi_hooks()
     {
-        $this->register_woocommerce_blocks_esi_hooks();
         add_action('init', array($this, 'register_woocommerce_varnish_esi_mini_cart_fragment'), 20);
-        add_action('wp_enqueue_scripts', array($this, 'enqueue_woocommerce_fragment_event_runtime'), -992);
-        add_action('wp_enqueue_scripts', array($this, 'prepare_woocommerce_async_cart_polling_handoff'), PHP_INT_MAX);
-        add_filter('wc_facebook_pixel_id', array($this, 'filter_varnish_esi_facebook_pixel_id'));
-        add_filter('pre_http_request', array($this, 'filter_woocommerce_fragment_pixel_metadata_request'), 0, 3);
         add_filter('ultracache_esi_private_transport_cookie_names', array($this, 'filter_woocommerce_varnish_esi_transport_cookie_names'), 20);
         add_filter('ultracache_esi_private_transport_cookie_prefixes', array($this, 'filter_woocommerce_varnish_esi_transport_cookie_prefixes'), 20);
         add_filter('ultracache_esi_private_definition_transport_declared', array($this, 'filter_woocommerce_varnish_esi_transport_declaration'), 20, 2);
@@ -71,34 +58,7 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
         add_action('wp_footer', array($this, 'ensure_woocommerce_varnish_esi_mini_cart_runtime'), 1);
         add_action('wp_print_footer_scripts', array($this, 'collect_woocommerce_varnish_esi_secondary_fragments'), PHP_INT_MIN);
         add_action('wp_print_footer_scripts', array($this, 'ensure_woocommerce_varnish_esi_mini_cart_runtime'), 0);
-    }
-
-    /** A fragment endpoint does not render a document's advertising pixel. */
-    public function filter_varnish_esi_facebook_pixel_id($pixel_id)
-    {
-        // Meta initializes its pixel at init, before WordPress resolves query
-        // variables. Its AAM settings HTTP request is unrelated to rendering
-        // fragments. Use the provider's public filter, without changing saved
-        // settings, HTTP results, catalog synchronization or cart/session hooks.
-        // Endpoint intent is sufficient here: no private data is granted and
-        // the ESI endpoint retains all token/scope/transport validation. Invalid
-        // fragment requests do not need a pixel either.
-        return '' !== trim(ultracache_query_value('ultracache_esi')) ? '' : $pixel_id;
-    }
-
-    /** A JSON cart refresh does not emit the pixel's document initialization. */
-    public function filter_woocommerce_fragment_pixel_metadata_request($response, $args, $url)
-    {
-        // Keep Meta's pixel and fragment/event hooks enabled. Its automatic
-        // matching configuration is used for document init and order billing,
-        // neither of which runs in Woo's get_refreshed_fragments response.
-        // Returning an actual omission error avoids a fake HTTP/cache success;
-        // the provider handles unavailable AAM independently of cart fragments.
-        if (false !== $response || 'get_refreshed_fragments' !== ultracache_query_value('wc-ajax')
-            || !is_string($url) || !preg_match('~\Ahttps://connect\.facebook\.net/signals/config/json/[0-9]+\z~D', $url)) {
-            return $response;
-        }
-        return new WP_Error('ultracache_cart_fragment_unused_metadata', __('Automatic matching metadata is not needed to deliver cart fragments.', 'ultracache'));
+        add_action('wp_enqueue_scripts', array($this, 'reserve_woocommerce_varnish_esi_browser_opt_in_runtime_module'), -992);
     }
 
     /**
@@ -144,14 +104,7 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
         $result = ultracache_register_varnish_esi_fragment(
             $this->get_woocommerce_varnish_esi_mini_cart_fragment_id(),
             array(
-                'label' => __('WooCommerce classic mini-cart', 'ultracache'),
-                'delivery_modes' => array('native', 'esi', 'ajax'),
-                'native_parts' => array('widget' => array('WC_Widget_Cart'),
-                    'shortcode' => array('ultracache_esi_mini_cart', 'ultracache_varnish_esi_mini_cart')),
                 'scope'                   => 'private',
-                'guest_public'            => true,
-                'ttl'                     => Ultra_Cache_WooCommerce_Application_State::cache_ttl(),
-                'cache_claim'             => array('Ultra_Cache_WooCommerce_Application_State', 'cache_claim'),
                 'cookie_names'            => array(
                     'woocommerce_items_in_cart',
                     'woocommerce_cart_hash',
@@ -160,11 +113,20 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
                 'renderer'                => array($this, 'render_woocommerce_varnish_esi_mini_cart_fragment'),
                 'fallback'                => $this->get_woocommerce_varnish_esi_mini_cart_fallback(),
                 'context_keys'            => array('mode', 'template', 'path', 'args', 'selector'),
+                'max_context_bytes'       => 1024,
+                'max_context_value_bytes' => 512,
+                'max_output_bytes'        => 524288,
+                'max_cookie_header_bytes' => 12288,
                 'needs_main_query'         => false,
             )
         );
 
         if (true === $result) {
+            $this->woocommerce_varnish_esi_fragment_registered = true;
+            return;
+        }
+
+        if (is_wp_error($result) && 'ultracache_esi_fragment_already_registered' === $result->get_error_code()) {
             $this->woocommerce_varnish_esi_fragment_registered = true;
             return;
         }
@@ -194,16 +156,6 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
             'located'       => is_string($located) ? $located : '',
             'args'          => is_array($args) ? $args : array(),
         );
-        // The private renderer returns this whole template, including theme
-        // prefixes/suffixes outside Woo's inner mini-cart semantic hooks.
-        if ('cart/mini-cart.php' === (string) $template_name
-            && $this->should_mark_woocommerce_varnish_esi_auto_mini_cart()) {
-            $this->mark_woocommerce_varnish_esi_auto_mini_cart_start();
-            $index = count($this->woocommerce_varnish_esi_template_stack) - 1;
-            // Pair the attempt even if context encoding failed and no marker
-            // was emitted; the original template then remains intact once.
-            $this->woocommerce_varnish_esi_template_stack[$index]['template_marker'] = true;
-        }
     }
 
     /**
@@ -219,7 +171,6 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
     {
         unset($template_name, $template_path, $located, $args);
         if (!empty($this->woocommerce_varnish_esi_template_stack)) {
-            if (!empty(end($this->woocommerce_varnish_esi_template_stack)['template_marker'])) { $this->mark_woocommerce_varnish_esi_auto_mini_cart_end(); }
             array_pop($this->woocommerce_varnish_esi_template_stack);
         }
     }
@@ -235,16 +186,12 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
         if ($this->woocommerce_varnish_esi_fragment_render_depth > 0 || !$this->is_woocommerce_varnish_esi_adapter_available()) {
             return false;
         }
-        $definition = Ultra_Cache_Varnish_ESI_Registry::instance()->get('woocommerce-mini-cart');
-        if (is_array($definition) && 'native' === ultracache_fragment_delivery_mode($definition)) { return false; }
         if (is_admin() || (function_exists('wp_doing_ajax') && wp_doing_ajax()) || (function_exists('wp_doing_cron') && wp_doing_cron())) {
             return false;
         }
         if (defined('REST_REQUEST') && REST_REQUEST) {
             return false;
         }
-        if ($this->woocommerce_async_cart_enabled()) { return true; }
-        if ($this->get_woocommerce_semantic_esi_provider() === 'litespeed') { return true; }
         if (!function_exists('ultracache_varnish_esi_is_enabled') || !ultracache_varnish_esi_is_enabled()) {
             return false;
         }
@@ -254,68 +201,90 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
         return true;
     }
 
-    /** Share the existing Woo template/context capture with the active native adapter. */
-    private function get_woocommerce_semantic_esi_provider()
-    {
-        return !$this->woocommerce_async_cart_enabled() && $this->is_woocommerce_litespeed_esi_adapter_available()
-            ? 'litespeed' : 'varnish';
-    }
-
-    /** Report context transport failures without replacing the original template. */
-    private function woocommerce_esi_template_context_error($reason, $message, array $detail = array())
-    {
-        if ($this->woocommerce_async_cart_enabled()) { $this->woocommerce_async_cart_failed = true; }
-        return ultracache_esi_fragment_error('varnish', array('id' => $this->get_woocommerce_varnish_esi_mini_cart_fragment_id()),
-            $reason, $message, 'woo-template-context', $detail);
-    }
-
-    /** Relative Woo template identifiers use WordPress path validation, without a byte budget. */
-    private function is_woocommerce_esi_relative_template_path($path, $allow_empty = false)
-    {
-        return ($allow_empty || '' !== $path) && false === strpos($path, "\0")
-            && '/' !== substr($path, 0, 1) && '\\' !== substr($path, 0, 1)
-            && 0 === validate_file($path);
-    }
-
     /**
-     * Transport the complete JSON-representable argument array, with original
-     * keys, scalar types and nested data. Never repair UTF-8 or coerce objects.
+     * Encode bounded scalar WooCommerce template arguments for the signed ESI
+     * context. Unsupported complex arguments make this render ineligible for
+     * automatic ESI rather than changing the theme's output contract.
      *
-     * @return string|WP_Error
+     * @param array $args Template arguments.
+     * @return string
      */
     private function encode_woocommerce_varnish_esi_auto_template_args(array $args)
     {
-        // Use the JSON API's supported depth range, not a smaller plugin budget.
-        try {
-            $json = json_encode($args, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR, 2147483647);
-        } catch (Throwable $error) {
-            return $this->woocommerce_esi_template_context_error('template_args_encode_failed',
-                'The WooCommerce template arguments cannot be encoded without changing their data.',
-                array('exceptionType' => get_class($error), 'jsonError' => $error instanceof JsonException ? $error->getMessage() : ''));
+        $normalized = array();
+        foreach ($args as $key => $value) {
+            $raw_key = (string) $key;
+            $key = sanitize_key($raw_key);
+            if ('' === $key || $key !== $raw_key || count($normalized) >= 16) {
+                return '';
+            }
+            if (is_bool($value) || is_int($value)) {
+                $normalized[$key] = $value;
+                continue;
+            }
+            if (is_float($value) && is_finite($value)) {
+                $normalized[$key] = (string) $value;
+                continue;
+            }
+            if (is_string($value)) {
+                $value = sanitize_text_field($value);
+                if (strlen($value) > 200) {
+                    return '';
+                }
+                $normalized[$key] = $value;
+                continue;
+            }
+            if (null === $value) {
+                $normalized[$key] = '';
+                continue;
+            }
+            return '';
         }
-        $decoded = json_decode($json, true, 2147483647);
-        if ($decoded !== $args) {
-            return $this->woocommerce_esi_template_context_error('template_args_type_changed',
-                'The WooCommerce template arguments contain data that cannot be reconstructed through JSON with its original types.');
+
+        $json = wp_json_encode($normalized, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        if (!is_string($json)) {
+            return '';
         }
-        return rtrim(strtr(base64_encode($json), '+/', '-_'), '=');
+        $encoded = rtrim(strtr(base64_encode($json), '+/', '-_'), '=');
+        return strlen($encoded) <= 512 ? $encoded : '';
     }
 
-    /** @return array|WP_Error Complete arguments from the already verified signed context. */
+    /**
+     * Decode previously signed/bounded WooCommerce template arguments.
+     *
+     * @param string $encoded Encoded arguments.
+     * @return array
+     */
     private function decode_woocommerce_varnish_esi_auto_template_args($encoded)
     {
-        $encoded = (string) $encoded;
-        if ('' === $encoded || 1 !== preg_match('/^[A-Za-z0-9_-]+$/', $encoded)) {
-            return $this->woocommerce_esi_template_context_error('template_args_invalid', 'The WooCommerce template argument encoding is invalid.');
+        $encoded = trim((string) $encoded);
+        if ('' === $encoded || strlen($encoded) > 512 || 1 !== preg_match('/^[A-Za-z0-9_-]+$/', $encoded)) {
+            return array();
         }
         $padding = strlen($encoded) % 4;
-        $json = base64_decode(strtr($encoded . ($padding ? str_repeat('=', 4 - $padding) : ''), '-_', '+/'), true);
-        $decoded = is_string($json) ? json_decode($json, true, 2147483647) : null;
-        if (!is_array($decoded) || JSON_ERROR_NONE !== json_last_error()) {
-            return $this->woocommerce_esi_template_context_error('template_args_invalid',
-                'The WooCommerce template arguments are not a valid JSON array.', array('jsonError' => json_last_error_msg()));
+        if ($padding > 0) {
+            $encoded .= str_repeat('=', 4 - $padding);
         }
-        return $decoded;
+        $json = base64_decode(strtr($encoded, '-_', '+/'), true);
+        $decoded = is_string($json) ? json_decode($json, true) : null;
+        if (!is_array($decoded)) {
+            return array();
+        }
+
+        $args = array();
+        foreach ($decoded as $key => $value) {
+            $raw_key = (string) $key;
+            $key = sanitize_key($raw_key);
+            if ('' === $key || $key !== $raw_key || count($args) >= 16) {
+                return array();
+            }
+            if (is_bool($value) || is_int($value) || is_string($value)) {
+                $args[$key] = $value;
+                continue;
+            }
+            return array();
+        }
+        return $args;
     }
 
     /**
@@ -326,23 +295,12 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
      */
     public function mark_woocommerce_varnish_esi_auto_mini_cart_start()
     {
-        // Pair every semantic start/end, including a render whose context fails.
-        $this->woocommerce_varnish_esi_auto_marker_stack[] = '';
-        if (Ultra_Cache_Varnish_Delivery::renders_private_document()) {
-            // Native markup still needs its ordinary cart-fragments runtime.
-            $this->woocommerce_varnish_esi_mini_cart_rendered = true;
-            return;
-        }
-        if (!empty($this->woocommerce_varnish_esi_template_stack) && !empty(end($this->woocommerce_varnish_esi_template_stack)['template_marker'])) { return; }
         if (!$this->should_mark_woocommerce_varnish_esi_auto_mini_cart()) {
             return;
         }
 
-        $native_litespeed = 'litespeed' === $this->get_woocommerce_semantic_esi_provider();
-        if ($native_litespeed) { $this->register_woocommerce_litespeed_esi_mini_cart_fragment(); }
-        else { $this->register_woocommerce_varnish_esi_mini_cart_fragment(); }
-        if (!($native_litespeed ? $this->woocommerce_litespeed_esi_fragment_registered : $this->woocommerce_varnish_esi_fragment_registered)
-            || !function_exists('wp_generate_uuid4')) {
+        $this->register_woocommerce_varnish_esi_mini_cart_fragment();
+        if (!$this->woocommerce_varnish_esi_fragment_registered || !function_exists('wp_generate_uuid4')) {
             return;
         }
 
@@ -357,16 +315,28 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
         if (!empty($this->woocommerce_varnish_esi_template_stack)) {
             $index = count($this->woocommerce_varnish_esi_template_stack) - 1;
             $frame = $this->woocommerce_varnish_esi_template_stack[$index] ?? array();
-            $template_name = (string) ($frame['template_name'] ?? '');
-            $template_path = (string) ($frame['template_path'] ?? '');
-            if (!$this->is_woocommerce_esi_relative_template_path($template_name)
-                || !$this->is_woocommerce_esi_relative_template_path($template_path, true)) {
-                $this->woocommerce_esi_template_context_error('template_path_invalid', 'The WooCommerce template context requires valid relative template paths.');
-                return;
-            }
+            $template_name = sanitize_text_field((string) ($frame['template_name'] ?? ''));
+            $template_path = sanitize_text_field((string) ($frame['template_path'] ?? ''));
             $encoded_args = $this->encode_woocommerce_varnish_esi_auto_template_args((array) ($frame['args'] ?? array()));
-            if (is_wp_error($encoded_args)) { return; }
-            $context = array('mode' => 'auto', 'template' => $template_name, 'path' => $template_path, 'args' => $encoded_args);
+
+            $valid_template = '' !== $template_name
+                && strlen($template_name) <= 200
+                && false === strpos($template_name, '..')
+                && false === strpos($template_name, '\\')
+                && '/' !== substr($template_name, 0, 1);
+            $valid_path = strlen($template_path) <= 200
+                && false === strpos($template_path, '..')
+                && false === strpos($template_path, '\\')
+                && ('/' !== substr($template_path, 0, 1) || '' === $template_path);
+
+            if ($valid_template && $valid_path && '' !== $encoded_args) {
+                $context = array(
+                    'mode'     => 'auto',
+                    'template' => $template_name,
+                    'path'     => $template_path,
+                    'args'     => $encoded_args,
+                );
+            }
         }
 
         $marker_token = strtolower(str_replace('-', '', wp_generate_uuid4()));
@@ -374,11 +344,9 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
             return;
         }
 
-        $this->woocommerce_varnish_esi_auto_marker_stack[count($this->woocommerce_varnish_esi_auto_marker_stack) - 1] = $marker_token;
+        $this->woocommerce_varnish_esi_auto_marker_stack[] = $marker_token;
         $this->woocommerce_varnish_esi_auto_marker_contexts[$marker_token] = $context;
         $this->woocommerce_varnish_esi_mini_cart_rendered = true;
-
-        if ($native_litespeed) { $this->woocommerce_litespeed_esi_mini_cart_rendered = true; }
 
         echo '<!--ultracache-woocommerce-mini-cart-auto-start:v2:' . esc_html($marker_token) . '-->'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Trusted non-visible marker consumed by the WordPress template enhancement buffer.
     }
@@ -394,7 +362,6 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
             return;
         }
         $marker_token = (string) array_pop($this->woocommerce_varnish_esi_auto_marker_stack);
-        if ('' === $marker_token) { return; }
         echo '<!--ultracache-woocommerce-mini-cart-auto-end:v2:' . esc_html($marker_token) . '-->'; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Trusted non-visible marker consumed by the WordPress template enhancement buffer.
     }
 
@@ -429,9 +396,8 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
         if (!is_string($html) || '' === $html) {
             return $html;
         }
-        $html = $this->apply_woocommerce_blocks_esi_placeholders($html);
 
-        if (!$this->woocommerce_async_cart_enabled()) { $html = $this->apply_woocommerce_varnish_esi_canonical_mini_cart_placeholder($html); }
+        $html = $this->apply_woocommerce_varnish_esi_canonical_mini_cart_placeholder($html);
         $html = $this->apply_woocommerce_varnish_esi_semantic_mini_cart_placeholders($html);
 
         if (!$this->woocommerce_varnish_esi_mini_cart_rendered) {
@@ -439,7 +405,7 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
         }
 
         $html = $this->apply_woocommerce_varnish_esi_secondary_fragment_placeholders($html);
-        return $this->woocommerce_async_cart_enabled() ? $html : $this->inject_woocommerce_varnish_esi_browser_opt_in_helper($html);
+        return $this->inject_woocommerce_varnish_esi_browser_opt_in_helper($html);
     }
 
     /**
@@ -477,7 +443,7 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
             !is_string($html)
             || '' === $html
             || !$this->is_woocommerce_varnish_esi_browser_opt_in_effective()
-            || (!$this->html_has_woocommerce_varnish_esi_browser_opt_in_marker($html) && !$this->woocommerce_varnish_esi_semantic_mini_cart_present)
+            || !$this->html_has_woocommerce_varnish_esi_browser_opt_in_marker($html)
             || false !== stripos($html, 'data-ultracache-runtime-activation="woocommerce-esi-optin"')
             || false !== stripos($html, "data-ultracache-runtime-activation='woocommerce-esi-optin'")
             || !method_exists($this, 'ultracache_render_frontend_runtime_module_activation')
@@ -489,15 +455,6 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
         $markup = $this->ultracache_render_frontend_runtime_module_activation($handle);
         if (!is_string($markup) || '' === trim($markup)) {
             return $html;
-        }
-        if ($this->woocommerce_varnish_esi_semantic_mini_cart_present) {
-            // The existing helper can identify its own proven semantic adapter.
-            // Mark its script rather than adding a node to the theme's cart DOM.
-            $tag = new WP_HTML_Tag_Processor($markup);
-            if ($tag->next_tag('SCRIPT')) {
-                $tag->set_attribute('data-ultracache-esi-auto', 'woocommerce-mini-cart');
-                $markup = $tag->get_updated_html();
-            }
         }
 
         $body_close = stripos($html, '</body');
@@ -511,43 +468,6 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
         }
 
         return $html . "\n" . $markup;
-    }
-
-    /** Rewrite every live canonical empty container, retaining unrelated source bytes. */
-    private function rewrite_woocommerce_esi_empty_cart_containers($html, $fragment, array $attributes)
-    {
-        require_once dirname(__DIR__, 2) . '/core/html-tag-scanner-functions.php';
-        $tags = ultracache_scan_raw_html_tags($html, array('div'));
-        $pieces = array(); $cursor = 0; $replacements = 0; $count = count($tags);
-        for ($index = 0; $index + 1 < $count; $index++) {
-            $open = $tags[$index]; $close = $tags[$index + 1];
-            if ($open['closing'] || !$close['closing']) { continue; }
-            $inside = substr($html, $open['end'], $close['offset'] - $open['end']);
-            if (strspn($inside, " \t\r\n\f") !== strlen($inside)) { continue; }
-            $processor = new WP_HTML_Tag_Processor($open['raw']);
-            if (!$processor->next_tag() || !$processor->has_class('widget_shopping_cart_content')) { continue; }
-            foreach ($attributes as $name => $value) {
-                if (null === $processor->get_attribute($name)) { $processor->set_attribute($name, $value); }
-            }
-            $pieces[] = substr($html, $cursor, $open['offset'] - $cursor);
-            $pieces[] = $processor->get_updated_html() . $fragment;
-            $cursor = $open['end']; $replacements++;
-        }
-        if (!$replacements) { return array($html, 0); }
-        $pieces[] = substr($html, $cursor);
-        return array(implode('', $pieces), $replacements);
-    }
-
-    /** A notification failure must not discard the already completed HTML rewrite. */
-    private function notify_woocommerce_esi_canonical_placeholders($provider, $replacements)
-    {
-        $hook = $provider === 'litespeed' ? 'ultracache_woocommerce_litespeed_esi_canonical_placeholder_detected' : 'ultracache_woocommerce_esi_canonical_placeholder_detected';
-        try { do_action($hook, $replacements); }
-        catch (Throwable $error) {
-            ultracache_esi_fragment_error($provider, array('id' => 'woocommerce-mini-cart'), 'notification_failed',
-                'The WooCommerce ESI placeholder notification failed after the HTML rewrite completed.', 'woo-canonical-notification',
-                array('replacements' => $replacements, 'exceptionType' => get_class($error), 'notificationError' => $error->getMessage()));
-        }
     }
 
     /**
@@ -571,6 +491,7 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
             || !$this->is_woocommerce_varnish_esi_browser_opt_in_effective()
             || !function_exists('ultracache_varnish_esi_is_enabled')
             || !ultracache_varnish_esi_is_enabled()
+            || false === strpos($html, 'widget_shopping_cart_content')
         ) {
             return $html;
         }
@@ -606,15 +527,32 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
         }
 
         $placeholder = '<!--ultracache-esi-start:v1:' . $token . '--><!--ultracache-esi-end:v1:' . $token . '-->';
-        [$rewritten, $replacements] = $this->rewrite_woocommerce_esi_empty_cart_containers($html, $placeholder,
-            array('data-ultracache-esi-auto' => 'woocommerce-mini-cart'));
+        $pattern = '~(<div\b(?=[^>]*\bclass\s*=\s*(?:"[^"]*(?<![A-Za-z0-9_-])widget_shopping_cart_content(?![A-Za-z0-9_-])[^"]*"|\'[^\']*(?<![A-Za-z0-9_-])widget_shopping_cart_content(?![A-Za-z0-9_-])[^\']*\'))[^>]*)(>)([\x20\t\r\n]*)(</div>)~i';
+        $replacements = 0;
+        $rewritten = preg_replace_callback(
+            $pattern,
+            static function ($matches) use ($placeholder, &$replacements) {
+                if ($replacements >= 8) {
+                    return $matches[0];
+                }
+
+                $open = isset($matches[1]) ? (string) $matches[1] : '<div';
+                if (false === stripos($open, 'data-ultracache-esi-auto=')) {
+                    $open .= ' data-ultracache-esi-auto="woocommerce-mini-cart"';
+                }
+
+                $replacements++;
+                return $open . '>' . $placeholder . (string) ($matches[3] ?? '') . '</div>';
+            },
+            $html
+        );
 
         if (!is_string($rewritten) || $replacements <= 0) {
             return $html;
         }
 
         $this->woocommerce_varnish_esi_mini_cart_rendered = true;
-        $this->notify_woocommerce_esi_canonical_placeholders('varnish', $replacements);
+        do_action('ultracache_woocommerce_esi_canonical_placeholder_detected', $replacements);
         return $rewritten;
     }
 
@@ -634,55 +572,44 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
             return $html;
         }
 
-        $provider = $this->get_woocommerce_semantic_esi_provider();
-        $registry = 'litespeed' === $provider ? Ultra_Cache_LiteSpeed_ESI_Registry::instance() : Ultra_Cache_Varnish_ESI_Registry::instance();
-        $enabled = 'ultracache_' . $provider . '_esi_private_definition_is_enabled';
-        if (!$registry || !function_exists($enabled)) {
+        $registry = class_exists('Ultra_Cache_Varnish_ESI_Registry') ? Ultra_Cache_Varnish_ESI_Registry::instance() : null;
+        if (!$registry || !function_exists('ultracache_varnish_esi_private_definition_is_enabled')) {
             return $this->strip_woocommerce_varnish_esi_auto_markers($html);
         }
 
         $fragment_id = $this->get_woocommerce_varnish_esi_mini_cart_fragment_id();
         $definition = $registry->get($fragment_id);
-        if (!is_array($definition) || (!$this->woocommerce_async_cart_enabled() && !$enabled($definition))) {
+        if (!is_array($definition) || !ultracache_varnish_esi_private_definition_is_enabled($definition)) {
             return $this->strip_woocommerce_varnish_esi_auto_markers($html);
         }
 
+        $max_fallback_bytes = max(1024, min(1048576, absint($definition['max_output_bytes'] ?? 524288)));
         $contexts = $this->woocommerce_varnish_esi_auto_marker_contexts;
         $pattern = '/<!--ultracache-woocommerce-mini-cart-auto-start:v2:([a-f0-9]{32})-->(.*?)<!--ultracache-woocommerce-mini-cart-auto-end:v2:\\1-->/s';
         $rewritten = preg_replace_callback(
             $pattern,
-            function ($matches) use ($registry, $fragment_id, $definition, $contexts, $provider) {
+            function ($matches) use ($registry, $fragment_id, $max_fallback_bytes, $contexts) {
                 $marker_token = isset($matches[1]) ? (string) $matches[1] : '';
                 $fallback = isset($matches[2]) ? (string) $matches[2] : '';
-                if (!isset($contexts[$marker_token])) {
-                    return $fallback;
-                }
-
-                if (is_wp_error(ultracache_esi_bound_fragment_output('varnish', $definition, $fallback, 'woo-inline-fallback'))) {
-                    if ($this->woocommerce_async_cart_enabled()) { $this->woocommerce_async_cart_failed = true; }
+                if (!isset($contexts[$marker_token]) || strlen($fallback) > $max_fallback_bytes) {
                     return $fallback;
                 }
 
                 $context = $contexts[$marker_token];
                 $normalized_context = $registry->normalize_context($registry->get($fragment_id), $context);
                 if (is_wp_error($normalized_context)) {
-                    if ($this->woocommerce_async_cart_enabled()) { $this->woocommerce_async_cart_failed = true; }
                     do_action('ultracache_woocommerce_esi_auto_context_error', $normalized_context, $context);
                     return $fallback;
                 }
                 $token = $registry->create_context_token($fragment_id, $normalized_context);
                 if (is_wp_error($token)) {
-                    if ($this->woocommerce_async_cart_enabled()) { $this->woocommerce_async_cart_failed = true; }
                     do_action('ultracache_woocommerce_esi_auto_context_error', $token, $context);
                     return $fallback;
                 }
 
-                $this->woocommerce_varnish_esi_semantic_mini_cart_present = true;
-                if ($this->woocommerce_async_cart_enabled()) { return $this->get_woocommerce_async_cart_placeholder($token); }
-                $prefix = 'litespeed' === $provider ? 'ultracache-litespeed-esi' : 'ultracache-esi';
-                return '<!--' . $prefix . '-start:v1:' . $token . '-->'
+                return '<!--ultracache-esi-start:v1:' . $token . '-->'
                     . $fallback
-                    . '<!--' . $prefix . '-end:v1:' . $token . '-->';
+                    . '<!--ultracache-esi-end:v1:' . $token . '-->';
             },
             $html
         );
@@ -713,13 +640,13 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
     }
 
     /**
-     * Return whether one WooCommerce cart-fragment value is passive
+     * Return whether one WooCommerce cart-fragment value is small/passive
      * enough to be replayed as an independent private ESI fragment.
      *
      * This intentionally excludes the full mini-cart body: the semantic
      * before/after hooks own that primary fragment. The cart-fragments contract
      * is used here for theme/plugin counters, badges, totals, and similarly
-     * passive HTML only.
+     * bounded passive HTML only.
      *
      * @param string $selector Fragment selector.
      * @param string $markup   Fragment HTML.
@@ -729,24 +656,20 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
     {
         $selector = trim((string) $selector);
         $markup = (string) $markup;
-        if ('' === $selector || '' === $markup) {
+        if ('' === $selector || strlen($selector) > 200 || '' === $markup || strlen($markup) > 8192) {
             return false;
         }
-        // The canonical cart root already belongs to the semantic adapter.
-        // A provider's larger wrapper can include that cart AND its badge;
-        // rejecting a descendant left the badge in the shared document.
-        $root = new WP_HTML_Tag_Processor($markup);
-        if ($root->next_tag() && ($root->has_class('woocommerce-mini-cart') || $root->has_class('widget_shopping_cart_content'))) {
+        if (false !== stripos($markup, 'woocommerce-mini-cart') || false !== stripos($markup, 'widget_shopping_cart_content')) {
             return false;
         }
-        if (preg_match('~<(?:script|style|iframe|object|embed|form|input|textarea|select|button|link|meta|base|noscript|esi:[a-z][a-z0-9-]*)(?=[\s/>])~i', $markup)) {
+        if (preg_match('/<(?:script|style|iframe|object|embed|form|input|textarea|select|button|link|meta|base|noscript|esi:)[\\s>]/i', $markup)) {
             return false;
         }
         return true;
     }
 
     /**
-     * Record secondary fragments returned through WooCommerce's public
+     * Record bounded secondary fragments returned through WooCommerce's public
      * cart-fragments filter contract.
      *
      * @param array $fragments WooCommerce fragment map.
@@ -755,13 +678,20 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
     private function record_woocommerce_varnish_esi_secondary_fragments(array $fragments)
     {
         foreach ($fragments as $selector => $markup) {
+            if (count($this->woocommerce_varnish_esi_secondary_fragment_snapshot) >= 8) {
+                break;
+            }
             if (!is_string($selector) || !is_string($markup)) {
                 continue;
             }
             if (!$this->is_woocommerce_varnish_esi_secondary_fragment_safe($selector, $markup)) {
                 continue;
             }
-            $this->woocommerce_varnish_esi_secondary_fragment_snapshot[$selector] = $markup;
+            $encoded_selector = rtrim(strtr(base64_encode($selector), '+/', '-_'), '=');
+            if ('' === $encoded_selector || strlen($encoded_selector) > 300) {
+                continue;
+            }
+            $this->woocommerce_varnish_esi_secondary_fragment_snapshot[$encoded_selector] = $markup;
         }
     }
 
@@ -777,7 +707,7 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
         if ($this->woocommerce_varnish_esi_secondary_fragments_collected
             || $this->woocommerce_varnish_esi_fragment_render_depth > 0
             || !function_exists('ultracache_varnish_esi_is_enabled')
-            || (!$this->woocommerce_async_cart_enabled() && !ultracache_varnish_esi_is_enabled())) {
+            || !ultracache_varnish_esi_is_enabled()) {
             return;
         }
 
@@ -788,45 +718,10 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
         }
     }
 
-    /** Retain actual resolution failures without making diagnostics an execution dependency. */
-    private function report_woocommerce_varnish_esi_secondary_fragment_error($selector, $message)
-    {
-        $key = hash('sha256', $selector . '|' . $message);
-        if (isset($this->woocommerce_varnish_esi_secondary_fragment_errors[$key])) { return; }
-        try {
-            if (class_exists('Ultra_Cache_Error_History') && Ultra_Cache_Error_History::record('varnish', 'woocommerce_secondary_esi_resolution_failed',
-                $message, array('stage' => 'woocommerce-secondary-esi', 'source_identity' => $selector, 'url' => $this->get_current_request_url()))) {
-                $this->woocommerce_varnish_esi_secondary_fragment_errors[$key] = true;
-            }
-        } catch (Throwable $error) { unset($error); }
-    }
-
-    /** Match actual source elements, independently of copies or the snapshot's current cart value. */
-    private function get_woocommerce_varnish_esi_secondary_fragment_ranges($document, $selector)
-    {
-        $matches = $document->query_all($selector);
-        if ('' !== $document->get_error()) {
-            $this->report_woocommerce_varnish_esi_secondary_fragment_error($selector, $document->get_error());
-            return array();
-        }
-        $ranges = array(); $covered_until = -1;
-        foreach ($matches as $match) {
-            if (null === $match['offset']) {
-                $this->report_woocommerce_varnish_esi_secondary_fragment_error($selector, 'The matched implied HTML element has no original opening tag to wrap.');
-                continue;
-            }
-            // Replacing a matching ancestor also removes matching descendants, as in Woo's replaceWith contract.
-            if ($match['offset'] < $covered_until) { continue; }
-            $markup = $document->get_source_block($match);
-            $ranges[] = array('offset' => $match['offset'], 'length' => strlen($markup), 'markup' => $markup);
-            $covered_until = $match['end'];
-        }
-        return $ranges;
-    }
-
     /**
-     * Wrap selected live cart-fragment elements with trusted ESI placeholders.
-     * Original markup is the fallback; the signed subrequest uses Woo's current fragment map.
+     * Replace exact, request-local secondary cart-fragment HTML with trusted
+     * ESI placeholders. Exact string replacement avoids guessing CSS selector
+     * semantics or parsing arbitrary theme DOM structures.
      *
      * @param string $html Full WordPress template output.
      * @return string
@@ -841,36 +736,30 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
         $fragment_id = $this->get_woocommerce_varnish_esi_mini_cart_fragment_id();
         $definition = $registry ? $registry->get($fragment_id) : null;
         if (!$registry || !is_array($definition) || !function_exists('ultracache_varnish_esi_private_definition_is_enabled')
-            || (!$this->woocommerce_async_cart_enabled() && !ultracache_varnish_esi_private_definition_is_enabled($definition))) {
+            || !ultracache_varnish_esi_private_definition_is_enabled($definition)) {
             return $html;
         }
 
-        require_once dirname(__DIR__, 2) . '/core/class-html-selector-document.php';
-        foreach ($this->woocommerce_varnish_esi_secondary_fragment_snapshot as $selector => $snapshot) {
-            $document = new Ultra_Cache_HTML_Selector_Document($html);
-            $ranges = $this->get_woocommerce_varnish_esi_secondary_fragment_ranges($document, $selector);
-            if (!$ranges) { continue; }
+        foreach ($this->woocommerce_varnish_esi_secondary_fragment_snapshot as $encoded_selector => $fallback) {
+            if ('' === $fallback || false === strpos($html, $fallback)) {
+                continue;
+            }
             $context = array(
                 'mode'     => 'fragment',
-                // The filter chain can recover the exact key without transporting or truncating its CSS text.
-                'selector' => 'sha256:' . hash('sha256', $selector),
+                'selector' => $encoded_selector,
             );
             $normalized_context = $registry->normalize_context($definition, $context);
             if (is_wp_error($normalized_context)) {
-                $this->report_woocommerce_varnish_esi_secondary_fragment_error($selector, $normalized_context->get_error_message());
                 continue;
             }
             $token = $registry->create_context_token($fragment_id, $normalized_context);
             if (is_wp_error($token)) {
-                $this->report_woocommerce_varnish_esi_secondary_fragment_error($selector, $token->get_error_message());
                 continue;
             }
-            foreach (array_reverse($ranges) as $range) {
-                $placeholder = $this->woocommerce_async_cart_enabled() ? $this->get_woocommerce_async_cart_placeholder($token) : '<!--ultracache-esi-start:v1:' . $token . '-->'
-                    . $range['markup']
-                    . '<!--ultracache-esi-end:v1:' . $token . '-->';
-                $html = substr_replace($html, $placeholder, $range['offset'], $range['length']);
-            }
+            $placeholder = '<!--ultracache-esi-start:v1:' . $token . '-->'
+                . $fallback
+                . '<!--ultracache-esi-end:v1:' . $token . '-->';
+            $html = str_replace($fallback, $placeholder, $html);
         }
 
         return $html;
@@ -885,7 +774,7 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
     private function decode_woocommerce_varnish_esi_secondary_fragment_selector($encoded)
     {
         $encoded = trim((string) $encoded);
-        if ('' === $encoded || 1 !== preg_match('/^[A-Za-z0-9_-]+$/', $encoded)) {
+        if ('' === $encoded || strlen($encoded) > 300 || 1 !== preg_match('/^[A-Za-z0-9_-]+$/', $encoded)) {
             return '';
         }
         $padding = strlen($encoded) % 4;
@@ -893,7 +782,7 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
             $encoded .= str_repeat('=', 4 - $padding);
         }
         $selector = base64_decode(strtr($encoded, '-_', '+/'), true);
-        if (!is_string($selector) || '' === trim($selector)) {
+        if (!is_string($selector) || '' === trim($selector) || strlen($selector) > 200) {
             return '';
         }
         return $selector;
@@ -936,8 +825,7 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
      */
     public function filter_woocommerce_varnish_esi_transport_declaration($declared, array $definition)
     {
-        if ('woocommerce-block-mini-cart' === ($definition['id'] ?? '') && !Ultra_Cache_Varnish_Delivery::is_declared()) { return false; }
-        if (!in_array((string) ($definition['id'] ?? ''), array($this->get_woocommerce_varnish_esi_mini_cart_fragment_id(), 'woocommerce-block-mini-cart'), true)) {
+        if ($this->get_woocommerce_varnish_esi_mini_cart_fragment_id() !== (string) ($definition['id'] ?? '')) {
             return (bool) $declared;
         }
 
@@ -990,20 +878,17 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
         $mode = (string) ($context['mode'] ?? '');
 
         if ('fragment' === $mode) {
-            $identity = (string) ($context['selector'] ?? '');
-            $hashed = (bool) preg_match('/^sha256:[a-f0-9]{64}$/', $identity);
-            $selector = $hashed ? '' : $this->decode_woocommerce_varnish_esi_secondary_fragment_selector($identity);
-            if (!$hashed && '' === $selector) {
-                return new WP_Error('ultracache_woocommerce_esi_fragment_selector_invalid', __('The WooCommerce cart-fragment selector is invalid.', 'ultracache'));
+            $selector = $this->decode_woocommerce_varnish_esi_secondary_fragment_selector((string) ($context['selector'] ?? ''));
+            if ('' === $selector) {
+                return new WP_Error(
+                    'ultracache_woocommerce_esi_fragment_selector_invalid',
+                    __('The WooCommerce cart-fragment selector is invalid.', 'ultracache')
+                );
             }
+
             $this->woocommerce_varnish_esi_fragment_render_depth++;
             try {
                 $fragments = apply_filters('woocommerce_add_to_cart_fragments', array());
-                if ($hashed) {
-                    foreach ((array) $fragments as $candidate => $markup) {
-                        if (is_string($candidate) && hash_equals($identity, 'sha256:' . hash('sha256', $candidate))) { $selector = $candidate; break; }
-                    }
-                }
                 if (!is_array($fragments) || !isset($fragments[$selector]) || !is_string($fragments[$selector])) {
                     return new WP_Error(
                         'ultracache_woocommerce_esi_fragment_unavailable',
@@ -1040,15 +925,40 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
         }
 
         if ('auto' === $mode) {
-            $template_name = (string) ($context['template'] ?? '');
-            $template_path = (string) ($context['path'] ?? '');
-            if (!$this->is_woocommerce_esi_relative_template_path($template_name)
-                || !$this->is_woocommerce_esi_relative_template_path($template_path, true)
-                || !function_exists('wc_get_template_html')) {
-                return $this->woocommerce_esi_template_context_error('template_path_invalid', 'The WooCommerce template context requires valid relative template paths.');
+            $template_name = sanitize_text_field((string) ($context['template'] ?? ''));
+            if (
+                '' === $template_name
+                || false !== strpos($template_name, '..')
+                || false !== strpos($template_name, '\\')
+                || '/' === substr($template_name, 0, 1)
+                || !function_exists('wc_get_template_html')
+            ) {
+                return new WP_Error(
+                    'ultracache_woocommerce_esi_template_unavailable',
+                    __('The WooCommerce mini-cart template could not be rendered.', 'ultracache')
+                );
             }
+
+            $template_path = sanitize_text_field((string) ($context['path'] ?? ''));
+            if (
+                strlen($template_path) > 200
+                || false !== strpos($template_path, '..')
+                || false !== strpos($template_path, '\\')
+                || ('/' === substr($template_path, 0, 1) && '' !== $template_path)
+            ) {
+                return new WP_Error(
+                    'ultracache_woocommerce_esi_template_path_invalid',
+                    __('The WooCommerce mini-cart template path is invalid.', 'ultracache')
+                );
+            }
+
             $template_args = $this->decode_woocommerce_varnish_esi_auto_template_args((string) ($context['args'] ?? ''));
-            if (is_wp_error($template_args)) { return $template_args; }
+            if ('' !== (string) ($context['args'] ?? '') && empty($template_args) && 'e30' !== (string) ($context['args'] ?? '')) {
+                return new WP_Error(
+                    'ultracache_woocommerce_esi_template_args_invalid',
+                    __('The WooCommerce mini-cart template arguments are invalid.', 'ultracache')
+                );
+            }
 
             $this->woocommerce_varnish_esi_fragment_render_depth++;
             try {
@@ -1113,29 +1023,11 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
         }
 
         $this->register_woocommerce_varnish_esi_mini_cart_fragment();
-        if (!$this->woocommerce_varnish_esi_fragment_registered) {
-            return $this->get_woocommerce_varnish_esi_mini_cart_fallback();
-        }
         $this->woocommerce_varnish_esi_mini_cart_rendered = true;
 
-        $definition = Ultra_Cache_Varnish_ESI_Registry::instance()->get($this->get_woocommerce_varnish_esi_mini_cart_fragment_id());
-        if (is_array($definition) && 'native' === ultracache_fragment_delivery_mode($definition)) {
-            return Ultra_Cache_WP::instance()->render_varnish_private_document_definition($definition, array());
-        }
-
-        if ($this->woocommerce_async_cart_enabled()) {
-            $token = Ultra_Cache_Varnish_ESI_Registry::instance()->create_context_token($this->get_woocommerce_varnish_esi_mini_cart_fragment_id(), array());
-            if (!is_wp_error($token)) {
-                $fragment = $this->get_woocommerce_async_cart_placeholder($token);
-            } else {
-                $this->woocommerce_esi_template_context_error($token->get_error_code(), $token->get_error_message());
-                $fragment = $this->get_woocommerce_varnish_esi_mini_cart_fallback();
-            }
-        } else {
-            $fragment = function_exists('ultracache_get_varnish_esi_fragment_markup')
-                ? ultracache_get_varnish_esi_fragment_markup($this->get_woocommerce_varnish_esi_mini_cart_fragment_id())
-                : $this->get_woocommerce_varnish_esi_mini_cart_fallback();
-        }
+        $fragment = function_exists('ultracache_get_varnish_esi_fragment_markup')
+            ? ultracache_get_varnish_esi_fragment_markup($this->get_woocommerce_varnish_esi_mini_cart_fragment_id())
+            : $this->get_woocommerce_varnish_esi_mini_cart_fallback();
 
         $classes = array('ultracache-esi-mini-cart-shell');
         foreach (preg_split('/\s+/', (string) ($args['class'] ?? '')) as $class_name) {
@@ -1203,12 +1095,6 @@ trait Ultra_Cache_Engine_WooCommerce_Varnish_ESI_Trait
     public function ensure_woocommerce_varnish_esi_mini_cart_runtime()
     {
         if (!function_exists('wp_enqueue_script') || !$this->is_woocommerce_varnish_esi_adapter_available()) {
-            return;
-        }
-        // Ajax placements have one common refresh owner. Do not force the
-        // separate native cart-fragments poller onto the same component.
-        if ($this->woocommerce_async_cart_enabled()) {
-            $this->prepare_woocommerce_async_cart_polling_handoff();
             return;
         }
 

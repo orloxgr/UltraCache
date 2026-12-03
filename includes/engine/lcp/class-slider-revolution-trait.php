@@ -11,8 +11,16 @@ if (!defined('ABSPATH')) {
 
 trait Ultra_Cache_Engine_Slider_Revolution_Trait
 {
-    private $sr7_boundary_html = null;
-    private $sr7_boundary_index = array();
+private function record_analytics_sr7_lcp(array $stats = array())
+    {
+        self::mutate_analytics(function ($analytics) use ($stats) {
+            $analytics['sr7LcpDetected'] = (int) ($analytics['sr7LcpDetected'] ?? 0) + max(0, (int) ($stats['detected'] ?? 0));
+            $analytics['sr7LcpPreloadsInjected'] = (int) ($analytics['sr7LcpPreloadsInjected'] ?? 0) + max(0, (int) ($stats['preloadsInjected'] ?? 0));
+            $analytics['sr7LcpSkipped'] = (int) ($analytics['sr7LcpSkipped'] ?? 0) + max(0, (int) ($stats['skipped'] ?? 0));
+            $analytics['sr7LcpUnresolved'] = (int) ($analytics['sr7LcpUnresolved'] ?? 0) + max(0, (int) ($stats['unresolved'] ?? 0));
+            return $analytics;
+        });
+    }
 
 private function get_uploads_public_path_marker()
     {
@@ -409,9 +417,6 @@ private function get_slider_hero_markup_markers()
 
 private function inject_detected_slider_fetch_preloads($html, array $settings = array())
     {
-        $pending = $this->get_sr7_pending_module_fetches($html);
-        if ($pending) { return $this->inject_sr7_native_module_fetches($html, $pending); }
-
         if (false === stripos((string) $html, 'srengine=7') && false === stripos((string) $html, '/sliders/')) {
             return $html;
         }
@@ -428,178 +433,36 @@ private function inject_detected_slider_fetch_preloads($html, array $settings = 
                 continue;
             }
             $links[$url] = array('url' => $url, 'as' => 'fetch');
+            if (count($links) >= 4) {
+                break;
+            }
         }
 
         return $this->inject_critical_preload_link_candidates($html, array_values($links));
     }
 
-/** Find actual pending provider instances, rather than searching JavaScript URL lookalikes. */
-private function get_sr7_pending_module_fetches($html)
+private function should_skip_sr7_generated_manual_preload(array $candidate, $html, array $settings = array())
     {
-        $modules = array(); $inline = array(); $script_start = null;
-        foreach (ultracache_scan_raw_html_tags($html, array('sr7-module', 'script')) as $tag) {
-            if ($tag['name'] === 'sr7-module' && empty($tag['closing'])) {
-                $id = $this->extract_attribute_from_html_tag($tag['raw'], 'id');
-                $data_id = $this->extract_attribute_from_html_tag($tag['raw'], 'data-id');
-                if (is_string($id) && '' !== $id && is_string($data_id) && '' !== $data_id) { $modules[$id] = $data_id; }
-            } elseif ($tag['name'] === 'script') {
-                if (empty($tag['closing'])) { $script_start = $tag['end']; }
-                elseif (null !== $script_start) {
-                    $names = array();
-                    $this->get_sr7_boundary_configurations(substr($html, $script_start, $tag['offset'] - $script_start), $names);
-                    foreach ($names as $name) { $inline[$name] = true; }
-                    $script_start = null;
-                }
-            }
+        $url = isset($candidate['url']) ? $this->normalize_public_resource_url((string) $candidate['url']) : '';
+        $as = isset($candidate['as']) ? strtolower(trim((string) $candidate['as'])) : '';
+        if ('image' !== $as || '' === $url) {
+            return false;
         }
-        return array_values(array_unique(array_diff_key($modules, $inline)));
-    }
 
-private function get_sr7_module_fetch_url($id)
-    {
-        $url = get_rest_url() . 'sliderrevolution/sliders/' . $id;
-        return $url . (strpos($url, '?') === false ? '?' : '&') . 'srengine=7';
-    }
+        // SR7 stores generated/optimized image-list assets under /revslider/o/. Those hidden
+        // placeholders are often not consumed within a few seconds, so manual preloading them
+        // can create Chrome "preloaded but not used" warnings and compete with real LCP work.
+        if (!$this->is_sr7_generated_image_list_url($url)) {
+            return false;
+        }
 
-/** Start the provider's own transport early and hand each raw response to its first native consumer. */
-private function inject_sr7_native_module_fetches($html, array $pending)
-    {
-        $offset = null; $nonce = null; $remove = array(); $urls = array();
-        $preloads = array(); $existing = array(); $script_start = null;
-        foreach (ultracache_scan_raw_html_tags($html, array('head', 'script', 'link')) as $tag) {
-            if ($tag['name'] === 'head' && !empty($tag['closing'])) { $offset = $tag['offset']; }
-            if (!empty($tag['closing'])) {
-                if ($tag['name'] === 'script' && null !== $script_start) {
-                    $remove[] = array('offset' => $script_start, 'length' => $tag['end'] - $script_start);
-                    $script_start = null;
-                }
-                continue;
-            }
-            if ($tag['name'] === 'script') {
-                $ids = $this->extract_attribute_from_html_tag($tag['raw'], 'data-ultracache-sr7-module-fetch');
-                if ('' !== $ids) {
-                    $decoded = json_decode($ids, true);
-                    if (is_array($decoded)) { $existing = array_merge($existing, array_filter($decoded, 'is_string')); }
-                    $script_start = $tag['offset'];
-                }
-                $candidate = $this->extract_attribute_from_html_tag($tag['raw'], 'nonce');
-                if (null === $nonce && is_string($candidate) && '' !== $candidate) { $nonce = $candidate; }
-            } elseif ($tag['name'] === 'link') { $preloads[] = $tag; }
+        if (empty($settings['slider_safe_mode']) && empty($settings['lcp_image_priority'])) {
+            return false;
         }
-        if (null === $offset) { return $html; }
-        // The final document contains one bootstrap for the union of explicit
-        // selections and automatic discovery, not competing per-feature caches.
-        $pending = array_values(array_unique(array_merge($pending, $existing)));
-        foreach ($pending as $id) { $urls[$this->get_sr7_module_fetch_url($id)] = true; }
-        foreach ($preloads as $tag) {
-            $rel = preg_split('/\s+/', strtolower(trim($this->extract_attribute_from_html_tag($tag['raw'], 'rel'))));
-            $href = html_entity_decode($this->extract_attribute_from_html_tag($tag['raw'], 'href'), ENT_QUOTES, 'UTF-8');
-            $attributes = $this->extract_html_tag_attributes($tag['raw']);
-            // Additional author semantics (SRI, events, media, identity,
-            // referrer/priority policy, etc.) belong to the original node.
-            $plain_fetch = !array_diff(array_keys($attributes), array('rel', 'as', 'href', 'crossorigin', 'data-ultracache-critical-chain'))
-                && 'use-credentials' !== $this->lcp_preload_credentials_mode($attributes['crossorigin'] ?? null);
-            if ($plain_fetch && in_array('preload', $rel, true) && 'fetch' === $this->extract_attribute_from_html_tag($tag['raw'], 'as') && isset($urls[$href])) {
-                // A link preload cannot portably feed SR7's author-header XHR.
-                // The same selected resource is started below by that actual XHR.
-                $remove[] = array('offset' => $tag['offset'], 'length' => $tag['end'] - $tag['offset']);
-            }
-        }
-        $json = wp_json_encode($pending, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
-        if (false === $json) { throw new RuntimeException('SR7 module fetch encoding failed: ' . json_last_error_msg()); }
-        $code = <<<'JS'
-(function(ids){
- 'use strict';
- var tools=window._tpt=window._tpt||{};
- function install(native){
-  if(typeof native!=='function')return native;
-  var waiting=new Map(),base=window.SR7.E.resturl,search=location.search;
-  async function load(options){
-   var item=waiting.get(options.id),keys=Object.getOwnPropertyNames(options).filter(function(k){return k!=='callBack';}).sort();
-   if(item&&Object.getPrototypeOf(options)===Object.prototype&&keys.join(',')==='action,id,version'&&options.action==='slider.get.full_object'&&options.version===7&&window.SR7.E.resturl===base&&location.search===search){
-    waiting.delete(options.id);
-    if(waiting.size===0&&tools.restAPILoad===load)tools.restAPILoad=native;
-    return item;
-   }
-   return native.apply(this,arguments);
-  }
-  ids.forEach(function(id){
-   var response=native.call(tools,{action:'slider.get.full_object',version:7,id:id});
-   // Report the actual early failure without replacing its rejection or other modules.
-   if(DEBUG_ENABLED){response.catch(function(error){
-    var entry={stage:'sr7-module-data-fetch',url:base,target:id,message:'Native SR7 module data request failed: '+String(error&&error.message||error||'The provider rejected without exposing a cause.')};
-    try{
-     if(typeof window.ultracacheReportFrontendError==='function')window.ultracacheReportFrontendError('sr7-module-fetch',entry);
-     else(window.__ultracacheFrontendErrorQueue=window.__ultracacheFrontendErrorQueue||[]).push({helper:'sr7-module-fetch',entry:entry});
-    }catch(reportError){console.error('UltraCache SR7 error reporting: '+String(reportError));}
-   });}waiting.set(id,response);
-  });
-  return load;
- }
- if(typeof tools.restAPILoad==='function')tools.restAPILoad=install(tools.restAPILoad);
- else Object.defineProperty(tools,'restAPILoad',{configurable:true,enumerable:true,set:function(native){
-  Object.defineProperty(tools,'restAPILoad',{configurable:true,enumerable:true,writable:true,value:install(native)});
- }});
-})(PAYLOAD);
-JS;
-        $attrs = array('data-ultracache-handle' => 'ultracache-sr7-module-fetch', 'data-ultracache-sr7-module-fetch' => $json, 'data-no-optimize' => '1');
-        if (null !== $nonce) { $attrs['nonce'] = $nonce; }
-        $script = wp_get_inline_script_tag(str_replace(array('PAYLOAD', 'DEBUG_ENABLED'), array($json, ultracache_debug_enabled($this->get_settings()) ? 'true' : 'false'), $code), $attrs);
-        // Diagnostics start independently and cannot replace the module fetch.
-        if (false === strpos($html, 'ultracache-frontend-error-reporter-config')) {
-            try { $script .= $this->ultracache_render_late_frontend_error_reporter(); }
-            catch (Throwable $error) {
-                try { Ultra_Cache_Error_History::record('frontend_js', 'sr7_fetch_reporter_preparation_failed', $error->getMessage(), array('stage' => 'sr7-module-fetch-reporter')); }
-                catch (Throwable $report_error) { error_log('UltraCache SR7 reporter preparation: ' . $error->getMessage() . '; history: ' . $report_error->getMessage()); }
-            }
-        }
-        $remove[] = array('offset' => $offset, 'length' => 0, 'replacement' => $script);
-        usort($remove, static function ($a, $b) { return $b['offset'] <=> $a['offset']; });
-        foreach ($remove as $edit) { $html = substr_replace($html, $edit['replacement'] ?? '', $edit['offset'], $edit['length']); }
-        return $html;
-    }
 
-/** Existing explicit SR7 resource integration: stylesheet application and native media selection. */
-public function prepare_sr7_stylesheet_preload_compatibility($html, array $settings)
-    {
-        if (empty($settings['slider_safe_mode']) || !$this->html_tag_processor_available()
-            || !$this->get_sr7_scanned_opening_tags($html, array('sr7-module'))) {
-            return $html;
-        }
-        $processor = new WP_HTML_Tag_Processor($html);
-        $style_preload = false;
-        while ($processor->next_tag('LINK')) {
-            $rels = preg_split('/\s+/', strtolower(trim((string) $processor->get_attribute('rel'))));
-            if ('style' === strtolower((string) $processor->get_attribute('as')) && in_array('preload', $rels, true)) {
-                $style_preload = true;
-                break;
-            }
-        }
-        if (!$style_preload && false === strpos($html, 'data-ultracache-sr-images=')) { return $html; }
-        $processor = new WP_HTML_Tag_Processor($html);
-        $nonce = null;
-        while ($processor->next_tag('SCRIPT')) {
-            if (null !== $processor->get_attribute('data-ultracache-slider-preload-compat')) { return $html; }
-            $candidate = $processor->get_attribute('nonce');
-            if (is_string($candidate) && '' !== $candidate && null === $nonce) { $nonce = $candidate; }
-        }
-        // Place the definition before SR7's inline head bootstrap as well as its
-        // external runtime. Do not move, enable, or replace any author stylesheet.
-        $head = $this->get_sr7_scanned_opening_tags($html, array('head'));
-        if (!$head) { return $html; }
-        $src = add_query_arg('ver', ULTRACACHE_VERSION, ultracache_plugin_url('assets/js/slider-stylesheet-preload-compat.js'));
-        $attrs = array('src' => $src, 'data-ultracache-slider-preload-compat' => '1',
-            'data-ultracache-handle' => 'ultracache-slider-stylesheet-preload-compat');
-        if (null !== $nonce) { $attrs['nonce'] = $nonce; }
-        $markup = wp_get_script_tag($attrs);
-        $markup = $this->ultracache_add_classification_audit_attributes_to_script_tag($markup, array(
-            'lane' => 'native', 'reason' => 'sr7-preload-is-not-an-applied-stylesheet',
-            'rule_id' => 'ultracache-runtime-module',
-        ), 'ultracache-slider-stylesheet-preload-compat', $src, 'sr7-stylesheet-preload');
-        $scripts = $this->get_sr7_scanned_opening_tags($html, array('script'), (int) $head[0]['end']);
-        // Keep charset/base/CSP meta declarations ahead of scripts where authored.
-        $offset = $scripts ? (int) $scripts[0]['offset'] : (int) $head[0]['end'];
-        return substr($html, 0, $offset) . $markup . substr($html, $offset);
+        return false !== stripos((string) $html, '<sr7-')
+            || false !== stripos((string) $html, 'sr7-module')
+            || false !== stripos((string) $html, $this->get_revslider_uploads_public_path_marker());
     }
 
 private function html_has_slider_safe_mode_marker($html)
@@ -608,7 +471,14 @@ private function html_has_slider_safe_mode_marker($html)
             return false;
         }
 
-        return $this->html_has_rendered_element_identity_marker($html, $this->get_slider_hero_markup_markers());
+        $html_lc = strtolower($html);
+        foreach ($this->get_slider_hero_markup_markers() as $marker) {
+            if (false !== strpos($html_lc, strtolower($marker))) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
 private function has_fragile_revslider_shell($html)
@@ -1000,7 +870,7 @@ private function find_sr7_static_slide_blocks($html)
 
 private function find_sr7_static_slide_lcp_candidates($html, $limit = 1)
     {
-        $html = (string) $html;
+        $html = str_replace('\\/', '/', (string) $html);
         $limit = max(1, min(3, (int) $limit));
         if ('' === $html || false === stripos($html, 'sr7')) {
             return array();
@@ -1172,6 +1042,11 @@ private function extract_sr7_static_context_lcp_candidates($context_html, $conte
                     $candidate['context_source'] = (string) $context_source;
                     $candidate['score'] += $this->score_sr7_static_lcp_candidate($candidate, $tag_html, $near_context, (int) $context_index, (int) $tag_index, (string) $context_source);
 
+                    $visual_boundary = $this->find_sr7_visual_boundary_offset($context_html);
+                    if ($visual_boundary >= 0) {
+                        $candidate['boundary_offset'] = (int) $context_offset + (int) $visual_boundary;
+                    }
+
                     $candidates[] = $candidate;
                 }
             }
@@ -1244,9 +1119,10 @@ private function score_sr7_static_lcp_candidate(array $candidate, $tag_html, $ne
         return $score;
     }
 
-private function extract_sr7_first_slide_slice($html)
+private function extract_sr7_first_slide_slice($html, $max_length = 120000)
     {
         $html = (string) $html;
+        $max_length = max(20000, min(180000, (int) $max_length));
 
         if (!preg_match('/"slides"\s*:\s*\{/i', $html, $slides_match, PREG_OFFSET_CAPTURE)) {
             return '';
@@ -1260,10 +1136,8 @@ private function extract_sr7_first_slide_slice($html)
         }
 
         $slides_open = $slides_offset + $slides_open_in_marker;
-        // A slide ends at its balanced object boundary, not at a byte budget.
-        // Match only the first member so an empty/malformed slides object cannot
-        // borrow an unrelated object later in the document.
-        if (!preg_match('/\G\s*"[^"]+"\s*:\s*\{/i', $html, $first_match, PREG_OFFSET_CAPTURE, $slides_open + 1)) {
+        $probe = substr($html, $slides_open + 1, $max_length);
+        if ('' === $probe || !preg_match('/"[^"]+"\s*:\s*\{/i', $probe, $first_match, PREG_OFFSET_CAPTURE)) {
             return '';
         }
 
@@ -1274,9 +1148,9 @@ private function extract_sr7_first_slide_slice($html)
             return '';
         }
 
-        $slice_start = $first_offset;
+        $slice_start = $slides_open + 1 + $first_offset;
         $object_open = $slice_start + $object_open_in_marker;
-        $scan_limit = strlen($html);
+        $scan_limit = min(strlen($html), $object_open + $max_length);
         $depth = 0;
         $quote = '';
         $escaped = false;
@@ -1314,8 +1188,7 @@ private function extract_sr7_first_slide_slice($html)
             }
         }
 
-        // Incomplete data is not a complete first slide.
-        return '';
+        return substr($html, $slice_start, $max_length);
     }
 
 private function sr7_context_has_image_marker($context)
@@ -1371,7 +1244,7 @@ private function extract_sr7_first_slide_layer_image_candidates($html)
             return array();
         }
 
-        $slice = $this->extract_sr7_first_slide_slice($html);
+        $slice = $this->extract_sr7_first_slide_slice($html, 120000);
         if ('' === $slice) {
             return array();
         }
@@ -1431,7 +1304,7 @@ private function extract_sr7_module_background_image_candidates($html)
             return array();
         }
 
-        $search_html = $this->extract_sr7_first_slide_slice($html);
+        $search_html = $this->extract_sr7_first_slide_slice($html, 140000);
         if ('' === $search_html || false === stripos($search_html, 'image_cache')) {
             return array();
         }
@@ -1522,6 +1395,10 @@ private function find_sr7_first_slide_lcp_candidates($html, $limit = 3)
             $candidate['source_url'] = $this->normalize_public_resource_url($raw_url);
             $candidate['raw_url'] = $preferred_url;
             $candidate['score'] += 850 + max(0, 120 - ((int) $index * 4)) + min(900, (int) floor($area / 1000));
+            $boundary_offset = $this->find_sr7_visual_boundary_offset($html);
+            if ($boundary_offset > 0) {
+                $candidate['boundary_offset'] = $boundary_offset;
+            }
             $candidates[] = $candidate;
         }
 
@@ -1577,6 +1454,11 @@ private function find_sr7_first_slide_lcp_candidates($html, $limit = 3)
                 $candidate['score'] += 260;
             }
 
+            $boundary_offset = $this->find_sr7_visual_boundary_offset($html);
+            if ($boundary_offset > 0) {
+                $candidate['boundary_offset'] = $boundary_offset;
+            }
+
             $candidates[] = $candidate;
         }
 
@@ -1621,6 +1503,11 @@ private function find_sr7_first_slide_lcp_candidates($html, $limit = 3)
                 $candidate['score'] += 160;
             }
 
+            $boundary_offset = $this->find_sr7_visual_boundary_offset($html);
+            if ($boundary_offset > 0) {
+                $candidate['boundary_offset'] = $boundary_offset;
+            }
+
             $candidates[] = $candidate;
         }
 
@@ -1650,7 +1537,7 @@ private function find_sr7_first_slide_lcp_candidates($html, $limit = 3)
 private function extract_sr7_first_slide_layer_dimensions($html)
     {
         $html = str_replace('\/', '/', (string) $html);
-        $slice = $this->extract_sr7_first_slide_slice($html);
+        $slice = $this->extract_sr7_first_slide_slice($html, 80000);
         if ('' === $slice) {
             return array();
         }
@@ -1737,147 +1624,23 @@ private function prefer_existing_nextgen_revslider_url($url)
         return $url;
     }
 
-/** Native source spans, including script bodies only for declared SR7 JSON data. */
-private function get_sr7_boundary_index($html)
+private function find_sr7_visual_boundary_offset($html)
     {
         $html = (string) $html;
-        if ($this->sr7_boundary_html === $html) { return $this->sr7_boundary_index; }
-        $modules = array(); $stack = array(); $resources = array(); $configs = array(); $script = null;
-        foreach (ultracache_scan_raw_html_tags($html) as $tag) {
-            $name = $tag['name'];
-            if (in_array($name, array('sr7-module', 'rs-module', 'sr7-slide'), true)) {
-                if (empty($tag['closing'])) {
-                    $id = count($modules);
-                    $modules[$id] = array('name' => $name, 'id' => $this->extract_attribute_from_html_tag($tag['raw'], 'id'),
-                        'start' => $tag['offset'], 'end' => strlen($html));
-                    if (empty($tag['self_closing'])) { $stack[] = $id; }
-                    else { $modules[$id]['end'] = $tag['end']; }
-                } else {
-                    for ($at = count($stack) - 1; $at >= 0; --$at) {
-                        if ($modules[$stack[$at]]['name'] !== $name) { continue; }
-                        $modules[$stack[$at]]['end'] = $tag['end'];
-                        $stack = array_slice($stack, 0, $at);
-                        break;
-                    }
-                }
-            }
-            $owner = null;
-            foreach (array_reverse($stack) as $id) {
-                if (null === $owner) { $owner = $id; }
-                if ($modules[$id]['name'] !== 'sr7-slide') { $owner = $id; break; }
-            }
-            if ($name === 'script') {
-                if (empty($tag['closing'])) { $script = array('start' => $tag['end'], 'owner' => $owner); }
-                elseif (null !== $script) {
-                    $data = $this->get_sr7_boundary_configurations(substr($html, $script['start'], $tag['offset'] - $script['start']));
-                    if ($data) { $configs[] = array('data' => $data, 'owner' => $script['owner']); }
-                    $script = null;
-                }
-            } elseif (empty($tag['closing']) && null !== $owner && !in_array($name, array('link', 'style'), true)) {
-                $resources[] = array('tag' => $tag, 'owner' => $owner);
+        foreach (array('</sr7-module>', '</rs-module>', '</sr7-slide>') as $needle) {
+            $pos = stripos($html, $needle);
+            if (false !== $pos) {
+                return (int) $pos + strlen($needle);
             }
         }
-        $this->sr7_boundary_html = $html;
-        return $this->sr7_boundary_index = array('modules' => $modules, 'resources' => $resources, 'configs' => $configs);
+        foreach (array('<sr7-module', '<rs-module', '<sr7-slide') as $needle) {
+            $pos = stripos($html, $needle);
+            if (false !== $pos) {
+                return (int) $pos;
+            }
+        }
+        return -1;
     }
-
-/** Read serialized SR7 data without executing JavaScript or interpreting string/comment lookalikes. */
-private function get_sr7_boundary_configurations($source, &$module_names = null)
-    {
-        $source = (string) $source; $at = 0; $configs = array(); $length = strlen($source); $module_names = array();
-        while ($at < $length) {
-            if (preg_match('~\G(?:\s+|;|/\*.*?\*/|//[^\r\n]*(?:\r?\n|$))+~s', $source, $space, 0, $at)) { $at += strlen($space[0]); }
-            if ($at >= $length) { break; }
-            $module_name = null;
-            if (preg_match('~\G(?:window\s*\.\s*)?SR7\s*\.\s*JSON\s*\[\s*(?<module_name>"(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\')\s*\]\s*=\s*~', $source, $assignment, 0, $at)) {
-                $module_name = substr($assignment['module_name'], 1, -1);
-                $at += strlen($assignment[0]);
-            } elseif ($configs || ($source[$at] ?? '') !== '{') { break; }
-            if (($source[$at] ?? '') !== '{') { break; }
-            $start = $at; $depth = 0; $quoted = false; $escaped = false;
-            for (; $at < $length; ++$at) {
-                $char = $source[$at];
-                if ($quoted) {
-                    if ($escaped) { $escaped = false; }
-                    elseif ($char === '\\') { $escaped = true; }
-                    elseif ($char === '"') { $quoted = false; }
-                    continue;
-                }
-                if ($char === '"') { $quoted = true; }
-                elseif ($char === '{') { ++$depth; }
-                elseif ($char === '}' && --$depth === 0) { ++$at; break; }
-            }
-            if ($depth !== 0) { break; }
-            $data = json_decode(substr($source, $start, $at - $start), true, 2147483647);
-            if (is_array($data)) {
-                $configs[] = $data;
-                if (null !== $module_name) { $module_names[] = $module_name; }
-            }
-        }
-        return $configs;
-    }
-
-/** A boundary belongs to the selected resource's module, never an unrelated final slider. */
-private function find_sr7_visual_boundary_offset($html, array $candidate = array())
-    {
-        $urls = array();
-        foreach (array('source_url', 'raw_url', 'url') as $key) {
-            if (!empty($candidate[$key])) { $urls[] = $this->normalize_public_resource_url($candidate[$key]); }
-        }
-        $urls = array_values(array_unique(array_filter($urls)));
-        if (!$urls) { return -1; }
-        $index = $this->get_sr7_boundary_index($html);
-        $matches = array();
-        foreach ($index['resources'] as $resource) {
-            $tag = $resource['tag']; $raw = $tag['raw']; $found = false;
-            foreach (array('src', 'data-src', 'data-lazy-src', 'data-lazyload', 'data-image', 'data-origin', 'data-bg', 'data-background', 'data-bg-image', 'data-background-image', 'poster') as $attribute) {
-                $value = $this->extract_attribute_from_html_tag($raw, $attribute);
-                if ('' !== $value && in_array($this->normalize_public_resource_url($value), $urls, true)) { $found = true; break; }
-            }
-            if (!$found) {
-                foreach (array('srcset', 'data-srcset', 'data-lazy-srcset', 'data-lazyload-srcset') as $attribute) {
-                    foreach ($this->extract_candidate_urls_from_srcset($this->extract_attribute_from_html_tag($raw, $attribute)) as $url) {
-                        if (in_array($this->normalize_public_resource_url($url), $urls, true)) { $found = true; break 2; }
-                    }
-                }
-            }
-            if (!$found) {
-                foreach ($this->extract_candidate_urls_from_style($this->extract_attribute_from_html_tag($raw, 'style')) as $url) {
-                    if (in_array($this->normalize_public_resource_url($url), $urls, true)) { $found = true; break; }
-                }
-            }
-            if (!$found) { continue; }
-            if (isset($candidate['tag_offset']) && (int) $candidate['tag_offset'] === (int) $tag['offset']) {
-                return $index['modules'][$resource['owner']]['end'];
-            }
-            $matches[] = $index['modules'][$resource['owner']]['end'];
-        }
-        if (!empty($candidate['sr7_module_background']) || !empty($candidate['sr7_json_layer'])) {
-            foreach ($index['configs'] as $config) {
-                foreach ($config['data'] as $data) {
-                    $module_id = (string) ($data['settings']['id'] ?? '');
-                    $first = isset($data['slides']) && is_array($data['slides']) ? reset($data['slides']) : null;
-                    $pending = array($first); $found = false;
-                    while ($pending) {
-                        $value = array_pop($pending);
-                        if (!is_array($value)) { continue; }
-                        foreach ($value as $key => $child) {
-                            if (is_array($child)) { $pending[] = $child; }
-                            elseif (in_array($key, array('src', 'image_cache'), true) && is_string($child)
-                                && in_array($this->normalize_public_resource_url($child), $urls, true)) { $found = true; break 2; }
-                        }
-                    }
-                    if (!$found) { continue; }
-                    foreach ($index['modules'] as $module) {
-                        if ('' !== $module_id && $module['name'] !== 'sr7-slide' && $module['id'] === $module_id) { return $module['end']; }
-                    }
-                    if (null !== $config['owner']) { return $index['modules'][$config['owner']]['end']; }
-                }
-            }
-        }
-        return $matches[0] ?? -1;
-    }
-
 
 private function get_sr7_lcp_candidate_contract_priority(array $candidate)
     {
@@ -1978,7 +1741,6 @@ private function find_best_sr7_lcp_candidate($html)
                     if (null !== $candidate) {
                         $candidate['is_sr7'] = true;
                         $candidate['sr7_role'] = 'sr7-image-tag';
-                        $candidate['tag_offset'] = $offset;
                         $candidate['lcp_reason'] = 'sr7-image-tag';
                         $candidate['score'] += max(0, 120 - min(100, (int) floor($offset / 5000)));
                         $candidates[] = $candidate;
@@ -1991,7 +1753,6 @@ private function find_best_sr7_lcp_candidate($html)
                         if (null !== $candidate) {
                             $candidate['is_sr7'] = true;
                             $candidate['sr7_role'] = 'sr7-image-tag';
-                            $candidate['tag_offset'] = $offset;
                             $candidate['lcp_reason'] = 'sr7-image-tag';
                             $candidate['score'] += max(0, 120 - min(100, (int) floor($offset / 5000)));
                             $candidates[] = $candidate;
@@ -2004,7 +1765,6 @@ private function find_best_sr7_lcp_candidate($html)
                     if (null !== $candidate) {
                         $candidate['is_sr7'] = true;
                         $candidate['sr7_role'] = 'sr7-image-tag';
-                        $candidate['tag_offset'] = $offset;
                         $candidate['lcp_reason'] = 'sr7-image-tag';
                         $candidate['score'] += max(0, 120 - min(100, (int) floor($offset / 5000)));
                         $candidates[] = $candidate;
@@ -2189,10 +1949,8 @@ private function cleanup_ambiguous_sr7_generated_lcp_preloads($html)
                     continue;
                 }
 
-                // Explicit Priority Preloads are user selections, not automatic LCP guesses.
-                if (null !== $processor->get_attribute('data-ultracache-critical-chain')) { continue; }
-
-                $is_ultracache_preload = null !== $processor->get_attribute('data-ultracache-lcp-preload');
+                $is_ultracache_preload = null !== $processor->get_attribute('data-ultracache-lcp-preload')
+                    || null !== $processor->get_attribute('data-ultracache-critical-chain');
                 if (!$is_ultracache_preload) {
                     continue;
                 }
@@ -2206,11 +1964,7 @@ private function cleanup_ambiguous_sr7_generated_lcp_preloads($html)
                 if ($this->is_sr7_generated_image_list_url($normalized)) {
                     $remove_reason = 'sr7-generated-helper-preload';
                 } else {
-                    $identity = array($normalized);
-                    foreach (array('media', 'crossorigin', 'imagesrcset', 'imagesizes', 'type', 'integrity', 'referrerpolicy') as $attribute) {
-                        $identity[] = $processor->get_attribute($attribute);
-                    }
-                    $key = wp_json_encode($identity);
+                    $key = strtolower($normalized);
                     if (isset($seen_plugin_image_preloads[$key])) {
                         $remove_reason = 'duplicate-lcp-preload';
                     } else {

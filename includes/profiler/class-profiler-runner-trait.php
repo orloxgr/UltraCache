@@ -66,6 +66,7 @@ trait Ultra_Cache_Profiler_Runner_Trait
         $add('Page generation lock total', 'page_generation_lock_before', 'page_generation_lock_checked', 'Page generation stampede lock path.');
         $add('Page lock URL build', 'page_generation_lock_before_current_url', 'page_generation_lock_after_current_url', 'Builds current URL for page generation lock.');
         $add('Page lock cache path', 'page_generation_lock_before_cache_path', 'page_generation_lock_after_cache_path', 'Maps current URL to cache file for the lock.');
+        $add('Analytics MISS record', 'record_analytics_miss_start', 'record_analytics_miss_end', 'Records WordPress-level MISS analytics before starting output buffering.');
         $add('MISS debug headers', 'send_debug_headers_start', 'send_debug_headers_end', 'Sends UltraCache MISS/debug headers before output buffering.');
         $add('Buffer start tail', 'send_debug_headers_end', 'buffer_start', 'Final tail before template enhancement output buffering.');
         }
@@ -106,10 +107,13 @@ trait Ultra_Cache_Profiler_Runner_Trait
                 continue;
             }
             $stage = (string) $checkpoint['stage'];
-            if (!preg_match('/^(maybe_start_buffering|should_bypass|early_hit|page_generation|send_debug_headers|buffer_start|diagnostic_fallback_output_buffer|cache_output_callback|output_buffer_callback_missing|css_bundle_ref_validation)/', $stage)) {
+            if (!preg_match('/^(maybe_start_buffering|should_bypass|early_hit|page_generation|record_analytics_miss|send_debug_headers|buffer_start|diagnostic_fallback_output_buffer|cache_output_callback|output_buffer_callback_missing|css_bundle_ref_validation)/', $stage)) {
                 continue;
             }
             $delta = isset($checkpoint['since_previous_ms']) ? (int) $checkpoint['since_previous_ms'] : 0;
+            if ($delta < 2) {
+                continue;
+            }
             $top_deltas[] = array(
                 'stage' => $stage,
                 'deltaMs' => $delta,
@@ -142,7 +146,7 @@ trait Ultra_Cache_Profiler_Runner_Trait
             'shouldBypassMs' => $should_bypass_total,
             'cacheOutputCallbackMs' => $cache_output_total,
             'slowItems' => array_slice($items, 0, 16),
-            'topCheckpointDeltas' => $top_deltas,
+            'topCheckpointDeltas' => array_slice($top_deltas, 0, 16),
         );
     }
 
@@ -217,7 +221,7 @@ trait Ultra_Cache_Profiler_Runner_Trait
             'available' => true,
             'duplicateCount' => count(array_filter($items, function ($item) { return isset($item['count']) && (int) $item['count'] > 1; })),
             'mixedStatusCount' => count(array_filter($items, function ($item) { return !empty($item['mixedBlockingStatus']); })),
-            'items' => $items,
+            'items' => array_slice($items, 0, 20),
         );
     }
     private function build_frontend_rewrite_stage_breakdown(array $stages)
@@ -275,7 +279,7 @@ trait Ultra_Cache_Profiler_Runner_Trait
             'frontendTotalMs' => $total_ms,
             'visibleStageTotalMs' => $visible_total,
             'note' => 'Sub-stage timings are diagnostic. Some stages are nested/safe wrappers, so totals may not add up exactly to the parent rewrite time.',
-            'items' => $items,
+            'items' => array_slice($items, 0, 24),
         );
     }
 
@@ -336,7 +340,7 @@ trait Ultra_Cache_Profiler_Runner_Trait
             'X-UltraCache-Internal-Request'=> '1',
             'X-UltraCache-Force-Refresh'  => '1',
             'X-UltraCache-Profile-Run'    => $run_id,
-            'X-UltraCache-Runtime-Token'          => (function_exists('ultracache_create_runtime_control_token') ? ultracache_create_runtime_control_token() : ''),
+            'X-UltraCache-Token'          => (function_exists('ultracache_create_runtime_control_token') ? ultracache_create_runtime_control_token() : ''),
             'X-UltraCache-VCL-Signature'      => (function_exists('ultracache_get_varnish_revalidation_vcl_signature') ? ultracache_get_varnish_revalidation_vcl_signature() : ''),
             'Cache-Control'               => 'no-cache, no-store, max-age=0',
             'Pragma'                      => 'no-cache',
@@ -447,7 +451,7 @@ trait Ultra_Cache_Profiler_Runner_Trait
             $summary['jsDelaySafetyScan']['strongSuggestionCount'] = isset($strong_scan['suggestion_count']) ? (int) $strong_scan['suggestion_count'] : 0;
             $summary['jsDelaySafetyScan']['strongMissingCount'] = isset($strong_scan['missing_count']) ? (int) $strong_scan['missing_count'] : 0;
             $summary['jsDelaySafetyScan']['strongAlreadySafeguardedCount'] = isset($strong_scan['already_safeguarded_count']) ? (int) $strong_scan['already_safeguarded_count'] : 0;
-            $summary['jsDelaySafetyScan']['strongSuggestions'] = isset($strong_scan['suggestions']) && is_array($strong_scan['suggestions']) ? $strong_scan['suggestions'] : array();
+            $summary['jsDelaySafetyScan']['strongSuggestions'] = isset($strong_scan['suggestions']) && is_array($strong_scan['suggestions']) ? array_slice($strong_scan['suggestions'], 0, 12) : array();
         }
 
         $summary['mode'] = $mode;
@@ -485,6 +489,107 @@ trait Ultra_Cache_Profiler_Runner_Trait
         );
     }
 
+    private function get_js_dependency_scan_settings_fingerprint()
+    {
+        $settings = array();
+        if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_settings')) {
+            $runtime_settings = Ultra_Cache_WP::get_settings();
+            $settings = is_array($runtime_settings) ? $runtime_settings : array();
+        }
+        $keys = array(
+            'defer_js',
+            'defer_all_js',
+            'delay_all_js',
+            'delayed_local_js_auto_start',
+            'delayed_local_js_auto_start_seconds',
+            'delayed_js_minimum_release_seconds',
+            'delayed_js_autostart_after_load',
+            'delayed_js_autostart_mousemove',
+            'delayed_js_autostart_click',
+            'delayed_js_autostart_touch_pointer',
+            'delayed_js_autostart_keyboard',
+            'first_party_js_parallel_execution',
+            'third_party_js_parallel_execution',
+            'defer_stage_safe',
+            'defer_stage_balanced',
+            'defer_stage_aggressive',
+            'defer_js_force_list',
+            'defer_js_exclude_list',
+            'delay_safe_third_party_js',
+            'delay_all_third_party_js',
+            'delay_safe_third_party_js_patterns',
+            'delay_functional_third_party_js',
+            'delay_functional_third_party_js_patterns',
+            'async_external_scripts',
+            'delay_non_critical_js',
+            'delay_non_critical_js_aggressive',
+            'delay_non_critical_js_exclude_list',
+            'lcp_boundary_defer',
+            'main_thread_relief',
+            'critical_request_chain_relief',
+            'critical_request_chain_delay_list',
+            'woocommerce_cart_fragments_delay',
+            'woocommerce_cart_fragments_delay_timing',
+        );
+        $snapshot = array();
+        foreach ($keys as $key) {
+            $value = array_key_exists($key, $settings) ? $settings[$key] : null;
+            if (is_array($value)) {
+                $value = array_values(array_map(static function ($item) {
+                    return is_scalar($item) || null === $item ? (string) $item : wp_json_encode($item);
+                }, $value));
+            } elseif (is_bool($value)) {
+                $value = $value ? 1 : 0;
+            } elseif (is_scalar($value) || null === $value) {
+                $value = (string) $value;
+            } else {
+                $value = wp_json_encode($value);
+            }
+            $snapshot[$key] = $value;
+        }
+
+        return hash('sha256', (string) wp_json_encode($snapshot));
+    }
+
+    private function js_dependency_scan_integrity_failure($message, $reason = 'settings_changed')
+    {
+        $reason = sanitize_key((string) $reason);
+        return array(
+            'done' => true,
+            'success' => false,
+            'message' => (string) $message,
+            'state' => array(),
+            'result' => array(
+                'success' => false,
+                'message' => (string) $message,
+                'reason' => $reason,
+                'configurationChanged' => 'settings_changed' === $reason,
+                'restartRequired' => true,
+            ),
+        );
+    }
+
+    private function validate_js_dependency_scan_settings_integrity(array $state)
+    {
+        $expected = trim((string) ($state['settingsFingerprint'] ?? ''));
+        if ('' === $expected) {
+            return $this->js_dependency_scan_integrity_failure(
+                __('This HTML JS dependency scan started before settings-integrity tracking was available. Start a fresh scan so its findings can be tied to the current JavaScript optimization configuration.', 'ultracache'),
+                'integrity_snapshot_missing'
+            );
+        }
+
+        $current = $this->get_js_dependency_scan_settings_fingerprint();
+        if (!hash_equals($expected, $current)) {
+            return $this->js_dependency_scan_integrity_failure(
+                __('JavaScript optimization settings changed while HTML JS dependency analysis was running. The saved scan was stopped so stale suggestions are not shown. Run Analyze HTML JS Dependencies again.', 'ultracache'),
+                'settings_changed'
+            );
+        }
+
+        return null;
+    }
+
     private function merge_runtime_js_static_evidence_registry(array $existing, array $incoming)
     {
         foreach ($incoming as $script_identity => $evidence) {
@@ -514,7 +619,7 @@ trait Ultra_Cache_Profiler_Runner_Trait
                         $seen[$value] = true;
                     }
                 }
-                $existing[$script_identity][$field] = array_keys($seen);
+                $existing[$script_identity][$field] = array_slice(array_keys($seen), 0, 96);
             }
             $allowed_timings = array('immediate', 'dom_ready', 'window_load', 'callback', 'unknown', 'mixed');
             foreach ((array) ($evidence['emitterTimings'] ?? array()) as $event => $timing) {
@@ -558,27 +663,47 @@ trait Ultra_Cache_Profiler_Runner_Trait
 
         $state = isset($job['scanState']) && is_array($job['scanState']) ? $job['scanState'] : array();
         $phase = sanitize_key((string) ($state['phase'] ?? 'prepare'));
-        if ('prepare' !== $phase && !isset($state['scripts'])) {
-            // An older saved job without its page inventory needs the actual
-            // input again, rather than an empty successful correlation.
-            $phase = 'prepare';
-        }
 
         if ('prepare' === $phase) {
-            // Dependency analysis reads the actual page; it does not require an
-            // HTML cache STORE or an unrelated persisted performance profile.
-            $scripts = $this->runtime_js_scan_fetch_script_inventory_for_url($url, true);
-            if (is_wp_error($scripts)) {
-                $message = $scripts->get_error_message();
-                return array('done' => true, 'success' => false, 'message' => $message,
-                    'state' => array(), 'result' => array('success' => false,
-                        'message' => $message, 'reason' => $scripts->get_error_code()));
+            $settings_fingerprint_before = $this->get_js_dependency_scan_settings_fingerprint();
+            $profile_result = $this->run_performance_profile_job(array(
+                'mode' => 'compact',
+                'url' => $url,
+                'include_strong_scan' => false,
+            ));
+            if (empty($profile_result['success']) || empty($profile_result['performanceProfile']) || !is_array($profile_result['performanceProfile'])) {
+                $message = (string) ($profile_result['message'] ?? __('HTML JS dependency profile failed.', 'ultracache'));
+                return array(
+                    'done' => true,
+                    'success' => false,
+                    'message' => $message,
+                    'state' => array(),
+                    'result' => $profile_result,
+                );
+            }
+
+            $scripts = $this->runtime_js_scan_fetch_script_inventory_for_url($url);
+            $scripts = $this->runtime_js_scan_normalize_script_inventory($scripts);
+            foreach ($scripts as &$script_for_state) {
+                if (is_array($script_for_state)) {
+                    unset($script_for_state['text']);
+                }
+            }
+            unset($script_for_state);
+            $settings_fingerprint_after = $this->get_js_dependency_scan_settings_fingerprint();
+            if (!hash_equals($settings_fingerprint_before, $settings_fingerprint_after)) {
+                return $this->js_dependency_scan_integrity_failure(
+                    __('JavaScript optimization settings changed while HTML JS dependency analysis was preparing the page. Run the scan again so its inventory and findings use one configuration.', 'ultracache'),
+                    'settings_changed'
+                );
             }
             $analysis_indexes = $this->runtime_js_scan_local_lifecycle_analysis_indexes($scripts);
             $state = array(
                 'phase' => empty($analysis_indexes) ? 'correlate' : 'analyze',
                 'url' => $url,
+                'profile' => $profile_result['performanceProfile'],
                 'scripts' => $scripts,
+                'settingsFingerprint' => $settings_fingerprint_before,
                 'totalScripts' => count($scripts),
                 'preparedAt' => time(),
                 'analysisIndexes' => $analysis_indexes,
@@ -589,7 +714,6 @@ trait Ultra_Cache_Profiler_Runner_Trait
                 'cacheMisses' => 0,
                 'cacheWrites' => 0,
                 'evidenceIdentityVersion' => 2,
-                'lifecycleParserVersion' => $this->runtime_js_scan_lifecycle_analysis_cache_parser_version(),
                 'evidenceRegistry' => array(),
             );
 
@@ -606,25 +730,17 @@ trait Ultra_Cache_Profiler_Runner_Trait
             );
         }
 
-        if (2 !== (int) ($state['evidenceIdentityVersion'] ?? 0)
-            || (string) ($state['lifecycleParserVersion'] ?? '') !== $this->runtime_js_scan_lifecycle_analysis_cache_parser_version()) {
-            // Older saved evidence/cache rows may already have lost events.
-            // Re-analyze that inventory automatically instead of accepting the
-            // truncated result or requiring the operator to start again.
-            $state['analysisIndexes'] = $this->runtime_js_scan_local_lifecycle_analysis_indexes((array) ($state['scripts'] ?? array()));
-            $state['phase'] = empty($state['analysisIndexes']) ? 'correlate' : 'analyze';
-            $state['cursor'] = 0;
-            foreach (array('analyzedFiles', 'contentScanned', 'cacheHits', 'cacheMisses', 'cacheWrites') as $field) { $state[$field] = 0; }
-            $state['evidenceRegistry'] = array();
-            $state['evidenceIdentityVersion'] = 2;
-            $state['lifecycleParserVersion'] = $this->runtime_js_scan_lifecycle_analysis_cache_parser_version();
-            return array(
-                'done' => false, 'success' => true, 'state' => $state, 'result' => array(),
-                'message' => __('Refreshing saved lifecycle evidence to include every event; analysis will continue automatically.', 'ultracache'),
-            );
-        }
-
         if ('analyze' === $phase) {
+            if (2 !== (int) ($state['evidenceIdentityVersion'] ?? 0)) {
+                return $this->js_dependency_scan_integrity_failure(
+                    __('This HTML JS dependency scan was created with an older evidence schema. Run Analyze HTML JS Dependencies again so findings use current lifecycle timing evidence.', 'ultracache'),
+                    'evidence_identity_upgrade_required'
+                );
+            }
+            $integrity_failure = $this->validate_js_dependency_scan_settings_integrity($state);
+            if (is_array($integrity_failure)) {
+                return $integrity_failure;
+            }
             $scripts = isset($state['scripts']) && is_array($state['scripts']) ? $state['scripts'] : array();
             $analysis_indexes = isset($state['analysisIndexes']) && is_array($state['analysisIndexes']) ? $state['analysisIndexes'] : array();
             $cursor = max(0, (int) ($state['cursor'] ?? 0));
@@ -665,10 +781,21 @@ trait Ultra_Cache_Profiler_Runner_Trait
             );
         }
 
+        if (2 !== (int) ($state['evidenceIdentityVersion'] ?? 0)) {
+            return $this->js_dependency_scan_integrity_failure(
+                __('This HTML JS dependency scan was created with an older evidence schema. Run Analyze HTML JS Dependencies again so findings use current lifecycle timing evidence.', 'ultracache'),
+                'evidence_identity_upgrade_required'
+            );
+        }
+        $integrity_failure = $this->validate_js_dependency_scan_settings_integrity($state);
+        if (is_array($integrity_failure)) {
+            return $integrity_failure;
+        }
+
         $scripts = isset($state['scripts']) && is_array($state['scripts']) ? $state['scripts'] : array();
         $registry = isset($state['evidenceRegistry']) && is_array($state['evidenceRegistry']) ? $state['evidenceRegistry'] : array();
         $strong_scan = $this->build_runtime_js_strong_silent_dependency_suggestions_from_registry($scripts, $registry);
-        $summary = array();
+        $summary = isset($state['profile']) && is_array($state['profile']) ? $state['profile'] : array();
         if (!isset($summary['jsDelaySafetyScan']) || !is_array($summary['jsDelaySafetyScan'])) {
             $summary['jsDelaySafetyScan'] = array();
         }
@@ -676,7 +803,7 @@ trait Ultra_Cache_Profiler_Runner_Trait
         $summary['jsDelaySafetyScan']['strongSuggestionCount'] = (int) ($strong_scan['suggestion_count'] ?? 0);
         $summary['jsDelaySafetyScan']['strongMissingCount'] = (int) ($strong_scan['missing_count'] ?? 0);
         $summary['jsDelaySafetyScan']['strongAlreadySafeguardedCount'] = (int) ($strong_scan['already_safeguarded_count'] ?? 0);
-        $summary['jsDelaySafetyScan']['strongSuggestions'] = isset($strong_scan['suggestions']) && is_array($strong_scan['suggestions']) ? $strong_scan['suggestions'] : array();
+        $summary['jsDelaySafetyScan']['strongSuggestions'] = isset($strong_scan['suggestions']) && is_array($strong_scan['suggestions']) ? array_slice($strong_scan['suggestions'], 0, 12) : array();
         $summary['jsDelaySafetyScan']['resumable'] = true;
         $summary['jsDelaySafetyScan']['analyzedLocalFiles'] = max(0, (int) ($state['analyzedFiles'] ?? 0));
         $summary['jsDelaySafetyScan']['readableLocalFiles'] = count((array) ($state['analysisIndexes'] ?? array()));
@@ -685,6 +812,12 @@ trait Ultra_Cache_Profiler_Runner_Trait
         $summary['jsDelaySafetyScan']['analysisCacheWrites'] = max(0, (int) ($state['cacheWrites'] ?? 0));
         $summary['jsDelaySafetyScan']['evidenceRegistryScripts'] = count($registry);
         $summary['jsDelaySafetyScan']['singlePassEvidence'] = true;
+        $summary['jsDelaySafetyScan']['settingsIntegrityVerified'] = true;
+
+        $integrity_failure = $this->validate_js_dependency_scan_settings_integrity($state);
+        if (is_array($integrity_failure)) {
+            return $integrity_failure;
+        }
 
         return array(
             'done' => true,
@@ -694,9 +827,7 @@ trait Ultra_Cache_Profiler_Runner_Trait
             'result' => array(
                 'success' => true,
                 'message' => __('HTML JS dependency analysis completed.', 'ultracache'),
-                'jsDependencyScan' => $summary['jsDelaySafetyScan'],
-                'scannedUrl' => $url,
-                'scannedAt' => current_time('mysql'),
+                'performanceProfile' => $summary,
             ),
         );
     }

@@ -27,6 +27,17 @@
 		'warm_css_per_page',
 		'warm_menu_css_per_page',
 	];
+	const WARM_PER_PAGE_CSS_JOB_TYPES = ['warm_css', 'warm_menu_css', 'warm_css_per_page', 'warm_menu_css_per_page'];
+	const manualWarmSeenUrls = new Map();
+	let maxWarmItemRetries = 2;
+
+	function configure(config) {
+		const source = config && typeof config === 'object' ? config : {};
+		if (Number(source.maxItemRetries) >= 0) {
+			maxWarmItemRetries = Math.max(0, Number(source.maxItemRetries));
+		}
+	}
+
 	function normalizeCssBundleScopeValue(scope) {
 		scope = String(scope || 'homepage').toLowerCase();
 		return ['homepage', 'shared', 'per-page'].indexOf(scope) !== -1 ? scope : 'homepage';
@@ -86,7 +97,7 @@
 	}
 
 	function shouldBuildCssBundleForWarmJob(type) {
-		return isWarmCssJobType(type);
+		return WARM_PER_PAGE_CSS_JOB_TYPES.indexOf(type) !== -1;
 	}
 
 	function getWarmScopeForType(type) {
@@ -101,7 +112,7 @@
 		try {
 			const parsed = new URL(String(url || ''), window.location.origin);
 			parsed.hash = '';
-			['ultracache_revalidate', 'ultracache_rt', 'ultracache_rv', 'ultracache_frontpage_css_scan', 'ultracache_css_v'].forEach((key) => {
+			['ultracache_revalidate', 'ultracache_rt', 'ultracache_rv', 'ultracache_bucket', 'ultracache_frontpage_css_scan', 'ultracache_css_v'].forEach((key) => {
 				parsed.searchParams.delete(key);
 			});
 			parsed.searchParams.sort();
@@ -109,6 +120,26 @@
 		} catch (error) {
 			return String(url || '').split('#')[0];
 		}
+	}
+
+	function getCanonicalWarmUrl(url) {
+		return getWarmRequestUrl(url).replace(/\/+(\?|$)/, '$1');
+	}
+
+	function isWarmUrlSeen(type, url, manualSessionToken) {
+		const sessionKey = String(manualSessionToken || '') || ('no-token:' + String(type || 'warm'));
+		const canonicalUrl = getCanonicalWarmUrl(url);
+		const seen = manualWarmSeenUrls.get(sessionKey);
+		return !!(seen && seen.has(canonicalUrl));
+	}
+
+	function markWarmUrlSeen(type, url, manualSessionToken) {
+		const sessionKey = String(manualSessionToken || '') || ('no-token:' + String(type || 'warm'));
+		const canonicalUrl = getCanonicalWarmUrl(url);
+		if (!manualWarmSeenUrls.has(sessionKey)) {
+			manualWarmSeenUrls.set(sessionKey, new Set());
+		}
+		manualWarmSeenUrls.get(sessionKey).add(canonicalUrl);
 	}
 
 	function getPipelineStageLabel(stage) {
@@ -139,15 +170,22 @@
 
 	function buildExternalCacheVariantSummary(stageResult) {
 		const details = stageResult && stageResult.details && typeof stageResult.details === 'object' ? stageResult.details : {};
-		const rows = (Array.isArray(details.refillDetails) ? details.refillDetails : [])
-			.filter((row) => row && String(row.bucket || '').toLowerCase() === 'html');
-		if (!rows.length) { return ''; }
-		const verified = rows.filter((row) => row.success && row.cacheObserved !== false
-			&& String(row.cacheStatus || row.refillStatus || '').toUpperCase() !== 'INCONCLUSIVE').length;
-		if (rows.length === 1) {
-			return 'HTML ' + (verified === 1 ? '✓' : (rows[0].success ? '?' : '✗'));
-		}
-		return 'HTML ' + verified + '/' + rows.length + ' ' + __('public cookie contexts', 'ultracache');
+		const rows = Array.isArray(details.refillDetails) ? details.refillDetails : [];
+		const variants = rows.map((row) => {
+			if (!row || typeof row !== 'object') {
+				return '';
+			}
+			const bucket = String(row.bucket || '').toLowerCase();
+			if (['orig', 'webp', 'avif'].indexOf(bucket) === -1) {
+				return '';
+			}
+			if (row.success) {
+				const cacheStatus = String(row.cacheStatus || row.refillStatus || '').toUpperCase();
+				return bucket + (cacheStatus === 'INCONCLUSIVE' ? ' ?' : ' ✓');
+			}
+			return bucket + ' ✗';
+		}).filter(Boolean);
+		return variants.join(' / ');
 	}
 
 	function buildWarmPipelineSummary(result) {
@@ -164,27 +202,26 @@
 				return;
 			}
 			const label = getPipelineStageLabel(stage);
-			const reason = String(stageResult.message || '').trim();
 			if ('completed' === status || 'warning' === status) {
 				const variantSummary = ('varnish' === stage || 'litespeed' === stage)
 					? buildExternalCacheVariantSummary(stageResult)
 					: '';
 				if (variantSummary) {
-					parts.push(label + ' ' + variantSummary + ('warning' === status ? ' warning' + (reason ? ': ' + reason : '') : ''));
+					parts.push(label + ' ' + variantSummary + ('warning' === status ? ' warning' : ''));
 				} else {
-					parts.push(label + ('warning' === status ? ' warning' + (reason ? ': ' + reason : '') : ' ✓'));
+					parts.push(label + ('warning' === status ? ' warning' : ' ✓'));
 				}
 				return;
 			}
 			if ('skipped' === status) {
-				parts.push(label + ' skipped' + (reason ? ': ' + reason : ''));
+				parts.push(label + ' skipped');
 				return;
 			}
 			if ('failed' === status) {
 				const variantSummary = ('varnish' === stage || 'litespeed' === stage)
 					? buildExternalCacheVariantSummary(stageResult)
 					: '';
-				parts.push(label + (variantSummary ? ' ' + variantSummary : ' failed') + (reason ? ': ' + reason : ''));
+				parts.push(label + (variantSummary ? ' ' + variantSummary : ' failed'));
 			}
 		});
 		return parts.length ? parts.join(' · ') : String(result && result.message ? result.message : 'Page pipeline completed.');
@@ -208,70 +245,60 @@
 		return 'Cached: ' + getWarmRequestUrl(warmUrl) + ' — ' + buildWarmPipelineSummary(result);
 	}
 
-	async function requestManualWarmPage(payload, shouldCancel, jobState, checkpointItem) {
-		let attempts = 0;
-		let operation = jobState && jobState.currentWarmOperation;
-		if (!operation || operation.url !== payload.url) { operation = null; }
-		const checkpoint = async value => {
-			operation = value;
-			if (typeof checkpointItem !== 'function') { return; }
-			try { await checkpointItem({ currentWarmOperation: value }); }
-			catch (error) { reportNonFatalAdminError('warmup.operation-checkpoint', error, { severity: 'error' }); }
-		};
-		while (true) {
-			if (shouldCancel()) { return { paused: true, attempts }; }
-			attempts += 1;
-			let retry;
+	async function requestManualWarmPage(payload) {
+		let attempt = 0;
+		let lastError = null;
+		while (attempt <= maxWarmItemRetries) {
 			try {
-				if (typeof checkpointItem === 'function') {
-					await checkpointItem({ currentItem: payload.url, currentStageLabel: 'Warming page…' });
+				const response = await apiRequest('crawl_page', payload);
+				if (!(response && response.coalesced)) {
+					return response;
 				}
-				const response = await apiRequest('crawl_page', payload, {
-					shouldCancel,
-					onProgress: job => {
-						if (typeof checkpointItem === 'function') {
-							Promise.resolve(checkpointItem({ currentItem: payload.url,
-								currentStageLabel: String(job && job.message || 'Warming page…') }))
-								.catch(error => reportNonFatalAdminError('warmup.progress-checkpoint', error, { severity: 'error' }));
-						}
-					},
-					...(operation ? { warmOperationId: operation.id, observeOnly: true } : {}),
-					onOperationStart: id => checkpoint({ id, url: payload.url }),
-				});
-				if (response && response.observationPaused) { return { paused: true, observationPaused: true, attempts }; }
-				await checkpoint(null);
-				if (!(response && response.coalesced)) { return Object.assign({}, response, { attempts }); }
-				retry = response;
+				if (attempt >= maxWarmItemRetries) {
+					return response;
+				}
+				await sleep((attempt + 1) * 750);
 			} catch (error) {
-				if (error && error.operationUnconfirmed) {
-					reportNonFatalAdminError('warmup.result-unconfirmed', error, { severity: 'error' });
-					return { paused: true, observationPaused: true, attempts };
+				lastError = error;
+				const errorData = error && error.data && typeof error.data === 'object' ? error.data : null;
+				if (errorData && errorData.coalesced) {
+					if (attempt >= maxWarmItemRetries) {
+						return errorData;
+					}
+					await sleep((attempt + 1) * 750);
+				} else if (error && error.rest && Number(error.rest.status || 0) === 409) {
+					return {
+						success: false,
+						skipped: false,
+						ownershipLost: true,
+						message: error && error.message ? String(error.message) : 'Foreground warm-up ownership was transferred.',
+					};
+				} else {
+					if (attempt >= maxWarmItemRetries) {
+						break;
+					}
+					await sleep((attempt + 1) * 500);
 				}
-				const actual = error && error.data && typeof error.data === 'object' ? error.data : null;
-				// A returned error is an actual known outcome, not an unknown lost reply.
-				await checkpoint(null);
-				if (actual && actual.ownershipLost) { return Object.assign({}, actual, { attempts }); }
-				// Retry permission describes a possible future attempt, not work
-				// that is still running. A completed HTTP/pipeline error belongs in
-				// the failed list so the crawl can continue to its next URL.
-				if (!(actual && (actual.coalesced || (actual.deferred === true && actual.retryable === true && actual.terminal !== true)))) {
-					return Object.assign({}, actual || {}, { success: false, skipped: false, requestFailed: !actual, attempts,
-						message: error && error.message ? String(error.message) : 'Request failed.' });
-				}
-				retry = actual;
 			}
-			// Only a returned, genuinely retryable outcome starts another attempt.
-			// apiRequest observes a lost reply under its same ID instead of replay.
-			reportNonFatalAdminError('warmup.page-retry', new Error(retry.message || 'Page work is not complete; retrying its returned outcome.'), { severity: 'error', dedupeWindowMs: 0 });
-			if (typeof checkpointItem === 'function') {
-				await checkpointItem({ currentItem: payload.url, currentStageLabel: String(retry.message || 'Waiting for page work…') });
-			}
-			if (shouldCancel()) { return { paused: true, attempts }; }
-			await sleep(500);
+			attempt += 1;
 		}
+		return {
+			success: false,
+			skipped: false,
+			requestFailed: true,
+			message: lastError && lastError.message ? String(lastError.message) : 'Request failed.',
+		};
 	}
 
-	async function processJobItem(type, item, shouldCancel, manualSessionToken, jobState, checkpointItem) {
+	async function processJobItem(type, item, shouldCancel, manualSessionToken) {
+		if (isWarmUrlSeen(type, item, manualSessionToken)) {
+			return {
+				line: 'Skipped duplicate: ' + item,
+				progressIncrement: 1,
+				skippedIncrement: 1,
+			};
+		}
+
 		if (shouldCancel()) {
 			return {
 				pauseItem: true,
@@ -283,10 +310,7 @@
 			url: getWarmRequestUrl(item),
 			buildCssBundle: shouldBuildCssBundleForWarmJob(type),
 			manualToken: String(manualSessionToken || ''),
-			manualWarm: true,
-		}, shouldCancel, jobState, checkpointItem);
-
-		if (result && result.paused) { return { pauseItem: true, line: result.observationPaused ? 'Observation paused; the original page result remains unconfirmed: ' + item + '. Resume observes the same operation.' : 'Paused before the next page attempt: ' + item + '.' }; }
+		});
 
 		if (result && result.ownershipLost) {
 			return {
@@ -294,6 +318,15 @@
 				line: 'Foreground ownership transferred: ' + item + '.',
 			};
 		}
+		if (result && result.coalesced) {
+			return {
+				pauseItem: true,
+				line: 'Paused because another request still owns this URL: ' + item + '. Resume to retry the complete page pipeline.',
+			};
+		}
+
+		markWarmUrlSeen(type, item, manualSessionToken);
+
 		if (result && result.skipped) {
 			return {
 				line: 'Skipped: ' + item + (result.message ? ' — ' + String(result.message) : ''),
@@ -303,11 +336,8 @@
 		}
 
 		if (!result || !result.success) {
-			const attempts = Math.max(1, Number(result && result.attempts || 1));
-			const message = 'Failed after ' + attempts + ' attempt' + (attempts === 1 ? '' : 's') + ': ' + item + (result && result.message ? ' — ' + String(result.message) : ' — Page pipeline failed.');
-			reportNonFatalAdminError('warmup.page-failed', new Error(message), { severity: 'error', dedupeWindowMs: 0 });
 			return {
-				line: message,
+				line: 'Failed: ' + item + (result && result.message ? ' — ' + String(result.message) : ' — Page pipeline failed.'),
 				progressIncrement: 1,
 				failedIncrement: 1,
 			};
@@ -329,26 +359,14 @@
 	}
 
 	async function fetchJobBatch(type, cursor, limit, scope, state) {
-        let sourceIndex = 0, sourceCursor = cursor || '';
-        // These are the sources recorded by this work, not a new full-site crawl.
-        const retries = state && state.retrySources;
-        if (retries && sourceCursor) {
-            const saved = JSON.parse(sourceCursor); sourceIndex = Number(saved.source || 0); sourceCursor = saved.cursor || '';
-        }
-        if (retries && sourceIndex >= retries.length) { return {items: [], total: Number(state.processed || 0), hasMore: false, nextCursor: ''}; }
-        const response = await apiRequest('get_crawl_urls', Object.assign({
-            cursor: sourceCursor, limit, scope: scope || getWarmScopeForType(type), operation: getManualWarmOperation(type),
-            language: state && state.language ? String(state.language) : '',
-        }, state && state.warmScopeSettings || {}, retries ? {retrySource: JSON.stringify(retries[sourceIndex])} : {}));
-        const batch = normalizeBatchResponse(response, sourceCursor, limit);
-        if (retries) {
-            const nextSource = batch.hasMore ? sourceIndex : sourceIndex + 1;
-            batch.hasMore = nextSource < retries.length;
-            batch.nextCursor = batch.hasMore ? JSON.stringify({source: nextSource, cursor: nextSource === sourceIndex ? batch.nextCursor : ''}) : '';
-            batch.total = Number(state.processed || 0) + batch.items.length;
-            batch.discoveryErrorCount = Number(state.discoveryErrorCount || 0) + Number(batch.discoveryErrorCount || 0);
-        }
-        return batch;
+		const response = await apiRequest('get_crawl_urls', {
+			cursor: cursor || '',
+			limit,
+			scope: scope || getWarmScopeForType(type),
+			operation: getManualWarmOperation(type),
+			language: state && state.language ? String(state.language) : '',
+		});
+		return normalizeBatchResponse(response, cursor, limit);
 	}
 
 	function createController(config) {
@@ -366,6 +384,7 @@
 		const isBusy = typeof source.isBusy === 'function' ? source.isBusy : function () { return false; };
 		const runJob = typeof source.runJob === 'function' ? source.runJob : async function () {};
 		const getWarmupGeneration = typeof source.getWarmupGeneration === 'function' ? source.getWarmupGeneration : function () { return 0; };
+		const hasFullSiteWarmScope = typeof source.hasFullSiteWarmScope === 'function' ? source.hasFullSiteWarmScope : function () { return false; };
 		const hasMenuWarmScope = typeof source.hasMenuWarmScope === 'function' ? source.hasMenuWarmScope : function () { return false; };
 		const getManualWarmLanguages = typeof source.getManualWarmLanguages === 'function' ? source.getManualWarmLanguages : function () { return ['']; };
 		const defaultBatchSize = Math.max(1, Number(source.defaultBatchSize || 100));
@@ -395,41 +414,36 @@
 			return ' [' + language + ' ' + String(index + 1) + '/' + String(total) + ']';
 		}
 
+		async function buildHomepageCssBundleBeforeWarm(scope, actionKey, language, operation, index, total) {
+			scope = normalizeCssBundleScopeValue(scope);
+			if ('per-page' === scope) {
+				return true;
+			}
+
+			const label = getCssWarmBundleLabel(scope, false);
+			const suffix = getLanguageActionSuffix(language, Number(index || 0), Number(total || 1));
+			const params = {};
+			if (language) {
+				params.language = language;
+			}
+			if (['menu', 'full_site'].indexOf(String(operation || '')) !== -1) {
+				params.operation = String(operation);
+			}
+			const completed = await queueDashboardAction('warm_frontpage_html_css', params, {
+				queued: label + ' build processing via dashboard' + suffix + '…',
+				success: (job) => buildQueuedWarmPipelineSuccess(job, label + ' built and homepage HTML warmed' + suffix + '.'),
+				failed: label + ' build failed' + suffix + '.',
+				runningLabel: 'Building CSS' + suffix + '…',
+			}, (actionKey || ('prepare_' + scope + '_css_bundle')) + (language ? '_' + language : ''));
+
+			return !!(completed && completed.status === 'done');
+		}
+
 		async function runCrawlerAcrossLanguages(config, forceRestart) {
 			const sourceConfig = config && typeof config === 'object' ? config : {};
-			const currentSettings = getSettings() || {};
-			const warmScopeSettings = sourceConfig.warmScopeSettings || {
-				warmMenuLocation: String(currentSettings.warmMenuLocation || ''),
-				warmMenuDepth: String(currentSettings.warmMenuDepth || ''),
-				warmFullSiteSources: String(currentSettings.warmFullSiteSources || ''),
-			};
 			const type = String(sourceConfig.type || 'warm');
 			const operation = String(sourceConfig.operation || getManualWarmOperation(type));
-            const continuation = sourceConfig.continuation || null;
-            const menuSelection = {
-                warmMenuLocation: String(warmScopeSettings.warmMenuLocation || ''), warmMenuDepth: String(warmScopeSettings.warmMenuDepth || ''),
-            };
-            const sources = String(warmScopeSettings.warmFullSiteSources || '');
-            const scopeSelection = operation === 'menu' ? menuSelection : Object.assign({warmFullSiteSources: sources},
-                sources.split(/[\s,]+/).includes('menus') ? menuSelection : {});
-            const key = JSON.stringify({workId: String(continuation && continuation.workId || ''), type, scopeSelection});
-            const previous = continuation && continuation.resumeState;
-            const work = !forceRestart && previous && previous.key === key ? Object.assign({}, previous, {jobs: (previous.jobs || []).slice()}) : {key, jobs: [], completed: false};
-            const languages = getOperationLanguageSequence(operation);
-            if (Array.isArray(work.languages) && work.languages.length) { languages.splice(0, languages.length, ...work.languages); }
-            work.languages = languages.slice();
-            async function saveWork() {
-                if (!continuation || typeof continuation.onCheckpoint !== 'function') { return; }
-                try { await continuation.onCheckpoint(work); }
-                catch (error) {
-                    try { reportNonFatalAdminError('warmup.wizard-progress', error, {severity: 'error'}); }
-                    catch (_) { /* Reporting transport must not cancel the selected crawl. */ }
-                }
-            }
-            const terminal = job => job && !job.hasMore && !(job.pendingItems || []).length && Number(job.processed || 0) >= Number(job.total || 0);
-            const healthy = job => terminal(job) && !Number(job.failedCount || 0) && !Number(job.discoveryErrorCount || 0) && !job.cssPreparationFailed;
-            if (work.completed) { return true; }
-            await saveWork();
+			const languages = getOperationLanguageSequence(operation);
 			if (!languages.length) {
 				pushToast({ type: 'warning', text: __('No multilingual language is enabled for this warm operation.', 'ultracache') });
 				return false;
@@ -438,12 +452,8 @@
 			const controls = getJobControls(type);
 			let startIndex = 0;
 			let resumeJob = null;
-			if (!forceRestart && controls.canResume && (!continuation || !work.jobs.length)) {
+			if (!forceRestart && controls.canResume) {
 				resumeJob = getSavedJob();
-				if (resumeJob && JSON.stringify(resumeJob.warmScopeSettings || null) !== JSON.stringify(warmScopeSettings)) {
-					// A changed explicit selection is a new crawl, not an old cursor in another menu/source list.
-					resumeJob = null;
-				}
 				const savedSequence = resumeJob && Array.isArray(resumeJob.languageSequence)
 					? resumeJob.languageSequence.map((language) => String(language || ''))
 					: languages;
@@ -455,25 +465,16 @@
 				}
 			}
 
-			work.languages = languages.slice();
-			let succeeded = true;
 			for (let index = startIndex; index < languages.length; index += 1) {
 				const language = String(languages[index] || '');
-                const stored = work.jobs[index];
-                if (healthy(stored)) { continue; }
-                if (stored && !terminal(stored)) { resumeJob = stored; }
-                else if (stored && (Number(stored.failedCount || 0) > 0 || Number(stored.discoveryErrorCount || 0) > 0)
-                    && ((stored.failedItems || []).length || (stored.discoverySources || []).length)) {
-                    resumeJob = Object.assign({}, stored, {cursor: '', nextCursor: '', hasMore: !!(stored.discoverySources || []).length,
-                        pendingItems: (stored.failedItems || []).slice(), failedItems: [], retrySources: (stored.discoverySources || []).slice(), discoverySources: [], discoveryErrorCount: 0,
-                        processed: 0, total: (stored.failedItems || []).length, failedCount: 0, successCount: 0, skippedCount: 0,
-                        logs: ['Retrying the failed URLs and discovery sources from this Wizard warm-up.'], manualSessionToken: '', startTime: Date.now()});
-                }
-				// An old failed homepage preflight left required CSS unfinished.
-				// Resume its selected URLs through the actual per-page pipeline.
-				if (resumeJob && resumeJob.cssPreparationFailed) { resumeJob = null; }
+				if (typeof sourceConfig.prepare === 'function' && !(resumeJob && index === startIndex)) {
+					const prepared = await sourceConfig.prepare(language, index, languages.length);
+					if (!prepared) {
+						return false;
+					}
+				}
 
-				const job = resumeJob
+				const job = resumeJob && index === startIndex
 					? Object.assign({}, resumeJob, {
 						language,
 						languageSequence: languages.slice(),
@@ -493,34 +494,27 @@
 						startTime: Date.now(),
 						batchSize: defaultBatchSize,
 						warmupGeneration: Number(getWarmupGeneration() || 0),
-						warmScopeSettings,
-                        retainCompletedItems: !!continuation,
 						language,
 						languageSequence: languages.slice(),
 						languageIndex: index,
 					};
 
-                const outcome = await runJob(job, !!forceRestart && index === startIndex, undefined, continuation ? {
-                    onCheckpoint: async state => { work.jobs[index] = state; await saveWork(); },
-                } : null);
-                if (outcome && outcome.state) { work.jobs[index] = outcome.state; await saveWork(); }
+				const outcome = await runJob(job, !!forceRestart && index === startIndex);
 				resumeJob = null;
-				if (outcome && outcome.failed) {
-					succeeded = false;
-					continue;
-				}
 				if (!(outcome && outcome.completed)) {
 					return false;
 				}
-				if (Number(outcome.state && outcome.state.failedCount || 0) > 0 || Number(outcome.state && outcome.state.discoveryErrorCount || 0) > 0) { succeeded = false; }
 			}
-			work.completed = succeeded;
-			await saveWork();
-			return succeeded;
+			return true;
 		}
 
-		async function warmFrontpageHtml(workOptions = {}) {
+		async function warmFrontpageHtml() {
 			await syncQueuedSettingsBeforeAction();
+			const settings = getSettings();
+			if (!(settings && settings.pageCacheEnabled)) {
+				pushToast({ type: 'warning', text: __('Please enable Page Caching before warming cache.', 'ultracache') });
+				return false;
+			}
 			const languages = getOperationLanguageSequence('homepage');
 			if (!languages.length) {
 				pushToast({ type: 'warning', text: __('No multilingual language is enabled for Warm Homepage.', 'ultracache') });
@@ -537,12 +531,11 @@
 						success: (job) => buildQueuedWarmPipelineSuccess(job, 'Frontpage HTML warm completed' + suffix + '.'),
 						failed: 'Frontpage HTML warm failed' + suffix + '.',
 						runningLabel: 'Warming' + suffix + '…',
-					}, 'warm_frontpage_html' + (language ? '_' + language : ''), undefined, workOptions);
+					}, 'warm_frontpage_html' + (language ? '_' + language : ''));
 					if (!(completed && completed.status === 'done')) {
 						succeeded = false;
+						break;
 					}
-					// A failed language is already reported by its queued action.
-					// Continue the other selected, independent homepage targets.
 				}
 			} finally {
 				setHomepageHtmlBusy(false);
@@ -550,8 +543,17 @@
 			return succeeded;
 		}
 
-		async function warmFrontpageHtmlCss(workOptions = {}) {
+		async function warmFrontpageHtmlCss() {
 			await syncQueuedSettingsBeforeAction();
+			const settings = getSettings();
+			if (!(settings && settings.pageCacheEnabled)) {
+				pushToast({ type: 'warning', text: __('Please enable Page Caching before warming cache.', 'ultracache') });
+				return false;
+			}
+			if (!(settings && settings.homepageCssBundleEnabled)) {
+				pushToast({ type: 'warning', text: __('Please enable CSS Bundling before using CSS bundle warm actions.', 'ultracache') });
+				return false;
+			}
 			const languages = getOperationLanguageSequence('homepage');
 			if (!languages.length) {
 				pushToast({ type: 'warning', text: __('No multilingual language is enabled for Warm Homepage.', 'ultracache') });
@@ -568,12 +570,11 @@
 						success: (job) => buildQueuedWarmPipelineSuccess(job, 'Homepage HTML + CSS bundle warm completed' + suffix + '.'),
 						failed: 'Homepage HTML + CSS bundle warm failed' + suffix + '.',
 						runningLabel: 'Warming' + suffix + '…',
-					}, 'warm_frontpage_html_css' + (language ? '_' + language : ''), undefined, workOptions);
+					}, 'warm_frontpage_html_css' + (language ? '_' + language : ''));
 					if (!(completed && completed.status === 'done')) {
 						succeeded = false;
+						break;
 					}
-					// A failed language is already reported by its queued action.
-					// Continue the other selected, independent homepage targets.
 				}
 			} finally {
 				setHomepageHtmlCssBusy(false);
@@ -581,9 +582,22 @@
 			return succeeded;
 		}
 
-		async function startWarmingAllWithFrontpageCss(forceRestart, warmScopeSettings = null, continuation = null) {
+		async function startWarmingAllWithFrontpageCss(forceRestart) {
 			forceRestart = !!forceRestart;
 			await syncQueuedSettingsBeforeAction();
+			const settings = getSettings();
+			if (!(settings && settings.pageCacheEnabled)) {
+				pushToast({ type: 'warning', text: __('Please enable Page Caching before warming cache.', 'ultracache') });
+				return;
+			}
+			if (!(settings && settings.homepageCssBundleEnabled)) {
+				pushToast({ type: 'warning', text: __('Please enable CSS Bundling before using CSS bundle warm actions.', 'ultracache') });
+				return;
+			}
+			if (!hasFullSiteWarmScope(settings)) {
+				pushToast({ type: 'warning', text: __('Select at least one full-site warm source first.', 'ultracache') });
+				return;
+			}
 			if (isBusy()) {
 				return;
 			}
@@ -593,24 +607,27 @@
 			const bundleLabel = getCssWarmBundleLabel(cssScope, true);
 			setAllUrlsCssBusy(true);
 			try {
-				return await runCrawlerAcrossLanguages({
+				await runCrawlerAcrossLanguages({
 					type: jobType,
 					operation: 'full_site',
-					warmScopeSettings,
-					continuation,
 					scope: 'full',
 					label: 'Warming Full Site HTML Cache + ' + bundleLabel,
 					startLog: 'Starting full site crawler + ' + bundleLabel + '…',
+					prepare: 'per-page' === cssScope ? null : (language, index, total) => buildHomepageCssBundleBeforeWarm(cssScope, 'warm_full_prepare_' + cssScope + '_css', language, 'full_site', index, total),
 				}, forceRestart);
 			} finally {
 				setAllUrlsCssBusy(false);
 			}
 		}
 
-		async function startMenuWarming(forceRestart, warmScopeSettings = null, continuation = null) {
+		async function startMenuWarming(forceRestart) {
 			forceRestart = !!forceRestart;
 			await syncQueuedSettingsBeforeAction();
-			const settings = Object.assign({}, getSettings(), warmScopeSettings || {});
+			const settings = getSettings();
+			if (!(settings && settings.pageCacheEnabled)) {
+				pushToast({ type: 'warning', text: __('Please enable Page Caching before warming cache.', 'ultracache') });
+				return;
+			}
 			if (!hasMenuWarmScope(settings)) {
 				pushToast({ type: 'warning', text: __('Select a frontend menu and depth first.', 'ultracache') });
 				return;
@@ -618,21 +635,27 @@
 			if (isBusy()) {
 				return;
 			}
-			return await runCrawlerAcrossLanguages({
+			await runCrawlerAcrossLanguages({
 				type: 'warm_menu',
 				operation: 'menu',
-				warmScopeSettings,
-				continuation,
 				scope: 'menu',
 				label: __('Warming Menu HTML Cache', 'ultracache'),
 				startLog: 'Starting menu URL crawler…',
 			}, forceRestart);
 		}
 
-		async function startMenuWarmingWithFrontpageCss(forceRestart, warmScopeSettings = null, continuation = null) {
+		async function startMenuWarmingWithFrontpageCss(forceRestart) {
 			forceRestart = !!forceRestart;
 			await syncQueuedSettingsBeforeAction();
-			const settings = Object.assign({}, getSettings(), warmScopeSettings || {});
+			const settings = getSettings();
+			if (!(settings && settings.pageCacheEnabled)) {
+				pushToast({ type: 'warning', text: __('Please enable Page Caching before warming cache.', 'ultracache') });
+				return;
+			}
+			if (!(settings && settings.homepageCssBundleEnabled)) {
+				pushToast({ type: 'warning', text: __('Please enable CSS Bundling before using CSS bundle warm actions.', 'ultracache') });
+				return;
+			}
 			if (!hasMenuWarmScope(settings)) {
 				pushToast({ type: 'warning', text: __('Select a frontend menu and depth first.', 'ultracache') });
 				return;
@@ -646,31 +669,37 @@
 			const bundleLabel = getCssWarmBundleLabel(cssScope, true);
 			setMenuUrlsCssBusy(true);
 			try {
-				return await runCrawlerAcrossLanguages({
+				await runCrawlerAcrossLanguages({
 					type: jobType,
 					operation: 'menu',
-					warmScopeSettings,
-					continuation,
 					scope: 'menu',
 					label: 'Warming Menu HTML Cache + ' + bundleLabel,
 					startLog: 'Starting menu URL crawler + ' + bundleLabel + '…',
+					prepare: 'per-page' === cssScope ? null : (language, index, total) => buildHomepageCssBundleBeforeWarm(cssScope, 'warm_menu_prepare_' + cssScope + '_css', language, 'menu', index, total),
 				}, forceRestart);
 			} finally {
 				setMenuUrlsCssBusy(false);
 			}
 		}
 
-		async function startWarming(forceRestart, warmScopeSettings = null, continuation = null) {
+		async function startWarming(forceRestart) {
 			forceRestart = !!forceRestart;
 			await syncQueuedSettingsBeforeAction();
+			const settings = getSettings();
+			if (!(settings && settings.pageCacheEnabled)) {
+				pushToast({ type: 'warning', text: __('Please enable Page Caching before warming cache.', 'ultracache') });
+				return;
+			}
+			if (!hasFullSiteWarmScope(settings)) {
+				pushToast({ type: 'warning', text: __('Select at least one full-site warm source first.', 'ultracache') });
+				return;
+			}
 			if (isBusy()) {
 				return;
 			}
-			return await runCrawlerAcrossLanguages({
+			await runCrawlerAcrossLanguages({
 				type: 'warm',
 				operation: 'full_site',
-				warmScopeSettings,
-				continuation,
 				scope: 'full',
 				label: __('Warming Full Site HTML Cache', 'ultracache'),
 				startLog: 'Starting full site crawler…',
@@ -688,6 +717,7 @@
 	}
 
 	admin.define('warmup', {
+		configure,
 		normalizeCssBundleScopeValue,
 		getFirstVisitCssBundleHandling,
 		getFirstVisitCssBundlePatch,

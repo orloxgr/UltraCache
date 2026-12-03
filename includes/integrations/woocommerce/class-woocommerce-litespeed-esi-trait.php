@@ -74,13 +74,14 @@ trait Ultra_Cache_Engine_WooCommerce_LiteSpeed_ESI_Trait
                     'wordpress_logged_in_',
                 ),
                 'renderer' => array($this, 'render_woocommerce_litespeed_esi_mini_cart_fragment'),
-                'context_keys' => array('mode', 'template', 'path', 'args', 'selector'),
                 'fallback' => $this->get_woocommerce_litespeed_esi_mini_cart_fallback(),
+                'max_output_bytes' => 524288,
+                'max_cookie_header_bytes' => 16384,
                 'needs_main_query' => false,
             )
         );
 
-        if (true === $result) {
+        if (true === $result || (is_wp_error($result) && 'ultracache_litespeed_esi_fragment_already_registered' === $result->get_error_code())) {
             $this->woocommerce_litespeed_esi_fragment_registered = true;
             return;
         }
@@ -113,11 +114,13 @@ trait Ultra_Cache_Engine_WooCommerce_LiteSpeed_ESI_Trait
                 ),
                 'renderer' => array($this, 'render_woocommerce_litespeed_esi_canonical_mini_cart_fragment'),
                 'fallback' => '',
+                'max_output_bytes' => 524288,
+                'max_cookie_header_bytes' => 16384,
                 'needs_main_query' => false,
             )
         );
 
-        if (true === $result) {
+        if (true === $result || (is_wp_error($result) && 'ultracache_litespeed_esi_fragment_already_registered' === $result->get_error_code())) {
             $this->woocommerce_litespeed_esi_canonical_fragment_registered = true;
             return;
         }
@@ -164,11 +167,8 @@ trait Ultra_Cache_Engine_WooCommerce_LiteSpeed_ESI_Trait
      *
      * @return string|WP_Error
      */
-    public function render_woocommerce_litespeed_esi_mini_cart_fragment(array $context = array(), array $definition = array())
+    public function render_woocommerce_litespeed_esi_mini_cart_fragment()
     {
-        if (!empty($context['mode'])) {
-            return $this->render_woocommerce_varnish_esi_mini_cart_fragment($context, $definition);
-        }
         if (!$this->is_woocommerce_litespeed_esi_adapter_available()) {
             return new WP_Error('ultracache_woocommerce_litespeed_esi_unavailable', __('WooCommerce classic mini-cart APIs are unavailable.', 'ultracache'));
         }
@@ -217,9 +217,6 @@ trait Ultra_Cache_Engine_WooCommerce_LiteSpeed_ESI_Trait
         }
 
         $this->register_woocommerce_litespeed_esi_mini_cart_fragment();
-        if (!$this->woocommerce_litespeed_esi_fragment_registered) {
-            return $this->get_woocommerce_litespeed_esi_mini_cart_fallback();
-        }
         $this->woocommerce_litespeed_esi_mini_cart_rendered = true;
         $fragment = ultracache_get_litespeed_esi_fragment_markup($this->get_woocommerce_litespeed_esi_mini_cart_fragment_id());
 
@@ -261,6 +258,7 @@ trait Ultra_Cache_Engine_WooCommerce_LiteSpeed_ESI_Trait
             !is_string($html)
             || '' === $html
             || !$this->is_woocommerce_litespeed_esi_adapter_available()
+            || false === strpos($html, 'widget_shopping_cart_content')
             || !function_exists('ultracache_get_litespeed_esi_fragment_markup')
         ) {
             return $html;
@@ -282,15 +280,35 @@ trait Ultra_Cache_Engine_WooCommerce_LiteSpeed_ESI_Trait
             return $html;
         }
 
-        [$rewritten, $replacements] = $this->rewrite_woocommerce_esi_empty_cart_containers($html, $fragment,
-            array('data-ultracache-esi-adapter' => 'woocommerce-litespeed-classic-mini-cart', 'data-ultracache-litespeed-esi-auto' => 'woocommerce-mini-cart'));
+        $pattern = '~(<div\b(?=[^>]*\bclass\s*=\s*(?:"[^"]*(?<![A-Za-z0-9_-])widget_shopping_cart_content(?![A-Za-z0-9_-])[^"]*"|\'[^\']*(?<![A-Za-z0-9_-])widget_shopping_cart_content(?![A-Za-z0-9_-])[^\']*\'))[^>]*)(>)([\x20\t\r\n]*)(</div>)~i';
+        $replacements = 0;
+        $rewritten = preg_replace_callback(
+            $pattern,
+            static function ($matches) use ($fragment, &$replacements) {
+                if ($replacements >= 8) {
+                    return $matches[0];
+                }
+
+                $open = isset($matches[1]) ? (string) $matches[1] : '<div';
+                if (false === stripos($open, 'data-ultracache-esi-adapter=')) {
+                    $open .= ' data-ultracache-esi-adapter="woocommerce-litespeed-classic-mini-cart"';
+                }
+                if (false === stripos($open, 'data-ultracache-litespeed-esi-auto=')) {
+                    $open .= ' data-ultracache-litespeed-esi-auto="woocommerce-mini-cart"';
+                }
+
+                $replacements++;
+                return $open . '>' . $fragment . (string) ($matches[3] ?? '') . '</div>';
+            },
+            $html
+        );
 
         if (!is_string($rewritten) || $replacements <= 0) {
             return $html;
         }
 
         $this->woocommerce_litespeed_esi_mini_cart_rendered = true;
-        $this->notify_woocommerce_esi_canonical_placeholders('litespeed', $replacements);
+        do_action('ultracache_woocommerce_litespeed_esi_canonical_placeholder_detected', $replacements);
         return $rewritten;
     }
 
@@ -320,8 +338,13 @@ trait Ultra_Cache_Engine_WooCommerce_LiteSpeed_ESI_Trait
     /** @param array $fragments @return array */
     public function filter_woocommerce_litespeed_esi_mini_cart_fragments(array $fragments)
     {
-        // WooCommerce and the theme own AJAX fragment markup. The ESI adapter
-        // only changes the initial parent document, as on the Varnish path.
+        if (!$this->is_woocommerce_litespeed_esi_adapter_available()) {
+            return $fragments;
+        }
+        $rendered = $this->render_woocommerce_litespeed_esi_mini_cart_fragment();
+        if (!is_wp_error($rendered) && '' !== $rendered) {
+            $fragments['div.widget_shopping_cart_content'] = $rendered;
+        }
         return $fragments;
     }
 }

@@ -5,7 +5,6 @@ if (!defined('ABSPATH')) {
 
 trait Ultra_Cache_Engine_Profiling_Metrics_Trait
 {
-    use Ultra_Cache_Engine_Profile_Document_Trait;
 
     /** @var bool|null */
     private $store_profile_enabled = null;
@@ -72,10 +71,24 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
             return;
         }
 
-        // One collector owns complete redaction and authoritative measured fields.
-        if (function_exists('ultracache_request_profile_checkpoint')) {
-            ultracache_request_profile_checkpoint($stage, $extra);
+        $stage_key = sanitize_key((string) $stage);
+        if (function_exists('ultracache_request_profile_should_record_checkpoint') && !ultracache_request_profile_should_record_checkpoint($stage_key)) {
+            return;
         }
+
+        $now = microtime(true);
+        $request_start = $this->get_store_profile_request_started_at();
+        $previous = $this->store_profile_last_checkpoint_at > 0 ? $this->store_profile_last_checkpoint_at : $request_start;
+        $checkpoint = array_merge(array(
+            'stage' => $stage_key,
+            'at_ms' => (int) round(max(0, $now - $request_start) * 1000),
+            'since_previous_ms' => (int) round(max(0, $now - $previous) * 1000),
+            'memory_bytes' => function_exists('memory_get_usage') ? (int) memory_get_usage(true) : 0,
+            'peak_memory_bytes' => function_exists('memory_get_peak_usage') ? (int) memory_get_peak_usage(true) : 0,
+        ), $extra);
+
+        $this->store_profile_request_checkpoints[] = $checkpoint;
+        $this->store_profile_last_checkpoint_at = $now;
     }
 
     private function profile_settings_request_checkpoint($stage, array $extra = array())
@@ -90,7 +103,7 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
     private function get_store_profile_request_checkpoints()
     {
         $external = function_exists('ultracache_get_request_profile_checkpoints') ? ultracache_get_request_profile_checkpoints() : array();
-        $checkpoints = is_array($external) ? $external : array();
+        $checkpoints = array_merge(is_array($external) ? $external : array(), $this->store_profile_request_checkpoints);
 
         if (empty($checkpoints)) {
             return array();
@@ -176,6 +189,8 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
             'early_hit_check_end',
             'page_generation_lock_before',
             'page_generation_lock_checked',
+            'record_analytics_miss_start',
+            'record_analytics_miss_end',
             'send_debug_headers_start',
             'send_debug_headers_end',
             'buffer_start',
@@ -225,7 +240,7 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
     private function get_store_profile_callback_timings()
     {
         if (function_exists('ultracache_get_request_profile_callback_timings')) {
-            $timings = ultracache_get_request_profile_callback_timings();
+            $timings = ultracache_get_request_profile_callback_timings(120);
             return is_array($timings) ? $timings : array();
         }
 
@@ -235,7 +250,7 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
     private function get_store_profile_callback_timing_summary()
     {
         if (function_exists('ultracache_get_request_profile_callback_timing_summary')) {
-            $summary = ultracache_get_request_profile_callback_timing_summary();
+            $summary = ultracache_get_request_profile_callback_timing_summary(80);
             return is_array($summary) ? $summary : array();
         }
 
@@ -264,52 +279,7 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
         );
     }
 
-    private function get_store_profile_css_bundle_context(array $styles = array())
-    {
-        $context = $this->get_store_profile_main_css_bundle_context();
-        $details = array();
-        foreach ($context['source_top'] as $detail) {
-            $detail['bundleRoles'] = array('main');
-            $details[] = $detail;
-        }
-        // These are the actual sources consumed by this request's builders.
-        // Font-Mix also operates independently of the main bundle.
-        foreach (array('leftover_css_bundle' => 'remaining', 'font_mix_css_bundle' => 'font-mix') as $name => $role) {
-            $bundle = $this->store_profile[$name] ?? array();
-            if (empty($bundle['success'])) { continue; }
-            $sources = $bundle['source_details'] ?? array();
-            if (!$sources && !empty($bundle['source_urls'])) {
-                $sources = $this->build_css_bundle_source_details_from_urls($bundle['source_urls']);
-            }
-            foreach ($sources as $detail) {
-                $detail['bundleRoles'] = array($role);
-                $details[] = $detail;
-            }
-        }
-        $details = $this->normalize_css_bundle_source_details($details);
-        $context['main_source_bytes_total'] = $context['source_bytes_total'];
-        $context['source_top'] = $details;
-        $context['all_source_count'] = count($details);
-        $context['source_control_ready'] = !empty($details);
-        $context['source_bytes_total'] = $this->sum_css_bundle_source_detail_bytes($details);
-        $context['largest_source_bytes'] = (int) ($details[0]['bytes'] ?? 0);
-        $context['largest_source_url'] = (string) ($details[0]['url'] ?? '');
-        // A diagnostic must inventory the page even when no bundle was built.
-        // Keep actual bundle membership separate for Wizard/profile consumers.
-        foreach ($styles as $style) {
-            if (!empty($style['isBundle']) || empty($style['url'])) { continue; }
-            $url = $this->absolutize_public_resource_url($style['url'], $this->get_current_request_url());
-            $source = $this->build_css_bundle_source_details_from_urls(array($url));
-            if (!$source) { continue; }
-            $source[0]['outsideBundle'] = true;
-            $source[0]['renderBlocking'] = !empty($style['renderBlocking']);
-            $details[] = $source[0];
-        }
-        $context['stylesheet_sources'] = $this->normalize_css_bundle_source_details($details);
-        return $context;
-    }
-
-    private function get_store_profile_main_css_bundle_context()
+    private function get_store_profile_css_bundle_context()
     {
         $context = array(
             'entry_url' => '',
@@ -351,12 +321,6 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
         $context['bundle_file'] = $bundle_file;
         $context['bundle_file_exists'] = ('' !== $bundle_file && is_readable($bundle_file));
         $context['bundle_file_bytes'] = $context['bundle_file_exists'] ? (int) filesize($bundle_file) : 0;
-        if (!empty($entry['bundles'])) {
-            $context['bundle_urls'] = array_column($entry['bundles'], 'bundleUrl');
-            $context['bundle_files'] = array_column($entry['bundles'], 'bundleFile');
-            $context['bundle_file_bytes'] = array_sum(array_map(static fn($file) => is_readable($file) ? (int) filesize($file) : 0, $context['bundle_files']));
-            $context['bundle_file_exists'] = !in_array(false, array_map('is_readable', $context['bundle_files']), true);
-        }
         $context['source_url_count'] = isset($entry['sourceUrls']) && is_array($entry['sourceUrls']) ? count($entry['sourceUrls']) : 0;
         $context['mode'] = isset($entry['mode']) ? (string) $entry['mode'] : '';
 
@@ -368,7 +332,7 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
         }
 
         $source_details = $this->normalize_css_bundle_source_details($source_details);
-        $context['source_top'] = $source_details;
+        $context['source_top'] = array_slice($source_details, 0, 12);
         $context['source_control_ready'] = !empty($context['source_top']);
         $context['source_bytes_total'] = isset($entry['sourceBytesTotal']) ? max(0, (int) $entry['sourceBytesTotal']) : $this->sum_css_bundle_source_detail_bytes($source_details);
         if (!empty($source_details[0])) {
@@ -530,10 +494,6 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
             $key = $url;
             if (isset($normalized[$key])) {
                 $normalized[$key]['bytes'] = max((int) $normalized[$key]['bytes'], $bytes);
-                $normalized[$key]['largeSourceWarning'] = $normalized[$key]['bytes'] > 51200;
-                $normalized[$key]['bundleRoles'] = array_values(array_unique(array_merge($normalized[$key]['bundleRoles'], (array) ($detail['bundleRoles'] ?? array()))));
-                $normalized[$key]['outsideBundle'] = $normalized[$key]['outsideBundle'] || !empty($detail['outsideBundle']);
-                $normalized[$key]['renderBlocking'] = $normalized[$key]['renderBlocking'] || !empty($detail['renderBlocking']);
                 $normalized[$key]['preparedBytes'] = max((int) $normalized[$key]['preparedBytes'], $prepared_bytes);
                 $normalized[$key]['cssImageUrlsScanned'] = max(0, (int) ($normalized[$key]['cssImageUrlsScanned'] ?? 0)) + $css_image_urls_scanned;
                 $normalized[$key]['cssImageUrlsRewritten'] = max(0, (int) ($normalized[$key]['cssImageUrlsRewritten'] ?? 0)) + $css_image_urls_rewritten;
@@ -543,13 +503,10 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
             }
             $normalized[$key] = array(
                 'url' => $url,
-                'bundleRoles' => array_values(array_unique((array) ($detail['bundleRoles'] ?? array()))),
-                'outsideBundle' => !empty($detail['outsideBundle']),
-                'renderBlocking' => !empty($detail['renderBlocking']),
                 'bytes' => $bytes,
                 'preparedBytes' => $prepared_bytes,
                 'type' => isset($detail['type']) ? sanitize_key((string) $detail['type']) : $this->get_css_bundle_source_type($url),
-                'suggestedExclusion' => !empty($detail['generatedOutputOnly']) || 'inline-css' === ($detail['type'] ?? '') ? '' : $this->get_css_bundle_source_exclusion_suggestion($url),
+                'suggestedExclusion' => !empty($detail['generatedOutputOnly']) ? '' : $this->get_css_bundle_source_exclusion_suggestion($url),
                 'largeSourceWarning' => ($bytes > 51200),
                 'generatedUrl' => isset($detail['generatedUrl']) ? (string) $detail['generatedUrl'] : '',
                 'generatedBytes' => isset($detail['generatedBytes']) ? max(0, (int) $detail['generatedBytes']) : 0,
@@ -616,7 +573,15 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
         return (bool) $this->store_profile_enabled;
     }
 
+    private function get_store_profile_dir()
+    {
+        return trailingslashit(ULTRACACHE_CACHE_DIR) . 'diagnostics/';
+    }
 
+    private function get_store_profile_last_file()
+    {
+        return $this->get_store_profile_dir() . 'store-profile-last.json';
+    }
 
     private function get_store_profile_run_id()
     {
@@ -628,75 +593,129 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
         return '' !== $run_id ? substr($run_id, 0, 64) : '';
     }
 
-
-
-    /** Preserve the existing seven-day run lifetime; no hidden report-count cap. */
-    private function cleanup_old_store_profile_run_records()
+    private function get_store_profile_run_file($run_id)
     {
-        global $wpdb;
-        $tables = $this->private_profile_tables(); if (!$tables) { return false; }
-        $deleted = $wpdb->query($wpdb->prepare('DELETE FROM %i WHERE profile_key<>%s AND updated_at<%d AND ' . Ultra_Cache_Storage_Lifecycle::request_write_clause(),
-            $tables['heads'], '', time() - 7 * DAY_IN_SECONDS));
-        return false !== $deleted && $this->cleanup_private_profile_documents();
-    }
-
-    private function persist_private_store_profile($context = 'store_profile_write')
-    {
-        if (empty($this->store_profile) || !is_array($this->store_profile)
-            || (defined('ULTRACACHE_UNINSTALL_IN_PROGRESS') && ULTRACACHE_UNINSTALL_IN_PROGRESS)) { return false; }
-        $profile = $this->normalize_private_store_profile($this->store_profile);
-        if (!$profile) { $this->record_store_profile_storage_failure('encoding', $context); return false; }
-        $run_id = substr(sanitize_key((string) ($profile['profile_run_id'] ?? '')), 0, 64);
-        $saved = $this->save_private_profile_record($profile, $run_id, $context);
-        if ($this->private_profile_storage_retired) { return false; }
-        if (!$this->cleanup_old_store_profile_run_records()) {
-            Ultra_Cache_Error_History::record('speed_diagnostics', 'profile_history_cleanup_failed',
-                __('Old speed diagnostic reports could not be cleaned.', 'ultracache'), array('stage' => 'document_cleanup'));
+        $run_id = sanitize_key((string) $run_id);
+        if ('' === $run_id) {
+            return '';
         }
-        return $saved;
+
+        return $this->get_store_profile_dir() . 'store-profile-' . substr($run_id, 0, 64) . '.json';
     }
 
-    private function normalize_private_store_profile(array $profile)
+    private function cleanup_old_store_profile_run_files($context = 'store_profile_cleanup')
     {
-        $profile = ultracache_redact_complete_diagnostic_report($profile);
-        $json = wp_json_encode($profile);
-        return is_string($json) && '' !== $json ? $profile : array();
+        $dir = $this->get_store_profile_dir();
+        if (!is_dir($dir)) {
+            return;
+        }
+
+        $entries = ultracache_safe_scandir($dir, (string) $context);
+        if (!is_array($entries)) {
+            return;
+        }
+
+        $retention_seconds = 7 * DAY_IN_SECONDS;
+        $cutoff = time() - $retention_seconds;
+
+        foreach ($entries as $entry) {
+            $entry = (string) $entry;
+            if ('.' === $entry || '..' === $entry || 'store-profile-last.json' === $entry) {
+                continue;
+            }
+
+            if (1 !== preg_match('/^store-profile-[A-Za-z0-9_-]+\.json$/', $entry)) {
+                continue;
+            }
+
+            $path = trailingslashit($dir) . $entry;
+            if (!is_file($path)) {
+                continue;
+            }
+
+            $mtime = ultracache_safe_filemtime($path, (string) $context);
+            if (!is_int($mtime) || $mtime >= $cutoff) {
+                continue;
+            }
+
+            ultracache_safe_unlink($path, (string) $context);
+        }
     }
 
-    /** Persist failure identity without copying the private report or SQL. */
-    private function record_store_profile_storage_failure($stage, $action, $reason = '')
+    private function write_store_profile_json($context = 'store_profile_write')
     {
-        Ultra_Cache_Error_History::record('speed_diagnostics', 'profile_storage_failed',
-            __('The speed diagnostic report could not be saved.', 'ultracache'),
-            array('stage' => (string) $stage, 'action' => (string) $action, 'detail' => (string) $reason));
+        if (empty($this->store_profile) || !is_array($this->store_profile)) {
+            return false;
+        }
+
+        $dir = $this->get_store_profile_dir();
+        if (!is_dir($dir)) {
+            ultracache_safe_mkdir($dir, 0755, true, (string) $context . '_mkdir');
+        }
+
+        if (!is_dir($dir) || !ultracache_path_is_writable($dir)) {
+            ultracache_debug_log('store profile write failed', array('context' => (string) $context, 'reason' => 'diagnostics-dir-not-writable', 'dir' => $dir));
+            return false;
+        }
+
+        $json = wp_json_encode($this->store_profile, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        if (!is_string($json) || '' === $json) {
+            ultracache_debug_log('store profile write failed', array('context' => (string) $context, 'reason' => 'json-encode-failed'));
+            return false;
+        }
+
+        $last_ok = false !== ultracache_safe_file_put_contents($this->get_store_profile_last_file(), $json, LOCK_EX, (string) $context . '_last');
+        $run_ok = true;
+        $run_id = isset($this->store_profile['profile_run_id']) ? sanitize_key((string) $this->store_profile['profile_run_id']) : '';
+        if ('' !== $run_id) {
+            $run_file = $this->get_store_profile_run_file($run_id);
+            if ('' !== $run_file) {
+                $run_ok = false !== ultracache_safe_file_put_contents($run_file, $json, LOCK_EX, (string) $context . '_run');
+            }
+        }
+
+        if ($last_ok && $run_ok) {
+            $this->cleanup_old_store_profile_run_files((string) $context . '_retention');
+        }
+
+        if (!$last_ok || !$run_ok) {
+            ultracache_debug_log('store profile write failed', array('context' => (string) $context, 'last_ok' => $last_ok ? 'yes' : 'no', 'run_ok' => $run_ok ? 'yes' : 'no'));
+        }
+
+        return $last_ok && $run_ok;
     }
 
     public function get_store_profile_by_run_id($run_id)
     {
-        $run_id = substr(sanitize_key((string) $run_id), 0, 64);
-        if ('' === $run_id) {
+        $file = $this->get_store_profile_run_file($run_id);
+        if ('' === $file || !is_readable($file)) {
             return array();
         }
 
-        $record = $this->read_private_profile_record($run_id);
-        if ((int) ($record['updatedAt'] ?? 0) < time() - 7 * DAY_IN_SECONDS) { return array(); }
-        $data = $record['payload']['profile'] ?? array();
-        return is_array($data) ? $this->normalize_private_store_profile($data) : array();
+        $json = ultracache_safe_file_get_contents($file);
+        $data = json_decode((string) $json, true);
+        return is_array($data) ? $data : array();
     }
 
     public function get_last_store_profile()
     {
-        $record = $this->read_private_profile_record('');
-        $data = $record['payload']['profile'] ?? array();
-        return is_array($data) ? $this->normalize_private_store_profile($data) : array();
+        $file = $this->get_store_profile_last_file();
+        if (!is_readable($file)) {
+            return array();
+        }
+
+        $json = ultracache_safe_file_get_contents($file);
+        $data = json_decode((string) $json, true);
+        return is_array($data) ? $data : array();
     }
 
     public function clear_last_store_profile()
     {
-        global $wpdb;
-        $tables = $this->private_profile_tables(); if (!$tables) { return false; }
-        $deleted = $wpdb->query($wpdb->prepare('DELETE FROM %i WHERE profile_key=%s AND ' . Ultra_Cache_Storage_Lifecycle::request_write_clause(), $tables['heads'], ''));
-        return false !== $deleted && $this->cleanup_private_profile_documents();
+        $file = $this->get_store_profile_last_file();
+        if (file_exists($file)) {
+            ultracache_safe_unlink($file);
+        }
+        return !file_exists($file);
     }
 
     private function initialize_store_profile($html, $initial_stage = 'original_wordpress_html')
@@ -723,7 +742,7 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
             'request_id' => $request_id,
             'profile_run_id' => $this->get_store_profile_run_id(),
             'url' => $this->get_current_request_url(),
-            'bucket' => 'html',
+            'bucket' => $this->get_request_image_bucket(),
             'started_at_utc' => gmdate('c'),
             'started_at_site' => function_exists('current_time') ? current_time('mysql') : '',
             'request_profile' => array(
@@ -956,7 +975,12 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
                 if (!empty($item['protected'])) {
                     $protected_styles++;
                 }
-                $styles[] = $item;
+                if (!empty($item['renderBlocking']) || !empty($item['protected']) || count($styles) < 20) {
+                    $styles[] = $item;
+                }
+                if (count($styles) >= 40) {
+                    break;
+                }
             }
         }
 
@@ -980,7 +1004,12 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
                 if (!empty($item['protected'])) {
                     $protected_scripts++;
                 }
-                $scripts[] = $item;
+                if (!empty($item['renderBlocking']) || !empty($item['protected']) || !empty($item['delayed']) || count($scripts) < 20) {
+                    $scripts[] = $item;
+                }
+                if (count($scripts) >= 60) {
+                    break;
+                }
             }
         }
 
@@ -991,8 +1020,8 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
             'delayed_script_count' => (int) $delayed_scripts,
             'protected_script_count' => (int) $protected_scripts,
             'protected_style_count' => (int) $protected_styles,
-            'style_candidates' => $styles,
-            'script_candidates' => $scripts,
+            'style_candidates' => array_slice($styles, 0, 40),
+            'script_candidates' => array_slice($scripts, 0, 60),
         );
     }
 
@@ -1032,7 +1061,7 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
 
             $href = html_entity_decode((string) $this->extract_attribute_from_html_tag($tag_html, 'href'), ENT_QUOTES | ENT_HTML5);
             $result['render_blocking_stylesheet_links']++;
-            if ('' !== $href) {
+            if ('' !== $href && count($result['render_blocking_stylesheet_hrefs']) < 20) {
                 $result['render_blocking_stylesheet_hrefs'][] = $href;
             }
 
@@ -1040,7 +1069,7 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
                 $result['render_blocking_css_bundle_links']++;
             } else {
                 $result['render_blocking_non_bundle_stylesheet_links']++;
-                if ('' !== $href) {
+                if ('' !== $href && count($result['render_blocking_non_bundle_stylesheet_hrefs']) < 20) {
                     $result['render_blocking_non_bundle_stylesheet_hrefs'][] = $href;
                 }
             }
@@ -1109,9 +1138,6 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
         if (
             method_exists($this, 'is_authenticated_ultracache_internal_warm_request')
             && $this->is_authenticated_ultracache_internal_warm_request()
-            // An independent revalidation also carries Warm:1; it has no warm
-            // worker owning this row. Raw/ordinary warm requests still do.
-            && (!$this->is_internal_revalidate_request() || $this->is_warm_raw_source_loopback_request())
         ) {
             return array('matched' => false, 'updated' => false, 'completed' => false, 'skipped' => 'internal-warm');
         }
@@ -1142,6 +1168,26 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
         );
     }
 
+    private function maybe_enqueue_first_visit_warm($url)
+    {
+        $settings = $this->get_settings();
+        if (empty($settings['warm_uncached_urls_on_first_visit'])) {
+            return false;
+        }
+        if (method_exists($this, 'is_internal_revalidate_request') && $this->is_internal_revalidate_request()) {
+            return false;
+        }
+        if (method_exists($this, 'is_authenticated_ultracache_internal_warm_request') && $this->is_authenticated_ultracache_internal_warm_request()) {
+            return false;
+        }
+        $url = esc_url_raw((string) $url);
+        if ('' === $url || !class_exists('Ultra_Cache_WP') || !method_exists('Ultra_Cache_WP', 'enqueue_targeted_warm_pipeline_urls')) {
+            return false;
+        }
+        $result = Ultra_Cache_WP::enqueue_targeted_warm_pipeline_urls(array($url), false, 'first-visit');
+        return is_array($result) && !empty($result['queued']);
+    }
+
     public function run_deferred_store_post_response_actions()
     {
         if (empty($this->deferred_store_post_response_actions)) {
@@ -1163,8 +1209,9 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
                 $url = isset($payload['url']) ? (string) $payload['url'] : '';
                 $file_path = isset($payload['file_path']) ? (string) $payload['file_path'] : '';
 
-
+                $this->record_analytics_store();
                 $this->record_cache_event('store', array('url' => $url, 'file' => $file_path));
+                $this->maybe_enqueue_first_visit_warm($url);
                 $this->record_frontend_visit_queue_satisfaction(
                     $url,
                     method_exists($this, 'is_internal_revalidate_request') && $this->is_internal_revalidate_request()
@@ -1172,8 +1219,6 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
                         : 'visit-store'
                 );
                 $this->finalize_store_profile('STORE', '', $file_path);
-            } elseif ('html_revalidate' === $type) {
-                $this->dispatch_cached_html_revalidation($payload);
             } elseif ('visit_cache_satisfaction' === $type) {
                 $url = isset($payload['url']) ? (string) $payload['url'] : '';
                 $source = isset($payload['source']) ? (string) $payload['source'] : 'visit-hit';
@@ -1227,22 +1272,21 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
         $this->store_profile['peak_memory_bytes'] = function_exists('memory_get_peak_usage') ? (int) memory_get_peak_usage(true) : (int) ($this->store_profile['peak_memory_bytes'] ?? 0);
         $this->store_profile['request_profile'] = array(
             'request_started_at_ms' => 0,
-            'mode' => !empty($GLOBALS['ultracache_request_profile_callback_observation_started']) ? 'callback' : ((function_exists('ultracache_request_profile_verbose_enabled') && ultracache_request_profile_verbose_enabled()) ? 'verbose' : 'compact'),
+            'mode' => (function_exists('ultracache_request_profile_verbose_enabled') && ultracache_request_profile_verbose_enabled()) ? 'verbose' : 'compact',
             'total_request_duration_ms' => $total_request_ms,
             'unmeasured_before_store_profile_ms' => max(0, $total_request_ms - $total_ms),
             'checkpoints' => $merged_checkpoints,
             'phase_summary' => $this->get_store_profile_request_phase_summary($merged_checkpoints),
             'callback_timings' => $this->get_store_profile_callback_timings(),
             'callback_timing_summary' => $this->get_store_profile_callback_timing_summary(),
-            'callback_coverage' => ultracache_get_request_profile_callback_coverage(),
         );
 
-        if ($this->persist_private_store_profile('store_profile_shutdown_write')) {
+        if ($this->write_store_profile_json('store_profile_shutdown_write')) {
             $this->store_profile_shutdown_written = true;
         }
     }
 
-    private function finalize_store_profile($status, $reason = '', $file_path = '', $delivered_html = null)
+    private function finalize_store_profile($status, $reason = '', $file_path = '')
     {
         if (!$this->is_store_profiler_enabled() || empty($this->store_profile)) {
             return;
@@ -1263,21 +1307,20 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
         $merged_checkpoints = $this->get_store_profile_request_checkpoints();
         $this->store_profile['request_profile'] = array(
             'request_started_at_ms' => 0,
-            'mode' => !empty($GLOBALS['ultracache_request_profile_callback_observation_started']) ? 'callback' : ((function_exists('ultracache_request_profile_verbose_enabled') && ultracache_request_profile_verbose_enabled()) ? 'verbose' : 'compact'),
+            'mode' => (function_exists('ultracache_request_profile_verbose_enabled') && ultracache_request_profile_verbose_enabled()) ? 'verbose' : 'compact',
             'total_request_duration_ms' => $total_request_ms,
             'unmeasured_before_store_profile_ms' => max(0, $total_request_ms - $total_ms),
             'checkpoints' => $merged_checkpoints,
             'phase_summary' => $this->get_store_profile_request_phase_summary($merged_checkpoints),
             'callback_timings' => $this->get_store_profile_callback_timings(),
             'callback_timing_summary' => $this->get_store_profile_callback_timing_summary(),
-            'callback_coverage' => ultracache_get_request_profile_callback_coverage(),
         );
-        $critical_request_html = is_string($delivered_html) ? $delivered_html : '';
-        if (null === $delivered_html && '' !== (string) $file_path && is_readable((string) $file_path)) {
+        $this->store_profile['css_bundle_context_after'] = $this->get_store_profile_css_bundle_context();
+        $critical_request_html = '';
+        if ('' !== (string) $file_path && is_readable((string) $file_path)) {
             $critical_request_html = ultracache_safe_file_get_contents((string) $file_path);
         }
         $this->store_profile['critical_request_chain'] = $this->collect_store_profile_critical_request_chain(is_string($critical_request_html) ? $critical_request_html : '');
-        $this->store_profile['css_bundle_context_after'] = $this->get_store_profile_css_bundle_context($this->store_profile['critical_request_chain']['style_candidates']);
         $profile_run_id = sanitize_key((string) ($this->store_profile['profile_run_id'] ?? ''));
         if (0 === strpos($profile_run_id, 'jsdep_')) {
             $this->store_profile['js_delay_safety_scan'] = array(
@@ -1308,7 +1351,7 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
         $this->store_profile['largest_positive_delta'] = $largest_delta;
         $this->store_profile['slowest_stage'] = $slowest;
 
-        $write_ok = $this->persist_private_store_profile('store_profile_write');
+        $write_ok = $this->write_store_profile_json('store_profile_write');
 
         if (!headers_sent()) {
             $status = strtoupper((string) $status);
@@ -1334,7 +1377,7 @@ trait Ultra_Cache_Engine_Profiling_Metrics_Trait
         }
 
         $settings = $this->get_settings();
-        $items = isset($stats['items']) && is_array($stats['items']) ? $stats['items'] : array();
+        $items = isset($stats['items']) && is_array($stats['items']) ? array_slice($stats['items'], 0, 80) : array();
         $reasons = isset($stats['reasons']) && is_array($stats['reasons']) ? $stats['reasons'] : array();
         arsort($reasons);
 

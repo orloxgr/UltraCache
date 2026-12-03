@@ -148,11 +148,6 @@ trait Ultra_Cache_WP_Warm_Status_Trait
 
         $next = self::get_next_cron_warm_scheduled_at();
         $queue_stage_status = self::get_cron_warm_queue_stage_status(false);
-        if (!empty($queue_stage_status['error'])) {
-            $state['completed'] = false;
-            $state['lastError'] = self::maybe_translate('Warm queue status is unavailable.');
-            $state['lastMessage'] = $state['lastError'];
-        }
         $queue_lifecycle = isset($queue_stage_status['lifecycle']) && is_array($queue_stage_status['lifecycle'])
             ? $queue_stage_status['lifecycle']
             : array();

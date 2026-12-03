@@ -46,9 +46,7 @@ function ultracache_get_generated_media_source_extensions($format = '')
  */
 function ultracache_normalize_media_source_relative_path($relative_path, $format = '')
 {
-    // This is a filesystem-relative path, already decoded by URL resolvers.
-    // A literal percent escape is part of the filename, not another URL layer.
-    $relative_path = (string) $relative_path;
+    $relative_path = rawurldecode((string) $relative_path);
     $relative_path = ltrim(str_replace('\\', '/', $relative_path), '/');
     $format = strtolower(trim((string) $format));
 
@@ -261,12 +259,6 @@ function ultracache_get_optimized_media_variant_lookup_for_source(array $source,
         $status = ($source_mtime > 0 && $variant_mtime > 0)
             ? ($variant_mtime >= $source_mtime ? 'fresh' : 'stale')
             : 'indeterminate';
-        $variant_size = function_exists('ultracache_safe_filesize')
-            ? ultracache_safe_filesize($optimized_path, 'shared_media_variant_output_size')
-            : filesize($optimized_path);
-        if (false === $variant_size || (int) $variant_size < 1) {
-            $status = 'invalid';
-        }
     }
 
     $lookup = array(
@@ -456,12 +448,6 @@ function ultracache_get_cross_extension_unique_image_filename($dir, $filename)
     if ('' === $dir || '' === $filename || !is_dir($dir)) {
         return $filename;
     }
-    $dir = untrailingslashit(wp_normalize_path((string) realpath($dir)));
-    $fallback = static function () use ($filename) {
-        $stem = (string) pathinfo($filename, PATHINFO_FILENAME);
-        $stem = function_exists('mb_strcut') ? mb_strcut($stem, 0, 160, 'UTF-8') : substr($stem, 0, 160);
-        return $stem . '-' . str_replace('-', '', wp_generate_uuid4()) . '.' . pathinfo($filename, PATHINFO_EXTENSION);
-    };
 
     $extension = strtolower((string) pathinfo($filename, PATHINFO_EXTENSION));
     $extensions = ultracache_get_generated_media_source_extensions();
@@ -475,15 +461,14 @@ function ultracache_get_cross_extension_unique_image_filename($dir, $filename)
     }
 
     static $occupied_stems_by_dir = array();
-    {
-        // Refresh on every filename selection: another upload may have arrived
-        // after an earlier selection in this same request.
+    if (!isset($occupied_stems_by_dir[$dir])) {
+        // phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_scandir -- Upload filename selection needs one request-local directory inventory.
         $files = scandir($dir);
         if (!is_array($files)) {
-            return $fallback();
+            return $filename;
         }
 
-        if (!isset($occupied_stems_by_dir[$dir])) { $occupied_stems_by_dir[$dir] = array(); }
+        $occupied_stems_by_dir[$dir] = array();
         foreach ($files as $file) {
             if ('.' === $file || '..' === $file) {
                 continue;
@@ -502,14 +487,7 @@ function ultracache_get_cross_extension_unique_image_filename($dir, $filename)
     }
 
     $occupied_stems = &$occupied_stems_by_dir[$dir];
-    // Keep a short-lived cross-worker claim through WordPress's later file move.
-    // It deliberately outlives this callback; expired rows use normal lock cleanup.
-    $lock_dir = '\\' === DIRECTORY_SEPARATOR ? strtolower($dir) : $dir;
-    $reserve = static function ($stem) use ($lock_dir) {
-        return function_exists('ultracache_acquire_lock') && function_exists('wp_generate_uuid4')
-            && ultracache_acquire_lock('ultracache_upload_stem_' . hash('sha256', $lock_dir . '|' . strtolower($stem)), wp_generate_uuid4(), 300);
-    };
-    if (!isset($occupied_stems[strtolower($candidate_stem)]) && $reserve($candidate_stem)) {
+    if (!isset($occupied_stems[strtolower($candidate_stem)])) {
         $occupied_stems[strtolower($candidate_stem)] = true;
         return $filename;
     }
@@ -521,17 +499,15 @@ function ultracache_get_cross_extension_unique_image_filename($dir, $filename)
         $number = max(1, (int) $matches[2]);
     }
 
-    $limit = min(32, count($occupied_stems) + 4);
+    $limit = count($occupied_stems) + 2;
     for ($attempt = 0; $attempt < $limit; $attempt++) {
         ++$number;
         $next_stem = $base_stem . '-' . $number;
-        if (!isset($occupied_stems[strtolower($next_stem)]) && $reserve($next_stem)) {
+        if (!isset($occupied_stems[strtolower($next_stem)])) {
             $occupied_stems[strtolower($next_stem)] = true;
             return $next_stem . '.' . $extension;
         }
     }
 
-    // If coordination is unavailable, do not fall back to a known colliding
-    // stem. A random suffix keeps uploads available without sharing a target.
-    return $fallback();
+    return $filename;
 }

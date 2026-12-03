@@ -9,7 +9,6 @@ if (!defined('ABSPATH')) {
 
 trait Ultra_Cache_Media_Replacement_Registry_Trait
 {
-    private $media_replacement_transaction_active = false;
     // phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- UltraCache uses private custom Media Library replacement registry tables with validated table identifiers.
 
     private function get_media_replacement_generated_path_for_source($source_file, $target_format)
@@ -51,27 +50,13 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
         return trailingslashit((string) $uploads['baseurl']) . $relative_path;
     }
 
-    /** Existing replacement storage is transactional; never pretend otherwise. */
-    private function begin_media_replacement_transaction(array $tables)
-    {
-        global $wpdb;
-        $tables = array_values(array_unique(array_filter($tables)));
-        if (empty($tables)) { return false; }
-        $placeholders = implode(',', array_fill(0, count($tables), '%s'));
-        $supported = $wpdb->get_var($wpdb->prepare(
-            "SELECT COUNT(*) FROM information_schema.TABLES t INNER JOIN information_schema.ENGINES e ON e.ENGINE=t.ENGINE WHERE t.TABLE_SCHEMA=DATABASE() AND t.TABLE_NAME IN ($placeholders) AND e.TRANSACTIONS='YES'", $tables
-        ));
-        $started = (int) $supported === count($tables) && false !== $wpdb->query('START TRANSACTION');
-        $this->media_replacement_transaction_active = $started;
-        return $started;
-    }
-
     private function reset_media_replacement_registry()
     {
         global $wpdb;
 
         $tables = array(
             $this->get_media_replacement_file_refs_table_name(),
+            $this->get_media_replacement_attachment_plans_table_name(),
             $this->get_media_replacement_theme_css_files_table_name(),
             $this->get_media_replacement_refs_table_name(),
             $this->get_media_replacement_ref_index_table_name(),
@@ -82,73 +67,44 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
             return false;
         }
 
-        if (!$this->ensure_media_replacement_tables()) { return false; }
-        if (!$this->begin_media_replacement_transaction(array_merge($tables, array($this->get_media_replacement_workflow_table_name())))) {
-            $this->record_media_replacement_registry_reset_failure('transaction_start_failed');
-            return false;
-        }
-        $stream_state = array();
-        $committed = false; $failure = '';
-        try {
-            $stream_state = $this->get_media_replacement_theme_css_stream_state();
-            foreach ($tables as $table) {
-                if (false === $wpdb->query($wpdb->prepare('DELETE FROM %i', $table))) {
-                    throw new RuntimeException('registry_reset_failed');
-                }
-            }
-
-            foreach (array(
-                'intermediate_expand',
-                'database_index_scan',
-                'database_reference_specs',
-                'theme_css_scan',
-                'theme_css_manifest',
-            ) as $section) {
-                $this->clear_media_replacement_workflow_section($section);
-            }
-
-            if (method_exists($this, 'clear_media_replacement_theme_css_stream_state')) {
-                $this->clear_media_replacement_theme_css_stream_state(false);
-            }
-
-            if (false === $wpdb->query('COMMIT')) { throw new RuntimeException('registry_commit_failed'); }
-            $committed = true;
-        } catch (Throwable $error) {
-            $failure = $error->getMessage();
-        } finally {
-            if (!$committed) { $wpdb->query('ROLLBACK'); }
-            $this->media_replacement_transaction_active = false;
-        }
-        if (!$committed) { $this->record_media_replacement_registry_reset_failure($failure); return false; }
-
-        // Nontransactional legacy cleanup cannot retract committed registry/state progress.
-        foreach (array('temp_path', 'backup_temp_path') as $field) {
-            if (!empty($stream_state[$field])) {
-                try {
-                    if (!ultracache_safe_unlink($stream_state[$field], 'media_replacement_retired_stream')) {
-                        $this->record_media_replacement_state_cleanup_failure($stream_state[$field], 'file');
-                    }
-                } catch (Throwable $error) { $this->record_media_replacement_state_cleanup_failure($stream_state[$field], 'file'); }
+        foreach ($tables as $table) {
+            if (false === $wpdb->query($wpdb->prepare('DELETE FROM %i', $table))) {
+                return false;
             }
         }
+
         foreach (array(
-                'ultracache_media_replacement_active_job_v1',
-                'ultracache_media_replacement_active_job_v2',
-                'ultracache_media_replacement_readiness_v1',
-                'ultracache_media_replacement_ref_index_scan_v1',
-                'ultracache_media_replacement_ref_index_specs_v1',
-                'ultracache_media_replacement_reference_specs_v1',
-                'ultracache_media_replacement_intermediate_expand_v1',
-                'ultracache_media_replacement_theme_css_scan_state',
-                'ultracache_media_replacement_theme_css_scan_v1',
-                'ultracache_media_replacement_theme_css_scan_manifest_v1',
-                'ultracache_media_replacement_theme_css_manifest_v1',
-                'ultracache_media_replacement_theme_css_stream_state_v1',
-                'ultracache_media_replacement_theme_css_stream_v1',
-                'ultracache_media_replacement_cli_pause_request_v1',
-            ) as $legacy_option) {
-                $this->retire_media_replacement_legacy_option($legacy_option);
-            }
+            'intermediate_expand',
+            'database_index_scan',
+            'database_reference_specs',
+            'theme_css_scan',
+            'theme_css_manifest',
+        ) as $section) {
+            $this->clear_media_replacement_workflow_section($section);
+        }
+
+        if (method_exists($this, 'clear_media_replacement_theme_css_stream_state')) {
+            $this->clear_media_replacement_theme_css_stream_state(true);
+        }
+
+        foreach (array(
+            'ultracache_media_replacement_active_job_v1',
+            'ultracache_media_replacement_active_job_v2',
+            'ultracache_media_replacement_readiness_v1',
+            'ultracache_media_replacement_ref_index_scan_v1',
+            'ultracache_media_replacement_ref_index_specs_v1',
+            'ultracache_media_replacement_reference_specs_v1',
+            'ultracache_media_replacement_intermediate_expand_v1',
+            'ultracache_media_replacement_theme_css_scan_state',
+            'ultracache_media_replacement_theme_css_scan_v1',
+            'ultracache_media_replacement_theme_css_scan_manifest_v1',
+            'ultracache_media_replacement_theme_css_manifest_v1',
+            'ultracache_media_replacement_theme_css_stream_state_v1',
+            'ultracache_media_replacement_theme_css_stream_v1',
+            'ultracache_media_replacement_cli_pause_request_v1',
+        ) as $legacy_option) {
+            delete_option($legacy_option);
+        }
 
         return true;
     }
@@ -158,7 +114,9 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
         $saved_state = $this->normalize_media_replacement_workflow_state($saved_state);
 
         $rollback_complete = 'rollback_complete' === (string) ($saved_state['active_step'] ?? '');
-        if (!$rollback_complete && $this->media_replacement_has_destructive_progress($saved_state)) {
+        if (!$rollback_complete
+            && ('' !== (string) ($saved_state['do_started_at'] ?? '')
+                || !in_array((string) ($saved_state['workflow_stage'] ?? 'prepare'), array('prepare', ''), true))) {
             return array(
                 'success' => false,
                 'message' => __('Restart is unavailable after the destructive replacement stage has started.', 'ultracache'),
@@ -166,17 +124,6 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
         }
 
         if ($this->media_replacement_has_registry_rows()) {
-            // Publication cleanup changes files before the SQL registry reset. Revoke
-            // the prepared approval first so a failed restart cannot still enter Do.
-            $saved_state['status'] = 'failed';
-            $saved_state['run_status'] = 'failed';
-            $saved_state['active_step'] = $rollback_complete ? 'rollback_complete' : 'prepare_failed';
-            $saved_state['prepare_completed_at'] = '';
-            $saved_state['pre_do_guard_completed_at'] = '';
-            $saved_state['pre_do_plan_fingerprint'] = '';
-            $saved_state['confirmation_tokens'] = array();
-            $saved_state['last_error'] = __('Replacement restart has not completed. Run Restart Replacement Plan again before continuing.', 'ultracache');
-            $this->update_media_replacement_workflow_state($saved_state);
             $publication_cleanup = $this->reset_media_replacement_prepare_publications_for_restart();
             if (empty($publication_cleanup['success'])) {
                 return $publication_cleanup;
@@ -190,32 +137,9 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
             );
         }
 
-        $this->update_media_replacement_workflow_state(array());
+        delete_option($this->get_media_replacement_workflow_state_option_name());
 
         return array('success' => true, 'message' => '');
-    }
-
-    /** Fingerprint candidate identities and source/size metadata, with bounded DB reads. */
-    private function get_media_replacement_candidate_snapshot()
-    {
-        global $wpdb;
-        $hash = hash_init('sha256');
-        $cursor = 0;
-        do {
-            $ids = $this->get_media_replacement_candidate_attachment_ids_batch($cursor, 200);
-            if ('' !== (string) $wpdb->last_error) { throw new Ultra_Cache_Media_Replacement_Storage_Exception('Candidate inventory could not be read.'); }
-            if (empty($ids)) { break; }
-            $id_list = implode(',', array_map('absint', $ids));
-            // The IN list contains only database-read positive integer attachment IDs.
-            $rows = $wpdb->get_results($wpdb->prepare(
-                "SELECT p.ID, p.post_mime_type, pm.meta_key, pm.meta_value FROM %i p LEFT JOIN %i pm ON pm.post_id=p.ID AND pm.meta_key IN ('_wp_attached_file','_wp_attachment_metadata') WHERE p.ID IN ($id_list) ORDER BY p.ID ASC, pm.meta_key ASC, pm.meta_id ASC",
-                $wpdb->posts, $wpdb->postmeta
-            ), ARRAY_A);
-            if (!is_array($rows) || '' !== (string) $wpdb->last_error) { throw new Ultra_Cache_Media_Replacement_Storage_Exception('Candidate metadata could not be read.'); }
-            foreach ($rows as $row) { hash_update($hash, wp_json_encode($row) . "\n"); }
-            $cursor = max($ids);
-        } while (count($ids) === 200);
-        return hash_final($hash);
     }
 
     private function get_media_replacement_candidate_attachment_count()
@@ -370,45 +294,26 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
             'destructive_authorizations' => array(),
             'readiness_completed_at' => '',
             'registry_completed_at'  => '',
+            'registry_variant_count' => 0,
+            'readiness_variant_count'=> 0,
             'prepare_started_at'     => '',
             'prepare_completed_at'   => '',
-            'prepare_failed_steps'   => array(),
-            'prepare_copy_write_failures' => array(),
             'do_started_at'          => '',
             'do_completed_at'        => '',
             'do_failed_step'         => '',
-            'do_database_deferred_ref_ids' => array(),
-            'do_metadata_deferred_attachment_ids' => array(),
-            'do_theme_css_deferred_paths' => array(),
-            'do_theme_css_pending_commits' => array(),
             'do_flush_all_completed_at' => '',
             'do_flush_all_message'      => '',
             'verify_started_at'      => '',
             'verify_completed_at'    => '',
             'delete_started_at'      => '',
             'delete_completed_at'    => '',
-            'delete_cursor_path' => '',
-            'delete_cursor_item_id' => 0,
-            'delete_unstored_failure_count' => 0,
-            'delete_unstored_failure_message' => '',
             'delete_authorized_at'   => '',
             'delete_authorized_fingerprint' => '',
             'rollback_started_at'    => '',
             'rollback_completed_at'  => '',
-            'rollback_flush_all_completed_at' => '',
-            'rollback_destination_cursor_item_id' => 0,
-            'rollback_destination_failure_state_error' => '',
-            'rollback_database_cursor_group_id' => 0,
-            'rollback_theme_cursor_file_id' => 0,
-            'rollback_metadata_cursor_item_id' => 0,
-            'rollback_progress_write_error' => '',
             'verify_destination_cursor_item_id' => 0,
             'verify_destination_checked'        => 0,
             'verify_destination_failed'         => 0,
-            'verify_database_cursor_ref_id' => 0,
-            'verify_database_checked' => 0,
-            'verify_database_failed' => 0,
-            'verify_database_not_needed' => 0,
             'verify_metadata_cursor_item_id'    => 0,
             'verify_metadata_checked'           => 0,
             'verify_metadata_failed'            => 0,
@@ -417,6 +322,9 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
             'verify_cleanup_blocked_items'       => 0,
             'verify_cleanup_potential_free_bytes'=> 0,
             'verify_cleanup_blockers'            => array(),
+            'validation_cursor_item_id' => 0,
+            'validated_items'        => 0,
+            'validation_failed'      => 0,
             'pre_do_validation_cursor_item_id' => 0,
             'pre_do_validated_items'        => 0,
             'pre_do_validation_failed'      => 0,
@@ -449,16 +357,6 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
         $state['run_status']           = in_array((string) $state['run_status'], array('idle', 'running', 'paused', 'failed', 'completed'), true) ? (string) $state['run_status'] : 'idle';
         $state['active_step']          = sanitize_key((string) $state['active_step']);
         $state['last_error']           = sanitize_text_field((string) $state['last_error']);
-        $prepare_failures = array();
-        foreach ((array) $state['prepare_failed_steps'] as $step => $message) {
-            $prepare_failures[sanitize_key((string) $step)] = sanitize_text_field((string) $message);
-        }
-        $state['prepare_failed_steps'] = $prepare_failures;
-        $copy_write_failures = array();
-        foreach ((array) $state['prepare_copy_write_failures'] as $id => $message) {
-            $copy_write_failures[absint($id)] = sanitize_text_field((string) $message);
-        }
-        $state['prepare_copy_write_failures'] = $copy_write_failures;
         $state['workflow_stage']       = in_array((string) $state['workflow_stage'], array('prepare', 'do', 'verify', 'delete', 'rollback', 'complete'), true) ? (string) $state['workflow_stage'] : 'prepare';
         $state['workflow_message']     = sanitize_text_field((string) $state['workflow_message']);
         $state['workflow_updated_at']  = sanitize_text_field((string) $state['workflow_updated_at']);
@@ -468,36 +366,20 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
             'readiness_completed_at', 'registry_completed_at', 'prepare_started_at', 'prepare_completed_at',
             'do_started_at', 'do_completed_at', 'do_flush_all_completed_at',
             'verify_started_at', 'verify_completed_at', 'delete_started_at',
-            'delete_completed_at', 'delete_authorized_at', 'rollback_started_at', 'rollback_completed_at', 'rollback_flush_all_completed_at', 'pre_do_guard_completed_at',
+            'delete_completed_at', 'delete_authorized_at', 'rollback_started_at', 'rollback_completed_at', 'pre_do_guard_completed_at',
             'decisions_completed_at'
         ) as $timestamp_key) {
             $state[$timestamp_key] = sanitize_text_field((string) $state[$timestamp_key]);
         }
         $state['do_failed_step'] = sanitize_key((string) $state['do_failed_step']);
-        $state['do_database_deferred_ref_ids'] = array_values(array_unique(array_filter(array_map('absint', (array) $state['do_database_deferred_ref_ids']))));
-        $state['do_metadata_deferred_attachment_ids'] = array_values(array_unique(array_filter(array_map('absint', (array) $state['do_metadata_deferred_attachment_ids']))));
-        $state['do_theme_css_deferred_paths'] = array_values(array_unique(array_filter(array_map('wp_normalize_path', (array) $state['do_theme_css_deferred_paths']))));
-        $state['do_theme_css_pending_commits'] = array_filter((array) $state['do_theme_css_pending_commits'], 'is_array');
         $state['do_flush_all_message'] = sanitize_text_field((string) $state['do_flush_all_message']);
         $state['pre_do_plan_fingerprint'] = sanitize_text_field((string) $state['pre_do_plan_fingerprint']);
         $state['verified_plan_fingerprint'] = sanitize_text_field((string) $state['verified_plan_fingerprint']);
         $state['delete_authorized_fingerprint'] = sanitize_text_field((string) $state['delete_authorized_fingerprint']);
-        $state['delete_cursor_path'] = wp_normalize_path((string) $state['delete_cursor_path']);
-        $state['delete_cursor_item_id'] = max(0, (int) $state['delete_cursor_item_id']);
-        $state['delete_unstored_failure_count'] = max(0, (int) $state['delete_unstored_failure_count']);
-        $state['delete_unstored_failure_message'] = sanitize_text_field((string) $state['delete_unstored_failure_message']);
 
         $state['verify_destination_cursor_item_id'] = max(0, absint($state['verify_destination_cursor_item_id']));
-        $state['rollback_destination_cursor_item_id'] = max(0, (int) $state['rollback_destination_cursor_item_id']);
-        $state['rollback_destination_failure_state_error'] = sanitize_text_field((string) $state['rollback_destination_failure_state_error']);
-        foreach (array('rollback_database_cursor_group_id', 'rollback_theme_cursor_file_id', 'rollback_metadata_cursor_item_id') as $key) { $state[$key] = max(0, (int) $state[$key]); }
-        $state['rollback_progress_write_error'] = sanitize_text_field((string) $state['rollback_progress_write_error']);
         $state['verify_destination_checked']        = max(0, (int) $state['verify_destination_checked']);
         $state['verify_destination_failed']         = max(0, (int) $state['verify_destination_failed']);
-        $state['verify_database_cursor_ref_id'] = max(0, absint($state['verify_database_cursor_ref_id']));
-        $state['verify_database_checked'] = max(0, (int) $state['verify_database_checked']);
-        $state['verify_database_failed'] = max(0, (int) $state['verify_database_failed']);
-        $state['verify_database_not_needed'] = max(0, (int) $state['verify_database_not_needed']);
         $state['verify_metadata_cursor_item_id']    = max(0, absint($state['verify_metadata_cursor_item_id']));
         $state['verify_metadata_checked']           = max(0, (int) $state['verify_metadata_checked']);
         $state['verify_metadata_failed']            = max(0, (int) $state['verify_metadata_failed']);
@@ -518,9 +400,14 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
             );
         }
         $state['verify_cleanup_blockers'] = $cleanup_blockers;
+        $state['validation_cursor_item_id'] = max(0, absint($state['validation_cursor_item_id']));
+        $state['validated_items']        = max(0, (int) $state['validated_items']);
+        $state['validation_failed']      = max(0, (int) $state['validation_failed']);
         $state['pre_do_validation_cursor_item_id'] = max(0, absint($state['pre_do_validation_cursor_item_id']));
         $state['pre_do_validated_items']        = max(0, (int) $state['pre_do_validated_items']);
         $state['pre_do_validation_failed']      = max(0, (int) $state['pre_do_validation_failed']);
+        $state['registry_variant_count']         = max(0, (int) $state['registry_variant_count']);
+        $state['readiness_variant_count']        = max(0, (int) $state['readiness_variant_count']);
         $state['blocker_groups']                 = max(0, (int) $state['blocker_groups']);
         $state['blocker_items']                  = max(0, (int) $state['blocker_items']);
         $state['unresolved_blocker_groups']      = max(0, (int) $state['unresolved_blocker_groups']);
@@ -558,7 +445,8 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
     private function update_media_replacement_workflow_state(array $state)
     {
         $state = $this->normalize_media_replacement_workflow_state($state);
-        return $this->store_media_replacement_workflow_state($state);
+        update_option($this->get_media_replacement_workflow_state_option_name(), $state, false);
+        return $state;
     }
 
     private function insert_media_replacement_scan_item($attachment_id, array $data)
@@ -638,10 +526,10 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
         $row['blocker_code'] = sanitize_key((string) $row['blocker_code']);
         $row['blocker_detail'] = null === $row['blocker_detail'] ? null : sanitize_text_field((string) $row['blocker_detail']);
         $row['decision'] = sanitize_key((string) $row['decision']);
-        $row['decision_generation'] = ''; // Save records choice origin/default here; never an approval or freshness gate.
+        $row['decision_generation'] = ''; // Legacy schema column; decisions belong to the singleton workflow.
         $row['decided_by'] = max(0, absint($row['decided_by']));
         $row['decided_at'] = null === $row['decided_at'] ? null : sanitize_text_field((string) $row['decided_at']);
-        $row['status']        = in_array($row['status'], array('pending', 'blocked', 'blocked_dependency', 'excluded', 'matched', 'copied', 'metadata_ready', 'metadata_updated', 'refs_scanned', 'cleanup_deleting', 'cleanup_deleted', 'cleanup_failed', 'metadata_restored', 'metadata_failed', 'metadata_rollback_failed', 'backup_restore_failed', 'skipped', 'failed'), true) ? $row['status'] : 'pending';
+        $row['status']        = in_array($row['status'], array('pending', 'blocked', 'blocked_dependency', 'excluded', 'matched', 'copied', 'metadata_ready', 'metadata_updated', 'refs_scanned', 'cleanup_deleted', 'cleanup_failed', 'metadata_restored', 'metadata_failed', 'metadata_rollback_failed', 'skipped', 'failed'), true) ? $row['status'] : 'pending';
 
         $format = array(
             '%s', '%d', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%d', '%s', '%d',
@@ -650,6 +538,25 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
         );
 
         return false !== $wpdb->replace($items_table, $row, $format);
+    }
+
+    private function get_media_replacement_registry_unique_variant_count()
+    {
+        global $wpdb;
+
+        $items_table = $this->get_media_replacement_items_table_name();
+        if ('' === $items_table || !($wpdb instanceof wpdb)) {
+            return 0;
+        }
+
+        $count = $wpdb->get_var(
+            $wpdb->prepare(
+                "SELECT COUNT(DISTINCT attachment_id, old_path_hash) FROM %i WHERE status IN ('matched', 'blocked', 'blocked_dependency') AND old_path_hash <> ''",
+                $items_table
+            )
+        );
+
+        return max(0, (int) $count);
     }
 
     private function get_media_replacement_registry_status_counts()
@@ -689,7 +596,13 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
 
     private function get_media_replacement_original_file_hash($path)
     {
-        return (string) $this->get_media_replacement_file_fingerprint($path)['hash'];
+        $path = wp_normalize_path((string) $path);
+        if ('' === $path || !is_file($path) || !is_readable($path) || !function_exists('hash_file')) {
+            return '';
+        }
+
+        $hash = hash_file('sha256', $path);
+        return is_string($hash) && preg_match('/^[a-f0-9]{64}$/', strtolower($hash)) ? strtolower($hash) : '';
     }
 
 
@@ -709,15 +622,58 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
         $source_file = is_string($source_file) ? wp_normalize_path($source_file) : '';
         $source_format = preg_match('/\.png$/i', $source_file) ? 'png' : 'jpeg';
 
+        if ('' === $source_file || !preg_match('/\.(?:jpe?g|png)$/i', $source_file) || !$this->optimized_storage_readable_source_exists($source_file)) {
+            $inserted = $this->insert_media_replacement_scan_item($attachment_id, array(
+                'source_format'   => $source_format,
+                'target_format'   => $target_format,
+                'fallback_format' => $fallback_format,
+                'old_file_path'   => $source_file,
+                'old_mime'        => $old_mime,
+                'new_mime'        => $this->get_media_replacement_mime_for_format($target_format),
+                'status'          => 'blocked',
+                'blocker_code'    => 'source_missing',
+                'blocker_detail'  => __('Attachment source file is missing, unreadable, or not a JPG/PNG image.', 'ultracache'),
+                'error_message'   => __('Attachment source file is missing, unreadable, or not a JPG/PNG image.', 'ultracache'),
+            ));
+
+            if ($inserted) {
+                $stats['skipped'] = 1;
+            } else {
+                $stats['failed'] = 1;
+            }
+
+            return $stats;
+        }
+
+        $relative_path = $this->get_uploads_relative_path_from_source($source_file);
+        if (!$relative_path) {
+            $inserted = $this->insert_media_replacement_scan_item($attachment_id, array(
+                'source_format'   => $source_format,
+                'target_format'   => $target_format,
+                'fallback_format' => $fallback_format,
+                'old_file_path'   => $source_file,
+                'old_mime'        => $old_mime,
+                'new_mime'        => $this->get_media_replacement_mime_for_format($target_format),
+                'status'          => 'blocked',
+                'blocker_code'    => 'source_outside_uploads',
+                'blocker_detail'  => __('Attachment source file is outside the WordPress uploads directory.', 'ultracache'),
+                'error_message'   => __('Attachment source file is outside the WordPress uploads directory.', 'ultracache'),
+            ));
+
+            if ($inserted) {
+                $stats['skipped'] = 1;
+            } else {
+                $stats['failed'] = 1;
+            }
+
+            return $stats;
+        }
+
+        $generated_path = $this->get_media_replacement_generated_path_for_source($source_file, $target_format);
+        $old_size       = function_exists('ultracache_safe_filesize') ? (int) ultracache_safe_filesize($source_file, 'media_replacement_scan_source_size') : 0;
+        $old_file_hash  = $this->get_media_replacement_original_file_hash($source_file);
         $metadata       = wp_get_attachment_metadata($attachment_id);
-        $metadata       = is_array($metadata) ? $metadata : array();
-        $metadata_json  = wp_json_encode($metadata);
-        $relative_path  = $this->get_media_replacement_readiness_source_relative_path($source_file);
-        $source_eligible = '' !== $relative_path && preg_match('/\.(?:jpe?g|png)$/i', $source_file)
-            && $this->optimized_storage_readable_source_exists($source_file);
-        $generated_path = $source_eligible ? $this->get_media_replacement_generated_path_for_source($source_file, $target_format) : '';
-        $old_size       = $source_eligible && function_exists('ultracache_safe_filesize') ? (int) ultracache_safe_filesize($source_file, 'media_replacement_scan_source_size') : 0;
-        $old_file_hash  = $source_eligible ? $this->get_media_replacement_original_file_hash($source_file) : '';
+        $metadata_json  = function_exists('wp_json_encode') ? wp_json_encode(is_array($metadata) ? $metadata : array()) : '{}';
         $target_size    = 0;
         $status         = 'matched';
         $error_message  = null;
@@ -725,23 +681,7 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
         $blocker_detail = '';
         $destination_plan = array();
 
-        if (!$source_eligible) {
-            $status = 'blocked';
-            if ('' === $source_file) {
-                $blocker_code = 'source_path_unavailable';
-                $blocker_detail = __('Attachment metadata does not provide the main source path.', 'ultracache');
-            } elseif ('' === $relative_path) {
-                $blocker_code = 'source_outside_uploads';
-                $blocker_detail = __('The main source is outside the WordPress uploads directory.', 'ultracache');
-            } elseif (!preg_match('/\.(?:jpe?g|png)$/i', $source_file)) {
-                $blocker_code = 'unsupported_source';
-                $blocker_detail = __('The main source is not a JPG/PNG image.', 'ultracache');
-            } else {
-                $blocker_code = 'source_missing';
-                $blocker_detail = __('The main source file is missing or unreadable.', 'ultracache');
-            }
-            $error_message = $blocker_detail;
-        } elseif ('' === $old_file_hash) {
+        if ('' === $old_file_hash) {
             $status = 'blocked';
             $blocker_code = 'original_fingerprint_unavailable';
             $blocker_detail = __('The original image fingerprint could not be recorded safely.', 'ultracache');
@@ -774,7 +714,7 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
             'fallback_format'     => $fallback_format,
             'item_scope'          => 'main',
             'size_name'           => '',
-            'old_path_hash'       => '' !== (string) $relative_path ? md5($relative_path) : '',
+            'old_path_hash'       => md5($relative_path),
             'old_relative_path'   => $relative_path,
             'old_url'             => $this->build_media_replacement_public_url($relative_path),
             'old_file_path'       => $source_file,
@@ -820,7 +760,7 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
             'fallback_format'    => $fallback_format,
             'old_relative_path'  => $relative_path,
             'old_url'            => $this->build_media_replacement_public_url($relative_path),
-            'old_file_path'      => $this->get_media_replacement_size_base_file($source_file, $metadata),
+            'old_file_path'      => $source_file,
             'old_mime'           => $old_mime,
             'old_metadata_json'  => is_string($metadata_json) ? $metadata_json : '{}',
             'status'             => $status,
@@ -863,8 +803,22 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
             || !$has_plan
             || $target_format !== (string) $saved['target_format']
             || $fallback_format !== (string) $saved['fallback_format'];
+        $start_guard = null;
 
         if ($start_new) {
+            $start_guard = $this->get_media_library_replacement_start_guard();
+            if (empty($start_guard['allowed'])) {
+                return array(
+                    'success'    => false,
+                    'blocked'    => true,
+                    'status'     => 'replacement_readiness_blocked',
+                    'message'    => (string) ($start_guard['message'] ?? __('Media Library replacement readiness validation failed.', 'ultracache')),
+                    'hasMore'    => false,
+                    'startGuard' => $start_guard,
+                    'readiness'  => (array) ($start_guard['readiness'] ?? array()),
+                );
+            }
+
             $candidate_count = $this->get_media_replacement_candidate_attachment_count();
             if ($candidate_count <= 0) {
                 return $this->build_media_replacement_no_candidate_response($saved, $reset);
@@ -906,6 +860,9 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
                 'heartbeat_at'         => $now,
                 'completed_at'         => '',
                 'prepare_completed_at' => '',
+                'validation_cursor_item_id' => 0,
+                'validated_items'      => 0,
+                'validation_failed'    => 0,
                 'pre_do_validation_cursor_item_id' => 0,
                 'pre_do_validated_items'      => 0,
                 'pre_do_validation_failed'    => 0,
@@ -914,6 +871,8 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
                 'verified_plan_fingerprint'   => '',
                 'readiness_completed_at' => sanitize_text_field((string) ($readiness_state['completed_at'] ?? '')),
                 'registry_completed_at'  => '',
+                'registry_variant_count' => 0,
+                'readiness_variant_count'=> 0,
                 'readiness'             => $readiness_state,
                 'workflow_stage'       => 'prepare',
                 'workflow_message'     => __('Prepare is building the replacement registry.', 'ultracache'),
@@ -931,8 +890,9 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
                 );
             }
 
-            // Registry completion is a durable phase milestone; Resume continues
-            // with the file work already discovered and saved.
+            // Registry completion is a durable singleton milestone. A later request must
+            // never repeat the initial readiness parity check after blocker siblings have
+            // been deferred from matched to blocked_dependency.
             if ('' !== (string) $state['registry_completed_at']) {
                 if ('registry_scan' === (string) $state['active_step']) {
                     $state['status'] = 'copying';
@@ -994,8 +954,13 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
         $state['heartbeat_at'] = current_time('mysql', true);
         $state['updated_at'] = current_time('mysql', true);
         $registry_blocked = 0;
+        $unique_registry_variants = 0;
 
         if (!$has_more) {
+            $readiness = $this->get_media_library_replacement_readiness_status();
+            $current_candidate_count = $this->get_media_replacement_candidate_attachment_count();
+            $expected_variants = max(0, (int) ($readiness['requiredVariants'] ?? 0));
+            $unique_registry_variants = $this->get_media_replacement_registry_unique_variant_count();
             $registry_status_counts = $this->get_media_replacement_registry_status_counts();
             $registry_blocked = max(0, (int) ($registry_status_counts['blocked'] ?? 0));
             $registry_skipped = max(0, (int) ($registry_status_counts['skipped'] ?? 0));
@@ -1003,31 +968,58 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
             $scan_failed = max(0, (int) $state['failed']);
             $state['skipped'] = $registry_skipped;
             $state['failed'] = max($scan_failed, $registry_failed);
-            if ($registry_skipped > 0 || $state['failed'] > 0) {
+            $registry_mismatch = $current_candidate_count !== (int) $state['total_candidates']
+                || (int) $state['scanned'] !== (int) $state['total_candidates']
+                || $expected_variants <= 0
+                || $unique_registry_variants !== $expected_variants;
+
+            if ($registry_skipped > 0 || $state['failed'] > 0 || $registry_mismatch) {
                 $state['status'] = 'failed';
                 $state['run_status'] = 'failed';
                 $state['active_step'] = 'prepare_failed';
-                $state['last_error'] = __('One or more file registry records could not be saved during Prepare.', 'ultracache');
+                $state['last_error'] = sprintf(
+                    /* translators: 1: current candidates, 2: planned candidates, 3: scanned candidates, 4: unique registry variants, 5: readiness variants, 6: metadata mapping rows, 7: skipped registry rows, 8: failed registry rows, 9: scan insertion failures. */
+                    __('Prepare consistency check failed. Candidates current/planned/scanned: %1$d/%2$d/%3$d · unique variants registry/readiness: %4$d/%5$d · metadata mappings: %6$d · registry skipped/failed: %7$d/%8$d · scan failures: %9$d.', 'ultracache'),
+                    (int) $current_candidate_count,
+                    (int) $state['total_candidates'],
+                    (int) $state['scanned'],
+                    (int) $unique_registry_variants,
+                    (int) $expected_variants,
+                    (int) $state['matched'],
+                    (int) $registry_skipped,
+                    (int) $registry_failed,
+                    (int) $scan_failed
+                );
             } else {
                 $state['registry_completed_at'] = current_time('mysql', true);
+                $state['registry_variant_count'] = $unique_registry_variants;
+                $state['readiness_variant_count'] = $expected_variants;
             }
 
             if ('failed' !== $state['run_status'] && $registry_blocked > 0) {
-                $blocker_summary = $this->get_media_replacement_blocker_summary();
-                $state['status'] = 'copying';
-                $state['run_status'] = 'running';
-                $state['active_step'] = 'copy';
-                $state['blocker_groups'] = max(0, (int) ($blocker_summary['groupCount'] ?? 0));
-                $state['blocker_items'] = max(0, (int) ($blocker_summary['affectedVariants'] ?? $registry_blocked));
-                $state['unresolved_blocker_groups'] = max(0, (int) ($blocker_summary['unresolvedGroups'] ?? 0));
-                $state['workflow_message'] = sprintf(
-                    /* translators: 1: blocker groups, 2: affected attachments. */
-                    __('Prepare recorded %1$d blocker group(s) affecting %2$d attachment(s) and is continuing the remaining discovery and planning work.', 'ultracache'),
-                    (int) $state['blocker_groups'],
-                    max(0, (int) ($blocker_summary['affectedAttachments'] ?? 0))
-                );
-                $state['workflow_updated_at'] = current_time('mysql', true);
-                $state['last_error'] = '';
+                $deferred_rows = $this->defer_media_replacement_blocked_attachments();
+                if (false === $deferred_rows) {
+                    $state['status'] = 'failed';
+                    $state['run_status'] = 'failed';
+                    $state['active_step'] = 'prepare_failed';
+                    $state['last_error'] = __('Prepare could not defer complete attachments that contain blocker rows. Restart Prepare.', 'ultracache');
+                } else {
+                    $blocker_summary = $this->get_media_replacement_blocker_summary();
+                    $state['status'] = 'copying';
+                    $state['run_status'] = 'running';
+                    $state['active_step'] = 'copy';
+                    $state['blocker_groups'] = max(0, (int) ($blocker_summary['groupCount'] ?? 0));
+                    $state['blocker_items'] = max(0, (int) ($blocker_summary['affectedVariants'] ?? $registry_blocked));
+                    $state['unresolved_blocker_groups'] = max(0, (int) ($blocker_summary['unresolvedGroups'] ?? 0));
+                    $state['workflow_message'] = sprintf(
+                        /* translators: 1: blocker groups, 2: affected attachments. */
+                        __('Prepare recorded %1$d blocker group(s) affecting %2$d attachment(s) and is continuing the remaining discovery and planning work.', 'ultracache'),
+                        (int) $state['blocker_groups'],
+                        max(0, (int) ($blocker_summary['affectedAttachments'] ?? 0))
+                    );
+                    $state['workflow_updated_at'] = current_time('mysql', true);
+                    $state['last_error'] = '';
+                }
             } elseif ('failed' !== $state['run_status']) {
                 $state['status'] = 'copying';
                 $state['run_status'] = 'running';
@@ -1074,6 +1066,7 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
             'progressPercent'  => $progress,
             'scanned'          => (int) $state['scanned'],
             'matched'          => (int) $state['matched'],
+            'uniqueMatchedVariants' => (int) $unique_registry_variants,
             'missingGenerated' => (int) $state['missingGenerated'],
             'skipped'          => (int) $state['skipped'],
             'failed'           => (int) $state['failed'],
@@ -1081,6 +1074,7 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
             'targetTotalSize'  => (int) $state['targetTotalSize'],
             'registryOnly'     => true,
             'chunked'          => true,
+            'startGuard'       => is_array($start_guard) ? $start_guard : null,
             'nextStep'         => $has_more
                 ? __('Continue the server-backed registry scan.', 'ultracache')
                 : ($success ? __('The next Prepare chunk copies replacement files into their final WordPress uploads locations.', 'ultracache') : __('Restart Prepare after resolving the registry mismatch.', 'ultracache')),
@@ -1226,7 +1220,7 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
         $main_relative = isset($row['old_relative_path']) ? ltrim(str_replace('\\', '/', (string) $row['old_relative_path']), '/') : '';
         $metadata      = $this->decode_media_replacement_json_array(isset($row['old_metadata_json']) ? (string) $row['old_metadata_json'] : '');
 
-        if ($attachment_id <= 0 || !in_array($target_format, array('avif', 'webp'), true)) {
+        if ($attachment_id <= 0 || !in_array($target_format, array('avif', 'webp'), true) || '' === $main_file || '' === $main_relative) {
             $stats['failed_sizes'] = 1;
             return $stats;
         }
@@ -1235,7 +1229,7 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
             return $stats;
         }
 
-        $base_dir = '' !== $main_file ? wp_normalize_path(dirname($main_file)) : '';
+        $base_dir = wp_normalize_path(dirname($main_file));
         foreach ($metadata['sizes'] as $raw_size_name => $size_data) {
             if (!is_array($size_data) || empty($size_data['file'])) {
                 continue;
@@ -1257,10 +1251,10 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
                 continue;
             }
 
-            $source_file = '' !== $base_dir ? trailingslashit($base_dir) . $size_file : '';
+            $source_file = trailingslashit($base_dir) . $size_file;
             $source_file = wp_normalize_path($source_file);
             $relative_path = $this->get_uploads_relative_path_from_source($source_file);
-            if (!$relative_path && '' !== $base_dir) {
+            if (!$relative_path) {
                 $relative_path = $this->get_media_replacement_relative_size_path($main_relative, $size_file);
             }
 
@@ -1269,7 +1263,7 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
             $old_mime = !empty($size_data['mime-type']) ? sanitize_mime_type((string) $size_data['mime-type']) : ('png' === $source_format ? 'image/png' : 'image/jpeg');
             $old_size = function_exists('ultracache_safe_filesize') ? (int) ultracache_safe_filesize($source_file, 'media_replacement_intermediate_source_size') : 0;
             $old_file_hash = $this->get_media_replacement_original_file_hash($source_file);
-            $generated_path = $relative_path && $this->optimized_storage_readable_source_exists($source_file) ? $this->get_media_replacement_generated_path_for_source($source_file, $target_format) : '';
+            $generated_path = $this->get_media_replacement_generated_path_for_source($source_file, $target_format);
             $target_size = 0;
             $status = 'matched';
             $error = null;
@@ -1277,20 +1271,10 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
             $blocker_detail = '';
             $destination_plan = array();
 
-            if ('' === $source_file) {
-                $status = 'blocked';
-                $blocker_code = 'source_path_unavailable';
-                $blocker_detail = __('Attachment metadata does not provide this size source path.', 'ultracache');
-                $error = $blocker_detail;
-            } elseif ('' === (string) $relative_path) {
-                $status = 'blocked';
-                $blocker_code = 'source_outside_uploads';
-                $blocker_detail = __('The intermediate source is outside the WordPress uploads directory.', 'ultracache');
-                $error = $blocker_detail;
-            } elseif (!$this->optimized_storage_readable_source_exists($source_file)) {
+            if ('' === $relative_path || !$this->optimized_storage_readable_source_exists($source_file)) {
                 $status = 'blocked';
                 $blocker_code = 'source_missing';
-                $blocker_detail = __('Intermediate source file is missing or unreadable.', 'ultracache');
+                $blocker_detail = __('Intermediate source file is missing or outside the WordPress uploads directory.', 'ultracache');
                 $error = $blocker_detail;
             } elseif ('' === $old_file_hash) {
                 $status = 'blocked';
@@ -1323,7 +1307,7 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
             $inserted = $this->insert_media_replacement_scan_item($attachment_id, array(
                 'item_scope'          => 'intermediate',
                 'size_name'           => $size_name,
-                'old_path_hash'       => '' !== (string) $relative_path ? md5((string) $relative_path) : '',
+                'old_path_hash'       => md5((string) $relative_path),
                 'source_format'       => $source_format,
                 'target_format'       => $target_format,
                 'fallback_format'     => $fallback,
@@ -1375,6 +1359,12 @@ trait Ultra_Cache_Media_Replacement_Registry_Trait
             );
         }
 
+        if (!$this->media_replacement_has_registry_rows()) {
+            return array(
+                'success' => false,
+                'message' => __('Run Prepare Library Replacement before expanding intermediate sizes.', 'ultracache'),
+            );
+        }
 
         $args = is_array($args) ? $args : array();
         $limit = isset($args['limit']) ? absint($args['limit']) : 50;

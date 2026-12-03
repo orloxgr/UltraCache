@@ -3,11 +3,8 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-require_once __DIR__ . '/class-runtime-js-discovery-trait.php';
-
 trait Ultra_Cache_Runtime_JS_Scanner_Trait
 {
-    use Ultra_Cache_Runtime_JS_Discovery_Trait;
     private function get_runtime_js_scan_current_setting_lines($key)
     {
         $values = array();
@@ -209,9 +206,7 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
                 return;
             }
 
-            // Paths, query values and trailing slashes can identify different
-            // public representations. Deduplicate the actual discovered URL.
-            $key = $url;
+            $key = strtolower(untrailingslashit($url));
             if (isset($seen[$key])) {
                 return;
             }
@@ -265,11 +260,7 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
 
         if ($woocommerce_active) {
             if ($shop_page_id > 0 && 'publish' === get_post_status($shop_page_id)) {
-                // With plain permalinks, the assigned page URL redirects to
-                // the product archive. Scan the native archive URL directly;
-                // exact-source captures must not silently follow redirects.
-                $shop_url = get_post_type_archive_link('product') ?: get_permalink($shop_page_id);
-                $add_target('shop', __('WooCommerce shop', 'ultracache'), $shop_url, $shop_page_id);
+                $add_target('shop', __('WooCommerce shop', 'ultracache'), get_permalink($shop_page_id), $shop_page_id);
             }
 
             if (function_exists('wc_get_products')) {
@@ -334,14 +325,15 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
         }
 
         for ($hop = 0; $hop < 5; $hop++) {
-            // Resolve the URL through the same public cache path as a visitor.
-            // Forcing a refresh here discards the just-warmed HTML and boots
-            // WordPress again while the token REST request holds a PHP worker.
             $response = wp_safe_remote_head($current, array(
                 'timeout'             => 6,
                 'redirection'         => 0,
                 'reject_unsafe_urls'  => true,
                 'user-agent'          => 'UltraCache Runtime Scan URL Resolver/' . (defined('ULTRACACHE_VERSION') ? ULTRACACHE_VERSION : 'unknown'),
+                'headers'             => array(
+                    'Cache-Control' => 'no-cache',
+                    'Pragma'        => 'no-cache',
+                ),
             ));
 
             if (is_wp_error($response)) {
@@ -356,6 +348,10 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
                     'reject_unsafe_urls'  => true,
                     'limit_response_size' => 1,
                     'user-agent'          => 'UltraCache Runtime Scan URL Resolver/' . (defined('ULTRACACHE_VERSION') ? ULTRACACHE_VERSION : 'unknown'),
+                    'headers'             => array(
+                        'Cache-Control' => 'no-cache',
+                        'Pragma'        => 'no-cache',
+                    ),
                 ));
                 if (is_wp_error($response)) {
                     return $current;
@@ -407,9 +403,7 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
             $resolved_url = $normalized_url;
         }
 
-        $measurement_stage = sanitize_key((string) $request->get_param('measurementStage'));
-        $measurement_stage = in_array($measurement_stage, array('baseline', 'optimized'), true) ? $measurement_stage : 'manual';
-        $token = ultracache_runtime_js_scan_mint_token($scan_id, $resolved_url, $measurement_stage);
+        $token = ultracache_runtime_js_scan_mint_token($scan_id, $resolved_url);
         if ('' === $token) {
             return new WP_REST_Response(array('success' => false, 'message' => __('Could not create the Runtime JS scan token.', 'ultracache')), 500);
         }
@@ -417,7 +411,6 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
         return new WP_REST_Response(array(
             'success'   => true,
             'scanId'    => $scan_id,
-            'measurementStage' => $measurement_stage,
             'scanToken' => $token,
             'expiresIn' => 300,
             'url'          => $resolved_url,
@@ -440,12 +433,6 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
 
     private function runtime_js_scan_sanitize_source($source)
     {
-        // Network script identities retain version/query and path case. The
-        // console-token cleaner below intentionally strips those for guesses.
-        $url_source = trim(html_entity_decode((string) $source, ENT_QUOTES, 'UTF-8'));
-        if (preg_match('#^(?:https?://|/)#i', $url_source)) {
-            return esc_url_raw((string) preg_replace('/#.*$/', '', $url_source));
-        }
         $source = $this->runtime_js_scan_clean_console_candidate($source);
         if ('' === $source) {
             return '';
@@ -460,21 +447,6 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
         // These inline WordPress handles are not valid URLs, but they are the
         // only reliable clue for mapping an inline-after error to its handle.
         return sanitize_text_field($source);
-    }
-
-    /** Canonical resource identity: URL host/scheme are insensitive; path/query are not. */
-    private function runtime_js_scan_network_source_identity($source)
-    {
-        $source = $this->runtime_js_scan_sanitize_source((string) $source);
-        if ('' === $source) { return ''; }
-        $parts = wp_parse_url($source);
-        if (is_array($parts) && !empty($parts['host'])) {
-            $userinfo = isset($parts['user']) ? $parts['user'] . (isset($parts['pass']) ? ':' . $parts['pass'] : '') . '@' : '';
-            return strtolower((string) ($parts['scheme'] ?? '')) . '://' . $userinfo . strtolower($parts['host'])
-                . (isset($parts['port']) ? ':' . (int) $parts['port'] : '') . (string) ($parts['path'] ?? '/')
-                . (isset($parts['query']) ? '?' . $parts['query'] : '');
-        }
-        return (string) preg_replace('/#.*$/', '', $source);
     }
 
     private function runtime_js_scan_sanitize_display_url($url)
@@ -625,7 +597,7 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
 
     private function runtime_js_scan_wordpress_family_from_id($id)
     {
-        $id = sanitize_text_field((string) $id);
+        $id = sanitize_text_field(substr((string) $id, 0, 160));
         if ('' === $id) {
             return '';
         }
@@ -634,38 +606,21 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
             return '';
         }
 
-        return (string) ($match[1] ?? '');
+        return sanitize_key((string) ($match[1] ?? ''));
     }
 
     private function runtime_js_scan_normalize_script_inventory(array $scripts)
     {
-        $registry_entries = array();
-        foreach ($scripts as $script) {
-            if (is_array($script) && 'ultracache-inline-registry-v1' === ($script['id'] ?? '')) {
-                $registry = json_decode((string) ($script['text'] ?? ''), true);
-                if (1 === ($registry['version'] ?? 0) && is_array($registry['entries'] ?? null)) { $registry_entries = $registry['entries']; }
-            }
-        }
         $out = array();
         foreach ($scripts as $script) {
             if (!is_array($script)) {
                 continue;
             }
-            if ('ultracache-inline-registry-v1' === ($script['id'] ?? '')) { continue; }
-            $registry_entry = $registry_entries[(string) ($script['inlineRegistryKey'] ?? '')] ?? null;
-            if (is_array($registry_entry) && is_string($registry_entry['code'] ?? null)) {
-                $script['src'] = ''; $script['text'] = $registry_entry['code'];
-                $script['id'] = ($registry_entry['id'] ?? '') ?: ($script['id'] ?? '');
-                $script['handle'] = ($registry_entry['handle'] ?? '') ?: ($script['handle'] ?? '');
-                $script['delayed'] = 'delay' === ($registry_entry['lane'] ?? '');
-                $script['defer'] = 'defer' === ($registry_entry['lane'] ?? '');
-                $script['async'] = false;
-            }
 
             $order = isset($script['order']) ? max(0, (int) $script['order']) : count($out);
             $src = isset($script['src']) ? $this->runtime_js_scan_sanitize_source((string) $script['src']) : '';
-            $id = isset($script['id']) ? sanitize_text_field((string) $script['id']) : '';
-            $handle = isset($script['handle']) ? sanitize_text_field((string) $script['handle']) : '';
+            $id = isset($script['id']) ? sanitize_text_field(substr((string) $script['id'], 0, 160)) : '';
+            $handle = isset($script['handle']) ? sanitize_text_field(substr((string) $script['handle'], 0, 160)) : '';
             if ('' === $id && '' !== $handle) {
                 $id = $handle;
             }
@@ -673,12 +628,12 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
             $strategy = isset($script['strategy']) ? sanitize_text_field(substr((string) $script['strategy'], 0, 80)) : '';
             $deps = array();
             foreach ((array) ($script['deps'] ?? array()) as $dependency) {
-                $dependency = (string) $dependency;
+                $dependency = sanitize_key((string) $dependency);
                 if ('' !== $dependency) {
                     $deps[$dependency] = true;
                 }
             }
-            $text = isset($script['text']) ? (string) $script['text'] : '';
+            $text = isset($script['text']) ? sanitize_textarea_field(substr((string) $script['text'], 0, 60000)) : '';
             if ('' === $id && '' !== $text) {
                 $source_url_id = $this->runtime_js_scan_source_url_id_from_inline_text($text);
                 if ('' !== $source_url_id) {
@@ -694,7 +649,7 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
                 'order'    => $order,
                 'executionSequence' => isset($script['executionSequence']) ? max(0, (int) $script['executionSequence']) : 0,
                 'executionLane' => isset($script['executionLane']) ? sanitize_key((string) $script['executionLane']) : '',
-                'family' => isset($script['family']) ? (string) $script['family'] : '',
+                'family' => isset($script['family']) ? sanitize_key((string) $script['family']) : '',
                 'familySequence' => isset($script['familySequence']) ? max(0, (int) $script['familySequence']) : 0,
                 'familyPhase' => isset($script['familyPhase']) ? sanitize_key((string) $script['familyPhase']) : '',
                 'id'       => $id,
@@ -708,6 +663,10 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
                 'deps'     => array_keys($deps),
                 'text'     => $text,
             );
+
+            if (count($out) >= 240) {
+                break;
+            }
         }
 
         // WordPress can print one registered handle as several script elements, such as
@@ -719,7 +678,7 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
         $families = array();
         $family_aliases = array();
         foreach ($out as $script) {
-            $handle = (string) ($script['handle'] ?? '');
+            $handle = sanitize_key((string) ($script['handle'] ?? ''));
             if ('' === $handle) {
                 continue;
             }
@@ -732,7 +691,7 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
                 $family_aliases[$id_family][$handle] = true;
             }
             foreach ((array) ($script['deps'] ?? array()) as $dependency) {
-                $dependency = (string) $dependency;
+                $dependency = sanitize_key((string) $dependency);
                 if ('' !== $dependency) {
                     $families[$handle]['deps'][$dependency] = true;
                 }
@@ -744,7 +703,7 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
         }
 
         foreach ($out as &$script) {
-            $handle = (string) ($script['handle'] ?? '');
+            $handle = sanitize_key((string) ($script['handle'] ?? ''));
             $family = $handle;
             if ('' === $family) {
                 $candidate = $this->runtime_js_scan_wordpress_family_from_id((string) ($script['id'] ?? ''));
@@ -760,7 +719,7 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
 
             $deps = array();
             foreach ((array) ($script['deps'] ?? array()) as $dependency) {
-                $dependency = (string) $dependency;
+                $dependency = sanitize_key((string) $dependency);
                 if ('' !== $dependency) {
                     $deps[$dependency] = true;
                 }
@@ -775,38 +734,6 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
         return $out;
     }
 
-    /** Resolve Chrome's abbreviated stack names only against this page's loaded sources. */
-    private function runtime_js_scan_expand_abbreviated_stack_sources(array $errors, array $scripts)
-    {
-        foreach ($errors as &$error) {
-            $text = (string) ($error['message'] ?? '') . "\n" . (string) ($error['detail'] ?? '');
-            if (!preg_match_all('/[A-Za-z0-9_.-]*(?:\x{2026}|\.{3})[A-Za-z0-9_.-]*\.js/u', $text, $matches)) { continue; }
-            foreach (array_unique($matches[0]) as $abbreviated) {
-                $pattern = '/^' . str_replace(array('\…', '…', '\.\.\.'), '.*', preg_quote($abbreviated, '/')) . '$/u';
-                $sources = array();
-                foreach ($scripts as $script) {
-                    $src = (string) ($script['src'] ?? '');
-                    $path = (string) wp_parse_url($src, PHP_URL_PATH);
-                    if ('' !== $src && preg_match($pattern, basename($path))) { $sources[$src] = true; }
-                }
-                if (1 !== count($sources)) { continue; }
-                $source = (string) array_key_first($sources);
-                $source = preg_replace('/[?#].*$/', '', $source);
-                foreach (array('message', 'detail') as $field) {
-                    $error[$field] = str_replace($abbreviated, $source, (string) ($error[$field] ?? ''));
-                }
-                // The console parser may previously have extracted only the
-                // suffix after the ellipsis. Do not retain that as a new rule.
-                $old = (string) ($error['source'] ?? '');
-                if ('' !== $old && !str_contains($old, '/') && str_ends_with($abbreviated, preg_replace('/[?#:].*$/', '', $old))) {
-                    $error['source'] = $source;
-                }
-            }
-        }
-        unset($error);
-        return $errors;
-    }
-
     private function runtime_js_scan_merge_script_inventories(array $fetched_scripts, array $runtime_scripts)
     {
         $fetched_scripts = $this->runtime_js_scan_normalize_script_inventory($fetched_scripts);
@@ -817,10 +744,15 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
 
         $merged = array();
         $positions = array();
-        $key_for = function (array $script) {
+        $key_for = static function (array $script) {
             $src = trim((string) ($script['src'] ?? ''));
             if ('' !== $src) {
-                return 'src:' . $this->runtime_js_scan_network_source_identity($src);
+                $host = strtolower((string) wp_parse_url($src, PHP_URL_HOST));
+                $path = strtolower((string) wp_parse_url($src, PHP_URL_PATH));
+                if ('' !== $path) {
+                    return 'src:' . $host . $path;
+                }
+                return 'src:' . strtolower(preg_replace('/[?#].*$/', '', $src));
             }
             // Inline WordPress companions frequently share one registered handle
             // (handle-js-before / handle-js-after / translations / extra) while
@@ -828,25 +760,32 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
             // before the family handle so merge enrichment cannot collapse several
             // inline providers/consumers into one record. External scripts continue
             // to key by normalized src above.
-            $id = trim((string) ($script['id'] ?? ''));
+            $id = strtolower(trim((string) ($script['id'] ?? '')));
             if ('' !== $id) {
                 return 'id:' . $id;
             }
-            $handle = (string) ($script['handle'] ?? '');
+            $handle = sanitize_key((string) ($script['handle'] ?? ''));
             return '' !== $handle ? 'handle:' . $handle : '';
         };
 
         // Runtime Scan is the authoritative loaded-script set and execution state.
-        // Keep those records first; enrich them without replacing their execution state.
+        // Keep those records first so the 240-entry cap cannot discard a script
+        // that actually existed in the failing browser document.
         foreach ($runtime_scripts as $runtime_script) {
             if (!is_array($runtime_script)) {
                 continue;
             }
             $key = $key_for($runtime_script);
+            if ('' !== $key && isset($positions[$key])) {
+                continue;
+            }
             if ('' !== $key) {
-                $positions[$key][] = count($merged);
+                $positions[$key] = count($merged);
             }
             $merged[] = $runtime_script;
+            if (count($merged) >= 240) {
+                break;
+            }
         }
 
         // Enrich matching runtime records with the server-side inventory because
@@ -858,37 +797,38 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
             }
             $key = $key_for($fetched_script);
             if ('' === $key || !isset($positions[$key])) {
+                if (count($merged) >= 240) {
+                    continue;
+                }
                 if ('' !== $key) {
-                    $positions[$key][] = count($merged);
+                    $positions[$key] = count($merged);
                 }
                 $merged[] = $fetched_script;
                 continue;
             }
 
-            foreach ($positions[$key] as $position) {
-                $index = (int) $position;
-                $existing = isset($merged[$index]) && is_array($merged[$index]) ? $merged[$index] : array();
-                foreach (array('id', 'handle', 'src', 'type', 'strategy') as $field) {
-                    if ('' === trim((string) ($existing[$field] ?? '')) && '' !== trim((string) ($fetched_script[$field] ?? ''))) {
-                        $existing[$field] = $fetched_script[$field];
-                    }
+            $index = (int) $positions[$key];
+            $existing = isset($merged[$index]) && is_array($merged[$index]) ? $merged[$index] : array();
+            foreach (array('id', 'handle', 'src', 'type', 'strategy') as $field) {
+                if ('' === trim((string) ($existing[$field] ?? '')) && '' !== trim((string) ($fetched_script[$field] ?? ''))) {
+                    $existing[$field] = $fetched_script[$field];
                 }
-                $deps = array();
-                foreach (array_merge((array) ($existing['deps'] ?? array()), (array) ($fetched_script['deps'] ?? array())) as $dependency) {
-                    $dependency = (string) $dependency;
-                    if ('' !== $dependency) {
-                        $deps[$dependency] = true;
-                    }
-                }
-                $existing['deps'] = array_keys($deps);
-                if ('' !== trim((string) ($fetched_script['text'] ?? ''))) {
-                    $existing['text'] = (string) $fetched_script['text'];
-                }
-                $merged[$index] = $existing;
             }
+            $deps = array();
+            foreach (array_merge((array) ($existing['deps'] ?? array()), (array) ($fetched_script['deps'] ?? array())) as $dependency) {
+                $dependency = sanitize_key((string) $dependency);
+                if ('' !== $dependency) {
+                    $deps[$dependency] = true;
+                }
+            }
+            $existing['deps'] = array_keys($deps);
+            if ('' !== trim((string) ($fetched_script['text'] ?? ''))) {
+                $existing['text'] = (string) $fetched_script['text'];
+            }
+            $merged[$index] = $existing;
         }
 
-        return $this->runtime_js_scan_normalize_script_inventory($merged);
+        return $this->runtime_js_scan_normalize_script_inventory(array_slice($merged, 0, 240));
     }
 
     private function runtime_js_scan_inventory_summary(array $scripts)
@@ -999,7 +939,7 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
             $id = trim((string) $match[1]);
             $id = preg_replace('/[?#].*$/', '', $id);
             $id = basename($id);
-            $id = sanitize_text_field((string) $id);
+            $id = sanitize_text_field(substr((string) $id, 0, 160));
             if ('' !== $id && !$this->runtime_js_scan_is_generic_token($id)) {
                 return $id;
             }
@@ -1007,7 +947,7 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
         return '';
     }
 
-    private function runtime_js_scan_fetch_script_inventory_for_url($url = '', $report_error = false)
+    private function runtime_js_scan_fetch_script_inventory_for_url($url = '')
     {
         $url = trim((string) $url);
         if ('' === $url) {
@@ -1016,7 +956,7 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
 
         $normalized = $this->normalize_performance_profile_url($url);
         if (is_wp_error($normalized)) {
-            return $report_error ? $normalized : array();
+            return array();
         }
 
         $request_url = add_query_arg(array(
@@ -1035,19 +975,18 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
             'user-agent'  => 'UltraCache JS inventory/' . (defined('ULTRACACHE_VERSION') ? ULTRACACHE_VERSION : 'unknown') . '; ' . home_url('/'),
         ), 'runtime-js-inventory-scan');
         if (is_wp_error($response)) {
-            return $report_error ? $response : array();
+            return array();
         }
 
         $code = (int) wp_remote_retrieve_response_code($response);
-        if ($code < 200 || $code >= ($report_error ? 300 : 400)) {
-            return $report_error ? new WP_Error('js_inventory_http_failed', sprintf(__('JavaScript inventory request returned HTTP %d for %s.', 'ultracache'), $code, $normalized)) : array();
+        if ($code < 200 || $code >= 400) {
+            return array();
         }
 
         $html = (string) wp_remote_retrieve_body($response);
-        if (!class_exists('WP_HTML_Tag_Processor')) {
-            return $report_error ? new WP_Error('js_inventory_parser_unavailable', __('WordPress HTML parser is unavailable for JavaScript inventory.', 'ultracache')) : array();
+        if ('' === $html || !class_exists('WP_HTML_Tag_Processor')) {
+            return array();
         }
-        if ('' === $html) { return array(); }
 
         $scripts = array();
         try {
@@ -1084,7 +1023,7 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
                 $dependency_text = $this->runtime_js_scan_processor_attribute($processor, 'data-ultracache-deps');
                 $deps = array();
                 foreach (preg_split('/\s*,\s*/', $dependency_text) as $dependency) {
-                    $dependency = (string) $dependency;
+                    $dependency = sanitize_key((string) $dependency);
                     if ('' !== $dependency) {
                         $deps[$dependency] = true;
                     }
@@ -1097,9 +1036,8 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
 
                 $scripts[] = array(
                     'order'    => count($scripts),
-                    'inlineRegistryKey' => $this->runtime_js_scan_processor_attribute($processor, 'data-ultracache-inline-registry-key'),
-                    'id'       => sanitize_text_field($id),
-                    'handle'   => sanitize_text_field($handle),
+                    'id'       => sanitize_text_field(substr($id, 0, 160)),
+                    'handle'   => sanitize_text_field(substr($handle, 0, 160)),
                     'src'      => '' !== $src ? $this->runtime_js_scan_url_to_absolute($src, $normalized) : '',
                     'type'     => sanitize_text_field(substr($type, 0, 120)),
                     'defer'    => null !== $processor->get_attribute('defer'),
@@ -1107,11 +1045,15 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
                     'strategy' => $strategy,
                     'delayed'  => $is_delayed,
                     'deps'     => array_keys($deps),
-                    'text'     => '' === $src || $is_delayed ? $body : '',
+                    'text'     => '' === $src || $is_delayed ? sanitize_textarea_field(substr($body, 0, 60000)) : '',
                 );
+
+                if (count($scripts) >= 240) {
+                    break;
+                }
             }
         } catch (\Throwable $e) {
-            return $report_error ? new WP_Error('js_inventory_parse_failed', $e->getMessage()) : array();
+            return array();
         }
 
         return $this->runtime_js_scan_normalize_script_inventory($scripts);
@@ -1136,7 +1078,7 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
         }
 
         $size = filesize($path);
-        if (false === $size || $size <= 0) {
+        if (false === $size || $size <= 0 || $size > 786432) {
             return '';
         }
 
@@ -1165,6 +1107,9 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
             }
         }
 
+        if (strlen($content) > 786432) {
+            $content = '';
+        }
         $cache[$src_key] = $content;
         return $content;
     }
@@ -1223,9 +1168,68 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
         return $roots;
     }
 
-    private function runtime_js_scan_theme_stage_files($root, $max_files = 0, $max_depth = 0)
+    private function runtime_js_scan_theme_stage_files($root, $max_files = 80, $max_depth = 6)
     {
-        return $this->runtime_js_scan_discovery_files($root);
+        $root = function_exists('wp_normalize_path') ? wp_normalize_path((string) $root) : str_replace('\\', '/', (string) $root);
+        $root = untrailingslashit($root);
+        if ('' === $root) {
+            return array();
+        }
+
+        $files = array();
+        $queue = array(array($root, 0));
+        $blocked_dirs = array('node_modules', 'vendor', '.git', 'cache', 'dist/cache', 'build/cache');
+
+        $filesystem = function_exists('ultracache_get_wp_filesystem') ? ultracache_get_wp_filesystem() : null;
+        if (!$filesystem || !is_object($filesystem)) {
+            return array();
+        }
+
+        while (!empty($queue) && count($files) < (int) $max_files) {
+            $current = array_shift($queue);
+            $dir = isset($current[0]) ? (string) $current[0] : '';
+            $depth = isset($current[1]) ? (int) $current[1] : 0;
+            if ('' === $dir || $depth > (int) $max_depth) {
+                continue;
+            }
+
+            $items = ultracache_safe_scandir($dir, 'runtime_js_theme_stage_scan');
+            if (!is_array($items)) {
+                continue;
+            }
+
+            foreach ($items as $item) {
+                $item = (string) $item;
+                if ('.' === $item || '..' === $item || '' === $item) {
+                    continue;
+                }
+                $path = function_exists('wp_normalize_path') ? wp_normalize_path(trailingslashit($dir) . $item) : str_replace('\\', '/', trailingslashit($dir) . $item);
+                $lower_item = strtolower($item);
+                if ($filesystem->is_dir($path)) {
+                    if ($depth >= (int) $max_depth || in_array($lower_item, $blocked_dirs, true)) {
+                        continue;
+                    }
+                    $queue[] = array($path, $depth + 1);
+                    continue;
+                }
+                if (!$filesystem->is_file($path)) {
+                    continue;
+                }
+                if (method_exists($filesystem, 'size') && (int) $filesystem->size($path) > 786432) {
+                    continue;
+                }
+                $ext = strtolower((string) pathinfo($path, PATHINFO_EXTENSION));
+                if (!in_array($ext, array('js', 'mjs'), true)) {
+                    continue;
+                }
+                $files[] = $path;
+                if (count($files) >= (int) $max_files) {
+                    break;
+                }
+            }
+        }
+
+        return $files;
     }
 
     private function runtime_js_scan_theme_stage_relative_path($file, $root)
@@ -1252,11 +1256,8 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
             }
             $plugin_file = str_replace('\\', '/', $plugin_file);
             $dir = dirname($plugin_file);
-            $slug = ('.' === $dir || '' === $dir) ? preg_replace('/\.php$/i', '', basename($plugin_file)) : explode('/', $dir)[0];
+            $slug = ('.' === $dir || '' === $dir) ? preg_replace('/\.php$/i', '', basename($plugin_file)) : $dir;
             $slug = sanitize_key((string) $slug);
-            // A root-level single PHP plugin has no implied source directory. Its
-            // actually loaded JS remains covered by the page script inventory.
-            if (('.' === $dir || '' === $dir) && !is_dir(WP_PLUGIN_DIR . '/' . $slug)) { return; }
             if ('' !== $slug) {
                 $slugs[$slug] = true;
             }
@@ -1347,16 +1348,80 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
                 'slug'      => $slug,
                 'dir'       => untrailingslashit($dir),
                 'uri'       => function_exists('ultracache_plugin_root_uri') ? ultracache_plugin_root_uri($slug) : '',
+                'max_files' => $has_clear_owner ? 120 : 35,
+                'max_depth' => $has_clear_owner ? 6 : 4,
             );
 
+            if (!$has_clear_owner && count($roots) >= 30) {
+                break;
+            }
         }
 
         return $roots;
     }
 
-    private function runtime_js_scan_plugin_stage_files($root, $max_files = 0, $max_depth = 0)
+    private function runtime_js_scan_plugin_stage_files($root, $max_files = 60, $max_depth = 5)
     {
-        return $this->runtime_js_scan_discovery_files($root);
+        $root = function_exists('wp_normalize_path') ? wp_normalize_path((string) $root) : str_replace('\\', '/', (string) $root);
+        $root = untrailingslashit($root);
+        if ('' === $root) {
+            return array();
+        }
+
+        $files = array();
+        $queue = array(array($root, 0));
+        $blocked_dirs = array('node_modules', 'vendor', '.git', 'cache', 'dist/cache', 'build/cache', 'tests', 'test');
+
+        $filesystem = function_exists('ultracache_get_wp_filesystem') ? ultracache_get_wp_filesystem() : null;
+        if (!$filesystem || !is_object($filesystem)) {
+            return array();
+        }
+
+        while (!empty($queue) && count($files) < (int) $max_files) {
+            $current = array_shift($queue);
+            $dir = isset($current[0]) ? (string) $current[0] : '';
+            $depth = isset($current[1]) ? (int) $current[1] : 0;
+            if ('' === $dir || $depth > (int) $max_depth) {
+                continue;
+            }
+
+            $items = ultracache_safe_scandir($dir, 'runtime_js_plugin_stage_scan');
+            if (!is_array($items)) {
+                continue;
+            }
+
+            foreach ($items as $item) {
+                $item = (string) $item;
+                if ('.' === $item || '..' === $item || '' === $item) {
+                    continue;
+                }
+                $path = function_exists('wp_normalize_path') ? wp_normalize_path(trailingslashit($dir) . $item) : str_replace('\\', '/', trailingslashit($dir) . $item);
+                $lower_item = strtolower($item);
+                if ($filesystem->is_dir($path)) {
+                    if ($depth >= (int) $max_depth || in_array($lower_item, $blocked_dirs, true)) {
+                        continue;
+                    }
+                    $queue[] = array($path, $depth + 1);
+                    continue;
+                }
+                if (!$filesystem->is_file($path)) {
+                    continue;
+                }
+                if (method_exists($filesystem, 'size') && (int) $filesystem->size($path) > 786432) {
+                    continue;
+                }
+                $ext = strtolower((string) pathinfo($path, PATHINFO_EXTENSION));
+                if (!in_array($ext, array('js', 'mjs'), true)) {
+                    continue;
+                }
+                $files[] = $path;
+                if (count($files) >= (int) $max_files) {
+                    break;
+                }
+            }
+        }
+
+        return $files;
     }
 
     private function runtime_js_scan_owner_from_script_source($source)
@@ -1459,7 +1524,6 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
     private function runtime_js_scan_find_symbol_definitions_for_owners($symbol, array $owners)
     {
         $definitions = array();
-        $identity_candidates = array();
         $seen = array();
         $symbol = trim((string) $symbol);
         if ('' === $symbol || $this->runtime_js_scan_is_generic_token($symbol)) {
@@ -1480,9 +1544,9 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
             $root_uri = (string) $root['uri'];
             $files = ('plugin' === $kind) ? $this->runtime_js_scan_plugin_stage_files($root_dir, 140, 7) : $this->runtime_js_scan_theme_stage_files($root_dir, 120, 7);
             foreach ($files as $file) {
-                $content = $this->runtime_js_scan_discovery_read($file);
-                $evidence = $this->runtime_js_scan_symbol_definition_evidence($content, $file, $symbol);
-                if ('' === $evidence) {
+                $content = function_exists('ultracache_guarded_asset_file_get_contents') ? ultracache_guarded_asset_file_get_contents($file, 'js', 'runtime_js_discovery_symbol_search', true) : false;
+                $filename_match = $this->runtime_js_scan_provider_identity_matches_symbol($file, $symbol);
+                if (!$filename_match && (!is_string($content) || !$this->runtime_js_scan_file_defines_symbol($content, $symbol))) {
                     continue;
                 }
                 $relative = $this->runtime_js_scan_theme_stage_relative_path($file, $root_dir);
@@ -1499,9 +1563,8 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
                     continue;
                 }
                 $seen[$key] = true;
-                $definition = array(
+                $definitions[] = array(
                     'symbol'   => $symbol,
-                    'evidence' => $evidence,
                     'source'   => $url,
                     'fragment' => $fragment,
                     'owner'    => array(
@@ -1510,15 +1573,13 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
                         'group' => isset($owner['group']) ? (string) $owner['group'] : ($slug . '/'),
                     ),
                 );
-                if ('source-definition' === $evidence) {
-                    $definitions[] = $definition;
-                } else {
-                    $identity_candidates[] = $definition;
+                if (count($definitions) >= 12) {
+                    return $definitions;
                 }
             }
         }
 
-        return !empty($definitions) ? $definitions : $identity_candidates;
+        return $definitions;
     }
 
     private function runtime_js_scan_unique_direct_source_owners(array $direct_sources)
@@ -1555,7 +1616,7 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
                 continue;
             }
             $message = isset($error['message']) ? sanitize_text_field((string) $error['message']) : '';
-            $detail = isset($error['detail']) ? wp_check_invalid_utf8((string) $error['detail'], true) : '';
+            $detail = isset($error['detail']) ? sanitize_textarea_field(substr((string) $error['detail'], 0, 3000)) : '';
             $source = isset($error['source']) ? $this->runtime_js_scan_sanitize_source((string) $error['source']) : '';
             if ('' === $source) {
                 $source = $this->runtime_js_scan_source_from_text($message . ' ' . $detail);
@@ -1569,58 +1630,13 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
                 'detail'  => $detail,
                 'atMs'    => isset($error['atMs']) ? (int) $error['atMs'] : 0,
             );
+            if (count($errors) >= 80) {
+                break;
+            }
         }
 
-        $classification = null;
-        $audit = $payload['classificationAudit'] ?? null;
-        if (is_array($audit) && isset($audit['invariantPassed']) && is_bool($audit['invariantPassed'])) {
-            $classification = array('invariantPassed' => $audit['invariantPassed']);
-            if (isset($audit['runtimeRegistry']['invariantPassed']) && is_bool($audit['runtimeRegistry']['invariantPassed'])) {
-                $classification['runtimeRegistry'] = array('invariantPassed' => $audit['runtimeRegistry']['invariantPassed']);
-                foreach (array('seen', 'native', 'defer', 'delay', 'pending', 'escaped', 'classified') as $count) {
-                    $classification['runtimeRegistry'][$count] = max(0, (int) ($audit['runtimeRegistry'][$count] ?? 0));
-                }
-            }
-            foreach (array('recordCount', 'resourceRequestCount', 'unclassifiedCount') as $count) {
-                $classification[$count] = max(0, (int) ($audit[$count] ?? 0));
-            }
-            $classification['records'] = array();
-            foreach ((array) ($audit['records'] ?? array()) as $record) {
-                if (!is_array($record)) { continue; }
-                $row = array();
-                foreach (array('url', 'handle', 'lane', 'reason', 'decisionSource', 'caughtBy', 'ruleId', 'matchedPattern', 'initiator') as $field) {
-                    $row[$field] = 'url' === $field
-                        ? $this->runtime_js_scan_sanitize_source((string) ($record[$field] ?? ''))
-                        : sanitize_text_field((string) ($record[$field] ?? ''));
-                }
-                $row['atMs'] = max(0, (float) ($record['atMs'] ?? 0));
-                $classification['records'][] = $row;
-            }
-            $classification['resourceRequests'] = array();
-            foreach ((array) ($audit['resourceRequests'] ?? array()) as $resource) {
-                if (!is_array($resource)) { continue; }
-                $row = array('url' => $this->runtime_js_scan_sanitize_source((string) ($resource['url'] ?? '')));
-                foreach (array('startTime', 'duration', 'transferSize') as $field) {
-                    $row[$field] = max(0, (float) ($resource[$field] ?? 0));
-                }
-                $classification['resourceRequests'][] = $row;
-            }
-            $classification['resourceTimingSource'] = sanitize_key((string) ($audit['resourceTimingSource'] ?? ''));
-            $classification['unclassifiedRequests'] = array();
-            foreach ((array) ($audit['unclassifiedRequests'] ?? array()) as $resource) {
-                if (!is_array($resource)) { continue; }
-                $row = array('url' => $this->runtime_js_scan_sanitize_source((string) ($resource['url'] ?? '')));
-                foreach (array('startTime', 'duration', 'transferSize') as $field) {
-                    if (isset($resource[$field])) { $row[$field] = max(0, (float) $resource[$field]); }
-                }
-                $classification['unclassifiedRequests'][] = $row;
-            }
-        }
         return array(
             'scanId'    => $scan_id,
-            'measurementStage' => sanitize_key((string) ($payload['measurementStage'] ?? 'manual')),
-            'classificationAudit' => $classification,
-            'functionalChecks' => $this->runtime_js_scan_normalize_functional_checks($payload['functionalChecks'] ?? array()),
             'url'       => isset($payload['url']) ? $this->runtime_js_scan_sanitize_display_url((string) $payload['url']) : '',
             'completed' => !empty($payload['completed']),
             'errors'    => $errors,
@@ -1692,30 +1708,91 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
             }
         }
 
-        return array_values($sources);
+        return array_slice(array_values($sources), 0, 12);
     }
 
     private function runtime_js_scan_console_input_max_bytes()
     {
-        return 0;
+        return 256 * 1024;
     }
 
     private function runtime_js_scan_console_input_max_lines()
     {
-        return 0;
+        return 2000;
+    }
+
+    private function runtime_js_scan_truncate_utf8_bytes($text, $max_bytes)
+    {
+        $text = (string) $text;
+        $max_bytes = max(0, (int) $max_bytes);
+        if (strlen($text) <= $max_bytes) {
+            return $text;
+        }
+        if (0 === $max_bytes) {
+            return '';
+        }
+
+        $truncated = substr($text, 0, $max_bytes);
+        for ($attempt = 0; $attempt < 4 && '' !== $truncated; ++$attempt) {
+            if (1 === preg_match('//u', $truncated)) {
+                return $truncated;
+            }
+            $truncated = substr($truncated, 0, -1);
+        }
+
+        if (function_exists('wp_check_invalid_utf8')) {
+            $checked = wp_check_invalid_utf8($truncated, true);
+            return is_string($checked) ? $checked : '';
+        }
+
+        return 1 === preg_match('//u', $truncated) ? $truncated : '';
     }
 
     private function runtime_js_scan_prepare_console_input($text)
     {
-        // Server transport limits still apply, but accepted console text is never cut.
         $raw = (string) $text;
+        $max_bytes = $this->runtime_js_scan_console_input_max_bytes();
+        $max_lines = $this->runtime_js_scan_console_input_max_lines();
+        $original_byte_count = strlen($raw);
         $normalized = str_replace(array("\r\n", "\r"), "\n", $raw);
+        $original_line_count = '' === $normalized ? 0 : substr_count($normalized, "\n") + 1;
+        $truncation_reasons = array();
+
+        if (strlen($normalized) > $max_bytes) {
+            $normalized = $this->runtime_js_scan_truncate_utf8_bytes($normalized, $max_bytes);
+            $last_newline = strrpos($normalized, "\n");
+            if (false !== $last_newline && 0 < $last_newline) {
+                $normalized = substr($normalized, 0, $last_newline);
+            }
+            $truncation_reasons[] = 'byte_limit';
+        }
+
+        if ('' !== $normalized) {
+            $lines = explode("\n", $normalized, $max_lines + 1);
+            if (count($lines) > $max_lines) {
+                $normalized = implode("\n", array_slice($lines, 0, $max_lines));
+                $truncation_reasons[] = 'line_limit';
+            }
+        }
+
+        $normalized = sanitize_textarea_field($normalized);
+        if (strlen($normalized) > $max_bytes) {
+            $normalized = $this->runtime_js_scan_truncate_utf8_bytes($normalized, $max_bytes);
+            $truncation_reasons[] = 'byte_limit';
+        }
+
+        $processed_line_count = '' === $normalized ? 0 : substr_count($normalized, "\n") + 1;
+
         return array(
-            'text' => $normalized, 'consoleInputTruncated' => false,
-            'originalByteCount' => strlen($raw), 'processedByteCount' => strlen($normalized),
-            'originalLineCount' => '' === $normalized ? 0 : substr_count($normalized, "\n") + 1,
-            'processedLineCount' => '' === $normalized ? 0 : substr_count($normalized, "\n") + 1,
-            'truncationReasons' => array(), 'maxBytes' => 0, 'maxLines' => 0,
+            'text'                  => $normalized,
+            'consoleInputTruncated' => !empty($truncation_reasons),
+            'originalByteCount'     => $original_byte_count,
+            'processedByteCount'    => strlen($normalized),
+            'originalLineCount'     => $original_line_count,
+            'processedLineCount'    => $processed_line_count,
+            'truncationReasons'     => array_values(array_unique($truncation_reasons)),
+            'maxBytes'              => $max_bytes,
+            'maxLines'              => $max_lines,
         );
     }
 
@@ -1841,13 +1918,16 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
             foreach ($sources as $source) {
                 $errors[] = array(
                     'kind' => $is_functional_failure ? 'console-paste-functional-failure' : 'console-paste',
-                    'message' => sanitize_text_field($message),
+                    'message' => sanitize_text_field(substr($message, 0, 500)),
                     'source'  => $this->runtime_js_scan_sanitize_source((string) $source),
                     'line'    => 0,
                     'column'  => 0,
-                    'detail'  => wp_check_invalid_utf8($block_text, true),
+                    'detail'  => sanitize_textarea_field(substr($block_text, 0, 4000)),
                     'atMs'    => 0,
                 );
+                if (count($errors) >= 80) {
+                    break 2;
+                }
             }
         }
 
@@ -1879,8 +1959,8 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
             'alreadyExcludedCount' => isset($scan['already_excluded_count']) ? (int) $scan['already_excluded_count'] : 0,
             'persistentListedFailureCount' => isset($scan['persistent_listed_failure_count']) ? (int) $scan['persistent_listed_failure_count'] : 0,
             'dependencyRiskCount' => isset($scan['dependency_risk_count']) ? (int) $scan['dependency_risk_count'] : 0,
-            'suggestions'          => isset($scan['suggestions']) && is_array($scan['suggestions']) ? $scan['suggestions'] : array(),
-            'errors'               => $errors,
+            'suggestions'          => isset($scan['suggestions']) && is_array($scan['suggestions']) ? array_slice($scan['suggestions'], 0, 80) : array(),
+            'errors'               => array_slice($errors, 0, 40),
             'resourceErrors'       => array(),
             'scannedUrl'           => '' !== $url ? $this->runtime_js_scan_sanitize_display_url($url) : home_url('/'),
             'scannedLanguage'      => function_exists('ultracache_multilingual_get_public_url_language')
@@ -1915,7 +1995,7 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
             $merged_errors[$dedupe_key] = $error;
         }
         $errors = array_values($merged_errors);
-        return $errors;
+        return count($errors) > 80 ? array_slice($errors, -80) : $errors;
     }
 
     private function merge_runtime_js_scan_report(array $existing, array $payload)
@@ -1930,7 +2010,6 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
             : $this->runtime_js_scan_sanitize_display_url((string) ($existing['url'] ?? ''));
         $report = array(
             'scanId'      => (string) $payload['scanId'],
-            'measurementStage' => $payload['measurementStage'] ?? 'manual',
             'url'         => $report_url,
             'language'    => function_exists('ultracache_multilingual_get_public_url_language')
                 ? ultracache_multilingual_get_public_url_language($report_url)
@@ -1938,8 +2017,6 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
             'startedAt'   => isset($existing['startedAt']) ? (int) $existing['startedAt'] : time(),
             'updatedAt'   => time(),
             'completed'   => !empty($payload['completed']) || !empty($existing['completed']),
-            'classificationAudit' => $payload['classificationAudit'] ?? ($existing['classificationAudit'] ?? null),
-            'functionalChecks' => $payload['functionalChecks'] ?? ($existing['functionalChecks'] ?? array()),
             'errors'      => $errors,
             'scripts'     => !empty($payload['scripts']) ? $payload['scripts'] : (array) ($existing['scripts'] ?? array()),
             'scanContext' => !empty($payload['scanContext']) ? (string) $payload['scanContext'] : (string) ($existing['scanContext'] ?? 'anonymous'),
@@ -1958,7 +2035,7 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
             return new WP_REST_Response(array('success' => false, 'message' => __('Missing runtime JS scan id.', 'ultracache')), 400);
         }
 
-        $lock_name = 'ultracache_runtime_js_scan_merge:' . sha1($scan_id);
+        $lock_name = 'runtime-js-scan-merge:' . sha1($scan_id);
         $lock_token = function_exists('wp_generate_uuid4') ? wp_generate_uuid4() : uniqid('runtime_js_scan_', true);
         $lock_acquired = false;
         if (function_exists('ultracache_acquire_lock')) {
@@ -1986,29 +2063,13 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
             $queue_result = array(
                 'available' => true,
                 'report' => $report,
-                'dashboardScan' => $this->summarize_runtime_js_scan_for_dashboard($report),
                 'runtimeErrorCount' => isset($report['errorCount']) ? (int) $report['errorCount'] : 0,
             );
             $queue_status = !empty($report['completed']) ? 'done' : 'running';
             $queue_progress = !empty($report['completed']) ? 100 : 60;
             $queue_job_id = sanitize_text_field((string) $payload['queueJobId']);
-            if ('' !== $queue_job_id) { $this->runtime_js_diagnostic_queue_delete_cache($queue_job_id); }
             $queue_job = '' !== $queue_job_id ? $this->runtime_js_diagnostic_queue_get_job($queue_job_id) : null;
             $target_job = null;
-
-            if ('' !== $queue_job_id && !is_array($queue_job)) {
-                return new WP_REST_Response(array('success' => false, 'message' => __('The diagnostic queue job no longer exists.', 'ultracache')), 404);
-            }
-            foreach (array($queue_job, $existing_job) as $candidate) {
-                if (!is_array($candidate)) { continue; }
-                if (in_array($candidate['scanType'], array('cookie-site', 'cookie-sample'), true)) {
-                    return new WP_REST_Response(array('success' => false, 'message' => __('The supplied work belongs to Cookie Scan.', 'ultracache')), 409);
-                }
-                if (('' !== (string) $candidate['scanId'] && $scan_id !== (string) $candidate['scanId'])
-                    || in_array($candidate['status'], array('paused', 'cancelled', 'failed'), true)) {
-                    return new WP_REST_Response(array('success' => false, 'message' => __('This late report does not belong to an active diagnostic scan.', 'ultracache')), 409);
-                }
-            }
 
             if (is_array($queue_job)) {
                 $target_job = $this->runtime_js_diagnostic_queue_update_job($queue_job_id, array(
@@ -2020,8 +2081,8 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
                     'progress_current' => $queue_progress,
                     'result' => $queue_result,
                     'finished_at' => !empty($report['completed']) ? time() : 0,
-                ), array('status' => $queue_job['status'], 'scan_id' => $queue_job['scanId']));
-                if (is_array($target_job) && is_array($existing_job) && !empty($existing_job['id']) && (string) $existing_job['id'] !== $queue_job_id && 0 === strpos((string) $existing_job['id'], 'jsdr_')) {
+                ));
+                if (is_array($existing_job) && !empty($existing_job['id']) && (string) $existing_job['id'] !== $queue_job_id && 0 === strpos((string) $existing_job['id'], 'jsdr_')) {
                     $this->runtime_js_diagnostic_queue_delete_job((string) $existing_job['id']);
                 }
             } elseif (is_array($existing_job)) {
@@ -2034,7 +2095,7 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
                     'progress_current' => $queue_progress,
                     'result' => $queue_result,
                     'finished_at' => !empty($report['completed']) ? time() : 0,
-                ), array('status' => $existing_job['status'], 'scan_id' => $existing_job['scanId']));
+                ));
             } else {
                 $target_job = $this->runtime_js_diagnostic_queue_insert_job(array(
                     'job_id' => $this->runtime_js_diagnostic_queue_report_job_id($scan_id),
@@ -2092,6 +2153,9 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
                 'isJavaScript' => $this->runtime_js_scan_resource_is_javascript($source, (string) ($error['detail'] ?? '')),
                 'likelyClientBlocked' => $this->runtime_js_scan_resource_likely_client_blocked($source, (string) ($error['message'] ?? ''), (string) ($error['detail'] ?? '')),
             );
+            if (count($resources) >= 40) {
+                break;
+            }
         }
         return $resources;
     }
@@ -2108,49 +2172,49 @@ trait Ultra_Cache_Runtime_JS_Scanner_Trait
 
     private function runtime_js_scan_resource_likely_client_blocked($source, $message = '', $detail = '')
     {
-        // A URL containing "pixel"/"ads" is not evidence of client blocking.
-        return (bool) preg_match('/\berr_blocked_by_client\b|blocked by client/i', (string) $message . ' ' . (string) $detail);
+        $text = strtolower((string) $source . ' ' . (string) $message . ' ' . (string) $detail);
+        if (false !== strpos($text, 'err_blocked_by_client') || false !== strpos($text, 'blocked by client')) {
+            return true;
+        }
+        foreach (array('googletagmanager.com', 'google-analytics.com', 'woocommerce-google-analytics-integration', 'gtag/js', 'gtm.js', 'doubleclick.net', 'googleadservices.com', 'connect.facebook.net', 'fbevents.js', 'mailchimp-for-woocommerce', 'pixel-tracking', 'analytics.tiktok.com', 'clarity.ms', 'hotjar.com', 'taboola', 'outbrain', 'pixel', 'tracking', '/ads/', '/adservice') as $needle) {
+            if (false !== strpos($text, $needle)) {
+                return true;
+            }
+        }
+        return false;
     }
 
-    private function summarize_runtime_js_scan_for_dashboard(array $report, $analyze = false)
+    private function summarize_runtime_js_scan_for_dashboard(array $report)
     {
         $all_errors = isset($report['errors']) && is_array($report['errors']) ? (array) $report['errors'] : array();
         $resource_errors = $this->get_runtime_js_scan_resource_errors($all_errors);
         $runtime_errors = array_values(array_filter($all_errors, static function ($error) {
             return is_array($error) && 'resource-error' !== strtolower((string) ($error['kind'] ?? ''));
         }));
-        $scan = $analyze ? $this->build_runtime_js_scan_suggestions($runtime_errors, (array) ($report['scripts'] ?? array())) : array();
+        $scan = $this->build_runtime_js_scan_suggestions($runtime_errors, (array) ($report['scripts'] ?? array()));
         $javascript_resource_errors = array_values(array_filter($resource_errors, static function ($item) { return !empty($item['isJavaScript']); }));
         $blocked_javascript_resources = array_values(array_filter($javascript_resource_errors, static function ($item) { return !empty($item['likelyClientBlocked']); }));
-        $audit = $report['classificationAudit'] ?? array();
-        $classification_status = !isset($audit['invariantPassed']) || !is_bool($audit['invariantPassed']) ? 'unavailable'
-            : ((isset($audit['runtimeRegistry']['invariantPassed']) && false === $audit['runtimeRegistry']['invariantPassed']) ? 'warning'
-                : ($audit['invariantPassed'] ? 'verified' : 'incomplete'));
         return array(
-            'available'            => true,
-            'classificationAudit' => $report['classificationAudit'] ?? null,
-            'functionalChecks' => $report['functionalChecks'] ?? array(),
-            'classificationStatus' => $classification_status,
+            'available'            => empty($javascript_resource_errors),
             'source'               => 'browser-runtime',
-            'measurementStage' => $report['measurementStage'] ?? 'manual',
             'runtimeErrorCount'    => count($runtime_errors),
             'resourceErrorCount'   => count($resource_errors),
             'javascriptResourceErrorCount' => count($javascript_resource_errors),
             'blockedResourceCount' => count($blocked_javascript_resources),
-            'scanContaminated'     => false,
-            'failureReason'        => '',
-            'resourceFailureReason' => !empty($blocked_javascript_resources) ? 'client-script-blocked' : (!empty($javascript_resource_errors) ? 'javascript-resource-load-failed' : ''),
-            'message'              => !empty($javascript_resource_errors)
-                ? sprintf(__('Runtime Scan completed with %d failed JavaScript resource(s); independent checks and error collection continued.', 'ultracache'), count($javascript_resource_errors)) : '',
+            'scanContaminated'     => !empty($javascript_resource_errors),
+            'failureReason'        => !empty($blocked_javascript_resources) ? 'client-script-blocked' : (!empty($javascript_resource_errors) ? 'javascript-resource-load-failed' : ''),
+            'message'              => !empty($blocked_javascript_resources)
+                ? __('Runtime Scan could not complete because JavaScript resources appear to be blocked by your browser or an extension. Please disable any ad blocker or content-blocking extension for this site and try again.', 'ultracache')
+                : (!empty($javascript_resource_errors) ? __('Runtime Scan could not complete because one or more JavaScript resources failed to load. Fix the failed JavaScript resource, or disable any browser/content blocker affecting this site, and try again.', 'ultracache') : ''),
             'suggestionCount'      => isset($scan['suggestion_count']) ? (int) $scan['suggestion_count'] : 0,
             'missingCount'         => isset($scan['missing_count']) ? (int) $scan['missing_count'] : 0,
             'alreadyExcludedCount' => isset($scan['already_excluded_count']) ? (int) $scan['already_excluded_count'] : 0,
             'persistentListedFailureCount' => isset($scan['persistent_listed_failure_count']) ? (int) $scan['persistent_listed_failure_count'] : 0,
             'dependencyRiskCount' => isset($scan['dependency_risk_count']) ? (int) $scan['dependency_risk_count'] : 0,
-            'suggestions'          => isset($scan['suggestions']) && is_array($scan['suggestions']) ? $scan['suggestions'] : array(),
-            'errors'               => $runtime_errors,
-            'resourceErrors'       => $resource_errors,
-            'blockedResources'     => $blocked_javascript_resources,
+            'suggestions'          => isset($scan['suggestions']) && is_array($scan['suggestions']) ? array_slice($scan['suggestions'], 0, 80) : array(),
+            'errors'               => array_slice($runtime_errors, 0, 40),
+            'resourceErrors'       => array_slice($resource_errors, 0, 40),
+            'blockedResources'     => array_slice($resource_errors, 0, 40),
             'scannedUrl'           => isset($report['url']) ? (string) $report['url'] : '',
             'scannedLanguage'      => isset($report['language'])
                 ? (string) $report['language']

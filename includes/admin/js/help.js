@@ -51,27 +51,16 @@
 			'Why it helps: fresh installs and later reconfiguration use one maintained setup path instead of separate setup and optimal-settings flows.',
 			'Watch for: infrastructure credentials, schedules, exclusions, safeguards, and other user-maintained lists are preserved. If UltraCache cannot identify one primary frontend menu deterministically, it preserves the existing menu selection instead of guessing.',
 		]],
-		['Serve cached pages', [
-            'What it does: serves eligible public requests from prepared HTML cache. It does not control builds caused by visits.',
-            'Watch for: turning delivery off preserves selected optimizations. Dynamic WordPress processing may significantly increase TTFB. Manual Warm remains available.',
-        ]],
-        ['Build cache on visit', [
-            'What it does: allows eligible visits to build missing or expired public HTML. Existing fresh HTML is not rebuilt on each visit.',
-            'Watch for: independent of Serve cached pages, manual Warm, and explicitly enabled automation.',
-        ]],
-        ['Purge affected pages after save', [
-            'What it does: batches real public content changes for invalidation, using existing saved URL, homepage, listing and archive relationships. Default OFF.',
-            'Watch for: related URLs are not proof that the changed object appeared in their HTML. This switch is independent of automatic Warm.',
-        ]],
-        ['Warm after content changes', [
-            'What it does: selects Off, the saved page only, or the saved page and related pages. Only sources selected in Full-site warm-up sources are warmed.',
-            'Watch for: work coalesces in approximately five-minute batches. Related-page rebuilding can be expensive on stores and large websites. Manual Warm processes only the selected URLs.',
-        ]],
-        ['Cookie Scan', [
-            'What it does: one Start Cookie Scan action selects a fixed representative URL plan, discovers real HTTP and JavaScript cookies, compares repeated source renders and displays the findings when finished. No Prepare or Continue step is required.',
-            'Evidence: repeated independent WordPress source renders, ordinary delivered HTML and post-JavaScript DOM remain separate. Originals and exact changed regions are available for review; unstable, correlated and untested states remain inconclusive.',
-            'Watch for: requires Chrome or Edge in a secure context; keep the tab open while it runs. Show HTML compares stored anonymous snapshots with scripts and form actions disabled. The scan does not reset consent, run JavaScript repairs or change cookie policy. Apply reviewed choices using Save & Apply.',
-        ]],
+		['Page Caching', [
+			'What it does: saves public pages as ready-made HTML files. Later anonymous visitors can receive that saved page instead of asking WordPress to build it again.',
+			'Why it helps: WordPress, the theme, plugins, and many database queries can be skipped on cache hits, so the server answers faster.',
+			'Watch for: pages with carts, accounts, checkout, previews, sessions, or unsafe cookies must stay out of public cache because their HTML can be personal.',
+		]],
+		['Warm affected pages after save', [
+			'What it does: after a real content change, UltraCache purges the canonical affected URL plan and queues every cacheable HTML page for a complete rebuild.',
+			'Why it helps: active HTML variants, configured CSS bundles, and enabled Varnish or LiteSpeed objects are rebuilt for the changed post, homepage, archives, taxonomies, and other related public surfaces.',
+			'Watch for: the persistent queue coalesces duplicate save, taxonomy, and WooCommerce hooks. A running manual warm-up keeps priority and affected pages resume afterward.',
+		]],
 		['Browser Cache Headers', [
 			'What it does: writes Apache .htaccess rules that tell browsers how long static files can be reused.',
 			'Why it helps: returning visitors do not need to download the same images, CSS, JS, fonts, manifests, WASM, audio, or video again so soon.',
@@ -83,23 +72,27 @@
 			'Watch for: the rules deliberately skip query strings, unsafe cookies, login/admin/REST/AJAX paths, WooCommerce dynamic paths, cart, checkout, account, and session-like visits. PHP debug headers and PHP hit counters do not run for those server-level hits.',
 		]],
 		['LiteSpeed HTML Cache', [
-			'What it does: writes managed LiteSpeed cache lookup rules, labels eligible UltraCache HTML with TTL and tags, and can populate LSCache through the existing page-warm pipeline.',
-			'Why it helps: a confirmed LiteSpeed cache engine can serve the saved public page before WordPress and PHP start. One HTML representation describes the selected main/fallback image chain; actual cookie contexts and HTTP compression remain independent. Full purges use the site tag; affected URLs can be rebuilt and exact-purged again immediately before refill.',
+			'What it does: writes a managed LiteSpeed cache lookup and image-variant contract, labels eligible UltraCache HTML with TTL and tags, and can populate LSCache through the existing page-warm pipeline.',
+			'Why it helps: a confirmed LiteSpeed cache engine can serve the saved public page before WordPress and PHP start while keeping orig, WebP, and AVIF HTML separate. Full purges use the site tag; affected URLs can be rebuilt and exact-purged again immediately before refill.',
 			'Stale regeneration: when Automation Stale While Revalidate is enabled with a real stale window, affected exact URL tags are marked stale before regeneration. The shared page pipeline then rebuilds UltraCache HTML, performs a final hard exact purge, and refills every active LiteSpeed bucket.',
 			'Detection: UltraCache identifies a LiteSpeed/OpenLiteSpeed origin from the anonymous frontend response. Native cache operation does not depend on a MISS/HIT verification test.',
 			'Production telemetry: bounded counters and the latest 30 site-purge, exact-URL purge, stale exact-URL purge, and refill operations are stored separately from behavior-test traffic. URLs are reduced to local paths and response bodies are never stored.',
 			'Watch for: Native purge uses a short-lived signed same-site control response, and explicit LiteSpeed bypass responses are reported as failed refills instead of successful warm requests.',
 		]],
 		['HTML Compression', [
-			'What it does: checks actual server HTML compression and uses Server managed when gzip or Brotli is already supplied. Otherwise, an available PHP encoder can provide UltraCache Gzip or Brotli.',
+			'What it does: chooses whether UltraCache writes cached HTML using server-managed output, gzip, or Brotli where the server supports it.',
 			'Why it helps: compressed HTML is smaller, so the first document can travel faster over the network.',
-			'Watch for: when the server already compresses HTML, compression is managed by the server and UltraCache Gzip and Brotli options are disabled.',
+			'Watch for: compression must match what the browser asked for. If a server or proxy already handles compression, server-managed mode may be cleaner.',
 		]],
 		['Speculation Rules Prefetch', [
 			'What it does: asks WordPress Core to add safe prefetch hints for likely next internal pages.',
-			'When off: disables the speculation rules generated through WordPress Core.',
 			'Why it helps: the browser can quietly prepare a page before the visitor clicks it, making the next navigation feel faster.',
 			'Watch for: UltraCache avoids logged-in users, query-string links, WooCommerce flows, admin-like paths, nofollow links, and excluded paths because those are not safe guesses.',
+		]],
+		['Cache Pages with Safe Tracking Cookies', [
+			'What it does: allows public HTML cache when the only cookies involved are in your Safe Tracking Cookies list.',
+			'Why it helps: analytics cookies should not force WordPress to rebuild the same public page again and again.',
+			'Watch for: this list classifies known harmless response cookies. Cacheability Policy v2 also allows incidental response cookies such as PHPSESSID when no private/auth/cart signal exists. UltraCache still does not store or replay Set-Cookie headers.',
 		]],
 		['Enable Media Rewrite', [
 			'What it does: rewrites frontend image URLs to AVIF or WebP according to the selected output mode, but only when the optimized files already exist.',
@@ -123,7 +116,7 @@
 		]],
 		['Image compression level', [
 			'What it does: chooses the shared encoder quality used for generated AVIF/WebP variants, Convert new uploads, and Media Library Replacement files.',
-			'Why it helps: Compact is the recommended default for near-original appearance on typical website images. Very small files and Minimum size add stronger compression below Small files.',
+			'Why it helps: higher levels preserve more visual detail; lower levels reduce transfer size more aggressively.',
 			'Watch for: existing generated files keep their current quality until they are regenerated.',
 		]],
 		['Rewrite on upload', [
@@ -140,6 +133,11 @@
 			'What it does: while WordPress generates or regenerates page HTML, UltraCache queues missing AVIF/WebP variants and starts one background worker after the response finishes.',
 			'Why it helps: missing optimized images discovered during page generation can be created without making the visitor request perform the conversion.',
 			'Watch for: conversion runs separately in the background. WP-Cron remains a recovery fallback if loopback dispatch is unavailable.',
+		]],
+		['Pause after stale workers', [
+			'What it does: sets how many stale media worker incidents may occur inside the rolling safety window before automatic media generation is paused.',
+			'Why it helps: smaller values stop repeated failing workers sooner, while larger values allow more incidents before the global circuit opens.',
+			'Watch for: use a whole number greater than zero. Quarantined items remain failed until they are retried explicitly.',
 		]],
 		['Safe CLS Dimensions', [
 			'What it does: adds missing width and height to local images using WordPress attachment metadata first, then local file dimensions when needed.',
@@ -158,13 +156,11 @@
 		]],
 		['Lazy load third-party iframes', [
 			'What it does: keeps eligible offscreen third-party iframes inert until they are within 400 pixels of the viewport.',
-			'How it loads: HTML retains the real source with native lazy loading. The parser-early runtime controls the 400-pixel boundary; if scripting cannot run, the browser can still load the embed without a duplicate iframe.',
 			'Why it helps: maps, videos, and other visual embeds do not start their own JavaScript, images, and network requests during the first view.',
-			'Choose exceptions: Iframe URL Exclusions and Iframe Page Exclusions are editable and empty by default. Providers, URL keywords, hidden styling and checkout/account paths do not create automatic exclusions. Add functional embeds that need immediate loading to your list, or use loading=eager or data-ultracache-no-lazy-iframe on the embed.',
+			'Watch for: payment, authentication, CAPTCHA, hidden functional frames, and critical checkout/account pages are excluded automatically. Developers can add data-ultracache-no-lazy-iframe to opt out one embed.',
 		]],
 		['JavaScript Strategy', [
 			'What it does: chooses the base JavaScript mode. Off leaves scripts alone, Defer lets the browser run eligible scripts after parsing, and Delay holds eligible scripts until the delayed queue releases.',
-			'Author exceptions: Defer and Delay respect explicit script skip attributes, including data-no-defer, data-noptimize, data-no-optimize, data-skip-moving, data-skip-lazy-load, nitro-exclude, data-dont-merge, data-wpmeteor-nooptimize, data-pagespeed-no-defer, consent-skip-blocker and data-consent-skip-blocker. A bare/empty attribute enables the exception; false, 0, off or no disables it. data-cfasync uses the inverse convention: false, 0, off or no opts out. Registered and dynamically created scripts use the same values.',
 			'Why it helps: moving non-critical scripts later can reduce render blocking and main-thread pressure.',
 			'Watch for: this control only changes the base Defer JS and Delay all JS settings. Third-party, local, LCP, and pattern-based delay controls stay independent.',
 		]],
@@ -180,7 +176,6 @@
 		]],
 		['Delay non-critical/local JS', [
 			'What it does: delays selected same-site enhancement scripts like popups, filters, sliders, marketing helpers, and other local footer scripts.',
-			'Author exceptions: explicit enabled script skip attributes are respected as described under JavaScript Strategy. A disabled marker such as data-no-defer="0" does not override your Delay setting.',
 			'Why it helps: local extras stop competing with the browser while it builds the first view.',
 			'Watch for: same-site does not always mean safe. If a local script defines a jQuery plugin or a global needed by later code, Defer Instead is usually better than Delay.',
 		]],
@@ -197,12 +192,12 @@
 		['Event triggers', [
 			'What it does: chooses which visitor actions can release the delayed JavaScript queue early.',
 			'Why it helps: if someone clicks, types, touches, or moves the pointer, the site can wake delayed scripts before the fallback timer.',
-			'Watch for: leaving all events off gives pure timer-based release unless Do not autostart JS is selected. With Do not autostart JS and every trigger OFF, delayed scripts remain paused until an explicit release.',
+			'Watch for: leaving all events off gives pure timer-based release unless Do not autostart JS is selected. With Do not autostart JS and no selected trigger, UltraCache enables Mouse move, Keyboard, Touch / pointer, and Click automatically.',
 		]],
 		['If no event happens, autostart JS after', [
 			'What it does: sets the fallback timer for every delayed JavaScript queue, or disables that timer with Do not autostart JS.',
 			'Why it helps: timed values guarantee delayed scripts eventually run even if the visitor does nothing; Do not autostart JS keeps them waiting for a configured trigger.',
-			'Watch for: shorter timers are safer for functionality but less aggressive for speed. Do not autostart JS has no timer release. With every trigger OFF, delayed scripts remain paused until an explicit release.',
+			'Watch for: shorter timers are safer for functionality but less aggressive for speed. Do not autostart JS has no timer release, so UltraCache requires at least one event trigger.',
 		]],
 		['Minimum Delay Release', [
 			'What it does: blocks every delayed-JavaScript release until the selected minimum time has elapsed from page navigation.',
@@ -230,7 +225,7 @@
 			'Watch for: large inline CSS makes the HTML document bigger. This can help small critical bundles and hurt huge bundles.',
 		]],
 		['Consolidate Remaining CSS', [
-			'What it does: after the main CSS bundle is placed, UltraCache combines eligible leftover local CSS and inline styles in their original order, using separate bundles around exclusions.',
+			'What it does: after the main CSS bundle is placed, UltraCache combines eligible leftover local CSS links into one extra file.',
 			'Why it helps: it reduces the small tail of plugin or theme CSS requests that still block rendering.',
 			'Watch for: protected hero, slider, and risky CSS should stay out. If a small stylesheet matters above the fold, exclude it.',
 		]],
@@ -240,9 +235,9 @@
 			'Watch for: do nothing is safest but may leave the first visit unbundled. Build on entry can cost time on the first uncached page.',
 		]],
 		['Async Remaining CSS', [
-			'What it does: loads remaining homepage CSS asynchronously after the saved Critical CSS is applied on desktop. Mobile, other pages and sources without an extracted part retain full delivery.',
-			'Why it helps: the extracted initial styles can paint while the remaining CSS loads.',
-			'Watch for: run Autodetect and review Preview / Compare. Use Critical CSS Keep stylesheets blocking for exceptions. An existing standalone async setting is preserved until you explicitly switch or turn it off.',
+			'What it does: changes eligible low-risk CSS links to print/onload loading with a noscript fallback.',
+			'Why it helps: the browser can paint sooner because those stylesheets stop blocking the first render.',
+			'Watch for: layout-critical CSS should stay blocking. If the first view flashes, shifts, or loses styling, add the stylesheet to Async CSS Exclude List.',
 		]],
 		['Async external CSS', [
 			'What it does: lets UltraCache async-load stylesheets from other domains.',
@@ -251,11 +246,11 @@
 		]],
 		['Aggressive Async CSS', [
 			'What it does: broadens async CSS rewriting to almost all remaining local stylesheet links, including late output.',
-			'Why it helps: it can reduce render-blocking CSS independently of Critical CSS.',
+			'Why it helps: it attacks render-blocking CSS more strongly than normal Async Remaining CSS.',
 			'Watch for: this is a speed-first option. Use the Async CSS Exclude List for any stylesheet needed to draw the first view correctly.',
 		]],
 		['Font Display Optimization', [
-			'What it does: sets font-display: swap for missing, auto or block values in local font-face rules, including delayed fonts, and adds display=swap to Google Fonts requests. Existing swap, optional and fallback choices stay unchanged. With this control OFF, self-hosted format optimization can still fill a missing display value but preserves authored display values.',
+			'What it does: adds font-display: swap to local font-face rules when missing and adds display=swap to Google Fonts requests.',
 			'Why it helps: text can appear with a fallback font instead of staying invisible while custom fonts download.',
 			'Watch for: text may change shape slightly when the real font arrives. That is usually better than invisible text, but check headings and product cards.',
 		]],
@@ -265,34 +260,39 @@
 			'Watch for: the local font cache is built from the homepage plus any additional scan URLs. If a font appears only on another page, add that URL and rebuild.',
 		]],
 		['Optimize Self-Hosted Font CSS', [
-			'What it does: adds missing font-display: swap to local and inline @font-face CSS, reuses linked WOFF2 sources for the same family and matching weights with their language subsets, losslessly compresses remaining local TTF fonts to WOFF in the background, and preserves working font URLs when CSS is relocated. It does not automatically preload fonts; use Priority Preloads for explicit selections.',
-			'Why it helps: fallback text can appear while fonts download; matching WOFF2 or compressed WOFF copies reduce font transfer size without removing characters or changing the originals.',
-			'Watch for: sharing a font across providers can select a different version and change character dimensions. Check headers, menus, product titles, and decorative fonts after enabling.',
+			'What it does: rewrites local and inline @font-face CSS, adds font-display, prefers matching WOFF2 sources, normalizes font URLs, and can preload likely first-paint fonts.',
+			'Why it helps: self-hosted fonts become easier for the browser to discover and less likely to block text.',
+			'Watch for: font CSS affects text size and icons. Check headers, menus, product titles, and decorative fonts after enabling.',
 		]],
 		['Bundle Generated Font-Mix CSS', [
-			'What it does: combines ordered groups of local font-mix stylesheets processed by UltraCache, including already optimized sources. CSS Bundle Exclusions keep their source positions.',
-			'Why it helps: combining compatible groups reduces stylesheet requests while preserving source order.',
-			'Watch for: delivery is blocking unless an async CSS option selects the bundle. Async delivery can change first-paint text or layout; check the first viewport and visible exclusions.',
+			'What it does: when UltraCache creates several font-mix CSS files, this combines them into one ordered bundle.',
+			'Why it helps: one blocking font CSS request is usually better than many blocking font CSS requests.',
+			'Watch for: the bundle stays blocking on purpose because font CSS can affect first-paint text and layout.',
 		]],
 		['Async Generated Font-Mix CSS Bundle', [
-			'What it does: asynchronously loads the bundles created by Bundle Generated Font-Mix CSS, while preserving CSS Bundle Exclusions.',
+			'What it does: async-loads only the single bundle created by Bundle Generated Font-Mix CSS.',
 			'Why it helps: a large font-mix bundle can leave the critical path, reducing render-blocking time.',
 			'Watch for: text or icons may appear with fallback styling first and settle later. Check the first viewport, menu, product cards, and decorative fonts.',
 		]],
 		['Delay icon fonts', [
-			'What it does: defers font loading for entries matching the visible pattern list while keeping surrounding CSS rules in place. This does not make the whole stylesheet asynchronous. Use Scan Front Page to append detected patterns, then save the visible list.',
+			'What it does: moves only matching @font-face blocks from your visible font pattern list into a delayed, non-blocking font stylesheet.',
 			'Why it helps: icon fonts often draw small decorative symbols and do not need to block the whole page.',
 			'Watch for: if icons are visible above the fold, they may appear late. Put important text or brand fonts in Never Delay These Fonts.',
 		]],
 		['Advanced Runtime Font CSS Rewrite', [
-			'What it does: prepares late-added local font CSS and rewrites new links when their generated result is ready. Already loaded stylesheets and widget CSSOM edits are preserved.',
-			'Why it helps: builders or plugins can reuse prepared font CSS on subsequent insertions and newly prepared pages without reloading the first stylesheet.',
+			'What it does: watches for late-added local font stylesheet links and rewrites them at runtime.',
+			'Why it helps: some builders or plugins inject font CSS after the page starts, and this catches those late links.',
 			'Watch for: it uses a browser MutationObserver, so keep it off unless a site specifically needs late font-link rewriting.',
 		]],
-		['Exclude WooCommerce endpoints from cache', [
+		['WooCommerce Safe Mode', [
 			'What it does: keeps cart, checkout, account, order endpoints, and cart-changing requests away from unsafe public caching.',
 			'Why it helps: shop browsing can still be fast while private cart/session pages stay correct.',
 			'Watch for: this should usually stay on for WooCommerce stores.',
+		]],
+		['WooCommerce frontend strategy', [
+			'What it does: applies a preset for WooCommerce cart-fragments timing and asset cleanup. Off disables those controls. Safe delays cart fragments only. Balanced also enables general Woo cleanup and Woo Blocks CSS cleanup. Aggressive adds product/gallery cleanup outside product pages and product-filter cleanup when no filter is detected. Custom means the individual switches no longer match a preset.',
+			'Why it helps: WooCommerce often loads cart and shop helpers early even on pages where the visitor is only reading or browsing.',
+			'Watch for: always test homepage, shop/category, product, cart, checkout, account, add-to-cart, mini-cart, search, and filters after changing this.',
 		]],
 		['Cart fragments behavior', [
 			'What it does: controls WooCommerce cart-fragments on safe anonymous pages. It can leave them alone, delay the request, or suppress empty-cart execution.',
@@ -303,6 +303,11 @@
 			'What it does: chooses when the delayed WooCommerce cart-fragments helper releases the request.',
 			'Why it helps: using the shared Delayed JS timer keeps Woo timing aligned with the rest of the delayed queue.',
 			'Watch for: a longer timer can improve first-load timing but makes the mini-cart refresh later.',
+		]],
+		['Enable WooCommerce asset cleanup', [
+			'What it does: removes selected unnecessary WooCommerce frontend assets from cached HTML and late WordPress queues.',
+			'Why it helps: catalog and content pages avoid loading shop scripts/styles that are not needed there.',
+			'Watch for: this is the master switch for the Woo cleanup choices below. Test shop, product, cart, checkout, account, filters, and header search.',
 		]],
 		['Clean WooCommerce product/gallery assets outside product pages', [
 			'What it does: removes zoom, flexslider, PhotoSwipe, variation, and single-product assets when the cached HTML is not a single product page.',
@@ -330,9 +335,9 @@
 			'Watch for: some delayed widgets may initialize a little later because UltraCache is pacing them.',
 		]],
 		['Critical Request Chain Relief', [
-			'What it does: preloads discovered SR7 slider fetch requests. Priority Preloads and the JavaScript/CSS manual file lists work independently.',
+			'What it does: preloads resources you list and delays selected non-critical chained assets.',
 			'Why it helps: the browser gets a shorter, clearer path to the files that matter for the first view.',
-			'Watch for: keep manual script delay and async stylesheet choices in their JavaScript and CSS sections.',
+			'Watch for: only list resources you understand from Lighthouse or diagnostics. Delaying the wrong chain item can break visible behavior.',
 		]],
 		['Fix sliders / hero sections', [
 			'What it does: when slider or hero markup is detected, UltraCache protects risky slider/runtime assets and uses safer LCP handling for SR7/Revolution-style first slides.',
@@ -340,8 +345,8 @@
 			'Watch for: this is a safety feature, not a magic slider optimizer. Still test the first slide, arrows, autoplay, mobile layout, and lazy images.',
 		]],
 		['Enable Debug', [
-			'What it does: enables UltraCache-owned frontend diagnostics, runtime timings/counters, Varnish/LiteSpeed operation metrics, and request-triggered source headers.',
-			'Why it helps: collect detailed UltraCache evidence during investigation. With Debug OFF, frontend diagnostic queues, POSTs and timing instrumentation are disabled; server task failures remain recorded.',
+			'What it does: allows request-triggered UltraCache debug/source headers when the matching debug request header is sent.',
+			'Why it helps: you can inspect cache decisions without showing debug output to normal visitors.',
 			'Watch for: keep it off on production unless you are actively debugging.',
 		]],
 		['Additional URLs for Google Fonts scanning', [
@@ -369,6 +374,16 @@
 			'Why it helps: private or changing pages like cart, checkout, account, admin-like flows, or special forms stay live.',
 			'Watch for: one path fragment per line. Broad fragments are powerful, so prefer the smallest path that protects the page.',
 		]],
+		['Safe Tracking Cookies', [
+			'What it does: lists cookie names or fragments that may be ignored for public cache decisions.',
+			'Why it helps: analytics and marketing IDs do not force a cache bypass when they do not change the page HTML.',
+			'Watch for: never put cart, login, pricing, wishlist, compare, checkout, comment, or membership cookies here.',
+		]],
+		['Never Cache When These Cookies Exist', [
+			'What it does: lists cookie names or fragments that force public cache bypass.',
+			'Why it helps: visitors with cart, account, session, price, wishlist, compare, checkout, protected-content, or comment state get live HTML.',
+			'Watch for: this is one of the most important safety lists. When unsure about a cookie, put it here before making it safe.',
+		]],
 		['Asset Cleanup Exclusions', [
 			'What it does: protects matching handles, URLs, or HTML fragments from WooCommerce asset cleanup.',
 			'Why it helps: builders, search widgets, carts, checkout helpers, filters, and custom widgets can keep their needed assets.',
@@ -384,15 +399,10 @@
 			'Why it helps: the browser can start fetching a known important file before it would normally discover it.',
 			'Watch for: preloading too much creates traffic jams. Use it for real critical resources found in diagnostics.',
 		]],
-		['Delay Specific Scripts', [
-			'What it does: delays only selected same-host scripts through the normal JavaScript router and runtime.',
-			'Why it helps: explicit script selection does not enable the automatic local-script selection.',
-			'Watch for: normal exclusions, compatibility controls and dependency handling still apply.',
-		]],
-		['Async Specific Stylesheets', [
-			'What it does: sends selected stylesheet handles or URLs through the normal async CSS loader.',
-			'Why it helps: chosen non-critical CSS can leave the initial render path independently of JavaScript.',
-			'Watch for: async exclusions still apply; preserve layout-critical styles as blocking CSS.',
+		['Delay Non-Critical Request Chains', [
+			'What it does: delays matching local scripts and async-loads matching stylesheets as part of Critical Request Chain Relief.',
+			'Why it helps: non-critical chain items stop stretching the path to the first view.',
+			'Watch for: only add assets that are not needed immediately. If a UI feature breaks, remove the line or protect the asset elsewhere.',
 		]],
 		['CSS Bundle Exclusions', [
 			'What it does: keeps matching CSS out of UltraCache CSS bundles.',
@@ -402,7 +412,7 @@
 		['Async CSS Exclude List', [
 			'What it does: keeps matching stylesheets in the normal blocking CSS flow.',
 			'Why it helps: first-view or layout-critical CSS remains available before the browser paints.',
-			'Watch for: this protects against Aggressive Async CSS, generated font-mix async delivery and the existing standalone async setting. Critical CSS has its own blocking list.',
+			'Watch for: this protects against both normal Async Remaining CSS and Aggressive Async CSS.',
 		]],
 		['Delay These Fonts / Icon Font', [
 			'What it does: lists font-family names, filenames, or URL fragments whose @font-face blocks may move into delayed font CSS.',
@@ -484,15 +494,20 @@
 			'Why it helps: a dead Redis server should not freeze the page for too long.',
 			'Watch for: too low can fail on slow networks. Too high can make outages feel slow.',
 		]],
+		['Read timeout (ms)', [
+			'What it does: sets how long PHP waits for Redis to answer a read.',
+			'Why it helps: slow Redis reads do not trap WordPress for too long.',
+			'Watch for: too low can cause false failures under load. Too high can slow pages when Redis is unhealthy.',
+		]],
 		['Purge mode', [
 			'What it does: chooses how UltraCache talks to Varnish: an HTTP purge listener or the admin-secret interface.',
 			'Why it helps: hosts expose Varnish purge in different ways, and UltraCache needs to use the one your server supports.',
-			'Watch for: use the Varnish listener your host exposes. It can share the public site port when Varnish receives those requests.',
+			'Watch for: HTTP mode should point at a real Varnish listener, not your normal public WordPress frontend.',
 		]],
 		['HTTP endpoints', [
 			'What it does: lists Varnish HTTP listener endpoints that can receive BAN or PURGE requests.',
 			'Why it helps: Flush All Cache can also clear Varnish when page cache is purged.',
-			'Watch for: the receiver must accept the requested operation and credentials. Explicit HTTPS endpoints keep normal certificate verification.',
+			'Watch for: public frontend ports like domain.com:443 are blocked because they are usually not safe purge listeners.',
 		]],
 		['Admin endpoints', [
 			'What it does: lists Varnish admin socket endpoints in host:port format.',
@@ -502,7 +517,7 @@
 		['HTTP token / VCL contract key', [
 			'What it does: stores the token used by a Varnish HTTP purge endpoint or the optional UltraCache CWP VCL v2 contract.',
 			'Why it helps: the advanced contract can authenticate structured exact PURGE and object-side BAN operations while generic hosts continue using their own interface.',
-			'Watch for: the saved secret is not displayed. The bundled CWP template supports local-direct exact PURGE and a separate admin interface for BAN; it has no token-contract switch. The optional v2 adapter requires a separately deployed VCL implementation using the same random 32-128 character [A-Za-z0-9_-] token.',
+			'Watch for: the saved secret is not displayed. Enable the bundled template contract explicitly and configure the same random 32-128 character [A-Za-z0-9_-] token in both places.',
 		]],
 		['Admin secret', [
 			'What it does: stores the shared secret for Varnish admin-secret mode.',
@@ -538,6 +553,11 @@
 			'What it does: also asks LiteSpeed/OpenLiteSpeed cache to purge when Flush All Cache runs.',
 			'Why it helps: the server cache and UltraCache do not disagree about old pages.',
 			'Watch for: with native LiteSpeed HTML Cache enabled, this purges only UltraCache-tagged pages for the current site through the signed control response. Otherwise the existing confirmed LiteSpeed WordPress purge integration is used.',
+		]],
+		['Also flush Nginx Cache', [
+			'What it does: also calls the detected Nginx helper purge hook when Flush All Cache runs.',
+			'Why it helps: Nginx cache does not keep serving old HTML after UltraCache is cleared.',
+			'Watch for: this appears only when UltraCache sees a safe Nginx flush mechanism.',
 		]],
 		['Also flush Varnish Cache', [
 			'What it does: also flushes the configured UltraCache Varnish endpoint when Flush All Cache runs.',
@@ -614,15 +634,10 @@
 			'Why it helps: stale cache can protect visitors from slow rebuilds after freshness expires.',
 			'Watch for: do not make this longer than the site content can tolerate.',
 		]],
-		['Old CSS retention', [
-			'What it does: automatically derives retired CSS retention from the HTML cache lifetime, including enabled stale serving and shared-cache windows.',
-			'Why it helps: Flush All invalidates the active manifest immediately while older HTML can still load its versioned CSS files.',
-			'Watch for: each file records retirement and expiry times. Choose Custom if an external HTML cache uses a different lifetime.',
-		]],
-		['Custom old CSS retention (hours)', [
-			'What it does: sets an explicit duration for newly retired CSS files when Custom duration is selected.',
-			'Why it helps: matches a separately configured CDN or browser HTML lifetime.',
-			'Watch for: already-retired files keep their recorded expiry; cleanup runs remove files once eligible.',
+		['CSS bundle cleanup grace window (hours)', [
+			'What it does: keeps orphan-like generated CSS bundle files safe for this many hours before cleanup may delete them.',
+			'Why it helps: old HTML in Varnish, browser cache, or page cache may still reference those CSS files for a while.',
+			'Watch for: shorter windows clean faster but risk missing CSS for stale cached HTML.',
 		]],
 		['CSS bundle cleanup delete limit', [
 			'What it does: limits how many orphan-like CSS bundle files cleanup deletes in one run.',
@@ -699,7 +714,7 @@
 			notes.push('Compatibility note: keep the original media available and test browsers that do not support the newest format. UltraCache should fall back rather than breaking images.');
 		} else if (haystack.includes('object cache') || haystack.includes('redis') || haystack.includes('apcu')) {
 			notes.push('Speed impact: object cache reduces repeated database work during WordPress requests. It helps cache misses, admin requests, WooCommerce, and any page that still reaches PHP.');
-			notes.push('Save Redis Settings stores these values. Use Test Redis Connection to check the server independently.');
+			notes.push('Safety note: verify connection/read-write tests before saving Redis changes. Wrong credentials or prefixes can make the site slower or unstable.');
 		} else if (haystack.includes('warm') || haystack.includes('pre-render') || haystack.includes('preload')) {
 			notes.push('Speed impact: warming builds cache before visitors need it, reducing cold misses after purges, saves, or scheduled cleanup.');
 			notes.push('Resource note: larger warm jobs use server CPU/network. Keep rates conservative on shared or busy servers.');

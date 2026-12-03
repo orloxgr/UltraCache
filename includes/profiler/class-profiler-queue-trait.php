@@ -41,7 +41,7 @@ trait Ultra_Cache_Profiler_Queue_Trait
         if (!ultracache_require_wordpress_admin_include('upgrade.php', 'dbDelta')) {
             return false;
         }
-        $charset_collate = ultracache_sql_charset_collate();
+        $charset_collate = $wpdb->get_charset_collate();
         $sql = "CREATE TABLE {$table} (
             job_id varchar(64) NOT NULL,
             scan_type varchar(30) NOT NULL DEFAULT 'runtime',
@@ -236,7 +236,7 @@ trait Ultra_Cache_Profiler_Queue_Trait
         );
     }
 
-    private function runtime_js_diagnostic_queue_get_job($job_id, $cache_payload = true)
+    private function runtime_js_diagnostic_queue_get_job($job_id)
     {
         global $wpdb;
         if (!$this->ensure_runtime_js_diagnostic_queue_table()) {
@@ -249,7 +249,7 @@ trait Ultra_Cache_Profiler_Queue_Trait
         $cache_group = $this->runtime_js_diagnostic_queue_cache_group();
         $cache_key = $this->runtime_js_diagnostic_queue_job_cache_key($job_id);
         $cache_found = false;
-        $cached_job = $cache_payload ? wp_cache_get($cache_key, $cache_group, false, $cache_found) : null;
+        $cached_job = wp_cache_get($cache_key, $cache_group, false, $cache_found);
         if ($cache_found) {
             return is_array($cached_job) ? $cached_job : null;
         }
@@ -258,7 +258,7 @@ trait Ultra_Cache_Profiler_Queue_Trait
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- UltraCache-owned diagnostic queue row read cached by job id below.
         $row = $wpdb->get_row($wpdb->prepare('SELECT * FROM %i WHERE job_id = %s', $table, $job_id), ARRAY_A);
         $job = is_array($row) ? $this->runtime_js_diagnostic_queue_row_to_job($row) : null;
-        if ($cache_payload) { wp_cache_set($cache_key, $job, $cache_group, MINUTE_IN_SECONDS); }
+        wp_cache_set($cache_key, $job, $cache_group, MINUTE_IN_SECONDS);
         return $job;
     }
 
@@ -276,7 +276,7 @@ trait Ultra_Cache_Profiler_Queue_Trait
         $table = $this->runtime_js_diagnostic_queue_table_name();
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Authoritative lookup by bounded scan id in the UltraCache-owned diagnostic jobs table.
         $row = $wpdb->get_row(
-            $wpdb->prepare('SELECT * FROM %i WHERE scan_id = %s AND scan_type NOT IN (%s,%s,%s,%s,%s) ORDER BY updated_at DESC, created_at DESC LIMIT 1', $table, $scan_id, 'cookie-site', 'cookie-sample', 'part-site', 'part-sample', 'frontend-critical'),
+            $wpdb->prepare('SELECT * FROM %i WHERE scan_id = %s ORDER BY updated_at DESC, created_at DESC LIMIT 1', $table, $scan_id),
             ARRAY_A
         );
         return is_array($row) ? $this->runtime_js_diagnostic_queue_row_to_job($row) : null;
@@ -321,8 +321,7 @@ trait Ultra_Cache_Profiler_Queue_Trait
 
         $table = $this->runtime_js_diagnostic_queue_table_name();
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- UltraCache-owned diagnostic queue latest row read cached below.
-        $row = $wpdb->get_row($wpdb->prepare('SELECT * FROM %i WHERE scan_type NOT IN (%s,%s,%s,%s,%s) ORDER BY updated_at DESC, created_at DESC LIMIT 1',
-            $table, 'cookie-site', 'cookie-sample', 'part-site', 'part-sample', 'frontend-critical'), ARRAY_A);
+        $row = $wpdb->get_row($wpdb->prepare('SELECT * FROM %i ORDER BY updated_at DESC, created_at DESC LIMIT 1', $table), ARRAY_A);
         $job = is_array($row) ? $this->runtime_js_diagnostic_queue_row_to_job($row) : null;
         wp_cache_set($cache_key, $job, $cache_group, MINUTE_IN_SECONDS);
         return $job;
@@ -368,7 +367,7 @@ trait Ultra_Cache_Profiler_Queue_Trait
         return $this->runtime_js_diagnostic_queue_get_job($job_id);
     }
 
-    private function runtime_js_diagnostic_queue_update_job($job_id, array $changes, array $expected = array())
+    private function runtime_js_diagnostic_queue_update_job($job_id, array $changes)
     {
         global $wpdb;
         if (!$this->ensure_runtime_js_diagnostic_queue_table()) {
@@ -418,37 +417,15 @@ trait Ultra_Cache_Profiler_Queue_Trait
         }
         $table = $this->runtime_js_diagnostic_queue_table_name();
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- UltraCache-owned diagnostic queue update; related queue object-cache entries are invalidated immediately after write.
-        $where = array('job_id' => $job_id);
-        foreach (array('status', 'scan_id') as $field) {
-            if (array_key_exists($field, $expected)) { $where[$field] = (string) $expected[$field]; }
-        }
-        $updated = $wpdb->update($table, $row, $where, $formats, array_fill(0, count($where), '%s'));
+        $wpdb->update($table, $row, array('job_id' => $job_id), $formats, array('%s'));
         $this->runtime_js_diagnostic_queue_delete_cache($job_id);
-        if (false === $updated) { return null; }
-        // Zero affected rows can be a genuine no-op; verify the desired fields,
-        // including serialized evidence, instead of returning an old readable row.
-        $stored = $wpdb->get_row($wpdb->prepare('SELECT * FROM %i WHERE job_id=%s', $table, $job_id), ARRAY_A);
-        if (!is_array($stored)) { return null; }
-        foreach ($row as $field => $value) {
-            if ((string) ($stored[$field] ?? '') !== (string) $value) { return null; }
-        }
-        return $this->runtime_js_diagnostic_queue_row_to_job($stored);
+        return $this->runtime_js_diagnostic_queue_get_job($job_id);
     }
 
     private function runtime_js_diagnostic_queue_response($job)
     {
         if (!is_array($job)) {
             return array('success' => false, 'message' => __('JS diagnostic queue job not found.', 'ultracache'));
-        }
-        if (in_array($job['scanType'], array('cookie-site', 'cookie-sample', 'part-site', 'part-sample', 'frontend-critical'), true)) {
-            return array('success' => false, 'message' => __('Use this scan\'s owner-scoped evidence endpoint for this work.', 'ultracache'));
-        }
-        if (!empty($job['payload']['sourceWork'])) {
-            // The server owns the durable traversal cursor. Do not resend every pending
-            // path/source inventory on every batch; the client only needs its progress.
-            $work = $job['payload']['sourceWork'];
-            $job['payload'] = array('url' => $job['targetUrl'], 'scanContext' => $job['scanContext'],
-                'sourceWork' => array_intersect_key($work, array_flip(array('phase', 'filesRead', 'entriesVisited', 'errorCursor', 'errors'))));
         }
         return array('success' => true, 'jsDiagnosticQueue' => $job);
     }
@@ -458,143 +435,80 @@ trait Ultra_Cache_Profiler_Queue_Trait
         $params = $request->get_json_params();
         $params = is_array($params) ? $params : array();
         $scan_type = sanitize_key((string) ($params['scanType'] ?? $params['type'] ?? 'runtime'));
-        if (!in_array($scan_type, array('runtime', 'console'), true)) { $scan_type = 'runtime'; }
+        if (!in_array($scan_type, array('runtime', 'console'), true)) {
+            $scan_type = 'runtime';
+        }
         $target_url = isset($params['url']) ? esc_url_raw((string) $params['url']) : home_url('/');
         $scan_context = isset($params['scanContext']) && 'logged-in' === sanitize_key((string) $params['scanContext']) ? 'logged-in' : 'anonymous';
         $console_input = $this->runtime_js_scan_prepare_console_input($params['text'] ?? '');
         $console_text = (string) $console_input['text'];
         $console_input_metadata = $this->runtime_js_scan_console_input_metadata($console_input);
-        $runtime_scripts = isset($params['runtimeScripts']) && is_array($params['runtimeScripts'])
-            ? $this->runtime_js_scan_normalize_script_inventory((array) $params['runtimeScripts']) : array();
-        $work_id = 'console' === $scan_type ? sanitize_text_field((string) ($params['workId'] ?? '')) : '';
-        $job_id = '';
-        if ('' !== $work_id) {
-            // Identity names this analysis input, not a current-settings approval.
-            // Retain the original source snapshot/cursor if the caller reconnects.
-            $job_id = 'ultracache_jsdq_work_' . md5(wp_json_encode(array($work_id, $target_url, $scan_context, $console_text, $runtime_scripts)));
-            $this->runtime_js_diagnostic_queue_delete_cache($job_id);
-            $existing = $this->runtime_js_diagnostic_queue_get_job($job_id);
-            if (is_array($existing)) {
-                return new WP_REST_Response($this->runtime_js_diagnostic_queue_response($existing), '' === trim($console_text) ? 400 : 200);
-            }
-        }
         $job_payload = array('url' => $target_url, 'scanContext' => $scan_context);
-        $status = 'running';
-        $message = 'runtime' === $scan_type ? __('Browser runtime JS diagnostic queue started.', 'ultracache') : __('Console JS diagnostic queue started.', 'ultracache');
         if ('console' === $scan_type) {
             $job_payload = array_merge($job_payload, $console_input_metadata);
-            if ('' === trim($console_text)) {
-                $status = 'failed';
-                $message = __('Console diagnostic queue needs pasted console text.', 'ultracache');
-            } else {
-                $job_payload['analysisErrors'] = $this->runtime_js_scan_console_text_to_errors($console_text);
-                // Browser Runtime Scan already captured this document, including its
-                // declared WordPress graph. Do not render it again inside this REST
-                // request: another frontend bootstrap can wait for the same PHP pool.
-                // Console paste has no browser inventory and still needs the HTML fetch.
-                $job_payload['analysisScripts'] = !empty($params['browserInventory'])
-                    ? $runtime_scripts : $this->runtime_js_scan_merge_script_inventories(
-                        $this->runtime_js_scan_fetch_script_inventory_for_url($target_url), $runtime_scripts);
-                $job_payload['consoleMetadata'] = $console_input_metadata;
-                $job_payload['sourceWork'] = $this->runtime_js_scan_discovery_begin();
-                $message = __('Console errors accepted in full. Source scan will continue in resumable batches.', 'ultracache');
-            }
-            if ('' !== $work_id) { $job_payload['workId'] = $work_id; }
-            $job_payload['sourceSearchId'] = sanitize_text_field((string) ($params['sourceSearchId'] ?? ''));
         }
-        // Publish the complete initial cursor with the job, rather than an
-        // acknowledged row which still needs a second write to become resumable.
+
         $job = $this->runtime_js_diagnostic_queue_insert_job(array(
-            'job_id' => $job_id,
-            'scan_type' => $scan_type,
-            'status' => $status,
-            'target_url' => $target_url,
-            'scan_context' => $scan_context,
-            'console_text' => $console_text,
-            'message' => $message,
-            'progress_current' => 'failed' === $status ? 100 : 10,
-            'finished_at' => 'failed' === $status ? time() : 0,
-            'payload' => $job_payload,
+            'scan_type'        => $scan_type,
+            'status'           => 'running',
+            'target_url'       => $target_url,
+            'scan_context'     => $scan_context,
+            'console_text'     => $console_text,
+            'message'          => 'runtime' === $scan_type ? __('Browser runtime JS diagnostic queue started.', 'ultracache') : __('Console JS diagnostic queue started.', 'ultracache'),
+            'progress_current' => 10,
+            'payload'          => $job_payload,
         ));
-        if (!is_array($job) && '' !== $job_id) {
-            // Concurrent starts share the table's existing primary-key identity.
-            // A real storage failure without that row remains an error below.
-            $this->runtime_js_diagnostic_queue_delete_cache($job_id);
-            $job = $this->runtime_js_diagnostic_queue_get_job($job_id);
-        }
         if (!is_array($job)) {
             return new WP_REST_Response(array('success' => false, 'message' => __('Could not create JS diagnostic queue job.', 'ultracache')), 500);
         }
-        return new WP_REST_Response($this->runtime_js_diagnostic_queue_response($job), 'failed' === $status ? 400 : 200);
-    }
 
-    /** Browser-owned scan progress shares storage, not the source-worker executor. */
-    public function runtime_js_site_scan_work_read(WP_REST_Request $request)
-    {
-        global $wpdb;
-        if (!$this->ensure_runtime_js_diagnostic_queue_table()) {
-            return new WP_REST_Response(array('success'=>false,'message'=>'Runtime Site Scan progress storage is unavailable. '.$wpdb->last_error),500);
-        }
-        $job_id=sanitize_text_field((string)$request->get_param('jobId'));
-        if (''!==$job_id) {
-            $this->runtime_js_diagnostic_queue_delete_cache($job_id);
-            $job=$this->runtime_js_diagnostic_queue_get_job($job_id);
-            if (!is_array($job)||'site-runtime'!==$job['scanType']) {
-                return new WP_REST_Response(array('success'=>false,'message'=>'Stored Runtime Site Scan work was not found.'),404);
+        if ('console' === $scan_type) {
+            if ('' === trim($console_text)) {
+                $job = $this->runtime_js_diagnostic_queue_update_job($job['id'], array(
+                    'status' => 'failed',
+                    'message' => __('Console diagnostic queue needs pasted console text.', 'ultracache'),
+                    'progress_current' => 100,
+                    'finished_at' => time(),
+                ));
+                return new WP_REST_Response($this->runtime_js_diagnostic_queue_response($job), 400);
             }
-            return new WP_REST_Response(array('success'=>true,'siteScanWork'=>$job),200);
+            $fetched_scripts = $this->runtime_js_scan_fetch_script_inventory_for_url($target_url);
+            $runtime_scripts = isset($params['runtimeScripts']) && is_array($params['runtimeScripts'])
+                ? $this->runtime_js_scan_normalize_script_inventory((array) $params['runtimeScripts'])
+                : array();
+            $scripts = $this->runtime_js_scan_merge_script_inventories($fetched_scripts, $runtime_scripts);
+            $errors = $this->runtime_js_scan_console_text_to_errors($console_text);
+            $scan = $this->build_runtime_js_scan_suggestions($errors, $scripts);
+            $dashboard_scan = array_merge(array(
+                'available'              => true,
+                'source'                 => 'console-paste-runtime-engine',
+                'runtimeErrorCount'      => count($errors),
+                'resourceErrorCount'     => 0,
+                'suggestionCount'        => isset($scan['suggestion_count']) ? (int) $scan['suggestion_count'] : 0,
+                'missingCount'           => isset($scan['missing_count']) ? (int) $scan['missing_count'] : 0,
+                'alreadyExcludedCount'   => isset($scan['already_excluded_count']) ? (int) $scan['already_excluded_count'] : 0,
+                'persistentListedFailureCount' => isset($scan['persistent_listed_failure_count']) ? (int) $scan['persistent_listed_failure_count'] : 0,
+                'dependencyRiskCount'    => isset($scan['dependency_risk_count']) ? (int) $scan['dependency_risk_count'] : 0,
+                'suggestions'            => isset($scan['suggestions']) && is_array($scan['suggestions']) ? array_slice($scan['suggestions'], 0, 80) : array(),
+                'errors'                 => array_slice($errors, 0, 40),
+                'resourceErrors'         => array(),
+                'scannedUrl'             => '' !== $target_url ? $this->runtime_js_scan_sanitize_display_url($target_url) : home_url('/'),
+                'scriptInventoryCount'   => count($scripts),
+                'scriptInventorySummary' => $this->runtime_js_scan_inventory_summary($scripts),
+                'scanContext'            => 'console-paste',
+                'completed'              => true,
+            ), $console_input_metadata);
+            $result = $this->runtime_js_diagnostic_queue_result_from_scan($dashboard_scan, array('errors' => $errors, 'scripts' => $scripts));
+            $job = $this->runtime_js_diagnostic_queue_update_job($job['id'], array(
+                'status' => 'done',
+                'message' => __('Console JS diagnostic queue completed.', 'ultracache'),
+                'progress_current' => 100,
+                'result' => $result,
+                'finished_at' => time(),
+            ));
         }
-        // List all this user's work without transmitting every saved source/body
-        // on dashboard load. Read the complete selected snapshot only on action.
-        $prefix='ss'.get_current_user_id().'_';
-        $rows=$wpdb->get_results($wpdb->prepare(
-            'SELECT job_id,scan_type,target_url,scan_context,status,message,progress_current,progress_total,created_at,updated_at,finished_at FROM %i WHERE scan_type=%s AND job_id LIKE %s ORDER BY created_at DESC,job_id DESC',
-            $this->runtime_js_diagnostic_queue_table_name(),'site-runtime',$wpdb->esc_like($prefix).'%'
-        ),ARRAY_A);
-        if (''!==$wpdb->last_error) {
-            return new WP_REST_Response(array('success'=>false,'message'=>'Runtime Site Scan work could not be read. '.$wpdb->last_error),500);
-        }
-        return new WP_REST_Response(array('success'=>true,'siteScanWorks'=>array_map(array($this,'runtime_js_diagnostic_queue_row_to_job'),(array)$rows)),200);
-    }
 
-    public function runtime_js_site_scan_work_save(WP_REST_Request $request)
-    {
-        global $wpdb;
-        $params=$request->get_json_params();$params=is_array($params)?$params:array();
-        $work_id=sanitize_text_field((string)($params['workId']??''));
-        $job_id=sanitize_text_field((string)($params['jobId']??''));
-        if (''===$work_id&&''===$job_id) {
-            return new WP_REST_Response(array('success'=>false,'message'=>'Runtime Site Scan work identity is missing.'),400);
-        }
-        if (''===$job_id) {
-            // Stable across an interrupted creation acknowledgement; the full
-            // work identity remains in the payload. Independent starts get rows.
-            $job_id='ss'.get_current_user_id().'_'.sha1($work_id);
-        }
-        $this->runtime_js_diagnostic_queue_delete_cache($job_id);
-        $current=$this->runtime_js_diagnostic_queue_get_job($job_id);
-        if (is_array($current)&&'site-runtime'!==$current['scanType']) {
-            return new WP_REST_Response(array('success'=>false,'message'=>'This record belongs to a different diagnostic action.'),400);
-        }
-        $state=is_array($params['state']??null)?$params['state']:array();
-        $outcome=is_array($params['outcome']??null)?$params['outcome']:array();
-        $complete=!empty($params['complete']);$targets=(array)($state['targets']??array());
-        $progress=$targets?(int)round(count((array)($state['targetResults']??array()))/count($targets)*100):0;
-        $payload=array('workId'=>$work_id?:($current['payload']['workId']??''),
-            'manualScanUrl'=>esc_url_raw((string)($params['manualScanUrl']??'')),
-            'state'=>$state);
-        $changes=array('status'=>$complete?'done':'running',
-            'target_url'=>$payload['manualScanUrl']?:($targets[0]['url']??''),
-            'scan_context'=>($params['scanContext']??'')==='logged-in'?'logged-in':'anonymous',
-            'message'=>$complete?(string)($outcome['summaryMessage']??'Runtime Site Scan finished.'):'Stored Runtime Site Scan progress; remaining work can resume in the browser.',
-            'progress_current'=>$complete?100:$progress,'finished_at'=>$complete?time():0,
-            'payload'=>$payload,'result'=>$complete?array('siteOutcome'=>$outcome):array());
-        $job=is_array($current)?$this->runtime_js_diagnostic_queue_update_job($job_id,$changes)
-            :$this->runtime_js_diagnostic_queue_insert_job(array_merge($changes,array('job_id'=>$job_id,'scan_type'=>'site-runtime')));
-        if (!is_array($job)) {
-            return new WP_REST_Response(array('success'=>false,'message'=>'Runtime Site Scan progress could not be saved. '.$wpdb->last_error),500);
-        }
-        return new WP_REST_Response(array('success'=>true,'siteScanWork'=>$job),200);
+        return new WP_REST_Response($this->runtime_js_diagnostic_queue_response($job), 200);
     }
 
     public function runtime_js_diagnostic_queue_status(WP_REST_Request $request)
@@ -619,38 +533,13 @@ trait Ultra_Cache_Profiler_Queue_Trait
         if ('' === $job_id) {
             return new WP_REST_Response(array('success' => false, 'message' => __('Missing JS diagnostic queue job id.', 'ultracache')), 400);
         }
-        $this->runtime_js_diagnostic_queue_delete_cache($job_id);
-        $current = $this->runtime_js_diagnostic_queue_get_job($job_id);
-        if (!is_array($current)) { return new WP_REST_Response(array('success' => false, 'message' => __('JS diagnostic queue job not found.', 'ultracache')), 404); }
-        if (in_array($current['scanType'], array('cookie-site', 'cookie-sample', 'part-site', 'part-sample', 'frontend-critical'), true)) {
-            return new WP_REST_Response(array('success' => false, 'message' => __('Use this scan\'s dedicated actions.', 'ultracache')), 409);
-        }
-        $allowed = array('paused' => array('running', 'queued', 'paused'), 'running' => array('paused', 'running'), 'cancelled' => array('queued', 'running', 'paused', 'cancelled'));
-        if ('console' === $current['scanType'] && !empty($current['payload']['sourceWork'])) { $allowed['running'][] = 'failed'; }
-        if (!isset($allowed[$status]) || !in_array($current['status'], $allowed[$status], true)) {
-            return new WP_REST_Response(array('success' => false, 'message' => __('This diagnostic queue job cannot make the requested transition.', 'ultracache')), 409);
-        }
         $changes = array('status' => $status, 'message' => $message);
-        if ('running' === $status && 'failed' === $current['status'] && !empty($current['payload']['sourceWork'])) {
-            $payload = $current['payload'];
-            $work = $payload['sourceWork'];
-            $work['pending'] = array_keys($work['errors']);
-            $work['errors'] = array();
-            $work['phase'] = 'files';
-            $work['batch'] = array();
-            $work['errorCursor'] = 0;
-            $payload['sourceWork'] = $work;
-            $changes['payload'] = $payload;
-            $changes['finished_at'] = 0;
-            $changes['progress_current'] = 50;
-        }
-
         if (in_array($status, array('cancelled', 'done', 'failed'), true)) {
             $changes['progress_current'] = 100;
             $changes['finished_at'] = time();
         }
-        $job = $this->runtime_js_diagnostic_queue_update_job($job_id, $changes, array('status' => $current['status'], 'scan_id' => $current['scanId']));
-        return new WP_REST_Response($this->runtime_js_diagnostic_queue_response($job), is_array($job) ? 200 : 500);
+        $job = $this->runtime_js_diagnostic_queue_update_job($job_id, $changes);
+        return new WP_REST_Response($this->runtime_js_diagnostic_queue_response($job), is_array($job) ? 200 : 404);
     }
 
     public function runtime_js_diagnostic_queue_pause(WP_REST_Request $request)

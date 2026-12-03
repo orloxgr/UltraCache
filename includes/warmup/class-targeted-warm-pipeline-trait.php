@@ -11,135 +11,6 @@ if (!defined('ABSPATH')) {
 
 trait Ultra_Cache_WP_Targeted_Warm_Pipeline_Trait
 {
-    /** Fulfill only an existing pending row; never reserve or enqueue new work. */
-    public static function claim_pending_page_work_for_foreground_warm($url)
-    {
-        global $wpdb;
-        if (!self::cron_warm_queue_table_exists()) { return array(); }
-        $table = self::get_cron_warm_queue_table_name();
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Exact selected URL lookup in the existing execution queue.
-        $candidate = $wpdb->get_row($wpdb->prepare(
-            'SELECT id FROM %i WHERE job_type=%s AND url_hash=%s AND status=%s LIMIT 1',
-            $table, 'page_warm', sha1((string) $url), 'pending'), ARRAY_A);
-        if ('' !== (string) $wpdb->last_error) {
-            return new WP_Error('foreground_warm_queue_read', __('Pending work for the selected URL could not be read.', 'ultracache'));
-        }
-        if (!$candidate) { return array(); }
-        // The existing recovery owner protects all processing rows. A selected
-        // foreground claim must hold that same physical owner while it runs;
-        // otherwise a source request can "recover" its still-active claim.
-        // Contention never makes independent selected Warm wait or drain work.
-        $runtime = ultracache_create_native_worker_runtime();
-        $token = 'foreground-page-' . wp_generate_password(24, false, false);
-        if (!ultracache_acquire_lock(self::get_cron_warm_lock_name(), $token,
-            self::get_cron_warm_queue_lease_seconds(), array('nativeRuntime' => $runtime['metadata']))) {
-            fclose($runtime['stream']);
-            return array();
-        }
-        try {
-            $row = self::claim_cron_warm_queue_row($candidate, false);
-            if ($row) {
-                $row['_foregroundQueueOwner'] = array('token' => $token, 'runtime' => $runtime);
-                return $row;
-            }
-        } catch (Throwable $error) {
-            ultracache_release_lock(self::get_cron_warm_lock_name(), $token);
-            fclose($runtime['stream']);
-            throw $error;
-        }
-        ultracache_release_lock(self::get_cron_warm_lock_name(), $token);
-        fclose($runtime['stream']);
-        return array();
-    }
-
-    public static function release_foreground_warm_page_work_owner(array $row)
-    {
-        $owner = $row['_foregroundQueueOwner'] ?? array();
-        if (!empty($owner['token'])) { ultracache_release_lock(self::get_cron_warm_lock_name(), $owner['token']); }
-        if (is_resource($owner['runtime']['stream'] ?? null)) { fclose($owner['runtime']['stream']); }
-    }
-
-    public static function renew_foreground_warm_page_work(array $row)
-    {
-        return self::renew_cron_warm_queue_claim($row);
-    }
-
-    /** Exact native token commit preserves rerun_requested and newer stages. */
-    public static function finish_foreground_warm_page_work(array $row, $result = null)
-    {
-        $required = self::get_cron_warm_queue_row_required_stages($row);
-        $completed = explode(',', (string) ($row['completed_stages'] ?? ''));
-        foreach ($required as $stage) {
-            $key = array('css_bundle' => 'css', 'lcp_refresh' => 'lcp')[$stage] ?? $stage;
-            $actual = $result['pipeline']['stages'][$key] ?? array();
-            if (in_array($actual['status'] ?? '', array('completed', 'warning'), true)
-                || (!empty($actual['required']) && 'skipped' === ($actual['status'] ?? '')
-                    && 'dependency' !== ($actual['details']['reason'] ?? ''))) {
-                $completed[] = $stage;
-            }
-        }
-        $completed = self::normalize_cron_warm_queue_csv($completed,
-            array('html', 'css_bundle', 'lcp_refresh', 'varnish', 'litespeed'));
-        $message = self::maybe_translate('The explicit Warm fulfilled the completed stages for this selected URL.');
-        if (!empty($result['success']) && !array_diff($required, explode(',', $completed))) {
-            $commit = self::mark_cron_warm_queue_row_processed($row, 'done', $message, false, 'success', $completed);
-            if (!empty($commit['success'])) { return $commit; }
-        } else {
-            if (self::release_cron_warm_queue_claim($row, $message, 0, $completed)) {
-                return array('success' => true, 'status' => 'pending');
-            }
-        }
-        return new WP_Error('foreground_warm_queue_commit', __('The selected URL queue outcome could not be confirmed.', 'ultracache'));
-    }
-
-    /** Resolve a specific queued invalidation, never a whole-site presence gate. */
-    public static function get_warm_refill_invalidation_dependency($backend, $url, $semantic_tags = array())
-    {
-        global $wpdb;
-        $ready = array('pending' => false);
-        if (!in_array($backend, array('varnish', 'litespeed'), true)) { return new WP_Error('warm_dependency_backend', 'Unknown refill backend.'); }
-        $settings = self::get_dashboard_settings();
-        if ('varnish' === $backend && !self::is_varnish_runtime_enabled($settings)
-            || 'litespeed' === $backend && !self::is_native_litespeed_html_cache_enabled()) { return $ready; }
-        if (!($wpdb instanceof wpdb) || !self::ensure_cron_warm_queue_table()) {
-            return new WP_Error('warm_dependency_storage', 'Refill invalidation dependencies could not be read.');
-        }
-        if ('litespeed' === $backend && self::litespeed_url_has_nonempty_query($url)) { return $ready; }
-        $normalized = self::normalize_varnish_invalidation_url($url);
-        if (empty($normalized['valid']) || empty($normalized['url'])) { return new WP_Error('warm_dependency_url', 'Refill URL could not be normalized.'); }
-        $targets = array((string) $normalized['url']);
-        if ('litespeed' === $backend) {
-            $targets[] = 'tag:' . ultracache_get_litespeed_site_tag();
-            $targets[] = 'tag:' . ultracache_get_litespeed_url_tag($url);
-        }
-        if ('litespeed' === $backend && is_array($semantic_tags)) {
-            foreach ($semantic_tags as $tag) { if (is_string($tag) && '' !== $tag) { $targets[] = 'tag:' . $tag; } }
-        }
-        $table = self::get_cron_warm_queue_table_name();
-        try {
-            foreach (array_chunk(array_values(array_unique($targets)), 500) as $batch) {
-                $hashes = array_map('sha1', $batch);
-                $placeholders = implode(',', array_fill(0, count($hashes), '%s'));
-                $query = "SELECT id,url,status,next_attempt_at,lease_expires_at FROM %i WHERE job_type=%s AND status IN ('pending','processing') AND url_hash IN ({$placeholders})";
-                if ('litespeed' === $backend) { $query .= " AND source_context <> 'ls-refill'"; }
-                $row = $wpdb->get_row($wpdb->prepare($query . ' ORDER BY id ASC LIMIT 1', array_merge(array($table, $backend . '_invalidate'), $hashes)), ARRAY_A);
-                if ('' !== (string) $wpdb->last_error) { throw new RuntimeException($wpdb->last_error); }
-                if (is_array($row)) {
-                    $next = 'processing' === $row['status'] ? (int) $row['lease_expires_at'] : (int) $row['next_attempt_at'];
-                    return array('pending' => true, 'id' => (int) $row['id'], 'url' => $row['url'], 'nextAttemptAt' => max(time() + 1, $next));
-                }
-            }
-            if ('litespeed' === $backend && null === $semantic_tags) {
-                $row = $wpdb->get_row($wpdb->prepare("SELECT id FROM %i WHERE job_type=%s AND status IN ('pending','processing') AND url LIKE %s AND source_context <> 'ls-refill' LIMIT 1", $table, 'litespeed_invalidate', 'tag:%'), ARRAY_A);
-                if ('' !== (string) $wpdb->last_error) { throw new RuntimeException($wpdb->last_error); }
-                if ($row) { return new WP_Error('warm_dependency_tags', 'The cached page semantic tags could not be read while semantic invalidation is pending.'); }
-            }
-        } catch (Throwable $error) {
-            return new WP_Error('warm_dependency_read', $error->getMessage());
-        }
-        return $ready;
-    }
-
     /**
      * Resolve external-cache stages that must remain pending after HTML is
      * satisfied. The returned list is merged into the one canonical URL row.
@@ -154,6 +25,9 @@ trait Ultra_Cache_WP_Targeted_Warm_Pipeline_Trait
             return method_exists(static::class, 'get_cron_warm_site_required_stages')
                 ? self::get_cron_warm_site_required_stages()
                 : array();
+        }
+        if ('refresh-ahead' === $source_context) {
+            return array('varnish');
         }
         if ('litespeed-queued-invalidation' === $source_context) {
             return array('litespeed');
@@ -197,7 +71,6 @@ trait Ultra_Cache_WP_Targeted_Warm_Pipeline_Trait
         }
 
         $canonical_urls = array();
-        $ineligible_urls = array();
         $skipped = 0;
         $canonicalized = 0;
         foreach ($urls as $url) {
@@ -226,38 +99,20 @@ trait Ultra_Cache_WP_Targeted_Warm_Pipeline_Trait
 
             $eligibility = $engine->get_warm_pipeline_eligibility($canonical_url);
             if (empty($eligibility['eligible'])) {
-                $ineligible_urls[$input_url] = array(
-                    'reason' => (string) ($eligibility['reason'] ?? ''),
-                    'message' => (string) ($eligibility['message'] ?? ''),
-                );
                 ++$skipped;
                 continue;
             }
             $canonical_urls[$canonical_url] = $canonical_url;
         }
 
-        if (empty($canonical_urls)) {
+        if (empty($canonical_urls) || !self::ensure_cron_warm_queue_table()) {
             return array(
                 'success' => true,
                 'queued' => false,
                 'queuedUrlCount' => 0,
                 'skippedUrlCount' => $skipped,
-                'ineligibleUrls' => $ineligible_urls,
                 'canonicalizedUrlCount' => $canonicalized,
                 'message' => self::maybe_translate('No eligible HTML URLs required targeted warm-up.'),
-            );
-        }
-
-        if (!self::ensure_cron_warm_queue_table()) {
-            return array(
-                'success' => false,
-                'queued' => false,
-                'retryable' => true,
-                'queuedUrlCount' => 0,
-                'skippedUrlCount' => $skipped,
-                'ineligibleUrls' => $ineligible_urls,
-                'canonicalizedUrlCount' => $canonicalized,
-                'message' => self::maybe_translate('The targeted warm queue is unavailable. Retry the operation.'),
             );
         }
 
@@ -294,7 +149,6 @@ trait Ultra_Cache_WP_Targeted_Warm_Pipeline_Trait
                 'queueFailedUrlCount' => max(0, (int) ($enqueue_summary['failed'] ?? $accepted_count)),
                 'failedUrlCount' => $accepted_count,
                 'skippedUrlCount' => $skipped,
-                'ineligibleUrls' => $ineligible_urls,
                 'message' => self::maybe_translate('Targeted URLs could not be added to the shared warm pipeline.'),
             );
             if (method_exists(static::class, 'record_varnish_queue_enqueue_metrics')) {
@@ -378,7 +232,6 @@ trait Ultra_Cache_WP_Targeted_Warm_Pipeline_Trait
             'failedUrlCount' => $queue_failed,
             'pendingUrlCount' => $pending_after,
             'skippedUrlCount' => $skipped,
-            'ineligibleUrls' => $ineligible_urls,
             'canonicalizedUrlCount' => $canonicalized,
             'strictOriginRequired' => (bool) $requires_verified_origin,
             'pipeline' => 'shared-page-warm',

@@ -22,8 +22,7 @@ trait Ultra_Cache_WP_Varnish_Batch_Invalidation_Trait
     }
 
     /**
-     * Preferred grouping size for multi-path BAN expressions.
-     * A single target is still sent whole, even when larger than this batch size.
+     * Maximum byte length for one generated BAN expression.
      *
      * @return int
      */
@@ -160,7 +159,7 @@ trait Ultra_Cache_WP_Varnish_Batch_Invalidation_Trait
             }
 
             $expression = self::build_varnish_ban_expression($host, $path, false);
-            if ('' === $expression) {
+            if ('' === $expression || strlen($expression) > self::get_varnish_ban_batch_expression_limit()) {
                 continue;
             }
 
@@ -270,7 +269,6 @@ trait Ultra_Cache_WP_Varnish_Batch_Invalidation_Trait
                 'successfulEndpointTargets' => array(),
                 'failedEndpointTargets' => array(),
                 'failedEndpointRetryability' => array(),
-                'failureMessages' => array(),
                 'message' => '',
             );
         }
@@ -305,8 +303,6 @@ trait Ultra_Cache_WP_Varnish_Batch_Invalidation_Trait
             } else {
                 $url_results[$url]['failedEndpointTargets'][$target] = true;
                 $url_results[$url]['failedEndpointRetryability'][$target] = $retryable;
-                $url_results[$url]['failureMessages'][$target] = $target . ': '
-                    . ('' !== $detail ? $detail : ($code > 0 ? 'Varnish status ' . $code : 'Transport failed without a response detail.'));
             }
         }
     }
@@ -360,8 +356,8 @@ trait Ultra_Cache_WP_Varnish_Batch_Invalidation_Trait
             $url_results[$url]['retryable'] = !$success && $retryable;
             $url_results[$url]['successfulEndpointTargets'] = $successful_targets;
             $url_results[$url]['failedEndpointTargets'] = $failed_targets;
-            $url_results[$url]['message'] = trim($message . ' ' . implode(' ', (array) ($url_result['failureMessages'] ?? array())));
-            unset($url_results[$url]['failedEndpointRetryability'], $url_results[$url]['failureMessages']);
+            $url_results[$url]['message'] = $message;
+            unset($url_results[$url]['failedEndpointRetryability']);
         }
 
         return array(
@@ -393,7 +389,17 @@ trait Ultra_Cache_WP_Varnish_Batch_Invalidation_Trait
             ? array_values(array_unique(array_filter(array_map('strval', $endpoint_targets))))
             : array_values(array_unique(array_filter(array_map('strval', (array) ($settings['servers'] ?? array())))));
         $probe_scope = count($probe_urls) > 1 ? 'batch' : 'exact-url';
-        $effective_strategy_override = $requested_strategy_override;
+        $soft_probe_authorized = 'soft' === $requested_strategy_override
+            && method_exists(static::class, 'is_varnish_capability_probe_authorized')
+            && self::is_varnish_capability_probe_authorized('targeted', array(
+                'strategy' => 'soft-purge',
+                'requestedScope' => $probe_scope,
+                'endpoints' => $probe_endpoints,
+                'urls' => $probe_urls,
+            ));
+        $effective_strategy_override = 'soft' === $requested_strategy_override && !$soft_probe_authorized
+            ? ''
+            : $requested_strategy_override;
         $strategy_status = self::get_varnish_invalidation_strategy_status($settings, $effective_strategy_override);
         $effective_strategy = (string) ($strategy_status['effective'] ?? 'ban');
         $method = 'purge' === $effective_strategy || 'soft' === $effective_strategy ? 'PURGE' : 'BAN';
@@ -591,7 +597,7 @@ trait Ultra_Cache_WP_Varnish_Batch_Invalidation_Trait
             );
             if (!empty($runtime_plan['ttlFallbackAvailable']) && !empty($runtime_plan['ttlFallbackMinutes'])) {
                 $result['message'] .= ' ' . self::maybe_translate_sprintf(
-                    'No transport request was sent. The configured maximum shared-cache lifetime, including stale serving, is %d minutes; this does not confirm that existing objects were invalidated.',
+                    'No transport request was sent; eligible shared-cache objects will expire within the configured %d-minute TTL-only window.',
                     absint($runtime_plan['ttlFallbackMinutes'])
                 );
             }

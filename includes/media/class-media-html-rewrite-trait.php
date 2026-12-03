@@ -10,6 +10,48 @@ if (!defined('ABSPATH')) {
 trait Ultra_Cache_Media_Html_Rewrite_Trait
 {
 
+		public function filter_attachment_image_attributes($attr, $attachment, $size) {
+			if ((function_exists('ultracache_should_bypass_logged_in_frontend_optimizations') && ultracache_should_bypass_logged_in_frontend_optimizations()) || !$this->is_media_optimization_enabled()) {
+				return $attr;
+			}
+
+			if (empty($attr['src'])) {
+				return $attr;
+			}
+
+			$replacement_url = $this->get_best_url_from_attachment_context($attachment, $size);
+
+			if ($replacement_url) {
+				$attr['src'] = $replacement_url;
+			}
+
+			return $attr;
+		}
+
+		public function filter_attachment_image_srcset($sources, $size_array, $image_src, $image_meta, $attachment_id) {
+			if ((function_exists('ultracache_should_bypass_logged_in_frontend_optimizations') && ultracache_should_bypass_logged_in_frontend_optimizations()) || !$this->is_media_optimization_enabled()) {
+				return $sources;
+			}
+
+			if (empty($sources) || !is_array($sources)) {
+				return $sources;
+			}
+
+			foreach ($sources as $width => $source) {
+				if (empty($source['url'])) {
+					continue;
+				}
+
+				$replacement_url = $this->get_best_url_from_public_url($source['url']);
+
+				if ($replacement_url) {
+					$sources[$width]['url'] = $replacement_url;
+				}
+			}
+
+			return $sources;
+		}
+
 		public function maybe_start_final_html_buffer() {
 			if ($this->final_buffering) {
 				return;
@@ -53,44 +95,37 @@ trait Ultra_Cache_Media_Html_Rewrite_Trait
 			return $this->rewrite_html_image_urls($html);
 		}
 
-		/** Prepare native image selection before LCP discovery and lazy loading. */
-		public function rewrite_picture_image_markup_with_context($html, array $context = array()) {
-			if (!is_string($html) || '' === $html) { return $html; }
-			return $this->with_media_rewrite_context($context, function () use ($html) {
-				if (!$this->is_media_optimization_enabled()) { return $html; }
-				if (!$this->media_rewrite_cache_storage_context && function_exists('ultracache_should_bypass_frontend_optimizations')
-					&& ultracache_should_bypass_frontend_optimizations()) { return $html; }
-				return $this->rewrite_native_picture_markup($html);
-			});
+		/**
+		 * Rewrite full-document image URLs using an explicit, scoped Accept header.
+		 *
+		 * This is used by warm/cache-storage paths where the cache bucket is known
+		 * from the loopback request, but the current PHP process does not have the
+		 * same HTTP_ACCEPT value as the browser/loopback request.
+		 *
+		 * @param string $html          Full frontend HTML.
+		 * @param string $accept_header HTTP Accept header for the target cache bucket.
+		 * @return string
+		 */
+		public function rewrite_html_image_urls_with_accept($html, $accept_header) {
+			return $this->rewrite_html_image_urls_with_context($html, array(
+				'accept' => is_string($accept_header) ? $accept_header : '',
+			));
 		}
 
 		/**
 		 * Rewrite one final HTML document with the explicit cache-storage context.
 		 *
 		 * Background warm/cron/CLI workers do not inherit the public page's
-		 * REQUEST_URI. Keep the page scoped to this rewrite so missing image
-		 * variants are queued against the correct affected page. Codec selection
-		 * belongs to browser-native markup, never the request Accept header.
+		 * REQUEST_URI or Accept header. Keep both values scoped to this rewrite so
+		 * missing image variants are queued against the correct affected page and
+		 * the generated HTML uses the intended orig/WebP/AVIF bucket.
 		 *
 		 * @param string $html    Full frontend HTML.
 		 * @param array  $context Cache-storage context.
 		 * @return string
 		 */
 		public function rewrite_html_image_urls_with_context($html, array $context = array()) {
-			$rewritten = $this->with_media_rewrite_context($context, fn() => $this->rewrite_html_image_urls($html));
-			return is_string($rewritten) ? $rewritten : $html;
-		}
-
-        /** Registered fragment delivery bypasses the full-document finalizer. */
-        public function rewrite_fragment_image_urls($html, array $context = array()) {
-            if (!is_string($html) || !$this->is_media_optimization_enabled() || !$this->html_contains_local_image_candidate($html)) { return $html; }
-            $page = !empty($context['post']) ? get_permalink((int) $context['post']) : '';
-            return $this->rewrite_html_image_urls_with_context($html, array(
-                'source' => 'frontend', 'url' => is_string($page) ? $page : '',
-            ));
-        }
-
-		private function with_media_rewrite_context(array $context, callable $process) {
+			$previous_accept = $this->media_rewrite_accept_context;
 			$previous_generation_context = $this->media_generation_context;
 			$previous_page_url = $this->media_rewrite_page_url_context;
 			$previous_cache_storage_context = $this->media_rewrite_cache_storage_context;
@@ -100,6 +135,9 @@ trait Ultra_Cache_Media_Html_Rewrite_Trait
 			// override the normal logged-in frontend bypass; regular frontend/store
 			// callbacks and runtime scans keep their existing authentication policy.
 			$this->media_rewrite_cache_storage_context = !empty($context['public_cache_storage']);
+			$this->media_rewrite_accept_context = isset($context['accept']) && is_string($context['accept'])
+				? (string) $context['accept']
+				: '';
 			$this->media_generation_context = $this->normalize_media_rewrite_generation_context(
 				(string) ($context['source'] ?? '')
 			);
@@ -109,14 +147,15 @@ trait Ultra_Cache_Media_Html_Rewrite_Trait
 			$this->reset_media_discovery_scope_for_page($this->media_rewrite_page_url_context);
 
 			try {
-				$rewritten = $process();
+				$rewritten = $this->rewrite_html_image_urls($html);
 			} finally {
+				$this->media_rewrite_accept_context = $previous_accept;
 				$this->media_generation_context = $previous_generation_context;
 				$this->media_rewrite_page_url_context = $previous_page_url;
 				$this->media_rewrite_cache_storage_context = $previous_cache_storage_context;
 			}
 
-			return $rewritten;
+			return is_string($rewritten) ? $rewritten : $html;
 		}
 
 		private function reset_media_discovery_scope_for_page($page_url) {
@@ -138,7 +177,7 @@ trait Ultra_Cache_Media_Html_Rewrite_Trait
 			if (in_array($source, array('cron', 'scheduled-cleanup'), true)) {
 				return 'cron';
 			}
-			if (in_array($source, array('stale', 'revalidate'), true)) {
+			if (in_array($source, array('stale', 'revalidate', 'refresh-ahead'), true)) {
 				return 'stale';
 			}
 			if (in_array($source, array('manual', 'cli'), true)) {
@@ -160,7 +199,7 @@ trait Ultra_Cache_Media_Html_Rewrite_Trait
 				$url = $this->normalize_on_demand_affected_page_url($url);
 			} else {
 				$url = remove_query_arg(
-					array('ultracache_action', '_wpnonce', 'ultracache_odq_test', 'ultracache_cache_bust', 'ultracache_revalidate', 'ultracache_rt', 'ultracache_rv'),
+					array('ultracache_action', '_wpnonce', 'ultracache_odq_test', 'ultracache_cache_bust', 'ultracache_revalidate', 'ultracache_rt', 'ultracache_rv', 'ultracache_bucket'),
 					$url
 				);
 				$url = esc_url_raw($url);
@@ -205,18 +244,9 @@ trait Ultra_Cache_Media_Html_Rewrite_Trait
 			// different semantics. Only explicitly supported media attributes and CSS
 			// background declarations inside real <style> blocks change.
 			$rewritten = $this->rewrite_html_image_urls_with_tag_processor($html);
-			$rewritten = $this->finalize_native_media_provider_markup($rewritten);
+			$rewritten = $this->finalize_slider_revolution_image_lists_for_media_bucket($rewritten);
 			return $this->rewrite_inline_style_block_image_urls($rewritten);
 		}
-
-        /** Shared provider finalization for ordinary output and collector markup. */
-        private function finalize_native_media_provider_markup($html) {
-            $html = $this->finalize_slider_revolution_image_lists($html);
-            if (false !== strpos($html, 'data-ultracache-sr-images=') && class_exists('Ultra_Cache_Engine') && class_exists('Ultra_Cache_WP')) {
-                $html = Ultra_Cache_Engine::get_instance()->prepare_sr7_stylesheet_preload_compatibility($html, Ultra_Cache_WP::get_settings());
-            }
-            return $html;
-        }
 
 		/**
 		 * Rewrite image URLs returned by WordPress content/block filters.
@@ -229,7 +259,7 @@ trait Ultra_Cache_Media_Html_Rewrite_Trait
 		 * @return string HTML fragment with context-escaped image URL replacements.
 		 */
 		public function rewrite_filtered_content_image_urls($html) {
-			if ((function_exists('ultracache_should_bypass_frontend_optimizations') && ultracache_should_bypass_frontend_optimizations()) || !$this->is_media_optimization_enabled()) {
+			if ((function_exists('ultracache_should_bypass_logged_in_frontend_optimizations') && ultracache_should_bypass_logged_in_frontend_optimizations()) || !$this->is_media_optimization_enabled()) {
 				return $html;
 			}
 
@@ -284,28 +314,24 @@ trait Ultra_Cache_Media_Html_Rewrite_Trait
 
 
 		private function rewrite_html_image_urls_with_tag_processor($html) {
-			$html = $this->rewrite_native_picture_markup($html);
-			$html = $this->rewrite_image_preload_links($html);
 			$processor = new WP_HTML_Tag_Processor($html);
 			$srcset_attributes = array('srcset', 'data-srcset', 'data-lazy-srcset', 'data-lazyload-srcset');
 			$background_attributes = array('data-bg', 'data-background', 'data-bg-image', 'data-background-image');
 			$lightbox_attributes = array('data-lg-src', 'data-mfp-src');
-			$image_tags = array('AMP-IMG');
+			$image_tags = array('IMG', 'AMP-IMG');
 			$slider_image_attributes = array('data-dbsrc', 'data-lazyload', 'data-image', 'data-origin');
-			$srcset_tags = array('AMP-IMG');
+			$srcset_tags = array('IMG', 'SOURCE', 'AMP-IMG');
 			$background_excluded_tags = array('META', 'LINK', 'SCRIPT', 'STYLE');
 
 			while ($processor->next_tag()) {
 				$tag = strtoupper((string) $processor->get_tag());
 				$single_url_attributes = array();
-				$native_picture = null !== $processor->get_attribute('data-ultracache-picture-image')
-					|| null !== $processor->get_attribute('data-ultracache-picture-source');
 
-				if ('SCRIPT' === $tag && null !== $processor->get_attribute('data-ultracache-lcp-picture-preload')) {
-					$this->rewrite_ultracache_lcp_picture_preload_tag($processor);
+				if ('LINK' === $tag && $this->is_ultracache_lcp_image_preload_tag($processor)) {
+					$this->rewrite_ultracache_lcp_image_preload_tag($processor);
 				}
 
-				if (in_array($tag, $image_tags, true) && !$native_picture) {
+				if (in_array($tag, $image_tags, true)) {
 					$single_url_attributes = array('src', 'data-src', 'data-lazy-src', 'data-lazyload', 'data-image', 'data-origin');
 				} elseif ('INPUT' === $tag && 'image' === strtolower(trim((string) $processor->get_attribute('type')))) {
 					$single_url_attributes = array('src');
@@ -319,13 +345,17 @@ trait Ultra_Cache_Media_Html_Rewrite_Trait
 					$this->rewrite_tag_processor_single_url_attribute($processor, $attribute);
 				}
 
-				if (in_array($tag, $srcset_tags, true) && !$native_picture) {
-					$attributes = array();
-					foreach (array_merge($srcset_attributes, array('type')) as $attribute) {
-						$attributes[$attribute] = $processor->get_attribute($attribute);
-					}
-					foreach ($this->rewrite_image_srcset_attributes($attributes, 'SOURCE' === $tag) as $attribute => $value) {
-						if ($attributes[$attribute] !== $value) { $processor->set_attribute($attribute, $value); }
+				if (in_array($tag, $srcset_tags, true)) {
+					foreach ($srcset_attributes as $attribute) {
+						$current = $processor->get_attribute($attribute);
+						if (!is_string($current) || '' === $current) {
+							continue;
+						}
+
+						$rewritten = $this->rewrite_srcset_string($current);
+						if ($rewritten !== $current) {
+							$processor->set_attribute($attribute, $rewritten);
+						}
 					}
 				}
 
@@ -340,6 +370,13 @@ trait Ultra_Cache_Media_Html_Rewrite_Trait
 						$this->rewrite_tag_processor_single_url_attribute($processor, $attribute);
 					}
 
+					$style = $processor->get_attribute('style');
+					if (is_string($style) && '' !== $style) {
+						$rewritten_style = $this->rewrite_inline_style_urls($style);
+						if ($rewritten_style !== $style) {
+							$processor->set_attribute('style', $rewritten_style);
+						}
+					}
 				}
 			}
 
@@ -347,29 +384,8 @@ trait Ultra_Cache_Media_Html_Rewrite_Trait
 		}
 
 
-		/** Resolve the document/base URL; workers need an explicit page context. */
-		private function get_media_inline_css_base_url($html) {
-			$page = (string) $this->media_rewrite_page_url_context;
-			if ('' === $page) {
-				$uri = ultracache_server_value('REQUEST_URI');
-				$home = wp_parse_url(home_url('/'));
-				if ('' !== $uri && '/' === $uri[0] && is_array($home) && !empty($home['host'])) {
-					$page = $home['scheme'] . '://' . $home['host'] . (!empty($home['port']) ? ':' . (int) $home['port'] : '') . $uri;
-				}
-			}
-			if ('' === $page) { return ''; }
-			$processor = new WP_HTML_Tag_Processor($html);
-			while ($processor->next_tag('BASE')) {
-				$href = $processor->get_attribute('href');
-				if (!is_string($href)) { continue; }
-				$page = WP_Http::make_absolute_url($href, $page);
-				break;
-			}
-			return preg_match('~^https?://~i', $page) ? $page : '';
-		}
-
 		/**
-		 * Rewrite inline media CSS together with its enforcing CSP authorization.
+		 * Rewrite local upload background URLs inside rendered inline CSS blocks.
 		 *
 		 * Page builders such as WPBakery emit row and category backgrounds in
 		 * document-level <style> elements instead of style attributes or linked
@@ -379,213 +395,49 @@ trait Ultra_Cache_Media_Html_Rewrite_Trait
 		 * @param string $html Full frontend HTML.
 		 * @return string
 		 */
-		private function rewrite_inline_style_block_image_urls($html, &$response_headers = null) {
-			if (!is_string($html) || '' === $html || false === stripos($html, 'style') || (false === stripos($html, 'url(') && false === stripos($html, 'image-set'))) {
+		private function rewrite_inline_style_block_image_urls($html) {
+			if (!is_string($html) || '' === $html || false === stripos($html, '<style') || false === stripos($html, 'url(')) {
 				return $html;
 			}
 
-			$source_url = $this->get_media_inline_css_base_url($html);
-			$processor = new WP_HTML_Tag_Processor($html);
-			$policies = array(); $policy_updates = array();
-			$live_headers = null === $response_headers;
-			if ($live_headers) { $response_headers = (defined('REST_REQUEST') && REST_REQUEST) ? array() : headers_list(); }
-			$original_headers = $response_headers; $header_policies = array(); $header_policy_keys = array();
-			foreach ($response_headers as $index => $line) {
-				$colon = strpos($line, ':');
-				if (false === $colon || 0 !== strcasecmp(substr($line, 0, $colon), 'Content-Security-Policy')) { continue; }
-				$content = ltrim(substr($line, $colon + 1), " \t");
-				$header_policies[$index] = array('name' => substr($line, 0, $colon), 'policy' => $content);
-				$header_policy_keys[$content] = true;
-				$policies[$content] = array('original' => $content, 'updated' => $content,
-					'sources' => $this->media_inline_csp_sources($content), 'attribute_sources' => $this->media_inline_csp_sources($content, true));
-			}
-			$source_html = $html;
-			while ($processor->next_tag()) {
-				if ('META' === $processor->get_tag()) {
-					if (0 === strcasecmp((string) $processor->get_attribute('http-equiv'), 'Content-Security-Policy')) {
-						$content = (string) $processor->get_attribute('content');
-						if (!isset($policies[$content])) { $policies[$content] = array('original' => $content, 'updated' => $content,
-							'sources' => $this->media_inline_csp_sources($content), 'attribute_sources' => $this->media_inline_csp_sources($content, true)); }
+			$source_url = '' !== (string) $this->media_rewrite_page_url_context
+				? (string) $this->media_rewrite_page_url_context
+				: home_url('/');
+			$updated = preg_replace_callback(
+				'/<style\b([^>]*)>([\s\S]*?)<\/style>/i',
+				function ($matches) use ($source_url) {
+					$attrs = isset($matches[1]) ? (string) $matches[1] : '';
+					$css = isset($matches[2]) ? (string) $matches[2] : '';
+					if ('' === $css || false === stripos($css, 'url(')) {
+						return (string) ($matches[0] ?? '');
 					}
-					continue;
-				}
-				$attribute = 'STYLE' !== $processor->get_tag();
-				if ($attribute && in_array($processor->get_tag(), array('LINK', 'SCRIPT'), true)) { continue; }
-				// Tag-looking data inside SCRIPT, TEXTAREA, comments and attributes
-				// belongs to that container, not the stylesheet transformer.
-				if (!$attribute) {
-					$type = $processor->get_attribute('type');
-					$type = is_string($type) ? strtolower(trim($type)) : '';
-					if ('' !== $type && 'text/css' !== $type) { continue; }
-				}
-				$css = $attribute ? $processor->get_attribute('style') : $processor->get_modifiable_text();
-				if (!is_string($css) || '' === $css || (false === stripos($css, 'url(') && false === stripos($css, 'image-set'))) { continue; }
-				$source_key = $attribute ? 'attribute_sources' : 'sources';
-				$nonce = $attribute ? '' : (string) $processor->get_attribute('nonce');
-				$hashes = array(); $authorized = true;
-				foreach ($policies as $policy) {
-					if (!$this->media_inline_csp_allows($policy[$source_key], $nonce, $css, $hashes, $attribute)) { $authorized = false; break; }
-				}
-				// A transformed style must not turn an originally denied source into
-				// an authorized one merely by matching another hash in the policy.
-				if (!$authorized) { continue; }
-				$stats = array();
-				$rewritten_css = $attribute ? $this->rewrite_inline_style_urls($css, $source_url)
-					: $this->rewrite_css_image_urls_for_stylesheet($css, $source_url, $stats);
-				if (is_string($rewritten_css) && $rewritten_css !== $css && ($attribute || !empty($stats['cssImageUrlsRewritten']))) {
-					$locked_headers = $live_headers && headers_sent();
-					if ($locked_headers) {
-						foreach ($header_policies as $owner) {
-							$output_hashes = array();
-							if (!$this->media_inline_csp_allows($policies[$owner['policy']][$source_key], $nonce, $rewritten_css, $output_hashes, $attribute)) {
-								$this->report_media_csp_header_sent();
-								continue 2;
-							}
+					if (preg_match('/\btype\s*=\s*(["\'])(.*?)\1/i', $attrs, $type_match)) {
+						$type = strtolower(trim((string) ($type_match[2] ?? '')));
+						if ('' !== $type && 'text/css' !== $type) {
+							return (string) ($matches[0] ?? '');
 						}
 					}
-					if ($attribute) { $processor->set_attribute('style', $rewritten_css); }
-					else { $processor->set_modifiable_text($rewritten_css); }
-					foreach ($policies as &$policy) {
-						if ($locked_headers && isset($header_policy_keys[$policy['original']])) { continue; }
-						$policy['updated'] = $this->media_inline_csp_add_hashes($policy['updated'], $policy[$source_key], $hashes, $rewritten_css, $attribute);
-						if ($policy['updated'] !== $policy['original']) { $policy_updates[$policy['original']] = $policy['updated']; }
+
+					$stats = array();
+					$rewritten_css = $this->rewrite_css_image_urls_for_stylesheet($css, $source_url, $stats);
+					if (!is_string($rewritten_css) || $rewritten_css === $css || empty($stats['cssImageUrlsRewritten'])) {
+						return (string) ($matches[0] ?? '');
 					}
-					unset($policy);
-				}
-			}
-			$html = $processor->get_updated_html();
-			foreach ($header_policies as $index => $owner) {
-				if (isset($policy_updates[$owner['policy']])) { $response_headers[$index] = $owner['name'] . ': ' . $policy_updates[$owner['policy']]; }
-			}
-			if ($live_headers && $response_headers !== $original_headers) {
-				if (headers_sent()) { $this->report_media_csp_header_sent(); return $source_html; }
-				header_remove('Content-Security-Policy');
-				foreach ($header_policies as $index => $owner) { header($response_headers[$index], false); }
-			}
-			if (!$policy_updates) { return $html; }
-			$processor = new WP_HTML_Tag_Processor($html);
-			while ($processor->next_tag('META')) {
-				if (0 !== strcasecmp((string) $processor->get_attribute('http-equiv'), 'Content-Security-Policy')) { continue; }
-				$content = (string) $processor->get_attribute('content');
-				if (isset($policy_updates[$content])) { $processor->set_attribute('content', $policy_updates[$content]); }
-			}
-			return $processor->get_updated_html();
-		}
 
-		private function report_media_csp_header_sent() {
-			$message = 'Inline media CSS retained its original bytes because its CSP header had already been sent.';
-			try {
-				if (!Ultra_Cache_Error_History::record('media', 'inline_css_csp_header_sent', $message,
-					array('stage' => 'inline-css', 'url' => $this->media_rewrite_page_url_context))) { error_log($message); }
-			} catch (\Throwable $error) { error_log($message . ' History delivery failed: ' . $error->getMessage()); }
-		}
+					return '<style' . $attrs . '>' . $rewritten_css . '</style>';
+				},
+				$html
+			);
 
-		/** Effective inline CSS sources; CSP uses the first occurrence of a directive. */
-		private function media_inline_csp_sources($policy, $attribute = false) {
-			$directives = array();
-			foreach (explode(';', $policy) as $index => $part) {
-				$words = preg_split('/[\x09\x0a\x0c\x0d\x20]+/', $part, -1, PREG_SPLIT_NO_EMPTY);
-				if (!$words) { continue; }
-				$name = strtolower(array_shift($words));
-				if (!isset($directives[$name])) { $directives[$name] = array('name' => $name, 'index' => $index, 'tokens' => $words); }
-			}
-			foreach (array($attribute ? 'style-src-attr' : 'style-src-elem', 'style-src', 'default-src') as $name) {
-				if (isset($directives[$name])) { return $directives[$name]; }
-			}
-			return null;
-		}
-
-		private function media_inline_csp_hash($token, $css, &$hashes) {
-			if (!preg_match("~^'(sha256|sha384|sha512)-([A-Za-z0-9+/_-]+={0,2})'$~i", $token, $match)) { return false; }
-			$algorithm = strtolower($match[1]);
-			if (!isset($hashes[$algorithm])) { $hashes[$algorithm] = hash($algorithm, str_replace(array("\r\n", "\r"), "\n", $css), true); }
-			$digest = base64_decode(strtr($match[2], '-_', '+/'), true);
-			return is_string($digest) && hash_equals($hashes[$algorithm], $digest);
-		}
-
-		private function media_inline_csp_allows($sources, $nonce, $css, &$hashes, $attribute = false) {
-			if (null === $sources) { return true; }
-			$unsafe_inline = false; $has_nonce_or_hash = false; $matched = false;
-			$allow_hashes = !$attribute || in_array("'unsafe-hashes'", array_map('strtolower', $sources['tokens']), true);
-			foreach ($sources['tokens'] as $token) {
-				if (0 === strcasecmp($token, "'unsafe-inline'")) { $unsafe_inline = true; }
-				if (preg_match("~^'nonce-([A-Za-z0-9+/_-]+={0,2})'$~i", $token, $match)) {
-					$has_nonce_or_hash = true;
-					if (!$attribute && '' !== $nonce && hash_equals($match[1], $nonce)) { $matched = true; }
-				} elseif (preg_match("~^'(sha256|sha384|sha512)-[A-Za-z0-9+/_-]+={0,2}'$~i", $token)) {
-					$has_nonce_or_hash = true;
-					if ($allow_hashes && $this->media_inline_csp_hash($token, $css, $hashes)) { $matched = true; }
-				}
-			}
-			return $matched || ($unsafe_inline && !$has_nonce_or_hash);
-		}
-
-		/** Add only hashes derived from actually authorized original inline CSS. */
-		private function media_inline_csp_add_hashes($policy, $sources, $hashes, $css, $attribute = false) {
-			if (null === $sources) { return $policy; }
-			$additions = array();
-			foreach ($sources['tokens'] as $token) {
-				if (!preg_match("~^'(sha256|sha384|sha512)-([A-Za-z0-9+/_-]+={0,2})'$~i", $token, $match)) { continue; }
-				$algorithm = strtolower($match[1]); $digest = base64_decode(strtr($match[2], '-_', '+/'), true);
-				if (!is_string($digest) || !isset($hashes[$algorithm]) || !hash_equals($hashes[$algorithm], $digest)) { continue; }
-				$encoded = base64_encode(hash($algorithm, str_replace(array("\r\n", "\r"), "\n", $css), true));
-				if (strpbrk($match[2], '-_') !== false) { $encoded = strtr($encoded, '+/', '-_'); }
-				if (false === strpos($match[2], '=')) { $encoded = rtrim($encoded, '='); }
-				$added = "'" . $match[1] . '-' . $encoded . "'";
-				if (false === strpos($policy, $added)) { $additions[$added] = true; }
-			}
-			if (!$additions) { return $policy; }
-			$effective = $this->media_inline_csp_sources($policy, $attribute); $parts = explode(';', $policy);
-			if ($attribute && 'style-src-attr' !== $effective['name']) {
-				// Attribute hashes must not authorize additional STYLE elements.
-				$parts[] = ' style-src-attr ' . implode(' ', $sources['tokens']) . ' ' . implode(' ', array_keys($additions));
-			} elseif ('default-src' === $effective['name']) {
-				// Keep default-src's script and other resource permissions intact.
-				$parts[] = ' style-src ' . implode(' ', $effective['tokens']) . ' ' . implode(' ', array_keys($additions));
-			} else { $parts[$effective['index']] .= ' ' . implode(' ', array_keys($additions)); }
-			return implode(';', $parts);
+			return is_string($updated) && '' !== $updated ? $updated : $html;
 		}
 
 
-		/** Shared selection inputs for visible markup and our native PICTURE preloader. */
-		private function rewrite_image_srcset_attributes(array $attributes, $is_source) {
-			$rewrites = array();
-			foreach (array('srcset', 'data-srcset', 'data-lazy-srcset', 'data-lazyload-srcset') as $attribute) {
-				$current = $attributes[$attribute] ?? null;
-				if (is_string($current) && '' !== $current) { $rewrites[$attribute] = $this->rewrite_srcset_string($current); }
+		private function is_ultracache_lcp_image_preload_tag($processor) {
+			if ('1' !== (string) $processor->get_attribute('data-ultracache-lcp-preload')) {
+				return false;
 			}
-			$type = $attributes['type'] ?? null;
-			if ($is_source && is_string($type) && '' !== trim($type) && !empty($rewrites)) {
-				$mimes = array();
-				foreach ($rewrites as $srcset) {
-					foreach (ultracache_extract_srcset_urls($srcset) as $url) {
-						$extension = strtolower((string) pathinfo((string) wp_parse_url($url, PHP_URL_PATH), PATHINFO_EXTENSION));
-						$mime = array('jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg', 'png' => 'image/png', 'webp' => 'image/webp', 'avif' => 'image/avif')[$extension] ?? '';
-						$mimes[$mime] = true;
-					}
-				}
-				// Preserve the existing mixed/unknown SOURCE type behavior.
-				if (1 !== count($mimes) || isset($mimes['']) || 0 !== stripos(trim($type), 'image/')) { return $attributes; }
-				$attributes['type'] = (string) key($mimes);
-			}
-			return array_replace($attributes, $rewrites);
-		}
 
-		private function rewrite_ultracache_lcp_picture_preload_tag($processor) {
-			$raw = $processor->get_attribute('data-ultracache-lcp-picture-data');
-			$data = is_string($raw) ? json_decode($raw, true) : null;
-			if (!is_array($data) || !is_array($data['sources'] ?? null) || !is_array($data['image'] ?? null)) { return; }
-			$data = $this->picture_preload_selection($data);
-			$json = wp_json_encode($data, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
-			if (false === $json) {
-				Ultra_Cache_Error_History::record('media', 'picture_preload_encoding_failed', json_last_error_msg());
-				return;
-			}
-			$processor->set_attribute('data-ultracache-lcp-picture-data', $json);
-			$processor->set_attribute('data-ultracache-lcp-picture-preload', hash('sha256', $json));
-		}
-
-		private function is_image_preload_tag($processor) {
 			$rel = strtolower(trim((string) $processor->get_attribute('rel')));
 			$as = strtolower(trim((string) $processor->get_attribute('as')));
 			if ('image' !== $as || '' === $rel) {
@@ -595,47 +447,25 @@ trait Ultra_Cache_Media_Html_Rewrite_Trait
 			return in_array('preload', preg_split('/\\s+/', $rel), true);
 		}
 
-        /** Keep authored hints on the exact same native image chain as their IMG. */
-        private function rewrite_image_preload_links($html) {
-            if (!class_exists('Ultra_Cache_Engine')) { return $html; }
-            $nonce = ''; $edits = array();
-            foreach (ultracache_scan_raw_html_tags($html, array('script')) as $tag) {
-                if ($tag['closing']) { continue; }
-                $processor = new WP_HTML_Tag_Processor($tag['raw'] . '</script>');
-                if ($processor->next_tag('SCRIPT') && is_string($processor->get_attribute('nonce'))) {
-                    $nonce = $processor->get_attribute('nonce'); break;
-                }
-            }
-            foreach (ultracache_scan_raw_html_tags($html, array('link')) as $tag) {
-                if ($tag['closing']) { continue; }
-                $processor = new WP_HTML_Tag_Processor($tag['raw']);
-                if (!$processor->next_tag('LINK') || !$this->is_image_preload_tag($processor)) { continue; }
-                // Keep authored byte integrity and callback/event semantics intact.
-                if (null !== $processor->get_attribute('integrity') || null !== $processor->get_attribute('onload')
-                    || null !== $processor->get_attribute('onerror') || null !== $processor->get_attribute('disabled')) { continue; }
-                $image = array();
-                foreach (array('href' => 'src', 'imagesrcset' => 'srcset', 'imagesizes' => 'sizes',
-                    'crossorigin' => 'crossorigin', 'referrerpolicy' => 'referrerpolicy', 'fetchpriority' => 'fetchpriority') as $from => $to) {
-                    $value = $processor->get_attribute($from);
-                    if (is_string($value)) { $image[$to] = $value; }
-                }
-                if (!$image) { continue; }
-                if (!isset($image['fetchpriority'])) { $image['fetchpriority'] = 'auto'; }
-                $data = array('sources' => array(), 'image' => $image, 'media' => (string) $processor->get_attribute('media'));
-                $selection = $this->picture_preload_selection($data);
-                // Retain priority, which is a fetch policy rather than a PICTURE selector.
-                if (isset($image['fetchpriority'])) { $selection['image']['fetchpriority'] = $image['fetchpriority']; }
-                if ($selection === $data) { continue; }
-                $attributes = array('data-ultracache-image-preload' => '1');
-                if ('' !== $nonce) { $attributes['nonce'] = $nonce; }
-                if (is_string($processor->get_attribute('nonce'))) { $attributes['nonce'] = $processor->get_attribute('nonce'); }
-                if (is_string($processor->get_attribute('id'))) { $attributes['id'] = $processor->get_attribute('id'); }
-                $replacement = Ultra_Cache_Engine::get_instance()->build_native_picture_preload_tag($selection, $attributes);
-                if ('' !== $replacement) { $edits[] = array('offset' => $tag['offset'], 'length' => $tag['end'] - $tag['offset'], 'replacement' => $replacement); }
-            }
-            foreach (array_reverse($edits) as $edit) { $html = substr_replace($html, $edit['replacement'], $edit['offset'], $edit['length']); }
-            return $html;
-        }
+		private function rewrite_ultracache_lcp_image_preload_tag($processor) {
+			$current = $processor->get_attribute('href');
+			if (!is_string($current) || '' === $current) {
+				return;
+			}
+
+			$replacement = $this->sanitize_rewritten_public_url_raw(
+				$this->get_best_url_from_public_url($current)
+			);
+			if ('' === $replacement || $replacement === $current) {
+				return;
+			}
+
+			$processor->set_attribute('href', $replacement);
+			$mime_type = $this->get_rewritten_image_mime_type_from_url($replacement);
+			if ('' !== $mime_type) {
+				$processor->set_attribute('type', $mime_type);
+			}
+		}
 
 		private function get_rewritten_image_mime_type_from_url($url) {
 			$path = strtolower((string) wp_parse_url((string) $url, PHP_URL_PATH));
@@ -666,7 +496,7 @@ trait Ultra_Cache_Media_Html_Rewrite_Trait
 				return;
 			}
 
-			$replacement = $this->get_scalar_image_fallback_url($current);
+			$replacement = $this->get_best_url_from_public_url($current);
 			$replacement = $this->sanitize_rewritten_public_url_raw($replacement);
 			if ($replacement && $replacement !== $current) {
 				$processor->set_attribute($attribute, $replacement);
@@ -698,15 +528,6 @@ trait Ultra_Cache_Media_Html_Rewrite_Trait
 			return $url;
 		}
 
-        /** A verified lookup can also return the real source when it already has the requested format. */
-        private function sanitize_media_format_candidate($candidate, $original, $format) {
-            $url = $this->sanitize_rewritten_public_url_raw($candidate);
-            if ('' === $url && is_string($candidate) && $candidate === $original) {
-                $url = esc_url_raw($candidate);
-            }
-            return '' !== $url && preg_match('~\.' . preg_quote($format, '~') . '(?:[?#]|$)~i', $url) ? $url : '';
-        }
-
 		private function escape_rewritten_public_url_for_css_url($url) {
 			$url = $this->sanitize_rewritten_public_url_raw($url);
 			if ('' === $url || preg_match("/[\x00-\x1F\x7F\s()\"']/", $url)) {
@@ -717,32 +538,40 @@ trait Ultra_Cache_Media_Html_Rewrite_Trait
 		}
 
 
-		private function rewrite_inline_style_urls($style, $source_url = '') {
-			// Inline and stylesheet backgrounds share native format selection.
-			// The temporary declaration block never enters the document.
-			$stats = array();
-			$css = $this->rewrite_css_image_urls_for_stylesheet('x{' . (string) $style . '}', $source_url, $stats);
-			return substr($css, 2, -1);
+		private function rewrite_inline_style_urls($style) {
+			$style = (string) $style;
+			if ('' === $style) {
+				return $style;
+			}
+
+			return preg_replace_callback(
+				'/url\(([^)]+)\)/i',
+				function ($matches) {
+					return $this->rewrite_single_css_url_function_match($matches[0], $matches[1]);
+				},
+				$style
+			);
 		}
 
 
 		/**
 		 * Rewrite local upload background-image URLs inside a stylesheet body.
 		 *
-		 * External CSS is shared across cache variants, so every output mode keeps the
-		 * original declaration followed by typed image-set() when variants are available.
-		 * Browsers choose a supported candidate; older CSS engines retain the original.
-		 * Authored image-set() options gain generated formats at the same density while retaining their original option.
+		 * External CSS is shared across cache variants, so this method does not rely on
+		 * the current browser Accept header. In Automatic mode it emits a safe fallback
+		 * declaration followed by image-set() when AVIF/WebP variants are available;
+		 * older browsers keep the original declaration, while modern browsers choose the
+		 * best optimized source they support. For explicit AVIF/WebP modes it rewrites
+		 * the URL directly to the requested optimized format when available.
 		 *
 		 * @param string $css        CSS content.
 		 * @param string $source_url Public URL of the source stylesheet.
 		 * @param array  $stats      Optional stats array passed by reference.
-		 * @param callable|null $capture_source Optional source snapshot for persisted CSS builds.
 		 * @return string
 		 */
-		public function rewrite_css_image_urls_for_stylesheet($css, $source_url = '', &$stats = array(), $capture_source = null) {
+		public function rewrite_css_image_urls_for_stylesheet($css, $source_url = '', &$stats = array()) {
 			$css = (string) $css;
-			if (!$this->is_media_optimization_enabled() || '' === $css || (false === stripos($css, 'url(') && false === stripos($css, 'image-set'))) {
+			if (!$this->is_media_optimization_enabled() || '' === $css || false === stripos($css, 'url(')) {
 				return $css;
 			}
 
@@ -755,90 +584,80 @@ trait Ultra_Cache_Media_Html_Rewrite_Trait
 				}
 			}
 
-			// Shared CSS must keep an original declaration for older CSS engines.
-			// Skip literals when locating declarations; image references use the shared lexer.
-			$literal_skip = <<<'REGEX'
-(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|/\*[\s\S]*?\*/)(*SKIP)(*F)|
-REGEX;
-			$declaration = <<<'REGEX'
-((?:^|(?<=[{;]))\s*background(?:-image)?\s*:\s*)((?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|/\*[\s\S]*?\*/|[^;{}"'])*)(;?)
-REGEX;
-			$marker = '/*ultracache-image-chain*/';
-			$rewritten = preg_replace_callback('~' . $literal_skip . $declaration . '~is', function ($captures) use ($css, $marker, $source_url, &$stats, $capture_source) {
-                $end = $captures[0][1] + strlen($captures[0][0]);
-                if (substr($css, $end, strlen($marker)) === $marker) { return $captures[0][0]; }
-                $matches = array_map(static fn($capture) => $capture[0], $captures);
-                $prefix = (string) ($matches[1] ?? '');
-                $value = (string) ($matches[2] ?? '');
-                $suffix = (string) ($matches[3] ?? '');
-                if ('' === $prefix) { return $matches[0]; }
-                $changed = false;
-                $new_value = $value;
-                foreach (array_reverse(ultracache_css_image_units($value)) as $unit) {
-                    ++$stats['cssImageUrlsScanned'];
-                    $original = substr($value, $unit['start'], $unit['length']);
-                    $candidate = $this->resolve_css_image_url_candidate($unit['url'], $source_url);
-                    if ('' === $candidate) { ++$stats['cssImageUrlsSkipped']; continue; }
-                    // Persist the source version observed before choosing its generated outputs.
-                    $source_snapshot = is_callable($capture_source) ? $capture_source($candidate) : null;
-                    $variants = $this->get_css_image_variant_urls($candidate);
-                    $avif = $variants['avif']; $webp = $variants['webp'];
-                    if (is_callable($capture_source)) { $stats['imageVariantUrls'][$candidate] = $variants; }
-                    $replacement = ($avif || $webp) ? $this->build_css_image_set_value($avif, $webp, $candidate) : '';
-                    if ('' !== $replacement && !empty($unit['typed'])) {
-                        $replacement = $this->expand_authored_css_image_set_option($original, $replacement, $candidate);
-                    }
-                    if ('' === $replacement) { ++$stats['cssImageUrlsSkipped']; continue; }
-                    if (is_array($source_snapshot)) { $stats['imageSourceFingerprints'][] = $source_snapshot; }
-                    $new_value = substr_replace($new_value, $replacement, $unit['start'], $unit['length']);
-                    $changed = true;
-                    ++$stats['cssImageUrlsRewritten'];
-                    ++$stats['cssImageUrlsImageSet'];
-                }
-                if (!$changed) { return $matches[0]; }
-				$ending = '' !== $suffix ? $suffix : ';';
-				return $prefix . $value . $ending . $marker . $prefix . $new_value . $ending;
-			}, $css, -1, $count, PREG_OFFSET_CAPTURE);
-			return is_string($rewritten) ? $rewritten : $css;
+			$mode = $this->get_media_output_mode();
+			$rewritten = preg_replace_callback(
+				'/(\bbackground(?:-image)?\s*:\s*)([^;{}]*url\([^;{}]+?\)[^;{}]*)(;?)/i',
+				function ($matches) use ($source_url, $mode, &$stats) {
+					$prefix = isset($matches[1]) ? (string) $matches[1] : '';
+					$value = isset($matches[2]) ? (string) $matches[2] : '';
+					$suffix = isset($matches[3]) ? (string) $matches[3] : '';
+					if ('' === $prefix || '' === $value || false === stripos($value, 'url(')) {
+						return (string) ($matches[0] ?? '');
 					}
 
+					$changed = false;
+					$used_image_set = false;
+					$new_value = preg_replace_callback(
+						'/url\(([^)]+)\)/i',
+						function ($url_matches) use ($source_url, $mode, &$stats, &$changed, &$used_image_set) {
+							$stats['cssImageUrlsScanned']++;
+							$original_match = isset($url_matches[0]) ? (string) $url_matches[0] : '';
+							$inner = isset($url_matches[1]) ? (string) $url_matches[1] : '';
+							$candidate = $this->resolve_css_image_url_candidate($inner, $source_url);
+							if ('' === $candidate) {
+								$stats['cssImageUrlsSkipped']++;
+								return $original_match;
+							}
 
-        /** The same actual lookups select CSS outputs and validate their reusable mapping. */
-        public function get_css_image_variant_urls($url) {
-            return array(
-                'avif' => $this->is_media_optimization_enabled() && $this->media_output_mode_allows('avif') ? $this->get_avif_url_from_public_url($url) : false,
-                'webp' => $this->is_media_optimization_enabled() && $this->media_output_mode_allows('webp') ? $this->get_webp_url_from_public_url($url) : false,
-            );
-        }
+							$avif = false;
+							$webp = false;
+							if ('webp' !== $mode && $this->media_output_mode_allows('avif')) {
+								$avif = $this->get_avif_url_from_public_url($candidate);
+							}
+							if (!$avif && $this->media_output_mode_allows('webp')) {
+								$webp = $this->get_webp_url_from_public_url($candidate);
+							}
+							$original = $this->sanitize_css_image_original_url($candidate);
+							if (!$avif && !$webp) {
+								$stats['cssImageUrlsSkipped']++;
+								return $original_match;
+							}
 
-        /** Expand one authored option without nesting image-set or changing density. */
-        private function expand_authored_css_image_set_option($original, $replacement, $original_url) {
-            $quoted = isset($original[0]) && in_array($original[0], array('"', "'"), true);
-            $reference_end = ultracache_css_image_token_end($original, $quoted ? 0 : strpos($original, '('));
-            $descriptor = substr($original, $reference_end);
-            $density = $descriptor;
-            $literal_skip = '(?:"(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\'|/\\*[\\s\\S]*?\\*/)(*SKIP)(*F)|';
-            if (preg_match_all('~' . $literal_skip . '\btype\s*\(~i', $descriptor, $types, PREG_OFFSET_CAPTURE)) {
-                foreach (array_reverse($types[0]) as [$token, $start]) {
-                    $end = ultracache_css_image_token_end($descriptor, $start + strlen($token) - 1);
-                    $type = substr($descriptor, $start, $end - $start);
-                    // Keep an authored unsupported MIME gate, rather than making
-                    // a previously ineligible option paint in another browser.
-                    if (!preg_match('/^type\s*\(\s*["\']image\/(?:png|jpeg|webp|avif)["\']\s*\)$/i', $type)) { return ''; }
-                    $density = substr_replace($density, '', $start, $end - $start);
-                }
-            }
-            $density = trim($density);
-            $inner = substr($replacement, strlen('image-set('), -1);
-            $options = ultracache_css_image_units($inner, true);
-            $expanded = array();
-            foreach ($options as $option) {
-                // Keep authored bytes only when original is the selected fallback.
-                $expanded[] = $option['url'] === $original_url ? $original
-                    : substr($inner, $option['start'], $option['length']) . ('' === $density ? '' : ' ' . $density);
-            }
-            return implode(', ', $expanded);
-        }
+
+							$replacement = ('avif' === $mode) ? $avif : $webp;
+							if (!$replacement) {
+								$replacement = $avif ? $avif : $webp;
+							}
+							$replacement = $this->escape_rewritten_public_url_for_css_url($replacement);
+							if ('' === $replacement) {
+								$stats['cssImageUrlsSkipped']++;
+								return $original_match;
+							}
+
+							$changed = true;
+							$stats['cssImageUrlsRewritten']++;
+							return 'url("' . $replacement . '")';
+						},
+						$value
+					);
+
+					if (!$changed || !is_string($new_value) || '' === $new_value) {
+						return (string) ($matches[0] ?? '');
+					}
+
+					$optimized_declaration = $prefix . $new_value . ('' !== $suffix ? $suffix : ';');
+					if ($used_image_set) {
+						$original_declaration = $prefix . $value . ('' !== $suffix ? $suffix : ';');
+						return $original_declaration . $optimized_declaration;
+					}
+
+					return $optimized_declaration;
+				},
+				$css
+			);
+
+			return is_string($rewritten) ? $rewritten : $css;
+		}
 
 		private function resolve_css_image_url_candidate($inner, $source_url = '') {
 			$raw = trim((string) $inner);
@@ -884,8 +703,7 @@ REGEX;
 				return $scheme . ':' . $candidate;
 			}
 
-			if ('' === (string) $source_url) { return ''; }
-			$base = (string) $source_url;
+			$base = '' !== (string) $source_url ? (string) $source_url : home_url('/');
 			$parts = wp_parse_url($base);
 			if (!is_array($parts) || empty($parts['host'])) {
 				return '';
@@ -930,8 +748,8 @@ REGEX;
 
 		private function build_css_image_set_value($avif_url, $webp_url, $original_url) {
 			$candidates = array();
-			$avif_url = $this->sanitize_css_image_original_url($this->sanitize_media_format_candidate($avif_url, $original_url, 'avif'));
-			$webp_url = $this->sanitize_css_image_original_url($this->sanitize_media_format_candidate($webp_url, $original_url, 'webp'));
+			$avif_url = $this->escape_rewritten_public_url_for_css_url($avif_url);
+			$webp_url = $this->escape_rewritten_public_url_for_css_url($webp_url);
 			$original_url = $this->sanitize_css_image_original_url($original_url);
 
 			if ('' !== $avif_url) {
@@ -940,19 +758,67 @@ REGEX;
 			if ('' !== $webp_url && $webp_url !== $avif_url) {
 				$candidates[] = 'url("' . $webp_url . '") type("image/webp")';
 			}
-			if ('' !== $original_url && ('webp' !== $this->get_media_fallback_format() || '' === $webp_url)) {
+			if ('' !== $original_url) {
 				$extension = strtolower((string) pathinfo((string) wp_parse_url($original_url, PHP_URL_PATH), PATHINFO_EXTENSION));
 				$mime = 'png' === $extension ? 'image/png' : ('webp' === $extension ? 'image/webp' : ('avif' === $extension ? 'image/avif' : 'image/jpeg'));
 				$candidates[] = 'url("' . $original_url . '") type("' . $mime . '")';
 			}
 
-			if (!$candidates || ('' === $avif_url && '' === $webp_url)) {
+			if (count($candidates) < 2) {
 				return '';
 			}
 
 			return 'image-set(' . implode(', ', $candidates) . ')';
 		}
 
+
+private function rewrite_single_css_url_function_match($original_match, $inner) {
+			$original_match = (string) $original_match;
+			$raw = trim((string) $inner);
+			if ('' === $raw) {
+				return $original_match;
+			}
+
+			$quote = '';
+			$quote_tokens = array('&quot;', '&#039;', '&#39;', '&#x27;', '&#X27;', '"', "'");
+			foreach ($quote_tokens as $token) {
+				$length = strlen($token);
+				if ($length > 0 && strlen($raw) >= ($length * 2) && 0 === strpos($raw, $token) && substr($raw, -$length) === $token) {
+					$quote = $token;
+					$raw = substr($raw, $length, -$length);
+					break;
+				}
+			}
+
+			$had_escaped_slashes = (false !== strpos($raw, '\/'));
+			$candidate = html_entity_decode($raw, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+			$candidate = str_replace('\/', '/', $candidate);
+			$candidate = trim($candidate);
+
+			if ('' === $candidate || false !== strpos($candidate, '/ultracache/images/')) {
+				return $original_match;
+			}
+
+			if (!preg_match('~(?:^https?://|^/).+\.(?:jpe?g|png|webp|avif)(?:\?.*)?$~iu', $candidate)) {
+				return $original_match;
+			}
+
+			$replacement = $this->get_best_url_from_public_url($candidate);
+			if (!$replacement) {
+				return $original_match;
+			}
+
+			$replacement = $this->escape_rewritten_public_url_for_css_url($replacement);
+			if (!$replacement) {
+				return $original_match;
+			}
+
+			if ($had_escaped_slashes) {
+				$replacement = str_replace('/', '\/', $replacement);
+			}
+
+			return 'url(' . $quote . $replacement . $quote . ')';
+		}
 
 		private function rewrite_srcset_string($srcset) {
 			$srcset = (string) $srcset;
@@ -963,7 +829,7 @@ REGEX;
 			return ultracache_rewrite_srcset_urls(
 				$srcset,
 				function ($url) {
-					$replacement = $this->get_scalar_image_fallback_url($url);
+					$replacement = $this->get_best_url_from_public_url($url);
 					$replacement = $this->sanitize_rewritten_public_url_raw($replacement);
 					return '' !== $replacement ? $replacement : false;
 				}
@@ -971,10 +837,51 @@ REGEX;
 		}
 
 
+private function can_serve_avif() {
+			if (!$this->is_media_optimization_enabled() || !$this->media_output_mode_allows('avif')) {
+				return false;
+			}
+
+			return $this->browser_accepts_image_format('avif');
+		}
+
+		private function can_serve_webp() {
+			if (!$this->is_media_optimization_enabled() || !$this->media_output_mode_allows('webp')) {
+				return false;
+			}
+
+			return $this->browser_accepts_image_format('webp');
+		}
+
+		private function browser_accepts_image_format($format) {
+			$format = strtolower((string) $format);
+			if ('' === $format) {
+				return false;
+			}
+
+			$accept = null !== $this->media_rewrite_accept_context
+				? (string) $this->media_rewrite_accept_context
+				: ultracache_server_value('HTTP_ACCEPT');
+			if ('' === $accept) {
+				return false;
+			}
+
+			$memo_key = $format . '|' . md5(substr((string) $accept, 0, 8192));
+			if (array_key_exists($memo_key, $this->media_accept_support_memo)) {
+				return (bool) $this->media_accept_support_memo[$memo_key];
+			}
+
+			$allowed = function_exists('ultracache_accept_header_allows_media_type')
+				&& ultracache_accept_header_allows_media_type($accept, 'image/' . $format);
+			if (count($this->media_accept_support_memo) >= 12) {
+				$this->media_accept_support_memo = array();
+			}
+			$this->media_accept_support_memo[$memo_key] = $allowed;
+
+			return $allowed;
+		}
+
 		private function is_media_optimization_enabled() {
-			if (!empty($this->manual_media_discovery)) { return true; }
-			if (!$this->media_rewrite_cache_storage_context && function_exists('ultracache_is_first_visit_background_response')
-                && ultracache_is_first_visit_background_response()) { return false; }
 			if (class_exists('Ultra_Cache_WP') && method_exists('Ultra_Cache_WP', 'get_settings')) {
 				$settings = Ultra_Cache_WP::get_settings();
 				return !empty($settings['media_optimization_enabled']);
@@ -1048,7 +955,7 @@ REGEX;
 			$mode = $this->get_media_output_mode();
 
 			if ('avif' === $format) {
-				return 'avif' === $mode;
+				return 'avif' === $mode && $this->supports_avif();
 			}
 
 			if ('webp' === $format) {

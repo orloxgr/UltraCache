@@ -34,8 +34,7 @@ trait Ultra_Cache_Engine_JS_Runtime_Registry_Trait
      *
      * 3.12.06 completes the first per-module native-lane audit. Parser-early
      * execution is now reserved for modules that cannot recover information lost
-     * before deferred execution (early interaction/LCP credential capture and
-     * strict iframe admission before native lazy navigation) plus
+     * before deferred execution (early interaction/LCP credential capture) plus
      * the explicitly requested runtime scanner. Other helpers use DEFER even when
      * they perform non-critical interception or optimization work.
      *
@@ -44,13 +43,6 @@ trait Ultra_Cache_Engine_JS_Runtime_Registry_Trait
     private function ultracache_frontend_runtime_module_definitions()
     {
         return array(
-            'slider-stylesheet-preload-compat' => array(
-                'handle' => 'ultracache-slider-stylesheet-preload-compat',
-                'asset' => 'slider-stylesheet-preload-compat.js',
-                'lane' => 'native', 'parser_early_required' => true,
-                'dependencies' => array(), 'reason' => 'sr7-preload-is-not-an-applied-stylesheet',
-                'route_action' => 'native-strip-loading', 'in_footer' => false,
-            ),
             'async-css-runtime' => array(
                 'handle'       => 'ultracache-async-css-runtime',
                 'asset'        => 'async-css-runtime.js',
@@ -107,59 +99,31 @@ trait Ultra_Cache_Engine_JS_Runtime_Registry_Trait
                 'route_action' => 'defer-native',
                 'in_footer'    => false,
             ),
-            'font-delay-cssom' => array(
-                'handle' => 'ultracache-font-delay-cssom', 'asset' => 'font-delay-cssom.js',
-                'lane' => 'native', 'parser_early_required' => true, 'dependencies' => array(),
-                'reason' => 'selected-font-delay-before-native-cssom-rule-exposure',
-                'route_action' => 'native-strip-loading', 'in_footer' => false,
-            ),
-            'font-delay-source-events' => array(
-                'handle' => 'ultracache-font-delay-source-events', 'asset' => 'font-delay-source-events.js',
-                'lane' => 'native', 'parser_early_required' => true, 'dependencies' => array(),
-                'reason' => 'retain-ordinary-css-on-actual-font-source-failure',
-                'route_action' => 'native-strip-loading', 'in_footer' => false,
-            ),
             'dynamic-icon-font-delay' => array(
                 'handle'       => 'ultracache-dynamic-icon-font-delay',
                 'asset'        => 'dynamic-icon-font-delay.js',
-                'lane'         => 'native',
-                'parser_early_required' => true,
+                'lane'         => 'defer',
                 'dependencies' => array(),
-                'runtime_dependencies' => array('font-delay-cssom'),
-                'reason'       => 'selected-font-delay-before-native-stylesheet-load-listeners',
-                'route_action' => 'native-strip-loading',
+                'reason'       => 'noncritical-dynamic-font-interception',
+                'route_action' => 'defer-native',
                 'in_footer'    => false,
             ),
             'font-display-cssom-patch' => array(
                 'handle'       => 'ultracache-font-display-cssom-patch',
                 'asset'        => 'font-display-cssom-patch.js',
-                'lane'         => 'native',
-                'parser_early_required' => true,
+                'lane'         => 'defer',
                 'dependencies' => array(),
-                'reason'       => 'normalize-css-source-before-native-rule-exposure',
-                'route_action' => 'native-strip-loading',
+                'reason'       => 'defer-safe-cssom-rescan-and-observer',
+                'route_action' => 'defer-native',
                 'in_footer'    => false,
-            ),
-            'stylesheet-load-state' => array(
-                'handle' => 'ultracache-stylesheet-load-state', 'asset' => 'stylesheet-load-state.js',
-                'lane' => 'native', 'parser_early_required' => true, 'dependencies' => array(),
-                'reason' => 'native-stylesheet-completion-state-for-css-delivery',
-                'route_action' => 'native-strip-loading', 'in_footer' => false,
-            ),
-            'frontend-error-reporter' => array(
-                'handle' => 'ultracache-frontend-error-reporter', 'asset' => 'frontend-error-reporter.js',
-                'lane' => 'native', 'parser_early_required' => true, 'dependencies' => array(),
-                'reason' => 'capture-native-stylesheet-failure-before-stylesheet-load',
-                'route_action' => 'native-strip-loading', 'in_footer' => false,
             ),
             'lazy-third-party-iframes' => array(
                 'handle'       => 'ultracache-lazy-third-party-iframes',
                 'asset'        => 'lazy-third-party-iframes.js',
-                'lane'         => 'native',
-                'parser_early_required' => true,
+                'lane'         => 'defer',
                 'dependencies' => array(),
-                'reason'       => 'parser-early-viewport-iframe-runtime',
-                'route_action' => 'native-strip-loading',
+                'reason'       => 'deferred-viewport-iframe-runtime',
+                'route_action' => 'defer-native',
                 'in_footer'    => false,
             ),
             'lcp-observer' => array(
@@ -190,46 +154,6 @@ trait Ultra_Cache_Engine_JS_Runtime_Registry_Trait
                 'route_action' => 'defer-native',
                 'in_footer'    => false,
             ),
-            'media-picture-runtime' => array(
-                'handle' => 'ultracache-media-picture-runtime', 'asset' => 'media-picture-runtime.js',
-                'lane' => 'defer', 'dependencies' => array(), 'reason' => 'preserve-dynamic-native-picture-identity',
-                'route_action' => 'defer-native', 'in_footer' => false,
-            ),
-            'guest-cookie-delivery' => array(
-                'handle' => 'ultracache-guest-cookie-delivery', 'asset' => 'guest-cookie-delivery.js',
-                'lane' => 'defer', 'dependencies' => array(), 'reason' => 'post-load-guest-cookie-delivery',
-                'route_action' => 'defer-native', 'in_footer' => false,
-            ),
-            'fragment-delivery' => array(
-                'handle' => 'ultracache-fragment-delivery', 'asset' => 'fragment-delivery.js',
-                'lane' => 'defer', 'dependencies' => array(), 'reason' => 'selected-component-fragment-delivery',
-                'route_action' => 'defer-native', 'in_footer' => false,
-            ),
-            'woocommerce-fragment-events' => array(
-                'handle' => 'ultracache-woocommerce-fragment-events', 'asset' => 'woocommerce-fragment-events.js',
-                'lane' => 'defer', 'dependencies' => array('jquery'), 'runtime_dependencies' => array('fragment-delivery'),
-                'reason' => 'selected-classic-cart-native-event-bridge',
-                'route_action' => 'defer-native', 'in_footer' => false,
-            ),
-            'elementor-fragment-events' => array(
-                'handle' => 'ultracache-elementor-fragment-events', 'asset' => 'elementor-fragment-events.js',
-                'lane' => 'defer', 'dependencies' => array('jquery'), 'runtime_dependencies' => array('fragment-delivery'),
-                'reason' => 'explicit-elementor-fragment-native-lifecycle',
-                'route_action' => 'defer-native', 'in_footer' => false,
-            ),
-            'yith-wishlist-fragment-events' => array(
-                'handle' => 'ultracache-yith-wishlist-fragment-events', 'asset' => 'yith-wishlist-fragment-events.js',
-                'lane' => 'defer', 'dependencies' => array_merge(array('jquery', 'wp-hooks'),
-                    class_exists('Ultra_Cache_ESI_YITH_Wishlist') ? Ultra_Cache_ESI_YITH_Wishlist::frontend_script_dependencies() : array()),
-                'runtime_dependencies' => array('fragment-delivery'), 'reason' => 'selected-yith-wishlist-native-event-bridge',
-                'route_action' => 'defer-native', 'in_footer' => false,
-            ),
-            'woocommerce-blocks-fragment-delivery' => array(
-                'handle' => 'ultracache-woocommerce-blocks-fragment-delivery', 'asset' => 'woocommerce-blocks-fragment-delivery.js',
-                'lane' => 'defer', 'dependencies' => array(), 'runtime_dependencies' => array('fragment-delivery'),
-                'reason' => 'selected-native-woocommerce-blocks-fragment-lifecycle',
-                'route_action' => 'defer-native', 'in_footer' => false,
-            ),
             'runtime-font-css-map' => array(
                 'handle'       => 'ultracache-runtime-font-css-map',
                 'asset'        => 'runtime-font-css-map.js',
@@ -238,18 +162,6 @@ trait Ultra_Cache_Engine_JS_Runtime_Registry_Trait
                 'reason'       => 'noncritical-runtime-font-url-rewrite',
                 'route_action' => 'defer-native',
                 'in_footer'    => false,
-            ),
-            'runtime-js-functional-checks' => array(
-                'handle' => 'ultracache-runtime-js-functional-checks', 'asset' => 'runtime-js-functional-checks.js',
-                'lane' => 'native', 'parser_early_required' => true, 'diagnostic_only' => true,
-                'dependencies' => array('ultracache-runtime-js-scan-collector'), 'reason' => 'explicit-runtime-scan-functional-scenarios',
-                'route_action' => 'native-strip-loading', 'in_footer' => false,
-            ),
-            'frontend-observation' => array(
-                'handle' => 'ultracache-frontend-observation', 'asset' => 'frontend-observation.js',
-                'lane' => 'native', 'parser_early_required' => true, 'diagnostic_only' => true,
-                'dependencies' => array(), 'reason' => 'verified-frontend-comparison-early-observation',
-                'route_action' => 'native-strip-loading', 'in_footer' => false,
             ),
             'runtime-js-scan-collector' => array(
                 'handle'       => 'ultracache-runtime-js-scan-collector',
@@ -359,8 +271,6 @@ trait Ultra_Cache_Engine_JS_Runtime_Registry_Trait
             return array();
         }
         $module_id = (string) $module['id'];
-        $already_included = !empty($this->ultracache_frontend_runtime_included_modules[$module_id]);
-        $already_requested = !empty($this->ultracache_frontend_runtime_requested_modules[$module_id]);
         $this->ultracache_frontend_runtime_included_modules[$module_id] = true;
         if (method_exists($this, 'ultracache_ensure_frontend_runtime_bundle_placeholder')) {
             $this->ultracache_ensure_frontend_runtime_bundle_placeholder((string) ($module['lane'] ?? 'native'));
@@ -369,12 +279,6 @@ trait Ultra_Cache_Engine_JS_Runtime_Registry_Trait
             $this->ultracache_frontend_runtime_requested_modules[$module_id] = true;
             if (empty($module['dependencies'])) {
                 $this->ultracache_frontend_runtime_auto_modules[$module_id] = true;
-            }
-        }
-        if (!$already_included || ($requested && !$already_requested)) {
-            $definitions = $this->ultracache_frontend_runtime_module_definitions();
-            foreach ((array) ($module['runtime_dependencies'] ?? array()) as $dependency) {
-                $this->ultracache_include_frontend_runtime_module($definitions[$dependency]['handle'], $requested);
             }
         }
         return $module;
@@ -533,27 +437,6 @@ trait Ultra_Cache_Engine_JS_Runtime_Registry_Trait
         foreach ($this->ultracache_frontend_runtime_module_definitions() as $module_id => $module) {
             if ($basename !== basename((string) ($module['asset'] ?? ''))) {
                 continue;
-            }
-            // A matching filename on a foreign host/path is not a plugin-owned
-            // runtime. Resolve ownership against the actual (possibly CDN-filtered)
-            // plugin asset URL before granting the helper's execution lane.
-            $expected = function_exists('ultracache_plugin_url')
-                ? parse_url(ultracache_plugin_url('assets/js/' . $module['asset'])) : false;
-            $candidate = parse_url($src);
-            if (!is_array($expected) || !is_array($candidate)
-                || (string) ($candidate['path'] ?? '') !== (string) ($expected['path'] ?? '')
-                || !empty($candidate['user']) || !empty($candidate['pass'])
-                || (!empty($candidate['scheme']) && !in_array(strtolower($candidate['scheme']), array('http', 'https'), true))) {
-                return array();
-            }
-            if (!empty($candidate['host'])) {
-                $expected_scheme = strtolower((string) ($expected['scheme'] ?? 'http'));
-                $candidate_scheme = strtolower((string) ($candidate['scheme'] ?? $expected_scheme));
-                $expected_port = (int) ($expected['port'] ?? ('https' === $expected_scheme ? 443 : 80));
-                $candidate_port = (int) ($candidate['port'] ?? ('https' === $candidate_scheme ? 443 : 80));
-                if (strtolower($candidate['host']) !== strtolower((string) ($expected['host'] ?? '')) || $candidate_port !== $expected_port) {
-                    return array();
-                }
             }
             $handle = (string) ($module['handle'] ?? '');
             $module['id'] = (string) $module_id;

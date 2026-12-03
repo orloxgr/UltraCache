@@ -46,7 +46,7 @@ trait Ultra_Cache_Engine_Elementor_Page_CSS_Dependency_Trait
      * WordPress uploads base in elementor/css/. Use wp_upload_dir() so custom
      * and multisite uploads layouts remain authoritative.
      *
-     * @return array{url:string,url_path:string,dir:string}|array{}
+     * @return array{url_path:string,dir:string}|array{}
      */
     private function get_elementor_page_css_dependency_roots()
     {
@@ -68,59 +68,9 @@ trait Ultra_Cache_Engine_Elementor_Page_CSS_Dependency_Trait
         $base_url_path = is_string($base_url_path) ? $base_url_path : '';
 
         return array(
-            'url' => rtrim($base_url, '/') . '/elementor/css/',
             'url_path' => '/' . ltrim(rtrim($base_url_path, '/') . '/elementor/css/', '/'),
             'dir' => trailingslashit(wp_normalize_path($base_dir)) . 'elementor/css/',
         );
-    }
-
-    /** Resolve only live LINK records with an explicitly owned origin and uploads path. */
-    private function collect_owned_elementor_css_dependency_records($html, array $roots, array $context)
-    {
-        if (!function_exists('ultracache_scan_raw_html_tags')) {
-            require_once dirname(__DIR__, 2) . '/core/html-tag-scanner-functions.php';
-        }
-        $origins = ultracache_http_hardening_trusted_frontend_origins();
-        $urls = array(home_url('/'), site_url('/'), (string) ($roots['url'] ?? ''));
-        $additional = (array) apply_filters('ultracache_elementor_css_dependency_additional_origins', array(), $roots, $context);
-        foreach (array_merge($urls, $additional) as $url) {
-            if (!is_string($url)) { continue; }
-            $origin = ultracache_http_hardening_origin_tuple($url);
-            if (is_array($origin)) { $origins[$origin['key']] = true; }
-        }
-        $base = (string) ($context['url'] ?? home_url('/'));
-        $tags = ultracache_scan_raw_html_tags($html, array('base', 'link'));
-        foreach ($tags as $tag) {
-            if ('base' !== $tag['name'] || $tag['closing']) { continue; }
-            $parser = new WP_HTML_Tag_Processor($tag['raw']);
-            if ($parser->next_tag('BASE') && is_string($parser->get_attribute('href'))) {
-                $href = (string) $parser->get_attribute('href');
-                if ('' !== $href) { $base = WP_Http::make_absolute_url($href, $base); }
-                break;
-            }
-        }
-        $expected = '/' . ltrim((string) $roots['url_path'], '/');
-        $records = array();
-        foreach ($tags as $tag) {
-            if ('link' !== $tag['name'] || $tag['closing']) { continue; }
-            $parser = new WP_HTML_Tag_Processor($tag['raw']);
-            if (!$parser->next_tag('LINK')) { continue; }
-            $href = $parser->get_attribute('href');
-            if (!is_string($href) || '' === $href || false === stripos($href, 'post-')) { continue; }
-            // WP_HTML_Tag_Processor already decodes attribute references once.
-            $parts = wp_parse_url($href);
-            if (!is_array($parts) || !empty($parts['user']) || !empty($parts['pass'])
-                || (empty($parts['scheme']) && !is_array(ultracache_http_hardening_origin_tuple($base)))) { continue; }
-            $absolute = WP_Http::make_absolute_url($href, $base);
-            $origin = ultracache_http_hardening_origin_tuple($absolute);
-            if (!is_array($origin) || empty($origins[$origin['key']])) { continue; }
-            $path = wp_parse_url($absolute, PHP_URL_PATH);
-            if (!is_string($path) || 0 !== strpos($path, $expected)
-                || 1 !== preg_match('/^post-([1-9][0-9]*)\.css$/', substr($path, strlen($expected)), $matches)) { continue; }
-            $records[] = array('processor' => $parser, 'href' => $href,
-                'post_id' => absint($matches[1]), 'offset' => $tag['offset'], 'tag' => $tag['raw']);
-        }
-        return $records;
     }
 
     /**
@@ -139,17 +89,6 @@ trait Ultra_Cache_Engine_Elementor_Page_CSS_Dependency_Trait
      */
     private function reconcile_elementor_page_css_dependencies($html, array $context = array())
     {
-        $result = $this->reconcile_elementor_page_css_content($html, $context);
-        if ('' !== $this->elementor_page_css_dependency_error && class_exists('Ultra_Cache_Error_History')) {
-            Ultra_Cache_Error_History::record('elementor_css', 'dependency_unresolved', $this->elementor_page_css_dependency_error,
-                array('url' => (string) ($context['url'] ?? ''), 'stage' => 'elementor-css',
-                    'detail' => wp_json_encode($this->elementor_page_css_dependency_diagnostics['failures'] ?? array())));
-        }
-        return $result;
-    }
-
-    private function reconcile_elementor_page_css_content($html, array $context = array())
-    {
         $this->elementor_page_css_dependency_error = '';
         $this->elementor_page_css_dependency_diagnostics = array(
             'source' => sanitize_key((string) ($context['source'] ?? '')),
@@ -163,7 +102,7 @@ trait Ultra_Cache_Engine_Elementor_Page_CSS_Dependency_Trait
             'failures' => array(),
         );
 
-        if (!is_string($html) || '' === $html || false === stripos($html, 'post-')) {
+        if (!is_string($html) || '' === $html || false === stripos($html, 'elementor/css/post-')) {
             return $html;
         }
 
@@ -173,44 +112,6 @@ trait Ultra_Cache_Engine_Elementor_Page_CSS_Dependency_Trait
             $this->elementor_page_css_dependency_diagnostics['failures'][] = 'html-tag-processor-unavailable';
             return $html;
         }
-
-        $roots = $this->get_elementor_page_css_dependency_roots();
-        if (empty($roots['url_path']) || empty($roots['dir'])) {
-            $this->elementor_page_css_dependency_error = 'Elementor CSS dependency roots could not be resolved from WordPress uploads.';
-            $this->elementor_page_css_dependency_diagnostics['failed'] = 1;
-            $this->elementor_page_css_dependency_diagnostics['failures'][] = 'uploads-root-unavailable';
-            return $html;
-        }
-
-        try {
-            $dependency_records = $this->collect_owned_elementor_css_dependency_records($html, $roots, $context);
-        } catch (Throwable $throwable) {
-            $this->elementor_page_css_dependency_error = 'Elementor CSS ownership discovery failed.';
-            $this->elementor_page_css_dependency_diagnostics['failed'] = 1;
-            $this->elementor_page_css_dependency_diagnostics['failures'][] = 'dependency-ownership-unavailable';
-            return $html;
-        }
-        // Foreign/inert/tag-looking references do not require a local provider.
-        if (empty($dependency_records)) { return $html; }
-
-        // Rendered, readable files need no document lookup or regeneration.
-        // Keep their authored href/version; provider metadata is not admission
-        // permission for HTML which already references a usable stylesheet.
-        $pending = array(); $ready_ids = array();
-        foreach ($dependency_records as $record) {
-            $post_id = (int) $record['post_id'];
-            $path = trailingslashit($roots['dir']) . 'post-' . $post_id . '.css';
-            if (is_file($path) && is_readable($path)) {
-                if (!isset($ready_ids[$post_id])) {
-                    $ready_ids[$post_id] = true;
-                    $this->elementor_page_css_dependency_diagnostics['discovered']++;
-                    $this->elementor_page_css_dependency_diagnostics['verified']++;
-                    $this->elementor_page_css_dependency_diagnostics['postIds'][] = $post_id;
-                }
-            } else { $pending[] = $record; }
-        }
-        $dependency_records = $pending;
-        if (!$dependency_records) { return $html; }
 
         $post_css_class = 'Elementor\\Core\\Files\\CSS\\Post';
         if (!class_exists($post_css_class)
@@ -225,6 +126,14 @@ trait Ultra_Cache_Engine_Elementor_Page_CSS_Dependency_Trait
             $this->elementor_page_css_dependency_error = 'Elementor runtime is unavailable for CSS dependency generation.';
             $this->elementor_page_css_dependency_diagnostics['failed'] = 1;
             $this->elementor_page_css_dependency_diagnostics['failures'][] = 'elementor-runtime-unavailable';
+            return $html;
+        }
+
+        $roots = $this->get_elementor_page_css_dependency_roots();
+        if (empty($roots['url_path']) || empty($roots['dir'])) {
+            $this->elementor_page_css_dependency_error = 'Elementor CSS dependency roots could not be resolved from WordPress uploads.';
+            $this->elementor_page_css_dependency_diagnostics['failed'] = 1;
+            $this->elementor_page_css_dependency_diagnostics['failures'][] = 'uploads-root-unavailable';
             return $html;
         }
 
@@ -247,15 +156,40 @@ trait Ultra_Cache_Engine_Elementor_Page_CSS_Dependency_Trait
             return $html;
         }
 
+        $expected_url_dir = '/' . ltrim((string) $roots['url_path'], '/');
         $expected_fs_dir = trailingslashit(wp_normalize_path((string) $roots['dir']));
         $seen = array();
-        $replacements = array();
+        $changed = false;
 
         try {
-            foreach ($dependency_records as $dependency_record) {
-                $processor = $dependency_record['processor'];
-                $decoded_href = $dependency_record['href'];
-                $post_id = $dependency_record['post_id'];
+            $processor = new WP_HTML_Tag_Processor($html);
+
+            while ($processor->next_tag('LINK')) {
+                $href = $processor->get_attribute('href');
+                if (!is_string($href) || '' === $href || false === stripos($href, 'post-')) {
+                    continue;
+                }
+
+                $decoded_href = html_entity_decode($href, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+                $href_path = wp_parse_url($decoded_href, PHP_URL_PATH);
+                if (!is_string($href_path) || '' === $href_path) {
+                    continue;
+                }
+
+                $href_path = '/' . ltrim($href_path, '/');
+                if (0 !== strpos($href_path, $expected_url_dir)) {
+                    continue;
+                }
+
+                $file_name = substr($href_path, strlen($expected_url_dir));
+                if (!is_string($file_name) || 1 !== preg_match('/^post-([1-9][0-9]*)\.css$/', $file_name, $matches)) {
+                    continue;
+                }
+
+                $post_id = absint($matches[1] ?? 0);
+                if ($post_id < 1) {
+                    continue;
+                }
 
                 if (!isset($seen[$post_id])) {
                     $seen[$post_id] = array(
@@ -338,7 +272,7 @@ trait Ultra_Cache_Engine_Elementor_Page_CSS_Dependency_Trait
                     $processor->remove_attribute('href');
                     $processor->remove_attribute('rel');
                     $processor->set_attribute('data-ultracache-elementor-css-empty', (string) $post_id);
-                    $replacements[] = array_merge($dependency_record, array('replacement' => $processor->get_updated_html()));
+                    $changed = true;
                     continue;
                 }
 
@@ -348,23 +282,17 @@ trait Ultra_Cache_Engine_Elementor_Page_CSS_Dependency_Trait
                     if (is_string($updated_href) && '' !== $updated_href && $updated_href !== $decoded_href) {
                         $processor->set_attribute('href', $updated_href);
                         $this->elementor_page_css_dependency_diagnostics['rewritten']++;
-                        $replacements[] = array_merge($dependency_record, array('replacement' => $processor->get_updated_html()));
+                        $changed = true;
                     }
                 }
             }
 
-            if (empty($replacements)) { return $html; }
-            $output = '';
-            $last = 0;
-            foreach ($replacements as $replacement) {
-                $offset = (int) $replacement['offset'];
-                $tag = (string) $replacement['tag'];
-                if ($offset < $last || substr($html, $offset, strlen($tag)) !== $tag
-                    || !is_string($replacement['replacement'])) { return $html; }
-                $output .= substr($html, $last, $offset - $last) . $replacement['replacement'];
-                $last = $offset + strlen($tag);
+            if (!$changed) {
+                return $html;
             }
-            return $output . substr($html, $last);
+
+            $updated_html = $processor->get_updated_html();
+            return is_string($updated_html) && '' !== $updated_html ? $updated_html : $html;
         } catch (Throwable $throwable) {
             $message = sanitize_text_field($throwable->getMessage());
             if ('' === $this->elementor_page_css_dependency_error) {

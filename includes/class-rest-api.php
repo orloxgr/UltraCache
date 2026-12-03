@@ -59,23 +59,12 @@ class Ultra_Cache_Rest_API
             return $response;
         }
 
-        // This route serves immutable public generated CSS, not admin state.
-        // Its content identity and canonical owned path are checked by the
-        // serving callback. Do not replace its public asset cache policy with
-        // private/no-store merely because it is delivered through REST.
-        if ('GET' === $request->get_method()
-            && preg_match('~^/ultracache/v1/fonts/delayed-style/[a-f0-9]{64}\.css$~D', $route)
-            && $response instanceof WP_REST_Response && 200 === $response->get_status()) {
-            return $response;
-        }
-
         if (!defined('DONOTCACHEPAGE')) {
             // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedConstantFound -- WordPress cache plugins use DONOTCACHEPAGE as the standard no-cache signal.
             define('DONOTCACHEPAGE', true);
         }
 
         if ($response instanceof WP_REST_Response || $response instanceof WP_HTTP_Response) {
-            if (ultracache_dashboard_messages_enabled()) { Ultra_Cache_Error_History::capture_rest_response($response, $request); }
             $response->header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0, private');
             $response->header('Pragma', 'no-cache');
             $response->header('Expires', 'Wed, 11 Jan 1984 05:00:00 GMT');

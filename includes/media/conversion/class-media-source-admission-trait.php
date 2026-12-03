@@ -23,22 +23,8 @@ trait Ultra_Cache_Media_Source_Admission_Trait
 	 * @return array<string,mixed>
 	 */
 	private function inspect_media_source_for_decode($source_file) {
-		return $this->apply_media_source_geometry_limits($this->inspect_media_source_header($source_file), $source_file);
-	}
-
-	/** Read header facts from the filesystem that owns the source. */
-	private function inspect_media_source_header($source_file) {
 		$source_file = (string) $source_file;
-		$filesystem = $this->optimized_storage_filesystem();
-		$native = $filesystem && get_class($filesystem) === 'WP_Filesystem_Direct';
-		if ($native) {
-			clearstatcache(true, $source_file);
-			$stat = @stat($source_file);
-		} else {
-			$stat = $this->get_optimized_source_fingerprint($source_file, true);
-		}
-		$key = ($filesystem ? spl_object_id($filesystem) : 0) . '|' . str_replace('\\', '/', $source_file)
-			. '|' . (int) ($stat['mtime'] ?? 0) . '|' . (int) ($stat['size'] ?? -1);
+		$key = str_replace('\\', '/', $source_file);
 		if (isset($this->media_source_decode_inspection_memo[$key])) {
 			return $this->media_source_decode_inspection_memo[$key];
 		}
@@ -56,18 +42,7 @@ trait Ultra_Cache_Media_Source_Admission_Trait
 		);
 
 		$dimensions = false;
-		$bytes = null;
-		if (!$native) {
-			try {
-				if (!$filesystem) { throw new RuntimeException('The source filesystem is unavailable.'); }
-				$bytes = $filesystem->get_contents(ultracache_filesystem_provider_path($filesystem, $source_file));
-				if (!is_string($bytes)) { throw new RuntimeException('The source image bytes could not be read.'); }
-				if ($bytes !== '') { $dimensions = @getimagesizefromstring($bytes); }
-			} catch (Throwable $error) {
-				ultracache_filesystem_failure('media source header read failed', array('path' => $source_file,
-					'context' => 'media_source_header', 'error' => $error->getMessage()));
-			}
-		} elseif (function_exists('wp_getimagesize')) {
+		if (function_exists('wp_getimagesize')) {
 			$dimensions = wp_getimagesize($source_file);
 		} elseif (function_exists('getimagesize')) {
 			// phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Decoder admission converts image-header warnings into a typed preflight failure.
@@ -75,15 +50,11 @@ trait Ultra_Cache_Media_Source_Admission_Trait
 		}
 
 		if (!is_array($dimensions) || !isset($dimensions[0], $dimensions[1])) {
-			if ($native) {
-				$dimensions = $this->inspect_avif_source_dimensions_with_imagick($source_file);
-			} elseif (is_string($bytes) && $bytes !== '') {
-				$dimensions = $this->with_native_media_source_file($source_file,
-					fn($path) => $this->inspect_avif_source_dimensions_with_imagick($source_file, $path), $bytes);
-			}
+			$dimensions = $this->inspect_avif_source_dimensions_with_imagick($source_file);
 		}
 
 		if (!is_array($dimensions) || !isset($dimensions[0], $dimensions[1])) {
+			$this->media_source_decode_inspection_memo[$key] = $result;
 			return $result;
 		}
 
@@ -96,72 +67,38 @@ trait Ultra_Cache_Media_Source_Admission_Trait
 		$result['mime']     = isset($dimensions['mime']) ? strtolower(trim((string) $dimensions['mime'])) : '';
 
 		if ($width <= 0 || $height <= 0) {
+			$this->media_source_decode_inspection_memo[$key] = $result;
 			return $result;
 		}
 
+		$max_dimension = (int) apply_filters('ultracache_media_decode_max_dimension', 65535, $source_file, $result);
+		$max_dimension = max(4096, min(262144, $max_dimension));
+		if ($width > $max_dimension || $height > $max_dimension) {
+			$result['code'] = 'source_dimensions_excessive';
+			$this->media_source_decode_inspection_memo[$key] = $result;
+			return $result;
+		}
 
 		if ($width > intdiv(PHP_INT_MAX, $height)) {
 			$result['code'] = 'source_pixel_count_excessive';
+			$this->media_source_decode_inspection_memo[$key] = $result;
 			return $result;
 		}
 
 		$pixels = $width * $height;
+		$max_pixels = (int) apply_filters('ultracache_media_decode_max_pixels', 160000000, $source_file, $result);
+		$max_pixels = max(16000000, min(1000000000, $max_pixels));
 		$result['pixels'] = $pixels;
+		if ($pixels > $max_pixels) {
+			$result['code'] = 'source_pixel_count_excessive';
+			$this->media_source_decode_inspection_memo[$key] = $result;
+			return $result;
+		}
 
 		$result['valid'] = true;
 		$result['code']  = '';
 		$this->media_source_decode_inspection_memo[$key] = $result;
 		return $result;
-	}
-
-	/** Give filename-based native readers the actual selected-provider bytes. */
-	private function with_native_media_source_file($source_file, callable $reader, $contents = null) {
-		$temp = '';
-		try {
-			if ($contents === null) {
-				$filesystem = $this->optimized_storage_filesystem();
-				if ($filesystem && get_class($filesystem) === 'WP_Filesystem_Direct') {
-					return $reader($source_file);
-				}
-				if (!$filesystem) { throw new RuntimeException('The source filesystem is unavailable.'); }
-				$contents = $filesystem->get_contents(ultracache_filesystem_provider_path($filesystem, $source_file));
-			}
-			if (!is_string($contents)) { throw new RuntimeException('The source image bytes could not be read.'); }
-			$temp = @tempnam(sys_get_temp_dir(), 'ultracache-source-');
-			if (!is_string($temp) || $temp === '') { throw new RuntimeException('The native image working copy could not be created.'); }
-			if (@file_put_contents($temp, $contents) !== strlen($contents)) { throw new RuntimeException('The native image working copy could not be written completely.'); }
-			unset($contents);
-			return $reader($temp);
-		} catch (Throwable $error) {
-			ultracache_filesystem_failure('native media source read failed', array('path' => $source_file,
-				'context' => 'media_native_source', 'error' => $error->getMessage()));
-			return false;
-		} finally {
-			if (is_string($temp) && $temp !== '' && is_file($temp) && !@unlink($temp)) {
-				ultracache_filesystem_failure('native media source cleanup failed', array('path' => $temp, 'context' => 'media_native_source_cleanup'));
-			}
-		}
-	}
-
-	/** Apply explicitly configured integration limits to current header facts. */
-	private function apply_media_source_geometry_limits(array $inspection, $source_file) {
-		if (empty($inspection['valid'])) {
-			return $inspection;
-		}
-		// No built-in pixel/dimension ceiling. Native encoders own their actual
-		// format limits; existing integration hooks can request explicit limits.
-		$max_dimension = max(0, (int) apply_filters('ultracache_media_decode_max_dimension', 0, $source_file, $inspection));
-		if ($max_dimension > 0 && ($inspection['width'] > $max_dimension || $inspection['height'] > $max_dimension)) {
-			$inspection['valid'] = false;
-			$inspection['code'] = 'source_dimensions_excessive';
-			return $inspection;
-		}
-		$max_pixels = max(0, (int) apply_filters('ultracache_media_decode_max_pixels', 0, $source_file, $inspection));
-		if ($max_pixels > 0 && $inspection['pixels'] > $max_pixels) {
-			$inspection['valid'] = false;
-			$inspection['code'] = 'source_pixel_count_excessive';
-		}
-		return $inspection;
 	}
 
 
@@ -172,11 +109,10 @@ trait Ultra_Cache_Media_Source_Admission_Trait
 	 * @param string $source_file Source AVIF path.
 	 * @return array<int|string,mixed>|false
 	 */
-	private function inspect_avif_source_dimensions_with_imagick($source_file, $native_file = null) {
+	private function inspect_avif_source_dimensions_with_imagick($source_file) {
 		$source_file = (string) $source_file;
 		$extension = strtolower((string) pathinfo($source_file, PATHINFO_EXTENSION));
-		$native_file = $native_file ?? $source_file;
-		$mime = function_exists('wp_get_image_mime') ? strtolower((string) wp_get_image_mime($native_file)) : '';
+		$mime = function_exists('wp_get_image_mime') ? strtolower((string) wp_get_image_mime($source_file)) : '';
 		if ('avif' !== $extension || 'image/avif' !== $mime || !$this->supports_imagick_avif_decode()) {
 			return false;
 		}
@@ -185,10 +121,26 @@ trait Ultra_Cache_Media_Source_Admission_Trait
 		}
 
 		$image = null;
+		$previous = array();
 		try {
 			$image = new Imagick();
+			if (method_exists($image, 'getResourceLimit') && method_exists($image, 'setResourceLimit') && defined('Imagick::RESOURCETYPE_MEMORY')) {
+				$limits = array(
+					array('type' => constant('Imagick::RESOURCETYPE_MEMORY'), 'limit' => 16 * 1024 * 1024),
+				);
+				if (defined('Imagick::RESOURCETYPE_MAP')) {
+					$limits[] = array('type' => constant('Imagick::RESOURCETYPE_MAP'), 'limit' => 64 * 1024 * 1024);
+				}
+				foreach ($limits as $limit) {
+					$type = (int) $limit['type'];
+					$previous[$type] = (int) $image->getResourceLimit($type);
+					if (!$image->setResourceLimit($type, (int) $limit['limit'])) {
+						return false;
+					}
+				}
+			}
 
-			if (!$image->pingImage($native_file)) {
+			if (!$image->pingImage($source_file)) {
 				return false;
 			}
 			$width = (int) $image->getImageWidth();
@@ -211,6 +163,11 @@ trait Ultra_Cache_Media_Source_Admission_Trait
 			return false;
 		} finally {
 			if (is_object($image)) {
+				if (!empty($previous) && method_exists($image, 'setResourceLimit')) {
+					foreach ($previous as $type => $limit) {
+						$image->setResourceLimit((int) $type, (int) $limit);
+					}
+				}
 				if (method_exists($image, 'clear')) {
 					$image->clear();
 				}
@@ -281,9 +238,9 @@ trait Ultra_Cache_Media_Source_Admission_Trait
 	}
 
 	/**
-	 * Keep the historical per-engine estimate for diagnostics and explicit budgets.
+	 * Estimate peak decoder bytes for the selected engine.
 	 *
-	 * GD uses the width * height * 4 * 1.8 bitmap estimate plus fixed
+	 * GD uses the audited width * height * 4 * 1.8 bitmap estimate plus bounded
 	 * allocator overhead. Imagick and the unknown WordPress image-editor path use
 	 * a more conservative Q16/pixel-cache estimate.
 	 *
@@ -306,25 +263,44 @@ trait Ultra_Cache_Media_Source_Admission_Trait
 	}
 
 	/**
-	 * Report native PHP headroom and explicitly configured integration budgets.
+	 * Return bounded PHP/runtime memory headroom for one decoder attempt.
 	 *
 	 * @param string              $engine     Decoder engine.
 	 * @param array<string,mixed> $inspection Source geometry.
-	 * @return array<string,int|bool>
+	 * @return array<string,int>
 	 */
 	private function get_media_decode_memory_state($engine, array $inspection) {
 		$memory_limit = function_exists('ultracache_parse_size_to_bytes')
-			? (int) ultracache_parse_size_to_bytes((string) ini_get('memory_limit')) : 0;
-		$memory_usage = max(0, (int) memory_get_usage(true));
-		$reserve = max(0, (int) apply_filters('ultracache_media_decode_memory_reserve_bytes', 0, $engine, $inspection));
-		$available = $memory_limit > 0 ? max(0, $memory_limit - $memory_usage - $reserve)
-			: max(0, (int) apply_filters('ultracache_media_decode_unlimited_memory_budget_bytes', 0, $engine, $inspection));
-		$configured = false !== has_filter('ultracache_media_decode_engine_memory_budget_bytes')
-			|| ($memory_limit <= 0 && false !== has_filter('ultracache_media_decode_unlimited_memory_budget_bytes'))
-			|| ($memory_limit > 0 && $reserve > 0);
-		$budget = max(0, (int) apply_filters('ultracache_media_decode_engine_memory_budget_bytes', $available, $engine, $inspection));
-		return array('limit' => $memory_limit, 'usage' => $memory_usage, 'reserve' => $reserve,
-			'available' => $budget, 'configured' => $configured);
+			? (int) ultracache_parse_size_to_bytes((string) ini_get('memory_limit'))
+			: 0;
+		$memory_usage = function_exists('memory_get_usage') ? max(0, (int) memory_get_usage(true)) : 0;
+
+		$reserve_default = 32 * 1024 * 1024;
+		if ($memory_limit > 0) {
+			$reserve_default = max(16 * 1024 * 1024, min(64 * 1024 * 1024, intdiv($memory_limit, 10)));
+		}
+		$reserve = (int) apply_filters('ultracache_media_decode_memory_reserve_bytes', $reserve_default, $engine, $inspection);
+		$reserve = max(8 * 1024 * 1024, min(256 * 1024 * 1024, $reserve));
+
+		if ($memory_limit > 0) {
+			$available = max(0, $memory_limit - $memory_usage - $reserve);
+		} else {
+			$available = (int) apply_filters('ultracache_media_decode_unlimited_memory_budget_bytes', 512 * 1024 * 1024, $engine, $inspection);
+			$available = max(64 * 1024 * 1024, min(2147483647, $available));
+		}
+
+		$filtered = (int) apply_filters('ultracache_media_decode_engine_memory_budget_bytes', $available, $engine, $inspection);
+		$filtered = max(0, min(2147483647, $filtered));
+		if ($memory_limit > 0) {
+			$filtered = min($filtered, $available);
+		}
+
+		return array(
+			'limit'     => $memory_limit,
+			'usage'     => $memory_usage,
+			'reserve'   => $reserve,
+			'available' => $filtered,
+		);
 	}
 
 	/**
@@ -371,14 +347,12 @@ trait Ultra_Cache_Media_Source_Admission_Trait
 		$result['memoryState'] = $memory;
 		$result['resourceBounded'] = ('imagick' === $engine && $this->can_apply_media_imagick_resource_limits());
 
-		// An estimate is not permission to attempt work under native limits.
-		// Only a deliberately configured integration budget constrains it.
-		if (!empty($memory['configured']) && $result['memoryBudget'] === 0) {
+		if ($result['memoryBudget'] < 8 * 1024 * 1024) {
 			$result['code'] = 'source_memory_budget_exceeded';
 			return $result;
 		}
 
-		if (!empty($memory['configured']) && !$result['resourceBounded'] && $estimated > $result['memoryBudget']) {
+		if (!$result['resourceBounded'] && $estimated > $result['memoryBudget']) {
 			$result['code'] = 'source_memory_budget_exceeded';
 			return $result;
 		}
@@ -416,64 +390,80 @@ trait Ultra_Cache_Media_Source_Admission_Trait
 	}
 
 	/**
-	 * Build only explicitly configured Imagick MEMORY and MAP limits.
+	 * Build bounded Imagick MEMORY and MAP limits for one source.
 	 *
 	 * @param array<string,mixed> $admission Decoder admission result.
 	 * @return array<string,int>
 	 */
-	private function get_media_imagick_resource_plan(array $admission, array $current = array()) {
-		$plan = array();
-		if (!empty($admission['memoryState']['configured'])) {
-			$plan['memory'] = max(0, (int) $admission['memoryBudget']);
-		}
-		foreach (array('memory', 'map') as $resource) {
-			$hook = 'ultracache_media_imagick_' . $resource . '_limit_bytes';
-			if (false !== has_filter($hook)) {
-				$plan[$resource] = max(0, (int) apply_filters($hook, $plan[$resource] ?? ($current[$resource] ?? 0), $admission));
-			}
-		}
-		return $plan;
+	private function get_media_imagick_resource_plan(array $admission) {
+		$budget = isset($admission['memoryBudget']) ? max(0, (int) $admission['memoryBudget']) : 0;
+		$estimated = isset($admission['estimatedBytes']) ? max(0, (int) $admission['estimatedBytes']) : 0;
+		$minimum = min($budget, 16 * 1024 * 1024);
+
+		$memory_default = min($budget, max($minimum, min(256 * 1024 * 1024, intdiv(max($estimated, $minimum), 2))));
+		$memory = (int) apply_filters('ultracache_media_imagick_memory_limit_bytes', $memory_default, $admission);
+		$memory = max(1, min(max(1, $budget), $memory));
+
+		$map_default = max($memory, min(1024 * 1024 * 1024, max($estimated, $this->multiply_media_decode_bytes_safely($memory, 2))));
+		$map = (int) apply_filters('ultracache_media_imagick_map_limit_bytes', $map_default, $admission);
+		$map = max($memory, min(2147483647, $map));
+
+		return array(
+			'memory' => $memory,
+			'map'    => $map,
+		);
 	}
 
 	/**
-	 * Apply explicitly configured Imagick limits; otherwise preserve native policy.
+	 * Apply Imagick resource limits before readImage().
 	 *
 	 * @param Imagick             $image     Empty Imagick instance.
 	 * @param array<string,mixed> $admission Decoder admission result.
 	 * @return array<string,mixed>|false
 	 */
 	private function apply_media_imagick_resource_limits($image, array $admission) {
-		$wanted = array();
-		if (!empty($admission['memoryState']['configured']) || false !== has_filter('ultracache_media_imagick_memory_limit_bytes')) {
-			$wanted['memory'] = 'Imagick::RESOURCETYPE_MEMORY';
-		}
-		if (false !== has_filter('ultracache_media_imagick_map_limit_bytes')) {
-			$wanted['map'] = 'Imagick::RESOURCETYPE_MAP';
-		}
-		if (!$wanted) {
+		if (!$this->can_apply_media_imagick_resource_limits()) {
 			return array('applied' => false, 'previous' => array());
 		}
-		$previous = $current = array();
-		try {
-			foreach ($wanted as $name => $constant) {
-				if (!defined($constant) || !method_exists($image, 'getResourceLimit') || !method_exists($image, 'setResourceLimit')) {
+
+		$plan = $this->get_media_imagick_resource_plan($admission);
+		$resources = array(
+			'memory' => array(
+				'type'  => constant('Imagick::RESOURCETYPE_MEMORY'),
+				'limit' => (int) $plan['memory'],
+			),
+		);
+		if (defined('Imagick::RESOURCETYPE_MAP')) {
+			$resources['map'] = array(
+				'type'  => constant('Imagick::RESOURCETYPE_MAP'),
+				'limit' => (int) $plan['map'],
+			);
+		}
+
+		$previous = array();
+		foreach ($resources as $name => $resource) {
+			$type = (int) $resource['type'];
+			try {
+				$previous[$name] = array(
+					'type'  => $type,
+					'limit' => (int) $image->getResourceLimit($type),
+				);
+			} catch (Throwable $e) {
+				$this->restore_media_imagick_resource_limits($image, $previous);
 				return false;
-				}
-				$type = constant($constant);
-				$current[$name] = (int) $image->getResourceLimit($type);
-				$previous[$name] = array('type' => $type, 'limit' => $current[$name]);
 			}
-			$plan = $this->get_media_imagick_resource_plan($admission, $current);
-			foreach ($plan as $name => $limit) {
-				if (!$image->setResourceLimit($previous[$name]['type'], $limit)) {
+
+			try {
+				if (!$image->setResourceLimit($type, max(1, (int) $resource['limit']))) {
 					$this->restore_media_imagick_resource_limits($image, $previous);
 					return false;
 				}
+			} catch (Throwable $e) {
+				$this->restore_media_imagick_resource_limits($image, $previous);
+				return false;
 			}
-		} catch (Throwable $e) {
-			$this->restore_media_imagick_resource_limits($image, $previous);
-			return false;
 		}
+
 		return array('applied' => true, 'previous' => $previous, 'plan' => $plan);
 	}
 
@@ -490,14 +480,8 @@ trait Ultra_Cache_Media_Source_Admission_Trait
 				continue;
 			}
 			try {
-				if (!$image->setResourceLimit((int) $resource['type'], (int) $resource['limit'])) {
-					throw new RuntimeException('Imagick did not restore the previous resource limit.');
-				}
+				$image->setResourceLimit((int) $resource['type'], max(1, (int) $resource['limit']));
 			} catch (Throwable $e) {
-				if (class_exists('Ultra_Cache_Error_History')) {
-					Ultra_Cache_Error_History::record('media_conversion', 'resource_restore_failed', $e->getMessage(),
-						array('stage' => 'resource_restore', 'resourceType' => (int) $resource['type'], 'previousLimit' => (int) $resource['limit']));
-				}
 				if (function_exists('ultracache_debug_log')) {
 					ultracache_debug_log('imagick resource limit restore failed', array('error' => $e->getMessage()));
 				}

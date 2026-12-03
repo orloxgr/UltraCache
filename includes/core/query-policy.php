@@ -22,8 +22,10 @@ function ultracache_normalize_query_policy_key($key)
         return '';
     }
 
-    // Query names are application data: case and punctuation are significant.
-    return (string) $key;
+    $key = strtolower((string) $key);
+    $key = preg_replace('/[^a-z0-9_-]/', '', $key);
+
+    return is_string($key) ? $key : '';
 }
 
 /**
@@ -40,7 +42,7 @@ function ultracache_normalize_query_policy_keys($keys)
 
     $normalized = array();
     foreach ((array) $keys as $key) {
-        $key = ultracache_normalize_query_policy_key(is_scalar($key) ? trim((string) $key) : $key);
+        $key = ultracache_normalize_query_policy_key($key);
         if ('' !== $key) {
             $normalized[$key] = true;
         }
@@ -53,10 +55,60 @@ function ultracache_normalize_query_policy_keys($keys)
 }
 
 /**
+ * Return the immutable security floor for query-string cache variants.
+ *
+ * @return array<int,string>
+ */
+function ultracache_get_query_cache_hard_blocked_defaults()
+{
+    return array(
+        '_ajax_nonce',
+        '_wpnonce',
+        'access_token',
+        'auth',
+        'auth_token',
+        'cancel_order',
+        'customer-logout',
+        'download_file',
+        'key',
+        'logout',
+        'nonce',
+        'order_key',
+        'pass',
+        'password',
+        'pay_for_order',
+        'pwd',
+        'redirect_to',
+        'rest_route',
+        'security',
+        'token',
+        'ultracache_bucket',
+        'ultracache_callback_profile',
+        'ultracache_probe_compression',
+        'ultracache_profile_bypass',
+        'ultracache_profile_run',
+        'ultracache_revalidate',
+        'ultracache_rt',
+        'ultracache_runtime_js_scan',
+        'ultracache_runtime_js_scan_id',
+        'ultracache_runtime_js_scan_token',
+        'ultracache_runtime_js_scan_nonce',
+        'ultracache_runtime_js_scan_mode',
+        'ultracache_runtime_js_scan_context',
+        'ultracache_rv',
+        'ultracache_sqlite_exposure_probe',
+        'ultracache_store_profile',
+        'ultracache_store_profile_verbose',
+        'ultracache_store_profile_verbose_settings',
+        'ultracache_varnish_canary',
+    );
+}
+
+/**
  * Build one normalized query-string cache policy projection.
  *
  * The fingerprint represents effective cache behavior. Configured allowlist
- * entries that are also explicitly excluded remain visible for diagnostics but do not
+ * entries that are also hard-blocked remain visible for diagnostics but do not
  * enter the effective allowlist or change the fingerprint.
  *
  * @param bool  $enabled             Query-string page-cache switch.
@@ -67,9 +119,10 @@ function ultracache_normalize_query_policy_keys($keys)
 function ultracache_build_query_cache_policy($enabled, $allowlist = array(), $excluded_query_args = array())
 {
     $configured_allowlist = ultracache_normalize_query_policy_keys($allowlist);
-    // The stored exclusion list is authoritative, including an intentional empty list.
-    // Keep the historical serialized field name for existing drop-in readers.
-    $hard_blocked_keys = ultracache_normalize_query_policy_keys($excluded_query_args);
+    $hard_blocked_keys = ultracache_normalize_query_policy_keys(array_merge(
+        ultracache_get_query_cache_hard_blocked_defaults(),
+        is_array($excluded_query_args) ? $excluded_query_args : preg_split('/\r?\n/', (string) $excluded_query_args)
+    ));
     $hard_lookup = array_fill_keys($hard_blocked_keys, true);
     $effective_allowlist = array_values(array_filter($configured_allowlist, static function ($key) use ($hard_lookup) {
         return !isset($hard_lookup[$key]);
@@ -77,14 +130,14 @@ function ultracache_build_query_cache_policy($enabled, $allowlist = array(), $ex
 
     $enabled = (bool) $enabled;
     $fingerprint_material = implode("\n", array(
-        'ultracache-query-cache-policy-v2',
+        'ultracache-query-cache-policy-v1',
         $enabled ? '1' : '0',
-        json_encode($effective_allowlist),
-        json_encode($hard_blocked_keys),
+        implode(',', $effective_allowlist),
+        implode(',', $hard_blocked_keys),
     ));
 
     return array(
-        'version' => 2,
+        'version' => 1,
         'enabled' => $enabled,
         'configured_allowlist' => $configured_allowlist,
         'allowlist' => $effective_allowlist,
@@ -136,9 +189,6 @@ function ultracache_normalize_query_cache_policy($policy, array $fallback = arra
  * Recursively normalize a query value using the same ordering contract as the
  * page-cache key builder.
  *
- * Numeric lists preserve application-visible order. Associative arrays sort
- * only their keys so equivalent map presentations remain canonical.
- *
  * @param mixed $value Query value.
  * @return mixed
  */
@@ -153,7 +203,10 @@ function ultracache_sort_query_policy_value($value)
     }
 
     if (array_keys($value) === range(0, count($value) - 1)) {
-        return array_values($value);
+        usort($value, static function ($a, $b) {
+            return strcmp((string) wp_json_encode($a), (string) wp_json_encode($b));
+        });
+        return $value;
     }
 
     ksort($value);
@@ -190,8 +243,8 @@ function ultracache_get_cache_significant_query_vars($query, array $settings = a
     $generic_enabled = !empty($policy['enabled']);
     $generic_lookup = array_fill_keys((array) ($policy['allowlist'] ?? array()), true);
 
-    $wpml_contract = function_exists('ultracache_multilingual_get_parameter_cache_contract')
-        ? ultracache_multilingual_get_parameter_cache_contract()
+    $wpml_contract = function_exists('ultracache_wpml_get_parameter_cache_contract')
+        ? ultracache_wpml_get_parameter_cache_contract()
         : array();
     if (function_exists('ultracache_wpml_normalize_parameter_cache_contract')) {
         $wpml_contract = ultracache_wpml_normalize_parameter_cache_contract($wpml_contract);
@@ -241,7 +294,6 @@ function ultracache_get_cache_significant_query_vars($query, array $settings = a
  * dimension are collapsed to the queryless page. Valid allowlisted query
  * dimensions and WPML parameter-language values remain present in canonical
  * key/value order so legitimate variants keep distinct purge targets.
- * Case-sensitive names remain distinct, matching PHP request variables.
  *
  * @param string $url      Absolute public page URL.
  * @param array  $settings UltraCache settings.
@@ -268,9 +320,11 @@ function ultracache_normalize_cache_significant_page_url($url, array $settings =
     $port = isset($parts['port']) ? ':' . absint($parts['port']) : '';
     $path = isset($parts['path']) && '' !== (string) $parts['path'] ? (string) $parts['path'] : '/';
     $base_url = $scheme . '://' . $host . $port . $path;
-    $raw_query = isset($parts['query']) ? (string) $parts['query'] : '';
 
-    $normalized_vars = ultracache_get_cache_significant_query_vars($raw_query, $settings);
+    $normalized_vars = ultracache_get_cache_significant_query_vars(
+        isset($parts['query']) ? (string) $parts['query'] : '',
+        $settings
+    );
     if (!empty($normalized_vars)) {
         $base_url .= '?' . http_build_query($normalized_vars, '', '&', PHP_QUERY_RFC3986);
     }
@@ -283,10 +337,10 @@ function ultracache_normalize_cache_significant_page_url($url, array $settings =
  *
  * LiteSpeed's documented query-key modifiers can remove exact or prefix-matched
  * query keys. UltraCache's canonical query contract additionally preserves the
- * allowed keys, canonicalizes associative-key order, preserves numeric-list
- * order, and emits RFC3986 encoding. Those requirements cannot be represented
- * by drop-only key modifiers without either fragmenting equivalent URLs or
- * aliasing distinct allowed values.
+ * allowed keys while sorting key order, recursively sorting structured values,
+ * and emitting RFC3986 encoding. Those requirements cannot be represented by
+ * drop-only key modifiers without either fragmenting equivalent URLs or aliasing
+ * distinct allowed values.
  *
  * @param array $policy Canonical query-cache policy.
  * @return array<string,mixed>
@@ -303,7 +357,6 @@ function ultracache_build_litespeed_query_cache_key_proof(array $policy = array(
         'reject_extra_keys' => true,
         'canonical_key_order' => true,
         'canonical_structured_value_order' => true,
-        'preserve_numeric_list_order' => true,
         'rfc3986_encoding' => true,
         'distinct_allowed_values' => true,
     );
@@ -312,13 +365,11 @@ function ultracache_build_litespeed_query_cache_key_proof(array $policy = array(
         'drop_prefix_query_key' => true,
         'canonical_key_order' => false,
         'canonical_structured_value_order' => false,
-        'preserve_numeric_list_order' => false,
         'rfc3986_encoding' => false,
     );
     $missing_capabilities = array(
         'canonical_key_order',
         'canonical_structured_value_order',
-        'preserve_numeric_list_order',
         'rfc3986_encoding',
     );
     $operation_contract = array(
@@ -333,7 +384,7 @@ function ultracache_build_litespeed_query_cache_key_proof(array $policy = array(
         ? 'native-query-key-modifiers-cannot-represent-ultracache-canonical-query'
         : 'query-cache-policy-disabled-or-empty';
     $fingerprint_material = implode("\n", array(
-        'ultracache-litespeed-query-key-proof-v3',
+        'ultracache-litespeed-query-key-proof-v2',
         (string) ($policy['fingerprint'] ?? ''),
         $status,
         $reason,
@@ -350,7 +401,7 @@ function ultracache_build_litespeed_query_cache_key_proof(array $policy = array(
     ));
 
     return array(
-        'version' => 3,
+        'version' => 2,
         'status' => $status,
         'verified' => false,
         'strategy' => 'native-query-key-modifiers',

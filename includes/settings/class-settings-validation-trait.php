@@ -12,21 +12,6 @@ if (!defined('ABSPATH')) {
 trait Ultra_Cache_WP_Settings_Validation_Trait
 {
 
-    /** HTML inheritance is a policy, not a copied number that becomes stale. */
-    public static function sanitize_fragment_lifetime($value)
-    {
-        return is_numeric($value) ? max(0, min(2147483647, (int) $value)) : 'html';
-    }
-
-    /** Resolve the same Fresh TTL setting used by the HTML storage owner. */
-    public static function get_fragment_default_lifetime(array $settings)
-    {
-        $lifetime = self::sanitize_fragment_lifetime($settings['fragmentLifetime'] ?? 'html');
-        return 'html' === $lifetime
-            ? self::sanitize_bounded_integer_setting($settings['cacheFreshTtlMinutes'] ?? 1440, 1440, 1, 525600) * MINUTE_IN_SECONDS
-            : $lifetime;
-    }
-
 
     /**
      * Sanitize the registered settings option through the canonical settings map.
@@ -40,11 +25,10 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
             add_settings_error(
                 ULTRACACHE_SETTINGS_KEY,
                 'ultracache_settings_invalid_payload',
-                __('UltraCache settings must be submitted as an array. The previously saved settings were kept.', 'ultracache'),
+                __('UltraCache settings must be submitted as an array. Safe defaults were used.', 'ultracache'),
                 'error'
             );
-            $previous = get_option(ULTRACACHE_SETTINGS_KEY, array());
-            return is_array($previous) && !empty($previous) ? $previous : self::get_dashboard_defaults();
+            return self::get_dashboard_defaults();
         }
 
         if (
@@ -60,7 +44,82 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
             $value['sqliteDatabaseSizeMb'] = 256;
         }
 
+        if (
+            array_key_exists('mediaStaleWorkerThreshold', $value)
+            && !self::validate_media_stale_worker_threshold($value['mediaStaleWorkerThreshold'])
+        ) {
+            add_settings_error(
+                ULTRACACHE_SETTINGS_KEY,
+                'ultracache_invalid_media_stale_worker_threshold',
+                __('Pause after stale workers must be a whole number greater than zero. The default value of 3 was used.', 'ultracache'),
+                'error'
+            );
+            $value['mediaStaleWorkerThreshold'] = 3;
+        }
+
         return self::sanitize_dashboard_settings($value, false);
+    }
+
+
+
+    /**
+     * Return the WordPress REST schema used by every stale-worker threshold input path.
+     *
+     * @return array<string,mixed>
+     */
+    private static function get_media_stale_worker_threshold_schema()
+    {
+        return array(
+            'type'    => 'integer',
+            'minimum' => 1,
+        );
+    }
+
+
+
+    /**
+     * Validate a stale-worker threshold with the WordPress REST schema validator.
+     *
+     * @param mixed $value Candidate value.
+     * @return bool
+     */
+    private static function validate_media_stale_worker_threshold($value)
+    {
+        $validated = rest_validate_value_from_schema(
+            $value,
+            self::get_media_stale_worker_threshold_schema(),
+            'mediaStaleWorkerThreshold'
+        );
+
+        return true === $validated;
+    }
+
+
+
+    /**
+     * Sanitize a stale-worker threshold with the WordPress REST schema sanitizer.
+     *
+     * @param mixed $value   Candidate value.
+     * @param int   $default Safe fallback.
+     * @return int
+     */
+    private static function sanitize_media_stale_worker_threshold($value, $default = 3)
+    {
+        if (!self::validate_media_stale_worker_threshold($value)) {
+            return max(1, absint($default));
+        }
+
+        $sanitized = rest_sanitize_value_from_schema(
+            $value,
+            self::get_media_stale_worker_threshold_schema(),
+            'mediaStaleWorkerThreshold'
+        );
+
+        if (is_wp_error($sanitized)) {
+            return max(1, absint($default));
+        }
+
+        return max(1, absint($sanitized));
     }
 
 
@@ -76,6 +135,40 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
         );
 
         return in_array($policy, $allowed, true) ? $policy : 'plugin_only';
+    }
+
+
+
+    private static function sanitize_cookie_pattern_line($line)
+    {
+        $line = trim((string) $line);
+        if ('' === $line) {
+            return '';
+        }
+
+        $line = preg_replace('/[\x00-\x1F\x7F]/', '', $line);
+        $line = is_string($line) ? trim($line) : '';
+        if ('' === $line) {
+            return '';
+        }
+
+        // Cookie names are case-sensitive in the browser, but matching here
+        // is intentionally case-insensitive and pattern-like. Keep only
+        // characters valid for cookie names plus '*' as a visible wildcard.
+        $line = preg_replace('/[^A-Za-z0-9_\-.\*]/', '', $line);
+        $line = is_string($line) ? trim($line) : '';
+        if ('' === $line || '*' === $line) {
+            return '';
+        }
+
+        return $line;
+    }
+
+
+
+    private static function sanitize_cookie_pattern_setting($value, $limit = 200)
+    {
+        return self::normalize_multiline_setting_with_callback($value, array(__CLASS__, 'sanitize_cookie_pattern_line'), $limit);
     }
 
 
@@ -157,7 +250,7 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
 
 
 
-    private static function normalize_multiline_setting_with_callback($value, callable $callback)
+    private static function normalize_multiline_setting_with_callback($value, callable $callback, $limit = 200)
     {
         $lines = self::parse_textarea_setting($value);
         $normalized = array();
@@ -169,6 +262,9 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
             }
 
             $normalized[$sanitized] = $sanitized;
+            if (count($normalized) >= max(1, absint($limit))) {
+                break;
+            }
         }
 
         return implode("\n", array_values($normalized));
@@ -176,17 +272,40 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
 
 
 
-    private static function sanitize_setting_key_line($value)
+    private static function get_reserved_setting_keys()
     {
-        // These lists contain query names, not JavaScript object property names.
-        return is_scalar($value) ? trim((string) $value) : '';
+        return array(
+            '__proto__',
+            'constructor',
+            'prototype',
+        );
     }
 
 
 
-    private static function sanitize_setting_key_list($value)
+    private static function sanitize_setting_key_line($value)
     {
-        return self::normalize_multiline_setting_with_callback($value, array(__CLASS__, 'sanitize_setting_key_line'));
+        $value = strtolower(trim((string) $value));
+        if ('' === $value) {
+            return '';
+        }
+
+        if (!preg_match('/^[a-z0-9_-]{1,64}$/', $value)) {
+            return '';
+        }
+
+        if (in_array($value, self::get_reserved_setting_keys(), true)) {
+            return '';
+        }
+
+        return $value;
+    }
+
+
+
+    private static function sanitize_setting_key_list($value, $limit = 200)
+    {
+        return self::normalize_multiline_setting_with_callback($value, array(__CLASS__, 'sanitize_setting_key_line'), $limit);
     }
 
 
@@ -215,8 +334,8 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
             return '';
         }
 
-        if ('/' === $rule || '/*' === $rule) {
-            return $rule;
+        if ('/' === $rule) {
+            return '';
         }
 
         if (false !== strpos($rule, '//')) {
@@ -250,179 +369,12 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
 
 
 
-    private static function sanitize_excluded_paths_setting($value)
+    private static function sanitize_excluded_paths_setting($value, $limit = 200)
     {
-        return self::normalize_multiline_setting_with_callback($value, array(__CLASS__, 'sanitize_excluded_path_line'));
+        return self::normalize_multiline_setting_with_callback($value, array(__CLASS__, 'sanitize_excluded_path_line'), $limit);
     }
 
 
-
-    /** Parse without allowing PHP's out-of-range float-to-int wraparound. */
-    private static function parse_non_negative_integer_setting($value)
-    {
-        if (is_int($value)) {
-            return $value >= 0 ? $value : false;
-        }
-        if (is_string($value)) {
-            $value = trim($value);
-            if (preg_match('/^\+?\d+$/', $value)) {
-                $digits = ltrim(ltrim($value, '+'), '0');
-                $digits = '' === $digits ? '0' : $digits;
-                $maximum = (string) PHP_INT_MAX;
-                if (strlen($digits) > strlen($maximum)
-                    || (strlen($digits) === strlen($maximum) && strcmp($digits, $maximum) > 0)) {
-                    return false;
-                }
-                return (int) $digits;
-            }
-            // A JSON string retains decimal digits that a float would round.
-            // Normalize an integral decimal/exponent notation before casting.
-            if (!preg_match('/^(?<sign>[+-]?)(?:(?<whole>\d+)(?:\.(?<fraction>\d*))?|\.(?<leading_fraction>\d+))(?:[eE](?<exponent>[+-]?\d+))?$/D', $value, $parts)) {
-                return false;
-            }
-            $fraction = isset($parts['leading_fraction']) && '' !== $parts['leading_fraction']
-                ? $parts['leading_fraction'] : ($parts['fraction'] ?? '');
-            $digits = ltrim(($parts['whole'] ?? '') . $fraction, '0');
-            if ('' === $digits) {
-                return 0;
-            }
-            if ('-' === $parts['sign']) {
-                return false;
-            }
-            $digit_count = strlen($digits);
-            $fraction_count = strlen($fraction);
-            $native_digits = strlen((string) PHP_INT_MAX);
-            $bound = max($digit_count, $fraction_count);
-            $bound = $bound > PHP_INT_MAX - $native_digits ? PHP_INT_MAX : $bound + $native_digits;
-            $exponent_text = $parts['exponent'] ?? '0';
-            $exponent_digits = ltrim(ltrim($exponent_text, '+-'), '0');
-            $exponent_digits = '' === $exponent_digits ? '0' : $exponent_digits;
-            $bound_text = (string) $bound;
-            // Beyond this value-derived bound, a nonzero quantity necessarily
-            // overflows the native integer or has a nonzero fractional part.
-            if (strlen($exponent_digits) > strlen($bound_text)
-                || (strlen($exponent_digits) === strlen($bound_text) && strcmp($exponent_digits, $bound_text) > 0)) {
-                return false;
-            }
-            $exponent = (int) $exponent_digits;
-            $remove = 0;
-            if (0 === strpos($exponent_text, '-')) {
-                if ($exponent > $digit_count || $fraction_count > $digit_count - $exponent) {
-                    return false;
-                }
-                $remove = $exponent + $fraction_count;
-            } elseif ($exponent >= $fraction_count) {
-                $append = $exponent - $fraction_count;
-                if ($digit_count > $native_digits || $append > $native_digits - $digit_count) {
-                    return false;
-                }
-                $digits .= str_repeat('0', $append);
-            } else {
-                $remove = $fraction_count - $exponent;
-            }
-            if ($remove > 0) {
-                if ($remove >= $digit_count || strspn($digits, '0', $digit_count - $remove) !== $remove) {
-                    return false;
-                }
-                $digits = substr($digits, 0, $digit_count - $remove);
-            }
-            return self::parse_non_negative_integer_setting($digits);
-        }
-        if (is_float($value) && is_finite($value) && $value >= 0 && floor($value) === $value
-            && $value < -1.0 * PHP_INT_MIN) {
-            return (int) $value;
-        }
-        return false;
-    }
-
-    /** Validate only a selected CSS setting, before its original write. */
-    public static function validate_css_bundle_cleanup_setting($value, $field)
-    {
-        $parsed = self::parse_non_negative_integer_setting($value);
-        if (false === $parsed) {
-            return new WP_Error('ultracache_invalid_css_cleanup_integer',
-                sprintf(self::maybe_translate('%s must be a non-negative whole number representable by this server. The previous settings were preserved.'), $field));
-        }
-        if ('cssBundleCleanupGraceHours' === $field
-            && $parsed > intdiv(PHP_INT_MAX - time(), HOUR_IN_SECONDS)) {
-            return new WP_Error('ultracache_css_cleanup_timestamp_out_of_range',
-                self::maybe_translate('CSS bundle cleanup grace hours cannot be stored as a retirement timestamp on this server. The previous settings were preserved.'));
-        }
-        return true;
-    }
-
-    /** Normalize selected quantities; re-sending an unchanged legacy value is no new choice. */
-    public static function normalize_css_bundle_cleanup_patch(array $patch, array $previous)
-    {
-        $enabling_custom = 'custom' === ($patch['cssBundleCleanupGraceMode'] ?? $previous['cssBundleCleanupGraceMode'] ?? 'automatic')
-            && 'custom' !== ($previous['cssBundleCleanupGraceMode'] ?? 'automatic');
-        if ($enabling_custom && !array_key_exists('cssBundleCleanupGraceHours', $patch)) {
-            $patch['cssBundleCleanupGraceHours'] = $previous['cssBundleCleanupGraceHours'] ?? 48;
-        }
-        foreach (array('cssBundleCleanupGraceHours', 'cssBundleCleanupDeleteLimit') as $field) {
-            if (!array_key_exists($field, $patch)) {
-                continue;
-            }
-            $value = $patch[$field];
-            $old = $previous[$field] ?? null;
-            // JSON numbers return through JavaScript as doubles, including old
-            // PHP integers beyond the exact integer precision of a double.
-            $unchanged = $value === $old
-                || (is_float($value) && is_int($old) && $value === (float) $old)
-                || (is_string($value) && is_int($old) && self::parse_non_negative_integer_setting($value) === $old);
-            if ($unchanged && !($enabling_custom && 'cssBundleCleanupGraceHours' === $field)) {
-                $patch[$field] = $old;
-                continue;
-            }
-            $value = $unchanged ? $old : $value;
-            $validation = self::validate_css_bundle_cleanup_setting($value, $field);
-            if (is_wp_error($validation)) {
-                return $validation;
-            }
-            $patch[$field] = self::parse_non_negative_integer_setting($value);
-        }
-        return $patch;
-    }
-
-    /** Normalize a selected background-operation rate without wrapping its integer. */
-    public static function normalize_varnish_invalidation_rate_patch(array $patch, array $previous)
-    {
-        $field = 'varnishInvalidationsPerMinute';
-        if (!array_key_exists($field, $patch)) {
-            return $patch;
-        }
-        $value = $patch[$field];
-        $old = $previous[$field] ?? null;
-        if ($value === $old || (is_float($value) && is_int($old) && $value === (float) $old)) {
-            $patch[$field] = $old;
-            return $patch;
-        }
-        $parsed = self::parse_non_negative_integer_setting($value);
-        if (false === $parsed) {
-            return new WP_Error('ultracache_invalid_varnish_invalidation_rate',
-                self::maybe_translate('Varnish invalidations per minute must be a non-negative whole number representable by this server. The previous settings were preserved.'));
-        }
-        $patch[$field] = $parsed;
-        return $patch;
-    }
-
-    /** Preserve positive legacy overflow as unwritable, never as immediate expiry. */
-    private static function sanitize_non_negative_integer_setting($value, $default)
-    {
-        $parsed = self::parse_non_negative_integer_setting($value);
-        if (false !== $parsed) {
-            return $parsed;
-        }
-        return is_numeric($value) && (float) $value >= -1.0 * PHP_INT_MIN
-            ? PHP_INT_MAX : (int) $default;
-    }
-
-    private static function css_bundle_cleanup_hours_to_seconds($hours)
-    {
-        $hours = self::sanitize_non_negative_integer_setting($hours, 48);
-        return $hours > intdiv(PHP_INT_MAX, HOUR_IN_SECONDS)
-            ? PHP_INT_MAX : $hours * HOUR_IN_SECONDS;
-    }
 
     private static function sanitize_positive_integer_setting($value, $default, $min = 1)
     {
@@ -529,7 +481,7 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
             return array();
         }
 
-        return explode("\n", $normalized);
+        return array_values(array_unique(array_filter(array_map('trim', explode("\n", $normalized)))));
     }
 
 
@@ -619,8 +571,7 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
 
     private static function validate_sqlite_database_size_mb($value)
     {
-        return true === rest_validate_value_from_schema($value,
-            array('type' => 'integer', 'enum' => array(32, 64, 128, 256, 512, 1024, 2048)), 'sqliteDatabaseSizeMb');
+        return in_array(absint($value), array(32, 64, 128, 256, 512, 1024, 2048), true);
     }
 
 
@@ -671,30 +622,42 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
 
 
 
-    private static function sanitize_redis_timeout_ms($value)
+    private static function sanitize_redis_username($value)
     {
-        if (is_string($value)) {
-            $value = trim($value);
-            return preg_match('/^-?\d+$/D', $value) ? (int) $value : 200;
+        $value = trim((string) $value);
+        if ('' === $value) {
+            return '';
         }
-        return is_int($value) ? $value : 200;
+
+        $value = preg_replace('/[\r\n\t\0\x0B]+/', '', $value);
+        $value = trim((string) $value);
+        if (strlen($value) > 128) {
+            $value = substr($value, 0, 128);
+        }
+
+        return sanitize_text_field($value);
     }
+
+
 
     private static function sanitize_redis_database($value)
     {
-        if (is_string($value)) {
-            $value = trim($value);
-            return preg_match('/^-?\d+$/D', $value) ? (int) $value : 0;
-        }
-        return is_int($value) ? $value : 0;
+        return self::sanitize_bounded_integer_setting($value, 0, 0, 15);
     }
 
 
 
     private static function sanitize_redis_prefix($value)
     {
-        $value = (string) $value;
-        return '' === $value || ':' === substr($value, -1) ? $value : $value . ':';
+        $value = trim((string) $value);
+        if ('' === $value) {
+            return '';
+        }
+
+        $value = preg_replace('/[^A-Za-z0-9:_\-]/', '', $value);
+        $value = trim((string) $value, ':');
+
+        return '' === $value ? '' : $value . ':';
     }
 
 
@@ -732,6 +695,53 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
 
 
 
+    private static function get_varnish_site_host_candidates()
+    {
+        $hosts = array();
+        $home_host = wp_parse_url(home_url('/'), PHP_URL_HOST);
+        if ($home_host) {
+            $hosts[] = self::normalize_varnish_compare_host($home_host);
+        }
+
+        foreach (array('HTTP_HOST', 'SERVER_NAME', 'SERVER_ADDR', 'LOCAL_ADDR') as $key) {
+            $server_value = function_exists('ultracache_server_value') ? ultracache_server_value($key) : '';
+            if ('' !== $server_value) {
+                $hosts[] = self::normalize_varnish_compare_host(sanitize_text_field($server_value));
+            }
+        }
+
+        $expanded = array();
+        foreach ($hosts as $host) {
+            if ('' === $host) {
+                continue;
+            }
+            $expanded[] = $host;
+            $expanded[] = 'www.' . $host;
+        }
+
+        return array_values(array_unique(array_filter($expanded)));
+    }
+
+
+
+    private static function get_varnish_http_endpoint_block_message($host, $port)
+    {
+        $host = self::normalize_varnish_compare_host($host);
+        $port = (int) $port;
+
+        if ('' === $host || $port <= 0) {
+            return self::maybe_translate('Invalid Varnish HTTP endpoint. Use host:port, for example 127.0.0.1:82.');
+        }
+
+        if (in_array($host, self::get_varnish_site_host_candidates(), true) && in_array($port, array(80, 443, 8443), true)) {
+            return self::maybe_translate_sprintf('Blocked unsafe Varnish endpoint %1$s:%2$d because it points to the public WordPress frontend. Use a configured Varnish listener such as 127.0.0.1:82, varnish.internal:82, or Admin mode such as 127.0.0.1:6082.', $host, $port);
+        }
+
+        return '';
+    }
+
+
+
     private static function validate_varnish_http_endpoint($terminal)
     {
         $terminal = trim((string) $terminal);
@@ -747,9 +757,14 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
         }
 
         list($scheme, $host, $port) = self::parse_varnish_http_terminal($terminal);
-        if (!in_array($scheme, array('http', 'https'), true) || '' === self::normalize_varnish_compare_host($host) || $port <= 0) {
+        if (!in_array($scheme, array('http', 'https'), true) || '' === $host || $port <= 0) {
             return array('valid' => false, 'message' => self::maybe_translate('Invalid Varnish HTTP endpoint. Use host:port or an explicit http(s) URL.'));
         }
+        $message = self::get_varnish_http_endpoint_block_message($host, $port);
+        if ('' !== $message) {
+            return array('valid' => false, 'message' => $message, 'scheme' => $scheme, 'host' => $host, 'port' => $port);
+        }
+
         return array('valid' => true, 'message' => '', 'scheme' => $scheme, 'host' => $host, 'port' => $port);
     }
 
@@ -864,7 +879,7 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
     private static function sanitize_media_quality($value)
     {
         $value = strtolower(trim((string) $value));
-        return in_array($value, array('original', 'high', 'balanced', 'compact', 'smallest', 'smaller', 'minimum'), true) ? $value : 'compact';
+        return in_array($value, array('original', 'high', 'balanced', 'compact', 'smallest'), true) ? $value : 'balanced';
     }
 
 
@@ -902,7 +917,7 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
         }
 
         if (is_int($value) || is_float($value)) {
-            return in_array($value, array(0, 0.0, 1, 1.0), true) ? 1.0 === (float) $value : (bool) $default;
+            return 0 !== (int) $value;
         }
 
         if (is_string($value)) {
@@ -924,28 +939,7 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
             return (bool) $default;
         }
 
-        return (bool) $default;
-    }
-
-    /** Translate explicitly supplied legacy base flags before merging a patch. */
-    public static function normalize_javascript_strategy_patch(array $patch, array $current = array())
-    {
-        if (array_key_exists('javascriptStrategy', $patch)) {
-            $strategy = self::sanitize_javascript_strategy($patch['javascriptStrategy']);
-        } elseif (array_key_exists('deferJsEnabled', $patch) || array_key_exists('delayAllJsEnabled', $patch)) {
-            $strategy = self::sanitize_javascript_strategy($current['javascriptStrategy'] ?? 'off');
-            $defer = array_key_exists('deferJsEnabled', $patch) ? self::normalize_boolean_setting_value($patch['deferJsEnabled'], false) : null;
-            $delay = array_key_exists('delayAllJsEnabled', $patch) ? self::normalize_boolean_setting_value($patch['delayAllJsEnabled'], false) : null;
-            if (true === $delay) { $strategy = 'delay'; }
-            elseif (true === $defer) { $strategy = 'defer'; }
-            elseif (('delay' === $strategy && false === $delay) || ('defer' === $strategy && false === $defer)) { $strategy = 'off'; }
-        } else {
-            return $patch;
-        }
-        $patch['javascriptStrategy'] = $strategy;
-        $patch['deferJsEnabled'] = 'defer' === $strategy;
-        $patch['delayAllJsEnabled'] = 'delay' === $strategy;
-        return $patch;
+        return !empty($value);
     }
 
 
@@ -1020,89 +1014,124 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
 
 
 
-    /** Literal site decisions; recognition never grants cookie creation. */
-    public static function sanitize_cookie_delivery_decisions($value)
+    private static function migrate_legacy_cron_warm_master_setting(array $settings)
     {
-        $decisions = array();
-        foreach ((array) $value as $name => $raw) {
-            $row = is_object($raw) ? (array) $raw : $raw;
-            if (!is_string($name) || !ultracache_cookie_policy_valid_name($name) || !is_array($row)
-                || count($row) !== 2 || !in_array($row['delivery'] ?? null, array('native', 'server'), true)
-                || !is_string($row['reviewedContext'] ?? null)
-                || !preg_match('/\A(?:[a-f0-9]{64})?\z/D', $row['reviewedContext'])) { continue; }
-            $decisions[$name] = array('delivery' => $row['delivery'], 'reviewedContext' => $row['reviewedContext']);
+        // The removed Cron Warm Up master switch is accepted only as a legacy
+        // migration input. Existing automatic triggers remain enabled only when
+        // both the old master and the corresponding trigger were enabled.
+        if (!array_key_exists('cronWarmEnabled', $settings)) {
+            return $settings;
         }
-        ksort($decisions, SORT_STRING); return $decisions;
+
+        $legacy_cron_warm_enabled = self::normalize_boolean_setting_value(
+            $settings['cronWarmEnabled'],
+            false
+        );
+        $settings['cronWarmStartAfterCleanup'] = $legacy_cron_warm_enabled
+            && self::normalize_boolean_setting_value($settings['cronWarmStartAfterCleanup'] ?? false, false);
+        $settings['cronWarmStartAfterManualPurge'] = $legacy_cron_warm_enabled
+            && self::normalize_boolean_setting_value($settings['cronWarmStartAfterManualPurge'] ?? false, false);
+        unset($settings['cronWarmEnabled']);
+
+        return $settings;
     }
 
-    public static function sanitize_fragment_delivery_modes($value)
+
+    /**
+     * Initialize the new upload and replacement format contracts from the
+     * existing rewrite format when an installation has not saved them yet.
+     *
+     * @param array $settings Raw dashboard settings.
+     * @return array
+     */
+    private static function migrate_split_media_format_settings(array $settings)
     {
-        $modes = array();
-        foreach ((array) $value as $id => $mode) {
-            if (is_string($id) && '' !== $id && sanitize_key($id) === $id
-                && in_array($mode, array('native', 'esi', 'ajax'), true)) { $modes[$id] = $mode; }
+        $legacy_output_format = self::sanitize_media_output_mode($settings['mediaOutputMode'] ?? 'webp');
+
+        if (!array_key_exists('mediaUploadFormat', $settings)) {
+            $settings['mediaUploadFormat'] = $legacy_output_format;
         }
-        ksort($modes, SORT_STRING);
-        return $modes;
+
+        if (!array_key_exists('mediaReplacementFormat', $settings)) {
+            $settings['mediaReplacementFormat'] = $legacy_output_format;
+        }
+
+        return $settings;
     }
 
-    public static function sanitize_fragment_ajax_timing($value)
+
+
+    /**
+     * Remove the legacy Scroll delayed-JS release trigger.
+     *
+     * Existing installations/imports that had Scroll enabled are migrated to
+     * the four explicit interaction triggers that remain supported. The legacy
+     * key is retained as accepted input for backward-compatible imports, but
+     * canonical settings always persist it disabled.
+     *
+     * @param array $settings Raw dashboard settings.
+     * @return array
+     */
+    private static function migrate_removed_delayed_js_scroll_trigger_setting(array $settings)
     {
-        $timings = array();
-        foreach ((array) $value as $id => $raw) {
-            $row = is_object($raw) ? (array) $raw : $raw;
-            if (!is_string($id) || '' === $id || sanitize_key($id) !== $id || !is_array($row)
-                || count($row) !== 2 || !in_array($row['trigger'] ?? null, array('immediate', 'load', 'viewport'), true)
-                || !is_int($row['delayMs'] ?? null) || $row['delayMs'] < 0 || $row['delayMs'] > 2147483647) { continue; }
-            $timings[$id] = array('trigger' => $row['trigger'], 'delayMs' => $row['delayMs']);
+        if (!array_key_exists('delayedJsAutostartScrollEnabled', $settings)) {
+            return $settings;
         }
-        ksort($timings, SORT_STRING);
-        return $timings;
+
+        $scroll_enabled = self::normalize_boolean_setting_value(
+            $settings['delayedJsAutostartScrollEnabled'],
+            false
+        );
+        $settings['delayedJsAutostartScrollEnabled'] = false;
+
+        if ($scroll_enabled) {
+            $settings['delayedJsAutostartMousemoveEnabled'] = true;
+            $settings['delayedJsAutostartKeyboardEnabled'] = true;
+            $settings['delayedJsAutostartTouchPointerEnabled'] = true;
+            $settings['delayedJsAutostartClickEnabled'] = true;
+        }
+
+        return $settings;
     }
 
-    public static function sanitize_fragment_policy_map($value, $kind)
+    /**
+     * Restore the explicit Varnish enable switch without changing the behavior
+     * of installations that used the connection marker as the runtime gate.
+     *
+     * @param array $settings Raw dashboard settings.
+     * @return array
+     */
+    private static function migrate_legacy_varnish_enable_setting(array $settings)
     {
-        $result = array();
-        foreach ((array) $value as $id => $choice) {
-            if (!is_string($id) || '' === $id || sanitize_key($id) !== $id) { continue; }
-            if ($kind === 'scope' ? in_array($choice, array('public', 'private'), true)
-                : (is_int($choice) && $choice >= 0 && $choice <= 2147483647)) { $result[$id] = $choice; }
-        }
-        ksort($result, SORT_STRING); return $result;
+        $varnish_enabled_was_saved = array_key_exists('varnishCliEnabled', $settings);
+        $legacy_varnish_configured = self::normalize_boolean_setting_value(
+            $settings['varnishConnectionConfigured'] ?? false,
+            false
+        ) || self::normalize_boolean_setting_value(
+            $settings['sharedCacheDeliveryEnabled'] ?? false,
+            false
+        );
+
+        $settings['varnishCliEnabled'] = $varnish_enabled_was_saved
+            ? self::normalize_boolean_setting_value($settings['varnishCliEnabled'], false)
+            : $legacy_varnish_configured;
+        $settings['varnishConnectionConfigured'] = $legacy_varnish_configured;
+        unset($settings['sharedCacheDeliveryEnabled'], $settings['esiEnabled']);
+
+        return $settings;
     }
+
 
     public static function sanitize_dashboard_settings(array $settings, $validate_support = true)
     {
         $raw_settings = $settings;
-        // Upgrade old saved/imported choices once into the canonical controls.
-        // Neither the removed toggle nor a second runtime policy is retained.
-        if (!array_key_exists('buildCacheOnVisit', $settings)) {
-            $settings['buildCacheOnVisit'] = self::normalize_boolean_setting_value($settings['pageCacheEnabled'] ?? false, false);
-        }
-        if (!array_key_exists('warmAfterSave', $settings)) {
-            $settings['warmAfterSave'] = self::normalize_boolean_setting_value($settings['preRenderOnSave'] ?? false, false) ? 'related' : 'off';
-        }
-        unset($settings['preRenderOnSave']);
-        $settings = self::normalize_javascript_strategy_patch($settings);
+        $settings = self::migrate_split_media_format_settings($settings);
+        $settings = self::migrate_legacy_cron_warm_master_setting($settings);
+        $settings = self::migrate_removed_delayed_js_scroll_trigger_setting($settings);
 
+        $settings = self::migrate_legacy_varnish_enable_setting($settings);
         $defaults = self::get_dashboard_defaults();
-        $settings['cookieDeliveryDecisions'] = self::sanitize_cookie_delivery_decisions($settings['cookieDeliveryDecisions'] ?? array());
-        $modes = (array) ($settings['fragmentDeliveryModes'] ?? array());
-        if (!array_key_exists('woocommerce-mini-cart', $modes) && !empty($settings['woocommerceAsyncCartEnabled'])) {
-            $modes['woocommerce-mini-cart'] = 'ajax';
-        }
-        unset($settings['woocommerceAsyncCartEnabled']);
-        $settings['fragmentDeliveryModes'] = self::sanitize_fragment_delivery_modes($modes);
-        $settings['fragmentAjaxTiming'] = self::sanitize_fragment_ajax_timing($settings['fragmentAjaxTiming'] ?? array());
-        $settings['fragmentScopes'] = self::sanitize_fragment_policy_map($settings['fragmentScopes'] ?? array(), 'scope');
-        $settings['fragmentLifetimes'] = self::sanitize_fragment_policy_map($settings['fragmentLifetimes'] ?? array(), 'lifetime');
-        $settings['fragmentDeliveryDefault'] = in_array($settings['fragmentDeliveryDefault'] ?? null, array('native', 'esi', 'ajax'), true)
-            ? $settings['fragmentDeliveryDefault'] : null;
-        $settings['fragmentLifetime'] = self::sanitize_fragment_lifetime($settings['fragmentLifetime'] ?? 'html');
         $settings = wp_parse_args($settings, $defaults);
-        $settings['dashboardMessagesRetention'] = ultracache_dashboard_messages_retention($settings);
-        $settings['warmAfterSave'] = in_array($settings['warmAfterSave'], array('off', 'saved', 'related'), true)
-            ? $settings['warmAfterSave'] : 'off';
 
         // Canonicalize every boolean dashboard setting before any runtime
         // mapping or !empty() checks. This prevents imported/CLI/direct
@@ -1124,9 +1153,6 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
         // Broad icon-font auto-detection is no longer a hidden runtime rule.
         // The scanner can append discovered patterns to the visible font list.
         $settings['delayIconFontsAutoDetectEnabled'] = false;
-        $session_generation = $settings['unusedPhpSessionPolicyGeneration'];
-        $settings['unusedPhpSessionPolicyGeneration'] = is_string($session_generation)
-            && preg_match('/\A[a-f0-9]{64}\z/D',$session_generation) ? $session_generation : '';
 
         // JavaScript Strategy is the canonical UI model for the two base
         // engine booleans. The other local/third-party/LCP delay controls
@@ -1135,7 +1161,7 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
         $settings['deferJsEnabled'] = ('defer' === $settings['javascriptStrategy']);
         $settings['delayAllJsEnabled'] = ('delay' === $settings['javascriptStrategy']);
 
-        $settings['cronWarmPagesPerMinute']    = self::sanitize_positive_integer_setting($settings['cronWarmPagesPerMinute'], $defaults['cronWarmPagesPerMinute'], 0);
+        $settings['cronWarmPagesPerMinute']    = max(0, min(600, absint($settings['cronWarmPagesPerMinute'])));
         $settings['warmMenuLocation']          = sanitize_key((string) $settings['warmMenuLocation']);
         $settings['warmMenuDepth']             = in_array((string) $settings['warmMenuDepth'], array('1', '2', '3', 'all'), true) ? (string) $settings['warmMenuDepth'] : '';
         $warm_full_site_sources = preg_split('/[\r\n,]+/', (string) $settings['warmFullSiteSources']);
@@ -1154,24 +1180,35 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
             }
         }
         $settings['warmFullSiteSources']       = implode(',', array_keys($warm_full_site_clean));
-        $settings['scheduledWarmLimit']        = self::sanitize_positive_integer_setting($settings['scheduledWarmLimit'], $defaults['scheduledWarmLimit'], 1);
+        $settings['scheduledWarmLimit']        = max(1, min(5000, absint($settings['scheduledWarmLimit'])));
         $settings['varnishCliTimeoutSeconds']  = max(1, min(15, absint($settings['varnishCliTimeoutSeconds'])));
+        $settings['varnishInvalidationsPerMinute'] = max(1, min(600, absint($settings['varnishInvalidationsPerMinute'])));
         $settings['cacheFreshTtlMinutes']      = self::sanitize_bounded_integer_setting($settings['cacheFreshTtlMinutes'], $defaults['cacheFreshTtlMinutes'], 1, 525600);
-        $settings['cssBundleCleanupGraceMode'] = in_array((string) ($settings['cssBundleCleanupGraceMode'] ?? 'automatic'), array('automatic', 'custom'), true)
-            ? (string) ($settings['cssBundleCleanupGraceMode'] ?? 'automatic') : 'automatic';
-        $settings['cacheMaxStaleMinutes']      = self::sanitize_bounded_integer_setting($settings['cacheMaxStaleMinutes'], $defaults['cacheMaxStaleMinutes'], 1, 525600);
+        $settings['cacheMaxStaleMinutes']      = max((int) $settings['cacheFreshTtlMinutes'], self::sanitize_bounded_integer_setting($settings['cacheMaxStaleMinutes'], $defaults['cacheMaxStaleMinutes'], 1, 525600));
         $settings['cacheExceptionPaths']       = self::sanitize_excluded_paths_setting($settings['cacheExceptionPaths']);
         $settings['cacheExceptionQueryArgs']   = self::sanitize_setting_key_list($settings['cacheExceptionQueryArgs']);
         $settings['cacheQueryStringAllowlist'] = self::sanitize_setting_key_list($settings['cacheQueryStringAllowlist']);
         $settings['cacheQueryCombinationLevel'] = in_array((string) ($settings['cacheQueryCombinationLevel'] ?? $defaults['cacheQueryCombinationLevel']), array('1', '2', '3', '4', 'all'), true)
             ? (string) ($settings['cacheQueryCombinationLevel'] ?? $defaults['cacheQueryCombinationLevel'])
             : (string) $defaults['cacheQueryCombinationLevel'];
+        $settings['cacheSafeTrackingCookiesEnabled'] = self::normalize_boolean_setting_value($settings['cacheSafeTrackingCookiesEnabled'] ?? $defaults['cacheSafeTrackingCookiesEnabled'], $defaults['cacheSafeTrackingCookiesEnabled']);
+        $settings['safeTrackingCookieList']    = self::sanitize_cookie_pattern_setting($settings['safeTrackingCookieList']);
+        $settings['unsafeCacheCookieList']     = self::sanitize_cookie_pattern_setting($settings['unsafeCacheCookieList']);
         $settings['delayedLocalJsAutoStart'] = in_array((string) ($settings['delayedLocalJsAutoStart'] ?? $defaults['delayedLocalJsAutoStart']), array('interaction', 'custom', 'infinite'), true) ? (string) $settings['delayedLocalJsAutoStart'] : $defaults['delayedLocalJsAutoStart'];
         $settings['delayedLocalJsAutoStartSeconds'] = self::sanitize_bounded_number_setting($settings['delayedLocalJsAutoStartSeconds'] ?? $defaults['delayedLocalJsAutoStartSeconds'], $defaults['delayedLocalJsAutoStartSeconds'], 0.05, 5);
         $settings['delayedJsMinimumReleaseSeconds'] = self::sanitize_bounded_integer_setting($settings['delayedJsMinimumReleaseSeconds'] ?? $defaults['delayedJsMinimumReleaseSeconds'], $defaults['delayedJsMinimumReleaseSeconds'], 0, 4);
         $delayed_js_trigger_keys = array('delayedJsAutostartAfterLoadEnabled', 'delayedJsAutostartMousemoveEnabled', 'delayedJsAutostartClickEnabled', 'delayedJsAutostartTouchPointerEnabled', 'delayedJsAutostartKeyboardEnabled');
+        $has_delayed_js_trigger = false;
         foreach ($delayed_js_trigger_keys as $delayed_js_trigger_key) {
             $settings[$delayed_js_trigger_key] = !empty($settings[$delayed_js_trigger_key]);
+            $has_delayed_js_trigger = $has_delayed_js_trigger || $settings[$delayed_js_trigger_key];
+        }
+        $settings['delayedJsAutostartScrollEnabled'] = false;
+        if ('infinite' === $settings['delayedLocalJsAutoStart'] && !$has_delayed_js_trigger) {
+            $settings['delayedJsAutostartMousemoveEnabled'] = true;
+            $settings['delayedJsAutostartClickEnabled'] = true;
+            $settings['delayedJsAutostartTouchPointerEnabled'] = true;
+            $settings['delayedJsAutostartKeyboardEnabled'] = true;
         }
         $settings['firstPartyJsParallelExecutionEnabled'] = !empty($settings['firstPartyJsParallelExecutionEnabled']);
         $settings['thirdPartyJsParallelExecutionEnabled'] = !empty($settings['thirdPartyJsParallelExecutionEnabled']);
@@ -1183,17 +1220,11 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
         // Fresh installs receive the visible jQuery safety default in the
         // visible textarea; there are still no hidden safe-stage exclusions.
         $settings['deferJsExcludeList'] = self::normalize_textarea_setting($settings['deferJsExcludeList']);
-        // Preserve both authored lists. The unified runtime policy gives Native
-        // precedence without deleting a Defer rule that may become useful later.
+        $settings['deferJsForceList'] = self::remove_overlapping_js_safeguard_lines($settings['deferJsForceList'], $settings['deferJsExcludeList']);
         $settings['delayNonCriticalJsExcludeList'] = '';
         $settings['delaySafeThirdPartyJsPatterns'] = self::normalize_textarea_setting($settings['delaySafeThirdPartyJsPatterns']);
         $settings['delayFunctionalThirdPartyJsPatterns'] = self::normalize_textarea_setting($settings['delayFunctionalThirdPartyJsPatterns']);
         $settings['homepageCssBundleExcludeList'] = self::normalize_textarea_setting($settings['homepageCssBundleExcludeList']);
-        $settings['criticalCssViewportWidth'] = self::sanitize_positive_integer_setting($settings['criticalCssViewportWidth'], 1350, 1);
-        $settings['criticalCssViewportHeight'] = self::sanitize_positive_integer_setting($settings['criticalCssViewportHeight'], 940);
-        foreach (array('cssMinificationExcludeList', 'removeUnusedStaticCssExcludeList', 'criticalCssIncludeSelectors', 'criticalCssKeepBlockingList', 'criticalCssExcludedUrls') as $key) {
-            $settings[$key] = self::normalize_textarea_setting($settings[$key]);
-        }
         $settings['delayIconFontsList'] = self::normalize_textarea_setting($settings['delayIconFontsList']);
         $settings['delayIconFontsExcludeList'] = self::normalize_textarea_setting($settings['delayIconFontsExcludeList']);
         $settings['homepageCssBundleMode'] = self::sanitize_homepage_css_bundle_mode($settings['homepageCssBundleMode']);
@@ -1205,8 +1236,6 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
         $settings['asyncExternalCssExcludeList'] = self::normalize_textarea_setting($settings['asyncExternalCssExcludeList'] ?? '');
         $settings['delayNonCriticalJsExcludeList'] = self::normalize_textarea_setting($settings['delayNonCriticalJsExcludeList']);
         $settings['assetCleanupExcludeList'] = self::normalize_textarea_setting($settings['assetCleanupExcludeList']);
-        $settings['lazyLoadThirdPartyIframeExcludeList'] = self::normalize_textarea_setting($settings['lazyLoadThirdPartyIframeExcludeList']);
-        $settings['lazyLoadThirdPartyIframePageExcludeList'] = self::normalize_textarea_setting($settings['lazyLoadThirdPartyIframePageExcludeList']);
         $settings['woocommerceCartFragmentsDelayTiming'] = self::sanitize_woocommerce_cart_fragments_delay_timing($settings['woocommerceCartFragmentsDelayTiming'] ?? $defaults['woocommerceCartFragmentsDelayTiming']);
         $settings['lcpFrontendDiscoveryDuration'] = self::sanitize_lcp_frontend_discovery_duration($settings['lcpFrontendDiscoveryDuration'] ?? $defaults['lcpFrontendDiscoveryDuration']);
         $settings['lcpFrontendDiscoveryStartedAt'] = absint($settings['lcpFrontendDiscoveryStartedAt'] ?? 0);
@@ -1218,17 +1247,19 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
         $settings['manualLcpHeroSelector'] = self::normalize_textarea_setting($settings['manualLcpHeroSelector']);
         unset($settings['lcpImagePriorityOverride']);
         $settings['criticalResourcePreloadList'] = self::normalize_textarea_setting($settings['criticalResourcePreloadList']);
-        $settings['delayJsIncludeList'] = self::normalize_textarea_setting($settings['delayJsIncludeList']);
-        $settings['asyncCssIncludeList'] = self::normalize_textarea_setting($settings['asyncCssIncludeList']);
+        $settings['criticalRequestChainDelayList'] = self::normalize_textarea_setting($settings['criticalRequestChainDelayList']);
         $settings['mediaUploadConversionEnabled'] = !empty($settings['mediaUploadConversionEnabled']);
+        $settings['mediaStaleWorkerThreshold'] = self::sanitize_media_stale_worker_threshold(
+            $settings['mediaStaleWorkerThreshold'] ?? $defaults['mediaStaleWorkerThreshold'],
+            $defaults['mediaStaleWorkerThreshold']
+        );
         $settings['imageUploadMaxSide'] = self::sanitize_bounded_integer_setting(
             $settings['imageUploadMaxSide'] ?? $defaults['imageUploadMaxSide'],
             $defaults['imageUploadMaxSide'],
             1,
-            PHP_INT_MAX
+            8192
         );
         $settings['mediaIgnoreColorProfilePreservation'] = !empty($settings['mediaIgnoreColorProfilePreservation']);
-        $settings['mediaResponsiveImagesEnabled'] = !empty($settings['mediaResponsiveImagesEnabled']);
         $settings['mediaUploadFormat']         = self::sanitize_media_output_mode($settings['mediaUploadFormat'] ?? $defaults['mediaUploadFormat']);
         $raw_media_output_mode = strtolower(trim((string) ($raw_settings['mediaOutputMode'] ?? $settings['mediaOutputMode'] ?? $defaults['mediaOutputMode'])));
         $settings['mediaOutputMode']           = self::sanitize_media_output_mode($settings['mediaOutputMode']);
@@ -1239,19 +1270,22 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
         $settings['mediaReplacementFormat']    = self::sanitize_media_output_mode($settings['mediaReplacementFormat'] ?? $defaults['mediaReplacementFormat']);
         $settings['mediaQuality']              = self::sanitize_media_quality($settings['mediaQuality'] ?? $defaults['mediaQuality']);
         $settings['objectCacheBackend']        = self::sanitize_object_cache_backend($settings['objectCacheBackend']);
+        if ('apcu' === $settings['objectCacheBackend']) {
+            $settings['flushAllIncludeApcu'] = true;
+        }
         $settings['flushAllIncludeElementor'] = !empty($settings['flushAllIncludeElementor']);
         $settings['objectCacheFallbackBackend'] = self::sanitize_object_cache_fallback_backend($settings['objectCacheFallbackBackend'] ?? 'apcu');
         $settings['sqliteDatabaseSizeMb']       = self::sanitize_sqlite_database_size_mb($settings['sqliteDatabaseSizeMb'] ?? $defaults['sqliteDatabaseSizeMb'], $defaults['sqliteDatabaseSizeMb']);
         $settings['redisHost']                 = self::sanitize_redis_host($settings['redisHost']);
         $settings['redisPort']                 = self::sanitize_bounded_integer_setting($settings['redisPort'], $defaults['redisPort'], 1, 65535);
-        $settings['redisUsername']             = (string) ($settings['redisUsername'] ?? '');
+        $settings['redisUsername']             = self::sanitize_redis_username($settings['redisUsername'] ?? '');
         $settings['redisPassword']             = '';
         $settings['redisDatabase']             = self::sanitize_redis_database($settings['redisDatabase']);
         $settings['redisPrefix']               = self::sanitize_redis_prefix($settings['redisPrefix']);
         $settings['redisUseTls']               = !empty($settings['redisUseTls']);
         $settings['redisPersistent']           = !empty($settings['redisPersistent']);
-        $settings['redisConnectTimeoutMs']     = self::sanitize_redis_timeout_ms($settings['redisConnectTimeoutMs'] ?? 200);
-        unset($settings['redisReadTimeoutMs']);
+        $settings['redisConnectTimeoutMs']     = self::sanitize_bounded_integer_setting($settings['redisConnectTimeoutMs'], $defaults['redisConnectTimeoutMs'], 50, 15000);
+        $settings['redisReadTimeoutMs']        = self::sanitize_bounded_integer_setting($settings['redisReadTimeoutMs'], $defaults['redisReadTimeoutMs'], 50, 15000);
         $settings['varnishCliEnabled']          = !empty($settings['varnishCliEnabled']);
         $settings['varnishConnectionConfigured'] = self::is_varnish_connection_configured($settings);
         $settings['varnishCliMode']            = self::sanitize_varnish_mode($settings['varnishCliMode']);
@@ -1275,6 +1309,7 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
 
         $settings['cronWarmStartAfterCleanup'] = !empty($settings['cronWarmStartAfterCleanup']);
         $settings['cronWarmStartAfterManualPurge'] = !empty($settings['cronWarmStartAfterManualPurge']);
+        $settings['warmUncachedUrlsOnFirstVisit'] = !empty($settings['warmUncachedUrlsOnFirstVisit']);
         $settings['warmCssBundlesEnabled'] = !empty($settings['warmCssBundlesEnabled']);
         $settings['alsoWarmTranslationPagesEnabled'] = !empty($settings['alsoWarmTranslationPagesEnabled']);
         $incoming_multilingual_policy = isset($settings['multilingualWarmPolicyV1']) && is_array($settings['multilingualWarmPolicyV1'])
@@ -1319,25 +1354,61 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
 
     private static function validate_critical_settings_support_before_persist(array $current, array $previous)
     {
-        if (!empty($current['brotliEnabled']) || !empty($current['gzipEnabled'])) {
-            $frontend = self::get_frontend_compression_probe_status(true);
-            if (!empty($frontend['gzip']) || !empty($frontend['brotli'])) {
-                return new WP_Error('ultracache_server_managed_compression', self::maybe_translate('The server already compresses HTML. Select Server managed; UltraCache Gzip and Brotli cannot be enabled at the same time.'));
-            }
+        $brotli_enabled_by_patch = self::setting_was_enabled_by_patch($current, $previous, 'brotliEnabled');
+        $gzip_enabled_by_patch = self::setting_was_enabled_by_patch($current, $previous, 'gzipEnabled');
+
+        if ($brotli_enabled_by_patch || $gzip_enabled_by_patch) {
             $compression_support = self::get_compression_support_status();
 
-            if (!empty($current['brotliEnabled']) && empty($compression_support['brotli'])) {
-                return new WP_Error('ultracache_brotli_unavailable', self::maybe_translate('The PHP Brotli encoder is unavailable, so UltraCache Brotli HTML Compression was not enabled.'));
+            if ($brotli_enabled_by_patch && empty($compression_support['brotli'])) {
+                return new WP_Error('ultracache_brotli_unavailable', self::maybe_translate('Brotli compression is not available on this server, so UltraCache HTML Compression was not enabled.'));
             }
 
-            if (!empty($current['gzipEnabled']) && empty($compression_support['gzip'])) {
-                return new WP_Error('ultracache_gzip_unavailable', self::maybe_translate('The PHP Gzip encoder is unavailable, so UltraCache Gzip HTML Compression was not enabled.'));
+            if ($gzip_enabled_by_patch && empty($compression_support['gzip'])) {
+                return new WP_Error('ultracache_gzip_unavailable', self::maybe_translate('Gzip compression is not available on this server, so UltraCache HTML Compression was not enabled.'));
+            }
+
+            $frontend_compression = self::get_frontend_compression_probe_status(true);
+            if (
+                !empty($frontend_compression['brotli'])
+                || !empty($frontend_compression['gzip'])
+                || !empty($frontend_compression['brokenGzip'])
+            ) {
+                return new WP_Error('ultracache_html_compression_frontend_conflict', self::maybe_translate('Server-side compression is already active. UltraCache compression was not enabled.'));
             }
         }
 
-        // Apache selection commits through the existing managed-rule write and
-        // readback transaction. Public delivery probes are explicit diagnostics,
-        // not prerequisites for persisting the requested settings.
+        if (self::setting_was_enabled_by_patch($current, $previous, 'apacheStaticHtmlDeliveryEnabled')) {
+            $server_capability = method_exists(static::class, 'get_setup_server_capability')
+                ? self::get_setup_server_capability()
+                : array();
+            $apache_detected = 'apache' === strtolower((string) ($server_capability['type'] ?? ''));
+
+            // A locally detected Apache origin is authoritative for applicability.
+            // Public requests may be answered by Varnish before Apache is observable,
+            // so a loopback delivery probe must not block the settings save in that case.
+            if (!$apache_detected) {
+                if (!method_exists(static::class, 'run_apache_static_html_delivery_capability_probe')) {
+                    return new WP_Error(
+                        'ultracache_apache_static_capability_unavailable',
+                        self::maybe_translate('Apache Static HTML Delivery cannot be enabled because its capability verification is unavailable.')
+                    );
+                }
+
+                $apache_static_capability = self::run_apache_static_html_delivery_capability_probe();
+                if (empty($apache_static_capability['verified']) || 'verified' !== (string) ($apache_static_capability['status'] ?? '')) {
+                    $status = sanitize_key((string) ($apache_static_capability['status'] ?? 'inconclusive'));
+                    $message = !empty($apache_static_capability['message'])
+                        ? (string) $apache_static_capability['message']
+                        : self::maybe_translate('Apache Static HTML Delivery could not be verified, so the setting was not enabled.');
+                    $code = 'unsupported' === $status
+                        ? 'ultracache_apache_static_unsupported'
+                        : 'ultracache_apache_static_unverified';
+
+                    return new WP_Error($code, $message);
+                }
+            }
+        }
 
         if (self::setting_was_enabled_by_patch($current, $previous, 'objectCacheEnabled')) {
             $object_cache_support = self::get_object_cache_support_status(true);
@@ -1371,6 +1442,17 @@ trait Ultra_Cache_WP_Settings_Validation_Trait
                     ? 'ultracache_sqlite_publicly_exposed'
                     : 'ultracache_sqlite_exposure_unverified';
                 return new WP_Error($code, $message);
+            }
+        }
+
+        if (
+            self::setting_was_enabled_by_patch($current, $previous, 'mediaOptimizationEnabled')
+            || self::setting_was_enabled_by_patch($current, $previous, 'mediaGenerateOnUploadEnabled')
+            || self::setting_was_enabled_by_patch($current, $previous, 'mediaGenerateOnDemandEnabled')
+        ) {
+            $media_support = self::get_media_support_status();
+            if (empty($media_support['supported'])) {
+                return new WP_Error('ultracache_media_optimization_unavailable', self::maybe_translate('Media optimization is not available on this server, so the media optimization setting was not enabled.'));
             }
         }
 

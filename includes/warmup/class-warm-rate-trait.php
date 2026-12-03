@@ -47,9 +47,9 @@ trait Ultra_Cache_WP_Warm_Rate_Trait
     {
         $state = array_merge(self::get_default_warm_rate_state(), $state);
         $state['windowMinute'] = max(0, (int) $state['windowMinute']);
-        $state['claimedCount'] = max(0, (int) $state['claimedCount']);
-        $state['configuredLimit'] = max(0, (int) $state['configuredLimit']);
-        $state['effectiveLimit'] = max(0, (int) $state['effectiveLimit']);
+        $state['claimedCount'] = max(0, min(600, (int) $state['claimedCount']));
+        $state['configuredLimit'] = max(0, min(600, (int) $state['configuredLimit']));
+        $state['effectiveLimit'] = max(0, min(600, (int) $state['effectiveLimit']));
         $state['updatedAt'] = max(0, (int) $state['updatedAt']);
         return $state;
     }
@@ -65,7 +65,7 @@ trait Ultra_Cache_WP_Warm_Rate_Trait
         if (empty($settings)) {
             $settings = method_exists(static::class, 'get_settings') ? self::get_settings() : array();
         }
-        return max(0, absint($settings['cron_warm_pages_per_minute'] ?? 2));
+        return max(0, min(600, absint($settings['cron_warm_pages_per_minute'] ?? 2)));
     }
 
     /**
@@ -78,14 +78,14 @@ trait Ultra_Cache_WP_Warm_Rate_Trait
      */
     private static function resolve_effective_warm_rate_limit($configured_limit, $requested_limit = null)
     {
-        $configured_limit = max(0, absint($configured_limit));
+        $configured_limit = max(0, min(600, absint($configured_limit)));
         if ($configured_limit < 1) {
             return 0;
         }
         if (null === $requested_limit) {
             return $configured_limit;
         }
-        return min($configured_limit, max(0, absint($requested_limit)));
+        return min($configured_limit, max(0, min(600, absint($requested_limit))));
     }
 
     /**
@@ -121,8 +121,8 @@ trait Ultra_Cache_WP_Warm_Rate_Trait
     }
 
     /**
-     * Apply the selected limit immediately without resetting consumed slots
-     * in the current real-minute window.
+     * Synchronize the configured limit without resetting or increasing the
+     * allowance already established for the current real-minute window.
      *
      * @param int $configured_limit Configured central limit.
      * @param int $now              Optional current timestamp.
@@ -130,7 +130,7 @@ trait Ultra_Cache_WP_Warm_Rate_Trait
      */
     private static function sync_warm_rate_limit($configured_limit, $now = 0)
     {
-        $configured_limit = max(0, absint($configured_limit));
+        $configured_limit = max(0, min(600, absint($configured_limit)));
         $now = $now > 0 ? (int) $now : time();
         $window = (int) floor($now / MINUTE_IN_SECONDS);
         if (!function_exists('ultracache_mutate_state_record')) {
@@ -145,11 +145,17 @@ trait Ultra_Cache_WP_Warm_Rate_Trait
             self::get_warm_rate_state_name(),
             static function ($payload) use ($configured_limit, $now, $window) {
                 $state = self::normalize_warm_rate_state((array) $payload);
-                if ($window > $state['windowMinute']) {
+                if ($window !== $state['windowMinute']) {
                     $state['windowMinute'] = $window;
                     $state['claimedCount'] = 0;
+                    $state['effectiveLimit'] = $configured_limit;
+                } elseif ($configured_limit < 1) {
+                    $state['effectiveLimit'] = 0;
+                } elseif ($state['claimedCount'] < 1 && $state['effectiveLimit'] < 1) {
+                    $state['effectiveLimit'] = $configured_limit;
+                } elseif ($state['effectiveLimit'] > 0) {
+                    $state['effectiveLimit'] = min($state['effectiveLimit'], $configured_limit);
                 }
-                $state['effectiveLimit'] = $configured_limit;
                 $state['configuredLimit'] = $configured_limit;
                 $state['updatedAt'] = $now;
                 return self::normalize_warm_rate_state($state);
@@ -162,53 +168,6 @@ trait Ultra_Cache_WP_Warm_Rate_Trait
                 'updatedAt' => $now,
             ))
         );
-    }
-
-    /** Return and record the exact failure of one requested positive rate claim. */
-    private static function warm_rate_claim_failure(array $result, $attempt, $window, $next_at, $context, $stage)
-    {
-        $failure = array(
-            'claimed' => false,
-            'granted' => 0,
-            'remaining' => null,
-            'reason' => (string) ($result['reason'] ?? 'write-failed'),
-            'error' => (string) ($result['error'] ?? ''),
-            'window' => $window,
-            'nextAt' => $next_at,
-            'attempts' => $attempt,
-            'context' => $context,
-            'state' => isset($result['state']) && is_array($result['state']) ? $result['state'] : array(),
-        );
-        foreach (array('statusReadReason', 'statusReadError') as $field) {
-            if (array_key_exists($field, $result)) { $failure[$field] = (string) $result[$field]; }
-        }
-        // Capture the operation's causes before diagnostics perform their own SQL.
-        $details = array('state' => self::get_warm_rate_state_name(), 'stage' => $stage,
-            'context' => $context, 'reason' => $failure['reason'], 'error' => $failure['error'], 'attempt' => $attempt);
-        foreach (array('statusReadReason', 'statusReadError') as $field) {
-            if (array_key_exists($field, $failure)) { $details[$field] = $failure[$field]; }
-        }
-        try {
-            // Error History retains scalar stage/detail context, not arbitrary
-            // keys. Keep the complete operation details in its supported field.
-            $detail = wp_json_encode($details, JSON_UNESCAPED_SLASHES);
-            if (!is_string($detail)) {
-                $failure['historyDetailEncodingError'] = json_last_error_msg();
-                $detail = 'JSON detail encoding failed: ' . $failure['historyDetailEncodingError']
-                    . "\n" . var_export($details, true);
-            }
-            if (!class_exists('Ultra_Cache_Error_History')) {
-                $failure['historyError'] = 'Error History is unavailable.';
-            } elseif (!Ultra_Cache_Error_History::record('warm_queue', 'rate_claim_failed',
-                __('The background URL rate claim failed.', 'ultracache') . ' '
-                    . ('' !== $failure['error'] ? $failure['error'] : $failure['reason']), array('stage' => $stage, 'detail' => $detail))) {
-                $failure['historyError'] = (string) Ultra_Cache_Error_History::get_record_error();
-            }
-        } catch (Throwable $history_error) {
-            // Reporting cannot replace this cause or interrupt independent work.
-            $failure['historyError'] = $history_error->getMessage();
-        }
-        return $failure;
     }
 
     /**
@@ -227,8 +186,8 @@ trait Ultra_Cache_WP_Warm_Rate_Trait
      */
     private static function claim_warm_rate_slots($requested_slots, $configured_limit, $effective_limit, $now = 0, $context = '')
     {
-        $requested_slots = max(0, absint($requested_slots));
-        $configured_limit = max(0, absint($configured_limit));
+        $requested_slots = max(0, min(600, absint($requested_slots)));
+        $configured_limit = max(0, min(600, absint($configured_limit)));
         $effective_limit = max(0, min($configured_limit, absint($effective_limit)));
         $now = $now > 0 ? (int) $now : time();
         $window = (int) floor($now / MINUTE_IN_SECONDS);
@@ -250,10 +209,9 @@ trait Ultra_Cache_WP_Warm_Rate_Trait
         }
         if ($requested_slots < 1) {
             $state = self::get_warm_rate_state();
-            $remaining = $window < (int) $state['windowMinute']
-                ? 0
-                : ($window === (int) $state['windowMinute'] ? max(0, (int) $state['effectiveLimit'] - (int) $state['claimedCount']) : $effective_limit);
-            $next_at = (max($window, (int) $state['windowMinute']) + 1) * MINUTE_IN_SECONDS;
+            $remaining = $window === (int) $state['windowMinute']
+                ? max(0, (int) $state['effectiveLimit'] - (int) $state['claimedCount'])
+                : $effective_limit;
             return array(
                 'claimed' => false,
                 'granted' => 0,
@@ -265,64 +223,72 @@ trait Ultra_Cache_WP_Warm_Rate_Trait
                 'state' => $state,
             );
         }
-        if (!function_exists('ultracache_get_state_record_checked') || !function_exists('ultracache_create_state_record') || !function_exists('ultracache_compare_and_swap_state_record')) {
-            return self::warm_rate_claim_failure(array('reason' => 'storage-unavailable',
-                'error' => 'Required coordination helpers are unavailable.'), 0, $window, $next_at, $context, 'availability');
+        if (!function_exists('ultracache_get_state_record') || !function_exists('ultracache_create_state_record') || !function_exists('ultracache_compare_and_swap_state_record')) {
+            return array(
+                'claimed' => false,
+                'granted' => 0,
+                'remaining' => 0,
+                'reason' => 'storage-unavailable',
+                'window' => $window,
+                'nextAt' => $next_at,
+                'context' => $context,
+                'state' => array(),
+            );
         }
 
         $state_name = self::get_warm_rate_state_name();
-        $requires_existing = false;
-        for ($attempt = 1; ; $attempt++) {
-            $read = ultracache_get_state_record_checked($state_name);
-            if (empty($read['success'])) {
-                return self::warm_rate_claim_failure($read, $attempt, $window, $next_at, $context, 'read');
-            }
-            if ($requires_existing && empty($read['found'])) {
-                return self::warm_rate_claim_failure(array('reason' => 'missing',
-                    'error' => 'The rate state was removed during this claim.'), $attempt, $window, $next_at, $context, 'read');
-            }
-            $record = !empty($read['found']) ? $read['state'] : array();
-            $requires_existing = $requires_existing || !empty($read['found']);
+        for ($attempt = 1; $attempt <= 5; $attempt++) {
+            $record = ultracache_get_state_record($state_name);
             $state = empty($record)
                 ? self::get_default_warm_rate_state()
                 : self::normalize_warm_rate_state((array) ($record['payload'] ?? array()));
 
-            if ($window > $state['windowMinute']) {
+            if ($window !== $state['windowMinute']) {
                 $state['windowMinute'] = $window;
                 $state['claimedCount'] = 0;
+                $state['effectiveLimit'] = $effective_limit;
+            } elseif ($state['effectiveLimit'] < 1 && $state['claimedCount'] < 1) {
+                $state['effectiveLimit'] = $effective_limit;
+            } else {
+                // A later invocation may lower the current window ceiling, but
+                // cannot raise it and manufacture additional same-minute work.
+                $state['effectiveLimit'] = min($state['effectiveLimit'], $effective_limit);
             }
-            // An invocation's smaller budget does not change the shared setting.
-            // Raising that setting permits only its unconsumed slots.
-            $state['effectiveLimit'] = $configured_limit;
             $state['configuredLimit'] = $configured_limit;
 
-            $next_at = (max($window, (int) $state['windowMinute']) + 1) * MINUTE_IN_SECONDS;
             $available = max(0, $state['effectiveLimit'] - $state['claimedCount']);
-            // A worker whose clock is behind must not reopen an older budget.
-            $granted = $window < $state['windowMinute'] ? 0 : min($requested_slots, $effective_limit, $available);
-            if ($granted < 1 && !empty($record) && $state === self::normalize_warm_rate_state((array) ($record['payload'] ?? array()))) {
-                $result = array('success' => true, 'state' => $record);
-            } else {
-                // Setting changes still need their CAS when no slot remains.
-                $state['claimedCount'] += $granted;
-                $state['updatedAt'] = $now;
-                $state = self::normalize_warm_rate_state($state);
-                $result = empty($record)
-                    ? ultracache_create_state_record($state_name, $state)
-                    : ultracache_compare_and_swap_state_record(
-                        $state_name,
-                        (int) ($record['revision'] ?? 0),
-                        $state,
-                        (string) ($record['incarnation'] ?? '')
-                    );
+            $granted = min($requested_slots, $available);
+            if ($granted < 1) {
+                return array(
+                    'claimed' => false,
+                    'granted' => 0,
+                    'remaining' => 0,
+                    'reason' => 'minute-budget-exhausted',
+                    'window' => $window,
+                    'nextAt' => $next_at,
+                    'attempts' => $attempt,
+                    'context' => $context,
+                    'state' => $state,
+                );
             }
+
+            $state['claimedCount'] += $granted;
+            $state['updatedAt'] = $now;
+            $state = self::normalize_warm_rate_state($state);
+            $result = empty($record)
+                ? ultracache_create_state_record($state_name, $state)
+                : ultracache_compare_and_swap_state_record(
+                    $state_name,
+                    (int) ($record['revision'] ?? 0),
+                    $state
+                );
 
             if (!empty($result['success'])) {
                 return array(
-                    'claimed' => $granted > 0,
+                    'claimed' => true,
                     'granted' => $granted,
-                    'remaining' => $window < $state['windowMinute'] ? 0 : max(0, $state['effectiveLimit'] - $state['claimedCount']),
-                    'reason' => $granted > 0 ? '' : 'minute-budget-exhausted',
+                    'remaining' => max(0, $state['effectiveLimit'] - $state['claimedCount']),
+                    'reason' => '',
                     'window' => $window,
                     'nextAt' => $next_at,
                     'attempts' => $attempt,
@@ -332,13 +298,31 @@ trait Ultra_Cache_WP_Warm_Rate_Trait
                 );
             }
             if (empty($result['conflict'])) {
-                return self::warm_rate_claim_failure($result, $attempt, $window, $next_at, $context, empty($record) ? 'create' : 'cas');
+                return array(
+                    'claimed' => false,
+                    'granted' => 0,
+                    'remaining' => 0,
+                    'reason' => sanitize_key((string) ($result['reason'] ?? 'write-failed')),
+                    'window' => $window,
+                    'nextAt' => $next_at,
+                    'attempts' => $attempt,
+                    'context' => $context,
+                    'state' => isset($result['state']) && is_array($result['state']) ? $result['state'] : array(),
+                );
             }
-            // Core verified a genuine changed row. Rebase only on a fresh
-            // checked read, without recreating a row removed after this conflict.
-            $requires_existing = true;
-            usleep(1000);
         }
+
+        return array(
+            'claimed' => false,
+            'granted' => 0,
+            'remaining' => 0,
+            'reason' => 'conflict-exhausted',
+            'window' => $window,
+            'nextAt' => $next_at,
+            'attempts' => 5,
+            'context' => $context,
+            'state' => self::get_warm_rate_state(),
+        );
     }
 
     /**

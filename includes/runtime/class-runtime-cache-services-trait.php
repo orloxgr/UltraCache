@@ -46,24 +46,12 @@ trait Ultra_Cache_WP_Runtime_Cache_Services_Trait
             );
         }
 
-        $native_error = '';
-        set_error_handler(static function ($severity, $message) use (&$native_error) {
-            $native_error = $message;
-            return true;
-        });
-        try {
-            $status = opcache_get_status(false);
-        } catch (Throwable $error) {
-            $native_error = $error->getMessage();
-            $status = false;
-        } finally {
-            restore_error_handler();
-        }
+        $status = @opcache_get_status(false);
         if (!is_array($status)) {
             return array(
                 'available' => true,
                 'enabled'   => false,
-                'message'   => $native_error ?: __('OPcache is not enabled for the current PHP SAPI.', 'ultracache'),
+                'message'   => __('OPcache is not enabled for the current PHP SAPI.', 'ultracache'),
             );
         }
 
@@ -78,13 +66,13 @@ trait Ultra_Cache_WP_Runtime_Cache_Services_Trait
         $misses = (int) ($statistics['misses'] ?? 0);
         $requests = $hits + $misses;
         $hit_rate = $requests > 0 ? round(($hits / $requests) * 100, 2) : 0.0;
-        $last_restart = (int) ($statistics['last_restart_time'] ?? 0);
+        $last_restart = (int) ($status['last_restart_time'] ?? 0);
         $last_flush = (int) get_option('ultracache_opcache_last_flush_at', 0);
 
         return array(
             'available'                 => true,
-            'enabled'                   => !empty($status['opcache_enabled']),
-            'message'                   => $native_error,
+            'enabled'                   => true,
+            'message'                   => '',
             'memoryUsedBytes'           => $used,
             'memoryFreeBytes'           => $free,
             'memoryWastedBytes'         => $wasted,
@@ -104,18 +92,15 @@ trait Ultra_Cache_WP_Runtime_Cache_Services_Trait
             'oomRestarts'               => (int) ($statistics['oom_restarts'] ?? 0),
             'hashRestarts'              => (int) ($statistics['hash_restarts'] ?? 0),
             'manualRestarts'            => (int) ($statistics['manual_restarts'] ?? 0),
-            'startTime'                 => (int) ($statistics['start_time'] ?? 0),
             'lastRestartTime'           => $last_restart,
             'lastRestartTimeHuman'      => $last_restart > 0 ? gmdate('Y-m-d H:i:s', $last_restart) . ' UTC' : 'Never',
             'lastFlushTime'             => $last_flush,
             'lastFlushTimeHuman'        => $last_flush > 0 ? gmdate('Y-m-d H:i:s', $last_flush) . ' UTC' : 'Never',
             'restartPending'            => !empty($status['restart_pending']),
-            'restartInProgress'         => !empty($status['restart_in_progress']),
-            'cacheFull'                  => !empty($status['cache_full']),
         );
     }
 
-    public static function flush_opcache($include_stats = true)
+    public static function flush_opcache()
     {
         if (!function_exists('opcache_reset')) {
             return array(
@@ -124,151 +109,20 @@ trait Ultra_Cache_WP_Runtime_Cache_Services_Trait
             );
         }
 
-        $before = self::get_opcache_status_summary();
-        $native_error = '';
-        set_error_handler(static function ($severity, $message) use (&$native_error) {
-            $native_error = $message;
-            return true;
-        });
-        try {
-            $success = (bool) opcache_reset();
-        } catch (Throwable $error) {
-            $native_error = $error->getMessage();
-            $success = false;
-        } finally {
-            restore_error_handler();
-        }
-        $status = self::get_opcache_status_summary();
-        // opcache_reset schedules a shared-cache restart. It cannot finish
-        // while this request still holds its OPcache read lock. Follow the
-        // native restart after this request ends rather than reporting success
-        // here or replaying the surrounding cache purge.
-        $pending = $success || ('' === $native_error && (!empty($status['restartPending']) || !empty($status['restartInProgress'])));
-        $code = '';
-        $message = __('OPcache flushed successfully.', 'ultracache');
-        if (!$success) {
-            if ('' !== $native_error) {
-                $code = 'native-reset-error';
-                $message = sprintf(__('OPcache reset failed: %s', 'ultracache'), $native_error);
-            } elseif (!empty($status['restartInProgress'])) {
-                $code = 'restart-in-progress';
-                $message = __('OPcache did not accept another reset because a restart is already in progress.', 'ultracache');
-            } elseif (!empty($status['restartPending'])) {
-                $code = 'restart-pending';
-                $message = __('OPcache did not accept another reset while its previous restart is still pending. The earlier reset has not completed.', 'ultracache');
-            } elseif (empty($status['enabled'])) {
-                $code = 'opcache-inactive';
-                $message = $status['message'] ?: __('OPcache is not active for the current PHP SAPI.', 'ultracache');
-            } else {
-                $code = 'native-reset-returned-false';
-                $message = __('The native PHP opcache_reset() call returned false without a warning or a pending restart.', 'ultracache');
-            }
+        $success = (bool) @opcache_reset();
+        if ($success) {
+            update_option('ultracache_opcache_last_flush_at', time(), false);
         }
         $response = array(
-            'success' => false,
-            'accepted' => $success,
-            'pending' => $pending,
-            'completed' => false,
-            'message' => $message,
-            'code' => $code,
-            'nativeWarning' => $native_error,
-            'opcache' => $status,
+            'success' => $success,
+            'message' => $success ? __('OPcache flushed successfully.', 'ultracache') : __('OPcache flush failed.', 'ultracache'),
+            'opcache' => self::get_opcache_status_summary(),
         );
-        if ($pending) {
-            $response['code'] = 'opcache-restart-pending';
-            $response['message'] = __('Waiting for the native OPcache restart to complete after active PHP requests finish.', 'ultracache');
-            $response['opcacheCompletion'] = array(
-                'node' => php_uname('n'),
-                'sapi' => PHP_SAPI,
-                'owner' => self::get_opcache_process_context(),
-                'startTime' => isset($before['startTime']) ? (int) $before['startTime'] : null,
-                'restarts' => isset($before['manualRestarts']) ? (int) $before['manualRestarts'] + (int) ($before['oomRestarts'] ?? 0) + (int) ($before['hashRestarts'] ?? 0) : null,
-            );
-            if (empty($status['available']) || !empty($status['message'])) {
-                $response['code'] = 'opcache-completion-unobservable';
-                $response['observationError'] = $status['message'] ?: __('Native OPcache status is unavailable.', 'ultracache');
-                $response['message'] = __('The OPcache reset request was accepted, but its completion cannot yet be observed.', 'ultracache') . ' ' . $response['observationError'];
-            }
+
+        if (method_exists(__CLASS__, 'get_engine_stats')) {
+            $response['stats'] = self::get_engine_stats();
         }
 
-        if ($include_stats && method_exists(__CLASS__, 'get_engine_stats')) {
-            $response['stats'] = self::get_engine_stats(false, false, false, false);
-        }
-
-        return $response;
-    }
-
-    /** Native instance context used only to attribute completion observations. */
-    private static function get_opcache_process_context()
-    {
-        // These are observations of the serving PHP processes, never permission
-        // to perform a reset. FPM workers share their master's OPcache; the CLI
-        // server's workers share their launcher process group.
-        $context = array();
-        // Windows explicitly separates shared OPcache instances by cache_id.
-        // Its absence on Unix is not a restriction on the reset operation.
-        $cache_id = ini_get('opcache.cache_id');
-        if (false !== $cache_id) {
-            $context['cacheId'] = (string) $cache_id;
-            // Windows shares this instance across processes of the same SAPI
-            // and user. A per-request PID would reject that real sharing.
-            if ('\\' === DIRECTORY_SEPARATOR) { return $context; }
-        }
-        if ('cli' === PHP_SAPI) {
-            $context['processId'] = getmypid();
-        } elseif ('fpm-fcgi' === PHP_SAPI && function_exists('posix_getppid')) {
-            $context['masterPid'] = posix_getppid();
-        } elseif ('cli-server' === PHP_SAPI && function_exists('posix_getpgid')) {
-            $context['processGroup'] = posix_getpgid(getmypid());
-        } elseif ('apache2handler' === PHP_SAPI && function_exists('posix_getppid')) {
-            $context['masterPid'] = posix_getppid();
-        }
-        return $context;
-    }
-
-    /** Observe the real restart of an already requested reset; never reset again. */
-    public static function observe_opcache_reset(array $completion)
-    {
-        $status = self::get_opcache_status_summary();
-        $response = array('success' => false, 'completed' => false, 'pending' => true,
-            'code' => 'opcache-restart-pending',
-            'observationError' => '',
-            'message' => __('Waiting for the native OPcache restart to complete after active PHP requests finish.', 'ultracache'),
-            'opcache' => $status, 'opcacheCompletion' => $completion);
-        $owner = self::get_opcache_process_context();
-        $other_owner = false;
-        foreach ((array) ($completion['owner'] ?? array()) as $key => $value) {
-            if (isset($owner[$key]) && $owner[$key] !== $value) { $other_owner = true; }
-        }
-        if (($completion['node'] ?? '') !== php_uname('n') || ($completion['sapi'] ?? '') !== PHP_SAPI || $other_owner) {
-            $response['observationError'] = __('This PHP request cannot observe the OPcache instance that received the reset.', 'ultracache');
-        } elseif (!empty($status['message']) || empty($status['available'])) {
-            $response['observationError'] = $status['message'] ?: __('Native OPcache status is unavailable.', 'ultracache');
-        } elseif (!isset($completion['restarts'], $completion['startTime'])) {
-            $response['observationError'] = __('The initial native OPcache status was unavailable; current counters alone do not prove completion of that reset.', 'ultracache');
-        } elseif ((int) ($status['startTime'] ?? 0) !== (int) $completion['startTime']) {
-            $response['observationError'] = __('The observed OPcache instance changed; its counters do not prove completion of the original reset.', 'ultracache');
-        } else {
-            // A later pending restart does not undo an already completed clear.
-            // Observe the requested generation from its advanced native counter.
-            $restarts = (int) ($status['manualRestarts'] ?? 0) + (int) ($status['oomRestarts'] ?? 0) + (int) ($status['hashRestarts'] ?? 0);
-            if ($restarts > (int) $completion['restarts']) {
-                $response['success'] = true;
-                $response['completed'] = true;
-                $response['pending'] = false;
-                $response['code'] = 'opcache-reset-complete';
-                $response['message'] = __('OPcache restart completed and its shared memory cache was cleared.', 'ultracache');
-                update_option('ultracache_opcache_last_flush_at', (int) ($status['lastRestartTime'] ?: time()), false);
-                $response['opcache']['lastFlushTime'] = (int) get_option('ultracache_opcache_last_flush_at', 0);
-                $response['opcache']['lastFlushTimeHuman'] = gmdate('Y-m-d H:i:s', $response['opcache']['lastFlushTime']) . ' UTC';
-            } elseif (empty($status['restartPending']) && empty($status['restartInProgress'])) {
-                $response['observationError'] = __('OPcache no longer reports a pending restart, but its native restart counters have not advanced.', 'ultracache');
-            }
-        }
-        if (!empty($response['observationError'])) {
-            $response['code'] = 'opcache-completion-unobservable';
-            $response['message'] = $response['observationError'];
-        }
         return $response;
     }
 
@@ -360,15 +214,15 @@ trait Ultra_Cache_WP_Runtime_Cache_Services_Trait
         );
 
         if ($include_stats && method_exists(__CLASS__, 'get_engine_stats')) {
-            $response['stats'] = self::get_engine_stats(false, false, false, false);
+            $response['stats'] = self::get_engine_stats();
         }
 
         return $response;
     }
 
-    public static function flush_apcu($include_stats = true)
+    public static function flush_apcu()
     {
-        return self::clear_apcu_user_cache($include_stats);
+        return self::clear_apcu_user_cache(true);
     }
 
     private static function get_external_cache_detection_option_key()
@@ -376,12 +230,11 @@ trait Ultra_Cache_WP_Runtime_Cache_Services_Trait
         return 'ultracache_external_cache_detection';
     }
 
-    public static function get_external_cache_detection($force = false, $allow_probe = true)
+    public static function get_external_cache_detection($force = false)
     {
-        $saved = array();
         if (!$force) {
             $saved = get_option(self::get_external_cache_detection_option_key(), array());
-            if (is_array($saved) && !empty($saved['layers']) && !empty($saved['detectedAt']) && !empty($saved['schemaVersion']) && (int) $saved['schemaVersion'] >= 10) {
+            if (is_array($saved) && !empty($saved['layers']) && !empty($saved['detectedAt']) && !empty($saved['schemaVersion']) && (int) $saved['schemaVersion'] >= 9) {
                 if (isset($saved['layers']['litespeed']) && is_array($saved['layers']['litespeed'])) {
                     if (method_exists(__CLASS__, 'get_litespeed_metrics_status')) {
                         $saved['layers']['litespeed']['metrics'] = self::get_litespeed_metrics_status();
@@ -391,15 +244,6 @@ trait Ultra_Cache_WP_Runtime_Cache_Services_Trait
                 }
                 return $saved;
             }
-        }
-
-        if (!$allow_probe) {
-            return array(
-                'layers' => isset($saved['layers']) && is_array($saved['layers']) ? $saved['layers'] : array(),
-                'detectedAt' => (int) ($saved['detectedAt'] ?? 0),
-                'needsDetection' => true,
-                'message' => __('Server detection has not been refreshed. Use Redetect caches to run discovery.', 'ultracache'),
-            );
         }
 
         return self::redetect_external_caches();
@@ -424,6 +268,14 @@ trait Ultra_Cache_WP_Runtime_Cache_Services_Trait
             $litespeed['originProbe'] = $litespeed_origin_probe;
         }
 
+        $nginx_action = function_exists('has_action') && has_action('rt_nginx_helper_purge_all');
+        $nginx_class = class_exists('Nginx_Helper') || class_exists('Nginx_Helper_Admin');
+        $nginx_server = false !== stripos($server_software, 'nginx');
+        $nginx_cache_integration = $nginx_action || $nginx_class;
+        $nginx_detected = (bool) $nginx_cache_integration;
+        $nginx_flushable = (bool) $nginx_action;
+        $nginx_method = $nginx_action ? 'do_action(rt_nginx_helper_purge_all)' : ($nginx_server ? 'nginx_server_detected_no_cache_purge_hook' : 'not_detected');
+
         $varnish_settings = method_exists(__CLASS__, 'get_varnish_cli_settings') ? self::get_varnish_cli_settings() : array();
         $varnish_detected = !empty($varnish_settings['enabled']) && !empty($varnish_settings['endpointCount']);
         $varnish_flushable = $varnish_detected;
@@ -441,7 +293,7 @@ trait Ultra_Cache_WP_Runtime_Cache_Services_Trait
 
         $detection = array(
             'success'    => true,
-            'schemaVersion' => 10,
+            'schemaVersion' => 9,
             'detectedAt' => time(),
             'detectedAtHuman' => gmdate('Y-m-d H:i:s') . ' UTC',
             'serverSoftware' => $server_software,
@@ -466,6 +318,14 @@ trait Ultra_Cache_WP_Runtime_Cache_Services_Trait
                     array('label' => __('LiteSpeed Cache', 'ultracache')),
                     $litespeed
                 ),
+                'nginx' => array(
+                    'label' => __('Nginx Cache', 'ultracache'),
+                    'detected' => (bool) $nginx_detected,
+                    'flushable' => (bool) $nginx_flushable,
+                    'enabled' => (bool) $nginx_detected,
+                    'method' => $nginx_method,
+                    'message' => $nginx_flushable ? __('Nginx Helper purge hook detected.', 'ultracache') : ($nginx_detected ? __('Nginx was detected, but no safe purge hook/endpoint is configured.', 'ultracache') : __('Nginx Cache was not detected.', 'ultracache')),
+                ),
                 'varnish' => array(
                     'label' => __('Varnish Cache', 'ultracache'),
                     'detected' => (bool) $varnish_detected,
@@ -478,25 +338,7 @@ trait Ultra_Cache_WP_Runtime_Cache_Services_Trait
             ),
         );
 
-        $detection['probeSuccess'] = !empty($litespeed_origin_probe['success']);
-        $detection['rulesSyncSuccess'] = !isset($litespeed_origin_probe['rulesSyncSuccess']) || !empty($litespeed_origin_probe['rulesSyncSuccess']);
-        $detection['success'] = $detection['probeSuccess'] && $detection['rulesSyncSuccess'] && empty($litespeed_origin_probe['evidencePersistenceFailed']);
-        $detection['partial'] = !$detection['success'];
-        if (!$detection['success']) {
-            $detection['message'] = __('Detection is incomplete. Review the origin probe and server-rule status, then retry.', 'ultracache');
-        }
-        $saved = update_option(self::get_external_cache_detection_option_key(), $detection, false);
-        if (!$saved) {
-            global $wpdb;
-            $stored = $wpdb->get_var($wpdb->prepare('SELECT option_value FROM %i WHERE option_name=%s', $wpdb->options, self::get_external_cache_detection_option_key()));
-            $saved = '' === (string) $wpdb->last_error && $detection === maybe_unserialize($stored);
-        }
-        if (!$saved) {
-            $detection['success'] = false;
-            $detection['partial'] = true;
-            $detection['persistenceFailed'] = true;
-            $detection['message'] = __('Detection results could not be stored. Retry after storage recovers.', 'ultracache');
-        }
+        update_option(self::get_external_cache_detection_option_key(), $detection, false);
         return $detection;
     }
 
@@ -515,7 +357,7 @@ trait Ultra_Cache_WP_Runtime_Cache_Services_Trait
             return array(
                 'success' => false,
                 'message' => __('LiteSpeed Cache purge is not available.', 'ultracache'),
-                'externalCaches' => self::get_external_cache_detection_after_purge(),
+                'externalCaches' => self::get_external_cache_detection(true),
             );
         }
 
@@ -525,81 +367,77 @@ trait Ultra_Cache_WP_Runtime_Cache_Services_Trait
         if (method_exists(static::class, 'record_litespeed_purge_result')) {
             self::record_litespeed_purge_result('site', $result, 1, $native_enabled ? 'manual-native-flush' : 'manual-integration-flush');
         }
-        $result['externalCaches'] = self::get_external_cache_detection_after_purge();
+        $result['externalCaches'] = self::get_external_cache_detection(true);
 
         return $result;
     }
 
-    public static function record_cache_purge_error($source, $code, $message, array $context = array())
+    public static function flush_nginx_cache()
     {
-        $message = function_exists('ultracache_redact_sensitive_string') ? ultracache_redact_sensitive_string((string) $message) : (string) $message;
-        $context['action'] = $context['action'] ?? 'purge_all';
-        try {
-            if (class_exists('Ultra_Cache_Error_History') && Ultra_Cache_Error_History::record($source, $code, $message, $context)) {
-                return;
-            }
-            if (class_exists('Ultra_Cache_Error_History')) {
-                $message .= ' History: ' . Ultra_Cache_Error_History::get_record_error();
-            }
-        } catch (Throwable $error) {
-            $message .= ' History: ' . $error->getMessage();
+        $detection = self::get_external_cache_detection(false);
+        $layer = isset($detection['layers']['nginx']) && is_array($detection['layers']['nginx']) ? $detection['layers']['nginx'] : array();
+        if (empty($layer['flushable'])) {
+            return array('success' => false, 'message' => __('Nginx Cache purge is not available. Configure Nginx Helper or a safe purge integration first.', 'ultracache'), 'externalCaches' => $detection);
         }
-        try {
-            error_log('UltraCache purge: ' . $message);
-        } catch (Throwable $ignored) {
-            // Reporting cannot cancel cleanup.
-        }
-    }
 
-    private static function get_external_cache_detection_after_purge()
-    {
-        try {
-            return self::get_external_cache_detection(false, false);
-        } catch (Throwable $error) {
-            self::record_cache_purge_error('cache_purge', 'external_detection_failed', $error->getMessage(), array('stage' => 'external_detection'));
-            return array('success' => false, 'message' => $error->getMessage());
+        $success = false;
+        $method = 'unknown';
+        if (function_exists('has_action') && has_action('rt_nginx_helper_purge_all')) {
+            $method = 'do_action(rt_nginx_helper_purge_all)';
+            // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- External Nginx Helper hook intentionally invoked for interoperability.
+            do_action('rt_nginx_helper_purge_all');
+            $success = true;
         }
+
+        return array(
+            'success' => (bool) $success,
+            'message' => $success ? __('Nginx Cache flush triggered.', 'ultracache') : __('Nginx Cache flush failed.', 'ultracache'),
+            'method' => $method,
+            'externalCaches' => self::get_external_cache_detection(true),
+        );
     }
 
     public static function maybe_flush_external_caches_after_purge()
     {
         $settings = self::get_dashboard_settings();
+        $detection = self::get_external_cache_detection(false);
+        $layers = isset($detection['layers']) && is_array($detection['layers']) ? $detection['layers'] : array();
         $results = array();
-        $native_litespeed_enabled = method_exists(__CLASS__, 'is_native_litespeed_html_cache_enabled')
-            && self::is_native_litespeed_html_cache_enabled();
-        // The selected native operations determine availability and outcome.
-        // A discovery snapshot is display data, not permission to clear caches.
-        $operations = array(
-            'opcache' => array('flushAllIncludeOpcache', static fn() => self::flush_opcache(false)),
-            'apcu' => array('flushAllIncludeApcu', static fn() => self::flush_apcu(false)),
-            'litespeed' => array('flushAllIncludeLiteSpeed', static function () use ($native_litespeed_enabled) {
-                if (!$native_litespeed_enabled) {
-                    return self::flush_litespeed_cache();
-                }
-                $result = self::get_litespeed_after_purge_all_result();
-                return is_array($result) ? $result : self::run_litespeed_after_purge_all();
-            }),
-        );
-        foreach ($operations as $layer => [$setting, $operation]) {
-            if (empty($settings[$setting])) {
-                $results[$layer] = array('success' => true, 'skipped' => true, 'message' => __('Skipped by setting.', 'ultracache'));
-                continue;
-            }
-            try {
-                $results[$layer] = $operation();
-            } catch (Throwable $error) {
-                $results[$layer] = array('success' => false, 'message' => $error->getMessage());
-            }
-            if (empty($results[$layer]['success']) && empty($results[$layer]['pending'])) {
-                self::record_cache_purge_error($layer, 'flush_all_failed', (string) ($results[$layer]['message'] ?? 'Cache was not cleared.'), array('stage' => $layer));
-            }
+
+        if (!empty($settings['flushAllIncludeOpcache']) && !empty($layers['opcache']['flushable'])) {
+            $results['opcache'] = self::flush_opcache();
+        } else {
+            $results['opcache'] = array('success' => true, 'skipped' => true, 'message' => empty($settings['flushAllIncludeOpcache']) ? __('Skipped by setting.', 'ultracache') : __('Not detected/flushable.', 'ultracache'));
         }
 
-        if (!empty($settings['flushAllIncludeVarnish']) && self::is_varnish_runtime_enabled($settings)) {
-            $varnish_result = self::get_varnish_after_purge_all_result();
-            // If no callback ran, perform the requested operation now. Missing
-            // outcome data must neither authorize fake success nor veto work.
-            $results['varnish'] = is_array($varnish_result) ? $varnish_result : self::run_varnish_after_purge_all();
+        if (!empty($settings['flushAllIncludeApcu']) && !empty($layers['apcu']['flushable'])) {
+            $results['apcu'] = self::flush_apcu();
+        } else {
+            $results['apcu'] = array('success' => true, 'skipped' => true, 'message' => empty($settings['flushAllIncludeApcu']) ? __('Skipped by setting.', 'ultracache') : __('Not detected/flushable.', 'ultracache'));
+        }
+
+        $native_litespeed_enabled = method_exists(__CLASS__, 'is_native_litespeed_html_cache_enabled')
+            && self::is_native_litespeed_html_cache_enabled();
+        if ($native_litespeed_enabled) {
+            $results['litespeed'] = array(
+                'success' => true,
+                'handled' => true,
+                'message' => __('Handled by the native LiteSpeed public site-cache purge hook.', 'ultracache'),
+            );
+        } elseif (!empty($settings['flushAllIncludeLiteSpeed']) && !empty($layers['litespeed']['flushable'])) {
+            $results['litespeed'] = self::flush_litespeed_cache();
+        } else {
+            $results['litespeed'] = array('success' => true, 'skipped' => true, 'message' => empty($settings['flushAllIncludeLiteSpeed']) ? __('Skipped by setting.', 'ultracache') : __('Not detected/flushable.', 'ultracache'));
+        }
+
+        if (!empty($settings['flushAllIncludeNginx']) && !empty($layers['nginx']['flushable'])) {
+            $results['nginx'] = self::flush_nginx_cache();
+        } else {
+            $results['nginx'] = array('success' => true, 'skipped' => true, 'message' => empty($settings['flushAllIncludeNginx']) ? __('Skipped by setting.', 'ultracache') : __('Not detected/flushable.', 'ultracache'));
+        }
+
+        if (!empty($settings['flushAllIncludeVarnish']) && !empty($layers['varnish']['flushable'])) {
+            $results['varnish'] = array('success' => true, 'handled' => true, 'message' => __('Handled by the Flush All Cache purge hook.', 'ultracache'));
         } else {
             $results['varnish'] = array('success' => true, 'skipped' => true, 'message' => empty($settings['flushAllIncludeVarnish']) ? __('Skipped by setting.', 'ultracache') : __('Not detected/flushable.', 'ultracache'));
         }
@@ -617,26 +455,18 @@ trait Ultra_Cache_WP_Runtime_Cache_Services_Trait
             );
         }
 
-        $success = true;
-        foreach ($results as $result) {
-            if (empty($result['success'])) { $success = false; }
-        }
         return array(
-            'success' => $success,
+            'success' => true,
             'results' => $results,
-            'externalCaches' => self::get_external_cache_detection_after_purge(),
+            'externalCaches' => self::get_external_cache_detection(true),
         );
     }
 
-    public static function get_engine_stats($full_object_count = false, $force = false, $include_diagnostics = false, $allow_external_probe = true)
+    public static function get_engine_stats($full_object_count = false, $force = false, $include_diagnostics = false)
     {
-        if (!$full_object_count && !$force) {
-            $status = self::get_dashboard_stats_snapshot(60, false);
-            if ($include_diagnostics) { $status['diagnostics'] = self::get_dashboard_diagnostics(); }
-            return $status;
+        if (!$force && method_exists(__CLASS__, 'are_cache_stats_enabled') && !self::are_cache_stats_enabled()) {
+            return self::get_cache_stats_disabled_payload('engine_stats_disabled');
         }
-
-
 
         $stats = array();
         $candidates = array('Ultra_Cache_Engine');
@@ -662,7 +492,7 @@ trait Ultra_Cache_WP_Runtime_Cache_Services_Trait
         $stats['cronWarm'] = self::get_cron_warm_status();
         $stats['opcache'] = self::get_opcache_status_summary();
         $stats['apcu'] = self::get_apcu_status_summary();
-        $stats['externalCaches'] = self::get_external_cache_detection(false, $allow_external_probe);
+        $stats['externalCaches'] = self::get_external_cache_detection(false);
         $stats['dashboardStatsLightweight'] = true;
         $stats['dashboardDiagnosticsIncluded'] = false;
 
@@ -1016,7 +846,7 @@ trait Ultra_Cache_WP_Runtime_Cache_Services_Trait
         $status['probeComplete'] = !empty($status['gzipProbeCompleted']) && !empty($status['brotliProbeCompleted']);
 
         if ($status['brokenGzip']) {
-            $status['message'] = 'UltraCache detected gzip-compressed output without a matching Content-Encoding header. Check the server compression configuration.';
+            $status['message'] = 'UltraCache detected gzip-compressed output without a matching Content-Encoding header. Gzip has been disabled as a safety measure.';
         } elseif ($status['brotli'] && $status['gzip']) {
             $status['message'] = 'Your server is already using Brotli and gzip compression by default.';
         } elseif ($status['brotli']) {
@@ -1096,7 +926,7 @@ trait Ultra_Cache_WP_Runtime_Cache_Services_Trait
             );
         }
 
-        $contents = $filesystem->get_contents(ultracache_filesystem_provider_path($filesystem, $config));
+        $contents = $filesystem->get_contents($config);
         if (!is_string($contents) || '' === $contents) {
             return array(
                 'status'  => 'read-failed',
@@ -1171,23 +1001,6 @@ trait Ultra_Cache_WP_Runtime_Cache_Services_Trait
         );
     }
 
-    /** Report a requested diagnostic; its transport never controls configuration. */
-    public static function report_object_cache_diagnostic_failure(array $result, $action)
-    {
-        $message = (string) ($result['message'] ?? 'The requested object cache diagnostic failed.');
-        $delivery_error = '';
-        try {
-            if (class_exists('Ultra_Cache_Error_History')) {
-                if (Ultra_Cache_Error_History::record('object-cache', 'redis-settings-validation' === $action ? 'redis_validation_failed' : 'backend_test_failed', $message,
-                    array('action' => (string) $action, 'stage' => 'diagnostic', 'detail' => (string) ($result['backend'] ?? ('redis-settings-validation' === $action ? 'redis' : ''))))) { return; }
-                $delivery_error = Ultra_Cache_Error_History::get_record_error();
-                if ('' === $delivery_error && isset($GLOBALS['wpdb']->last_error)) { $delivery_error = (string) $GLOBALS['wpdb']->last_error; }
-            }
-        } catch (\Throwable $error) { $delivery_error = $error->getMessage(); }
-        try { error_log('UltraCache object cache diagnostic failed (' . $action . '): ' . $message . ('' !== $delivery_error ? ' History delivery failed. ' . $delivery_error : '')); }
-        catch (\Throwable $error) { /* Independent configuration and other diagnostics continue. */ }
-    }
-
     public static function test_object_cache_backend($backend = 'selected', array $settings_override = array())
     {
         if (class_exists('Ultra_Cache_Object_Cache_Manager') && method_exists('Ultra_Cache_Object_Cache_Manager', 'test_object_cache_backend')) {
@@ -1228,7 +1041,9 @@ trait Ultra_Cache_WP_Runtime_Cache_Services_Trait
                 );
             }
 
-
+            if (method_exists('Ultra_Cache_Object_Cache_Manager', 'reset_metrics')) {
+                Ultra_Cache_Object_Cache_Manager::reset_metrics();
+            }
         } finally {
             if (function_exists('wp_suspend_cache_addition')) {
                 wp_suspend_cache_addition(false);
